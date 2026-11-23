@@ -1,0 +1,56 @@
+# Multi-host WAN benchmark topology for msync (NestedText)
+
+work_root: /tmp/msync-bench
+udp_port: 60000
+udp_ports: 4
+rsync_port: 60050
+cc_default: highspeed
+timeout_ms: 180000
+rsync_timeout_ms: 30000
+svg_alt: msync 多主机公网传输性能对比
+readme_rel: msync/i18n/zh/README.md
+
+host:
+  local:
+    ssh:
+    ip: 127.0.0.1
+    arch: aarch64-apple-darwin
+    target:
+    bin: target/release/msync
+    inbound_udp: 0
+    inbound_rsync: 0
+    outbound_block:
+      - n1
+    ssh_direct:
+      - sea
+
+  c1:
+    ssh: c1
+    ip: 66.94.126.189
+    arch: x86_64-unknown-linux-musl
+    target: x86_64-unknown-linux-musl
+    bin: target/x86_64-unknown-linux-musl/release/msync
+    inbound_udp: 0
+    inbound_rsync: 0
+    ssh_direct:
+      - n1
+
+  n1:
+    ssh: n1
+    ip: 152.53.83.242
+    arch: aarch64-unknown-linux-musl
+    target: aarch64-unknown-linux-musl
+    bin: target/aarch64-unknown-linux-musl/release/msync
+    inbound_udp: 1
+    inbound_rsync: 1
+    rsync_host: root@152.53.83.242
+
+  sea:
+    ssh: sea
+    ip: 39.99.138.87
+    arch: x86_64-unknown-linux-musl
+    target: x86_64-unknown-linux-musl
+    bin: target/x86_64-unknown-linux-musl/release/msync
+    inbound_udp: 1
+    inbound_rsync: 1
+    rsync_host: sea

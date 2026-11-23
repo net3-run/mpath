@@ -1,0 +1,150 @@
+use crate::Result;
+
+const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
+const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
+const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
+const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
+const SSH_AGENT_RSA_SHA2_256: u32 = 2;
+const SSH_AGENT_RSA_SHA2_512: u32 = 4;
+
+#[derive(Clone, Debug)]
+pub(crate) struct AgentIdentity {
+  pub(crate) blob: Vec<u8>,
+  pub(crate) key_type: String,
+}
+
+#[cfg(unix)]
+mod imp {
+  use std::env;
+
+  use compio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+  };
+
+  use super::{
+    AgentIdentity, SSH_AGENT_IDENTITIES_ANSWER, SSH_AGENT_RSA_SHA2_256, SSH_AGENT_RSA_SHA2_512,
+    SSH_AGENT_SIGN_RESPONSE, SSH_AGENTC_REQUEST_IDENTITIES, SSH_AGENTC_SIGN_REQUEST,
+  };
+  use crate::{
+    Error, Result,
+    wire::{SshBuf, SshReader},
+  };
+
+  async fn agent_rpc(req: &[u8]) -> Result<Vec<u8>> {
+    let sock_path = env::var_os("SSH_AUTH_SOCK")
+      .ok_or_else(|| Error::Protocol("SSH_AUTH_SOCK not set".into()))?;
+    let mut stream = UnixStream::connect(sock_path).await?;
+    let len =
+      u32::try_from(req.len()).map_err(|_| Error::Protocol("agent request too large".into()))?;
+    let mut framed = Vec::with_capacity(4 + req.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(req);
+    let compio::BufResult(res, _) = stream.write_all(framed).await;
+    res?;
+    let compio::BufResult(res, len_buf) = stream.read_exact(vec![0u8; 4]).await;
+    res?;
+    let resp_len = usize::try_from(u32::from_be_bytes([
+      len_buf[0], len_buf[1], len_buf[2], len_buf[3],
+    ]))
+    .map_err(|_| Error::Protocol("agent response length overflow".into()))?;
+    if resp_len == 0 || resp_len > 1024 * 1024 {
+      return Err(Error::Protocol("invalid ssh-agent response length".into()));
+    }
+    let compio::BufResult(res, body) = stream.read_exact(vec![0u8; resp_len]).await;
+    res?;
+    Ok(body)
+  }
+
+  pub(crate) async fn list_identities() -> Vec<AgentIdentity> {
+    let req = [SSH_AGENTC_REQUEST_IDENTITIES];
+    let Ok(body) = agent_rpc(&req).await else {
+      return Vec::new();
+    };
+    let mut r = SshReader::new(&body);
+    let Ok(kind) = r.u8() else {
+      return Vec::new();
+    };
+    if kind != SSH_AGENT_IDENTITIES_ANSWER {
+      return Vec::new();
+    }
+    let Ok(cnt) = r.u32() else {
+      return Vec::new();
+    };
+    let mut id_li = Vec::with_capacity(usize::try_from(cnt).unwrap_or(0).min(64));
+    for _ in 0..cnt.min(64) {
+      let Ok(blob) = r.bytes() else {
+        break;
+      };
+      let Ok(_comment) = r.bytes() else {
+        break;
+      };
+      let mut kr = SshReader::new(blob);
+      let Ok(key_type) = kr.str() else {
+        continue;
+      };
+      id_li.push(AgentIdentity {
+        blob: blob.to_vec(),
+        key_type: key_type.to_string(),
+      });
+    }
+    id_li
+  }
+
+  pub(crate) async fn sign_with_agent(
+    key_blob: &[u8],
+    alg_name: &str,
+    data: &[u8],
+  ) -> Result<Vec<u8>> {
+    let flags = match alg_name {
+      "rsa-sha2-512" => SSH_AGENT_RSA_SHA2_512,
+      "rsa-sha2-256" => SSH_AGENT_RSA_SHA2_256,
+      _ => 0,
+    };
+    let mut req = SshBuf::with_msg(SSH_AGENTC_SIGN_REQUEST);
+    req.bytes(key_blob);
+    req.bytes(data);
+    req.u32(flags);
+    let body = agent_rpc(req.as_slice()).await?;
+    let mut r = SshReader::new(&body);
+    let kind = r.u8()?;
+    if kind != SSH_AGENT_SIGN_RESPONSE {
+      return Err(Error::AuthFailed);
+    }
+    let sig_blob = r.bytes()?;
+    if r.remaining() != 0 {
+      return Err(Error::AuthFailed);
+    }
+    Ok(sig_blob.to_vec())
+  }
+}
+
+#[cfg(not(unix))]
+mod imp {
+  use super::AgentIdentity;
+  use crate::{Error, Result};
+
+  pub(crate) async fn list_identities() -> Vec<AgentIdentity> {
+    Vec::new()
+  }
+
+  pub(crate) async fn sign_with_agent(
+    _key_blob: &[u8],
+    _alg_name: &str,
+    _data: &[u8],
+  ) -> Result<Vec<u8>> {
+    Err(Error::AuthFailed)
+  }
+}
+
+pub(crate) async fn list_identities() -> Vec<AgentIdentity> {
+  imp::list_identities().await
+}
+
+pub(crate) async fn sign_with_agent(
+  key_blob: &[u8],
+  alg_name: &str,
+  data: &[u8],
+) -> Result<Vec<u8>> {
+  imp::sign_with_agent(key_blob, alg_name, data).await
+}

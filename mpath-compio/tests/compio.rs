@@ -1,0 +1,678 @@
+//! End-to-end tests for the `compio` completion-I/O driver and cross-thread
+//! `MpShardHandle`.
+
+use std::{
+  cell::RefCell,
+  collections::VecDeque,
+  io::{self, ErrorKind},
+  net::SocketAddr,
+  rc::Rc,
+  thread,
+  time::{Duration, Instant},
+};
+
+use aok::{OK, Void, anyhow};
+use bytes::Bytes;
+use compio::{
+  buf::{IoBuf, IoBufMut, SetLen},
+  runtime::Runtime,
+  time::{sleep, timeout},
+};
+use ihash::hash64;
+use mpath_compio::{
+  CompioMpConn, CompioMpListener, CompioUdpLink, LocalSlabPool, MpShardHandle, SLAB_CAP, SlabPage,
+};
+use mpath_core::{Chunk, MpConfig, Role, StreamClass};
+use mpath_link::{
+  AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta,
+  Result as LinkResult,
+};
+use mpath_punch::PunchedPath;
+
+#[ctor::ctor(unsafe)]
+fn _log_init() {
+  log_init::init();
+}
+
+const IO_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn make_payload(total: usize, seed: u64) -> Vec<u8> {
+  let mut buf = Vec::with_capacity(total);
+  let mut x = seed;
+  while buf.len() < total {
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    let bytes = x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+    let take = bytes.len().min(total - buf.len());
+    buf.extend_from_slice(&bytes[..take]);
+  }
+  buf
+}
+
+async fn recv_single_stream(handle: &MpShardHandle, expected_len: usize) -> aok::Result<Vec<u8>> {
+  let mut out = Vec::with_capacity(expected_len);
+  let deadline = Instant::now() + IO_TIMEOUT;
+  while Instant::now() < deadline {
+    let chunk = tokio_like_recv(handle, Duration::from_millis(200)).await;
+    if let Some(chunk) = chunk {
+      out.extend_from_slice(&chunk.data);
+      if chunk.fin {
+        return Ok(out);
+      }
+    }
+  }
+  Err(anyhow!("timed out waiting for stream FIN"))
+}
+
+async fn tokio_like_recv(handle: &MpShardHandle, step: Duration) -> Option<Chunk> {
+  if let Some(chunk) = handle.try_recv() {
+    return Some(chunk);
+  }
+  timeout(step, handle.recv()).await.ok().flatten()
+}
+
+/// (a) 4-port `CompioUdpLink` + `CompioMpListener` + `CompioMpConn` bulk transfer.
+#[test]
+fn compio_4port_udp_bulk_transfer() -> Void {
+  Runtime::new()?.block_on(async {
+    let block_len = 128 * 1024;
+    let total_byte = 32 * block_len; // 4 MiB
+    let expected = make_payload(total_byte, 0x9E37_79B9_7F4A_7C15);
+    let expected_digest = hash64(&expected);
+
+    let listen_addr: SocketAddr = "127.0.0.1:0".parse()?;
+    let server = CompioMpListener::plan(listen_addr, 4, MpConfig::default())
+      .accept()
+      .await?;
+    let peer_addrs = server.local_addr_li();
+    assert_eq!(peer_addrs.len(), 4);
+
+    let client_links = CompioUdpLink::bind_pool(listen_addr, 4)?;
+    let client = CompioMpConn::connect(client_links, peer_addrs, MpConfig::default())?;
+
+    client.wait_established(IO_TIMEOUT).await?;
+    server.wait_established(IO_TIMEOUT).await?;
+
+    let stream = client
+      .handle()
+      .open_stream(StreamClass::Highspeed, true)
+      .await?;
+    for chunk in expected.chunks(block_len) {
+      client
+        .handle()
+        .send(stream, Bytes::copy_from_slice(chunk), false)
+        .await?;
+    }
+    client.handle().send(stream, Bytes::new(), true).await?;
+
+    let received = recv_single_stream(server.handle(), total_byte).await?;
+    assert_eq!(received.len(), expected.len());
+    assert_eq!(hash64(&received), expected_digest);
+    assert_eq!(received, expected);
+
+    let delivered_li = client.path_delivered_li();
+    assert!(
+      delivered_li.len() == 4 && delivered_li.iter().all(|&d| d > 0),
+      "expected exactly 4 symmetric compio UDP paths active, got {delivered_li:?}"
+    );
+
+    client.handle().close().await?;
+    server.handle().close().await?;
+    OK
+  })
+}
+
+async fn run_compio_asymmetric(cli_ports: usize, srv_ports: usize) -> Void {
+  let block_len = 64 * 1024;
+  let total_byte = 8 * block_len;
+  let expected = make_payload(total_byte, 0xA5A5_5A5A_1234_5678);
+  let expected_digest = hash64(&expected);
+
+  let listen_addr: SocketAddr = "127.0.0.1:0".parse()?;
+  let server = CompioMpListener::plan(listen_addr, srv_ports, MpConfig::default())
+    .accept()
+    .await?;
+  let peer_addrs = server.local_addr_li();
+  assert_eq!(peer_addrs.len(), srv_ports);
+
+  let client_links = CompioUdpLink::bind_pool(listen_addr, cli_ports)?;
+  let client = CompioMpConn::connect(client_links, peer_addrs, MpConfig::default())?;
+
+  client.wait_established(IO_TIMEOUT).await?;
+  server.wait_established(IO_TIMEOUT).await?;
+
+  let stream = client
+    .handle()
+    .open_stream(StreamClass::Highspeed, true)
+    .await?;
+  for chunk in expected.chunks(block_len) {
+    client
+      .handle()
+      .send(stream, Bytes::copy_from_slice(chunk), false)
+      .await?;
+  }
+  client.handle().send(stream, Bytes::new(), true).await?;
+
+  let received = recv_single_stream(server.handle(), total_byte).await?;
+  assert_eq!(received.len(), expected.len());
+  assert_eq!(hash64(&received), expected_digest);
+  assert_eq!(received, expected);
+
+  let expect_paths = cli_ports.max(srv_ports);
+  let delivered_li = client.path_delivered_li();
+  assert!(
+    delivered_li.len() == expect_paths && delivered_li.iter().all(|&d| d > 0),
+    "expected {expect_paths} active paths for {cli_ports}x{srv_ports}, got {delivered_li:?}"
+  );
+
+  client.handle().close().await?;
+  server.handle().close().await?;
+  OK
+}
+
+#[test]
+fn compio_asymmetric_multiport_no_blackhole() -> Void {
+  Runtime::new()?.block_on(async {
+    run_compio_asymmetric(3, 3).await?;
+    run_compio_asymmetric(4, 1).await?;
+    run_compio_asymmetric(1, 4).await?;
+    OK
+  })
+}
+
+// ---- !Send bottleneck pipe implementing AsyncDatagramLink ----
+
+const PIPE_BW_BPS: u64 = 2_000_000;
+const PIPE_PROP: Duration = Duration::from_millis(20);
+
+struct PipeSide {
+  addr: LinkAddr,
+  next_free: Instant,
+  inbox: VecDeque<(LinkAddr, Vec<u8>, Instant)>,
+  rx_err_li: VecDeque<ErrorKind>,
+}
+
+struct PipeBus {
+  side: [PipeSide; 2],
+  closed: bool,
+}
+
+fn pipe_addr(port: u16) -> LinkAddr {
+  let mut addr = LinkAddr::unspec(LinkKind::UdpV4);
+  addr.ip[12..16].copy_from_slice(&[127, 0, 0, 1]);
+  addr.port_hint = port;
+  addr
+}
+
+/// Explicitly `!Send` link (`Rc<RefCell<PipeBus>>`) proving `AsyncLink`
+/// and `CompioMpConn` carry zero `Send` bounds on futures.
+struct PipeLink {
+  bus: Rc<RefCell<PipeBus>>,
+  me: usize,
+  meta: LinkMeta,
+}
+
+impl AsyncLink<SlabPage> for PipeLink {
+  fn meta(&self) -> &LinkMeta {
+    &self.meta
+  }
+
+  async fn send_to(&self, _dst: &LinkAddr, buf: SlabPage) -> (LinkResult<usize>, SlabPage) {
+    let len = buf.len();
+    let mut bus = self.bus.borrow_mut();
+    let now = Instant::now();
+    let peer = 1 - self.me;
+    let src_addr = bus.side[self.me].addr;
+    let start = now.max(bus.side[peer].next_free);
+    let serial = Duration::from_nanos(
+      (u128::try_from(len).unwrap_or(0) * 1_000_000_000u128 / u128::from(PIPE_BW_BPS)) as u64,
+    );
+    let finish = start + serial;
+    bus.side[peer].next_free = finish;
+    bus.side[peer]
+      .inbox
+      .push_back((src_addr, buf.as_slice().to_vec(), finish + PIPE_PROP));
+    (Ok(len), buf)
+  }
+
+  async fn recv_from(&self, mut buf: SlabPage) -> (LinkResult<(usize, LinkAddr)>, SlabPage) {
+    loop {
+      let wait = {
+        let mut bus = self.bus.borrow_mut();
+        if bus.closed {
+          return (Err(LinkError::Closed), buf);
+        }
+        if let Some(kind) = bus.side[self.me].rx_err_li.pop_front() {
+          return (Err(LinkError::Io(io::Error::from(kind))), buf);
+        }
+        let now = Instant::now();
+        if let Some(front) = bus.side[self.me].inbox.front() {
+          if front.2 <= now {
+            let (src, data, _) = bus.side[self.me].inbox.pop_front().expect("checked");
+            let len = data.len();
+            buf.copy_from(&data);
+            return (Ok((len, src)), buf);
+          }
+          front
+            .2
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(2))
+        } else {
+          Duration::from_millis(1)
+        }
+      };
+      sleep(wait).await;
+    }
+  }
+}
+
+fn pipe_pair() -> (PipeLink, PipeLink, LinkAddr, Rc<RefCell<PipeBus>>) {
+  let now = Instant::now();
+  let cli_addr = pipe_addr(45001);
+  let srv_addr = pipe_addr(45002);
+  let bus = Rc::new(RefCell::new(PipeBus {
+    side: [
+      PipeSide {
+        addr: cli_addr,
+        next_free: now,
+        inbox: VecDeque::new(),
+        rx_err_li: VecDeque::new(),
+      },
+      PipeSide {
+        addr: srv_addr,
+        next_free: now,
+        inbox: VecDeque::new(),
+        rx_err_li: VecDeque::new(),
+      },
+    ],
+    closed: false,
+  }));
+  (
+    PipeLink {
+      bus: Rc::clone(&bus),
+      me: 0,
+      meta: LinkMeta {
+        id: LinkId(0),
+        kind: LinkKind::UdpV4,
+        caps: LinkCaps::NONE,
+        mtu: 1472,
+        gso_max_seg: 1,
+        local: cli_addr,
+      },
+    },
+    PipeLink {
+      bus: Rc::clone(&bus),
+      me: 1,
+      meta: LinkMeta {
+        id: LinkId(1),
+        kind: LinkKind::UdpV4,
+        caps: LinkCaps::NONE,
+        mtu: 1472,
+        gso_max_seg: 1,
+        local: srv_addr,
+      },
+    },
+    srv_addr,
+    bus,
+  )
+}
+
+/// (b) Concurrent `Highspeed` + `Smooth` on one `CompioMpConn` over a
+/// bottlenecked `!Send` link, plus `Smooth` rebound and `set_stream_class`.
+#[test]
+fn compio_dual_lane_yield_rebound_and_hotswitch() -> Void {
+  Runtime::new()?.block_on(async {
+    let (cli_link, srv_link, srv_addr, bus) = pipe_pair();
+    let cfg = MpConfig {
+      mtu_base: 1300,
+      mtu_max: 1400,
+      keepalive: Duration::from_secs(60),
+      idle_timeout: Duration::from_secs(60),
+      ..Default::default()
+    };
+
+    let server = CompioMpConn::listen(vec![srv_link], cfg.clone())?;
+    let client = CompioMpConn::connect(vec![cli_link], vec![srv_addr], cfg)?;
+
+    client.wait_established(IO_TIMEOUT).await?;
+    server.wait_established(IO_TIMEOUT).await?;
+
+    let block_len = 64 * 1024;
+    let high_len = 24 * block_len; // 1.5 MiB
+    let smooth_len = 16 * block_len; // 1.0 MiB
+    let expect_high = make_payload(high_len, 0x1111_2222_3333_4444);
+    let expect_smooth = make_payload(smooth_len, 0x5555_6666_7777_8888);
+
+    let high_id = client
+      .handle()
+      .open_stream(StreamClass::Highspeed, true)
+      .await?;
+    let smooth_id = client
+      .handle()
+      .open_stream(StreamClass::Smooth, true)
+      .await?;
+
+    for chunk in expect_high.chunks(block_len) {
+      client
+        .handle()
+        .send(high_id, Bytes::copy_from_slice(chunk), false)
+        .await?;
+    }
+    client.handle().send(high_id, Bytes::new(), true).await?;
+
+    for chunk in expect_smooth.chunks(block_len) {
+      client
+        .handle()
+        .send(smooth_id, Bytes::copy_from_slice(chunk), false)
+        .await?;
+    }
+    client.handle().send(smooth_id, Bytes::new(), true).await?;
+
+    let mut got_high = Vec::with_capacity(high_len);
+    let mut got_smooth = Vec::with_capacity(smooth_len);
+    let mut high_fin = false;
+    let mut smooth_fin = false;
+    let mut switched = false;
+    let mut marks: Vec<(usize, usize)> = Vec::new();
+    let mut last_mark = Instant::now();
+    let mut high_done_smooth_at: Option<usize> = None;
+
+    let deadline = Instant::now() + IO_TIMEOUT;
+    while !(high_fin && smooth_fin) {
+      assert!(Instant::now() < deadline, "compio dual-lane timed out");
+      if let Some(chunk) = tokio_like_recv(server.handle(), Duration::from_millis(50)).await {
+        if chunk.stream == high_id {
+          got_high.extend_from_slice(&chunk.data);
+          if chunk.fin {
+            high_fin = true;
+            if high_done_smooth_at.is_none() {
+              high_done_smooth_at = Some(got_smooth.len());
+            }
+          }
+        } else if chunk.stream == smooth_id {
+          got_smooth.extend_from_slice(&chunk.data);
+          if chunk.fin {
+            smooth_fin = true;
+          }
+        }
+      }
+      if !switched && got_high.len() >= high_len / 4 {
+        switched = true;
+        client
+          .handle()
+          .set_stream_class(smooth_id, StreamClass::Highspeed)
+          .await?;
+        client
+          .handle()
+          .set_stream_class(smooth_id, StreamClass::Smooth)
+          .await?;
+      }
+      if last_mark.elapsed() >= Duration::from_millis(120) {
+        marks.push((got_high.len(), got_smooth.len()));
+        last_mark = Instant::now();
+      }
+    }
+
+    assert!(switched, "set_stream_class hot-switch never triggered");
+    assert_eq!(hash64(&got_high), hash64(&expect_high));
+    assert_eq!(got_high, expect_high);
+    assert_eq!(hash64(&got_smooth), hash64(&expect_smooth));
+    assert_eq!(got_smooth, expect_smooth);
+
+    // Highspeed dominated the concurrent phase; Smooth rebounded after Highspeed finished.
+    let dominated = marks.windows(2).any(|w| {
+      let dh = w[1].0.saturating_sub(w[0].0);
+      let ds = w[1].1.saturating_sub(w[0].1);
+      let tot = dh + ds;
+      tot > 64 * 1024 && w[1].0 < high_len && dh * 3 > tot * 2
+    });
+    assert!(
+      dominated,
+      "highspeed did not claim majority during concurrent phase: {marks:?}"
+    );
+    let smooth_remaining_after_high = smooth_len.saturating_sub(high_done_smooth_at.unwrap_or(0));
+    assert!(
+      smooth_remaining_after_high > 0,
+      "smooth finished before highspeed; rebound not exercised"
+    );
+    let stats = client.stats();
+    assert!(stats.srtt > Duration::ZERO);
+    assert!(stats.delivery_rate_bps > 0);
+    assert!(
+      stats.queue_delay <= Duration::from_millis(100),
+      "queue delay stayed excessive: {:?}",
+      stats.queue_delay
+    );
+
+    bus.borrow_mut().closed = true;
+    client.handle().close().await?;
+    server.handle().close().await?;
+    OK
+  })
+}
+
+/// (c) Cross-thread `MpShardHandle` (`crossfire`) transfer across OS threads.
+#[test]
+fn compio_cross_thread_shard_handle() -> Void {
+  Runtime::new()?.block_on(async {
+    let block_len = 64 * 1024;
+    let total_byte = 32 * block_len; // 2 MiB
+    let expected = make_payload(total_byte, 0xCAFE_BABE_1234_5678);
+    let expected_digest = hash64(&expected);
+
+    let listen_addr: SocketAddr = "127.0.0.1:0".parse()?;
+    let server = CompioMpListener::plan(listen_addr, 4, MpConfig::default())
+      .accept()
+      .await?;
+    let peer_addrs = server.local_addr_li();
+    let client_links = CompioUdpLink::bind_pool(listen_addr, 4)?;
+    let client = CompioMpConn::connect(client_links, peer_addrs, MpConfig::default())?;
+
+    client.wait_established(IO_TIMEOUT).await?;
+    server.wait_established(IO_TIMEOUT).await?;
+
+    // Move the shard handle onto a separate worker thread with its own runtime.
+    let cli_handle = client.into_handle();
+    let send_data = expected.clone();
+    let worker = thread::spawn(move || -> aok::Result<MpShardHandle> {
+      Runtime::new()?.block_on(async move {
+        let stream = cli_handle.open_stream(StreamClass::Highspeed, true).await?;
+        for chunk in send_data.chunks(block_len) {
+          cli_handle
+            .send(stream, Bytes::copy_from_slice(chunk), false)
+            .await?;
+        }
+        cli_handle.send(stream, Bytes::new(), true).await?;
+        Ok(cli_handle)
+      })
+    });
+
+    let received = recv_single_stream(server.handle(), total_byte).await?;
+    let cli_handle = worker
+      .join()
+      .map_err(|_| anyhow!("shard worker thread panicked"))??;
+
+    assert_eq!(received.len(), expected.len());
+    assert_eq!(hash64(&received), expected_digest);
+    assert_eq!(received, expected);
+
+    let _ = cli_handle.close().await;
+    server.handle().close().await?;
+    OK
+  })
+}
+
+/// (d) Zero-leak `LocalSlabPool` checkout/recycle and `IoBuf`/`IoBufMut` traits.
+#[test]
+fn slab_pool_zero_leak_roundtrip() -> Void {
+  let mut pool = LocalSlabPool::new(4);
+  assert_eq!(pool.free_len(), 4);
+  assert_eq!(pool.alloc_cnt(), 4);
+
+  let mut checked = Vec::with_capacity(5);
+  for _ in 0..5 {
+    checked.push(pool.take());
+  }
+  assert_eq!(pool.free_len(), 0);
+  assert_eq!(pool.alloc_cnt(), 5);
+
+  // Verify `IoBufMut` + `SetLen` + `IoBuf` contract on a pooled `SlabPage`.
+  {
+    let page = &mut checked[0];
+    assert!(page.capacity() >= SLAB_CAP);
+    let sample = b"mp-slab-io-buf";
+    for (dst, src) in IoBufMut::as_uninit(page)
+      .iter_mut()
+      .zip(sample.iter().copied())
+    {
+      dst.write(src);
+    }
+    // SAFETY: `sample.len()` initialized bytes were just written to `as_uninit()`.
+    unsafe { SetLen::set_len(page, sample.len()) };
+    assert_eq!(IoBuf::as_init(page), sample);
+    assert_eq!(page.as_slice(), sample);
+  }
+
+  for page in checked {
+    pool.put(page);
+  }
+  assert_eq!(pool.free_len(), 5);
+  assert_eq!(pool.alloc_cnt(), 5);
+
+  // Recycled pages reuse existing allocations with zero new allocations.
+  let sample = b"mp-slab-io-buf";
+  for _ in 0..64 {
+    let mut p = pool.take();
+    assert!(p.is_empty());
+    p.copy_from(sample);
+    assert_eq!(p.len(), sample.len());
+    pool.put(p);
+  }
+  assert_eq!(pool.free_len(), 5);
+  assert_eq!(pool.alloc_cnt(), 5);
+  OK
+}
+
+/// (e) Transient UDP RX errors (`ConnectionRefused`, `Interrupted`, `WouldBlock`)
+/// must never kill the compio RX loop on an active session.
+#[test]
+fn compio_rx_survives_transient_io_errors() -> Void {
+  Runtime::new()?.block_on(async {
+    let (cli_link, srv_link, srv_addr, bus) = pipe_pair();
+    {
+      let mut b = bus.borrow_mut();
+      for side in &mut b.side {
+        side.rx_err_li.push_back(ErrorKind::ConnectionRefused);
+        side.rx_err_li.push_back(ErrorKind::Interrupted);
+        side.rx_err_li.push_back(ErrorKind::WouldBlock);
+      }
+    }
+    let cfg = MpConfig {
+      keepalive: Duration::from_secs(60),
+      idle_timeout: Duration::from_secs(60),
+      ..Default::default()
+    };
+    let srv = CompioMpConn::listen(vec![srv_link], cfg.clone())?;
+    let cli = CompioMpConn::connect(vec![cli_link], vec![srv_addr], cfg)?;
+
+    cli.wait_established(IO_TIMEOUT).await?;
+    srv.wait_established(IO_TIMEOUT).await?;
+
+    let expected = make_payload(128 * 1024, 0xA1B2_C3D4_E5F6_0718);
+    let stream = cli
+      .handle()
+      .open_stream(StreamClass::Highspeed, true)
+      .await?;
+    for chunk in expected.chunks(32 * 1024) {
+      cli
+        .handle()
+        .send(stream, Bytes::copy_from_slice(chunk), false)
+        .await?;
+    }
+    cli.handle().send(stream, Bytes::new(), true).await?;
+
+    let got = recv_single_stream(srv.handle(), expected.len()).await?;
+    assert_eq!(got, expected);
+
+    bus.borrow_mut().closed = true;
+    let _ = cli.handle().close().await;
+    srv.handle().close().await?;
+    OK
+  })
+}
+
+/// (f) `CompioMpConn::from_punched` transfers data identically over 1:1 punched UDP paths.
+#[test]
+fn compio_from_punched_udp_roundtrip() -> Void {
+  Runtime::new()?.block_on(async {
+    let bind_a: SocketAddr = "127.0.0.1:0".parse()?;
+    let bind_b: SocketAddr = "127.0.0.1:0".parse()?;
+    let a1 = CompioUdpLink::bind(bind_a)?;
+    let a2 = CompioUdpLink::bind(bind_a)?;
+    let b1 = CompioUdpLink::bind(bind_b)?;
+    let b2 = CompioUdpLink::bind(bind_b)?;
+
+    let addr_a1 = *a1.local();
+    let addr_a2 = *a2.local();
+    let addr_b1 = *b1.local();
+    let addr_b2 = *b2.local();
+
+    let cfg = MpConfig::default();
+    let srv = CompioMpConn::from_punched(
+      Role::Server,
+      vec![
+        PunchedPath {
+          link: b1,
+          remote: addr_a1,
+          rtt: Duration::from_millis(1),
+        },
+        PunchedPath {
+          link: b2,
+          remote: addr_a2,
+          rtt: Duration::from_millis(1),
+        },
+      ],
+      cfg.clone(),
+    )?;
+    let cli = CompioMpConn::from_punched(
+      Role::Client,
+      vec![
+        PunchedPath {
+          link: a1,
+          remote: addr_b1,
+          rtt: Duration::from_millis(1),
+        },
+        PunchedPath {
+          link: a2,
+          remote: addr_b2,
+          rtt: Duration::from_millis(1),
+        },
+      ],
+      cfg,
+    )?;
+
+    cli.wait_established(IO_TIMEOUT).await?;
+    srv.wait_established(IO_TIMEOUT).await?;
+
+    let expected = make_payload(192 * 1024, 0xCAFE_BABE_1234_5678);
+    let stream = cli
+      .handle()
+      .open_stream(StreamClass::Highspeed, true)
+      .await?;
+    for chunk in expected.chunks(32 * 1024) {
+      cli
+        .handle()
+        .send(stream, Bytes::copy_from_slice(chunk), false)
+        .await?;
+    }
+    cli.handle().send(stream, Bytes::new(), true).await?;
+
+    let got = recv_single_stream(srv.handle(), expected.len()).await?;
+    assert_eq!(got, expected);
+
+    let _ = cli.handle().close().await;
+    srv.handle().close().await?;
+    OK
+  })
+}

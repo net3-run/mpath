@@ -1,0 +1,74 @@
+[package]
+name = "msync"
+description = "High-speed incremental multipath directory sync engine and rsync-like CLI over compio and SSH."
+keywords = ["msync", "rsync", "sync", "ssh", "multipath"]
+categories = ["command-line-utilities", "network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "msync"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = ["dep:clap_args", "dep:log_init", "dep:mpath-ssh", "dep:rusty_alloc-api"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+autozstd = { version = "0.2.0", features = ["adaptive"] }
+b3_tree = "0.1.0"
+blake3 = "1.8.7"
+bytes = "1.12.2"
+clap_args = { version = "0.1.9", features = ["macro"], optional = true }
+compio = { version = "0.19.2", features = ["net", "fs", "time", "runtime", "bytes"] }
+core_affinity = "0.8.3"
+crossfire = "3.1.23"
+fastcdc = "5.0.0"
+getrandom = "0.4.3"
+ignore = "0.4.34"
+ihash = "0.1.2"
+log = "0.4.35"
+log_init = { version = "0.1", optional = true }
+mpath-cc = { version = "0.1.0", path = "../mpath-cc" }
+mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
+mpath-compio = { version = "0.1.0", path = "../mpath-compio" }
+mpath-core = { version = "0.1.0", path = "../mpath-core" }
+mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
+mpath-link = { version = "0.1.0", path = "../mpath-link" }
+mpath-link-tcp = { version = "0.1.0", path = "../mpath-link-tcp" }
+mpath-nat = { version = "0.1.0", path = "../mpath-nat" }
+mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
+mpath-punch-cone = { version = "0.1.0", path = "../mpath-punch-cone" }
+mpath-punch-sym = { version = "0.1.0", path = "../mpath-punch-sym" }
+mpath-punch-tcp = { version = "0.1.0", path = "../mpath-punch-tcp" }
+mpath-ssh = { version = "0.1.0", path = "../mpath-ssh", optional = true }
+mzstd = "0.2.15"
+rusty_alloc-api = { version = "2.6.0", optional = true }
+thiserror = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+log_init = { version = "0.1", features = ["systemd"], optional = true }
+
+[dev-dependencies]
+aes-gcm = "0.10.3"
+aok = "0.1.18"
+criterion = { version = "0.8.2", default-features = false }
+ctor = "1"
+log_init = "0.1"
+sha2 = "0.10"
+signature = "2.2"
+ssh-encoding = { version = "0.2.0", features = ["base64"] }
+ssh-key = { version = "0.6.7", features = ["ed25519"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+
+[[bench]]
+name = "sync_hotpath"
+harness = false

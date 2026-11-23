@@ -1,0 +1,134 @@
+use std::time::{Duration, Instant};
+
+use super::{MpSession, RATE_WIN};
+use crate::{class::StreamClass, path::PathState, stats::SessionStats, stream::Stream};
+
+impl MpSession {
+  /// Debug: flight-table size, retained bytes, reinject queue length plus
+  /// the peer-window charge state and seq bounds.
+  #[must_use]
+  pub fn debug_flight(
+    &self,
+    _now: Instant,
+  ) -> (usize, u64, usize, u64, u64, u32, u32, u128, usize) {
+    let cnt: usize = self.path_li.iter().map(|p| p.flight.len()).sum();
+    let byte = self.path_li.iter().map(|p| p.flight.total_bytes()).sum();
+    let tx_order_cnt = cnt;
+    let mut seq_min: Option<u32> = None;
+    let mut seq_max: Option<u32> = None;
+    let mut stuck_len = 0u128;
+    for path in &self.path_li {
+      stuck_len += path.flight.len() as u128;
+      if !path.flight.is_empty() {
+        let (pmin, pmax) = path.flight.seq_bounds();
+        seq_min = Some(seq_min.map_or(pmin, |cur| cur.min(pmin)));
+        seq_max = Some(seq_max.map_or(pmax, |cur| cur.max(pmax)));
+      }
+    }
+    (
+      cnt,
+      byte,
+      self.rtx_li.len(),
+      self.peer_wnd_used,
+      self.peer_wnd,
+      seq_min.unwrap_or(0),
+      seq_max.unwrap_or(0),
+      stuck_len,
+      tx_order_cnt,
+    )
+  }
+
+  /// Debug: receiver una of one path.
+  #[must_use]
+  pub fn debug_una(&self, path_id: usize) -> u32 {
+    self.path_li.get(path_id).map_or(0, |p| p.rcv.bm.una())
+  }
+
+  /// Debug: per-path sent-map sizes.
+  #[must_use]
+  pub fn debug_per_path(&self) -> (usize, usize) {
+    (
+      self.path_li.first().map_or(0, |p| p.flight.len()),
+      self.path_li.get(1).map_or(0, |p| p.flight.len()),
+    )
+  }
+
+  /// Debug: total queued reassembly blocks across all streams.
+  #[must_use]
+  pub fn debug_block_cnt(&self) -> usize {
+    self.stream_of.values().map(Stream::block_cnt).sum()
+  }
+
+  /// Aggregate statistics snapshot.
+  #[must_use]
+  pub fn stats(&self) -> SessionStats {
+    let mut st = SessionStats {
+      state: Some(self.state),
+      conv_id: self.conv,
+      path_cnt: self.path_li.len(),
+      retransmit_pkt_cnt: self.retransmit_pkt_cnt,
+      ..SessionStats::default()
+    };
+    let mut srtt: Option<Duration> = None;
+    for path in &self.path_li {
+      if path.state == PathState::Active {
+        st.active_path_cnt += 1;
+      }
+      let high = &path.lane[0];
+      let smooth = &path.lane[1];
+      st.cwnd += high.cwnd() + smooth.cwnd();
+      st.inflight += high.inflight() + smooth.inflight();
+      st.delivery_rate_bps += path.sensor.bw_bps();
+      st.pacing_rate_bps = st.pacing_rate_bps.saturating_add(high.pacing_rate());
+      srtt = Some(match srtt {
+        Some(cur) if cur <= path.sensor.srtt() => cur,
+        _ => path.sensor.srtt(),
+      });
+      st.queue_delay = st.queue_delay.max(path.sensor.queue_delay());
+      st.loss_ppm = st
+        .loss_ppm
+        .max(high.snapshot().loss_ppm.max(smooth.snapshot().loss_ppm));
+    }
+    st.srtt = srtt.unwrap_or_default();
+    st.buffered = self.stream_of.values().map(|s| s.buffered).sum();
+    st.send_queue = self.stream_of.values().map(|s| s.tx_queued_byte).sum();
+    st
+  }
+
+  /// App-limited when neither fresh stream data nor reinject work exists for
+  /// a class, shielding the bandwidth model from idle stretches.
+  pub(crate) fn app_limited(&self, class: StreamClass) -> bool {
+    if !self.rtx_li.is_empty() {
+      return false;
+    }
+    !self
+      .stream_of
+      .values()
+      .any(|s| s.class == class && (!s.tx.is_empty() || s.frag.is_some()))
+  }
+
+  /// Advertised receive window: configured ceiling minus buffered bytes.
+  pub(crate) fn advertised_wnd(&self) -> u64 {
+    self
+      .cfg
+      .recv_wnd_clamped()
+      .saturating_sub(self.stream_of.values().map(|s| s.buffered).sum::<u64>())
+      .max(u64::from(self.cfg.mtu_clamped(self.cfg.mtu_base)))
+  }
+
+  pub(crate) fn push_rate_byte(&mut self, len: usize, now: Instant) {
+    self.rate_byte += len as u64;
+    let dt = now.saturating_duration_since(self.rate_at);
+    if dt >= RATE_WIN {
+      let us = dt.as_micros() as u64;
+      let sample = self.rate_byte.saturating_mul(1_000_000) / us.max(1);
+      self.rate_bps = if self.rate_bps == 0 {
+        sample
+      } else {
+        (self.rate_bps + sample) / 2
+      };
+      self.rate_byte = 0;
+      self.rate_at = now;
+    }
+  }
+}

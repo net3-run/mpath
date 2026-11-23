@@ -1,0 +1,38 @@
+[package]
+name = "mpath-core"
+homepage.workspace = true
+description = "Standalone sans-I/O multipath multi-carrier ARQ protocol state machine and POSIX poll driver."
+keywords = ["multipath", "transport", "arq", "sans-io", "networking"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+bytes = "1.12.2"
+getrandom = "0.4.3"
+ihash = "0.1.2"
+mpath-cc = { version = "0.1.0", path = "../mpath-cc" }
+mpath-cc-mix = { version = "0.1.0", path = "../mpath-cc-mix" }
+mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
+mpath-link = { version = "0.1.0", path = "../mpath-link" }
+thiserror = "2"
+
+[dev-dependencies]
+aok = "0.1"
+criterion = { version = "0.8.2", default-features = false }
+ctor = "1"
+log_init = "0.1"
+mpath-link-udp = { version = "0.1.0", path = "../mpath-link-udp" }
+
+[[bench]]
+name = "core_hotpath"
+harness = false

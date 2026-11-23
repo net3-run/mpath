@@ -1,0 +1,30 @@
+[package]
+name = "mpath-sim-net"
+publish = false
+homepage.workspace = true
+description = "Deterministic discrete-event network, ISP policer, and 9-state NAT simulator for mpath."
+keywords = ["simulation", "network", "nat", "testing", "deterministic"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+bytes = "1.12.2"
+fastrand = "2"
+ihash = "0.1.2"
+mpath-core = { version = "0.1.0", path = "../mpath-core" }
+mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
+mpath-link = { version = "0.1.0", path = "../mpath-link" }
+mpath-nat = { version = "0.1.0", path = "../mpath-nat" }
+mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
+thiserror = "2"
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log_init = "0.1"

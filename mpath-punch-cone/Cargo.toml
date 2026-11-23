@@ -1,0 +1,29 @@
+[package]
+name = "mpath-punch-cone"
+homepage.workspace = true
+description = "Multi-port concurrent Cone-to-Cone UDP hole-punching strategy for mpath."
+keywords = ["nat-traversal", "hole-punching", "udp", "networking", "p2p"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
+mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
+mpath-link = { version = "0.1.0", path = "../mpath-link" }
+mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log_init = "0.1"
+mpath-nat = { version = "0.1.0", path = "../mpath-nat" }

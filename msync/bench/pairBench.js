@@ -1,0 +1,474 @@
+import { basename } from 'path'
+import {
+  CLEAN_KEEP,
+  CLEAN_WIPE,
+  ERR_EXEC,
+  ERR_TIMEOUT,
+  fileSha256,
+  hostMust,
+  hostRun,
+  rsyncDaemonStart,
+  rsyncDaemonStop,
+  serveStart,
+  serveStop,
+  shQuote,
+  shaAssert,
+  treeSha256
+} from './hostExec.js'
+import { KIND_DIR, KIND_FILE, KIND_INC, SCENARIO_LI } from './scenario.js'
+
+const jsonLastParse = (txt) => {
+    const line_li = txt
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith('{')),
+      last = line_li[line_li.length - 1]
+    return last ? JSON.parse(last) : {}
+  },
+  logRead = async (host, log_path) => {
+    const [, log_out, log_err] = await hostRun(
+      host,
+      'cat ' + shQuote(log_path) + ' 2>/dev/null || true',
+      10000
+    ).catch(() => [0, '', ''])
+    return log_out || log_err
+  },
+  net3CmdExec = async (cli_host, srv_host, work_root, cmd, timeout_ms, label, pkill_pat) => {
+    let wall_s = 0,
+      tele = {}
+    try {
+      const t0 = performance.now(),
+        out = await hostMust(cli_host, cmd, timeout_ms)
+      wall_s = Number(((performance.now() - t0) / 1000).toFixed(3))
+      tele = jsonLastParse(out)
+      await Bun.sleep(150)
+    } catch (err) {
+      if (Array.isArray(err) && err[0] === ERR_TIMEOUT) {
+        await hostRun(
+          cli_host,
+          'pkill -f ' + shQuote(pkill_pat) + ' 2>/dev/null || true',
+          15000
+        ).catch(() => {})
+      }
+      const srv_log = await logRead(srv_host, work_root + '/srv.log')
+      throw Array.isArray(err) ? [...err, srv_log] : [ERR_EXEC, label, String(err), srv_log]
+    } finally {
+      await serveStop(srv_host, work_root)
+    }
+    return { wall_s, ...tele }
+  },
+  net3Push = async (
+    src_host,
+    dst_host,
+    conf,
+    src_path,
+    dst_dir,
+    expected_sha,
+    kind,
+    cc,
+    clean_mode
+  ) => {
+    const { work_root, udp_port, udp_ports, timeout_ms } = conf,
+      { id: src_id } = src_host,
+      { id: dst_id, ip } = dst_host,
+      label = 'msync ' + src_id + '->' + dst_id + ' ' + basename(src_path),
+      cmd =
+        shQuote(work_root + '/bin/msync') +
+        ' push ' +
+        shQuote(src_path) +
+        ' ' +
+        shQuote(ip + ':' + udp_port) +
+        ' --ports ' +
+        udp_ports +
+        ' --cc ' +
+        cc +
+        ' --no-gitignore --json'
+    await serveStart(dst_host, work_root, dst_dir, udp_port, udp_ports, cc, clean_mode)
+    const tele = await net3CmdExec(
+        src_host,
+        dst_host,
+        work_root,
+        cmd,
+        timeout_ms,
+        label,
+        '[m]sync push.*' + ip + ':' + udp_port
+      ),
+      got =
+        kind === KIND_DIR
+          ? await treeSha256(dst_host, dst_dir)
+          : await fileSha256(dst_host, dst_dir + '/' + basename(src_path))
+    shaAssert(label, expected_sha, got)
+    return tele
+  },
+  net3Inc = async (
+    src_host,
+    dst_host,
+    conf,
+    base_sha,
+    base_name,
+    new_name,
+    tag,
+    expected_sha,
+    cc
+  ) => {
+    const { work_root } = conf,
+      corpus_dir = work_root + '/corpus',
+      src_work = work_root + '/inc_n3/' + tag,
+      inc_file = src_work + '/inc.tar',
+      dst_dir = work_root + '/n3_dst/' + tag + '/' + tag + '_' + new_name
+    await hostMust(
+      src_host,
+      'rm -rf ' +
+        shQuote(src_work) +
+        ' && mkdir -p ' +
+        shQuote(src_work) +
+        ' && cp ' +
+        shQuote(corpus_dir + '/' + base_name) +
+        ' ' +
+        shQuote(inc_file)
+    )
+    await net3Push(src_host, dst_host, conf, inc_file, dst_dir, base_sha, KIND_FILE, cc, CLEAN_WIPE)
+    await hostMust(
+      src_host,
+      'cp ' +
+        shQuote(corpus_dir + '/' + new_name) +
+        ' ' +
+        shQuote(inc_file) +
+        ' && touch ' +
+        shQuote(inc_file)
+    )
+    const tele = await net3Push(
+      src_host,
+      dst_host,
+      conf,
+      inc_file,
+      dst_dir,
+      expected_sha,
+      KIND_FILE,
+      cc,
+      CLEAN_KEEP
+    )
+    await hostRun(src_host, 'rm -rf ' + shQuote(src_work))
+    return tele
+  },
+  rsyncTarget = (dst_host, conf, use_ssh, sub_dir) => {
+    const { work_root, rsync_port } = conf,
+      { ip, rsync_host, id } = dst_host
+    if (use_ssh) {
+      return [
+        '-e ' + shQuote('ssh -o BatchMode=yes -o StrictHostKeyChecking=no'),
+        (rsync_host || id) + ':' + work_root + '/r_dst/' + sub_dir + '/'
+      ]
+    }
+    return ['', 'rsync://' + ip + ':' + rsync_port + '/bench/' + sub_dir + '/']
+  },
+  rsyncExec = async ({
+    src_host,
+    dst_host,
+    conf,
+    src_arg,
+    sub_dir,
+    flags,
+    use_ssh,
+    src_work,
+    dst_dir,
+    label
+  }) => {
+    const { work_root, rsync_timeout_ms } = conf,
+      [ssh_opt, remote] = rsyncTarget(dst_host, conf, use_ssh, sub_dir),
+      cmd =
+        'rsync ' +
+        flags +
+        (use_ssh ? '' : ' --contimeout=10') +
+        (ssh_opt ? ' ' + ssh_opt : '') +
+        ' ' +
+        src_arg +
+        ' ' +
+        shQuote(remote),
+      t0 = performance.now()
+    try {
+      await hostMust(src_host, cmd, rsync_timeout_ms)
+    } catch (err) {
+      const clean_src =
+        'pkill -f ' +
+        shQuote('[r]sync.*' + sub_dir) +
+        ' 2>/dev/null || true' +
+        (src_work ? '; rm -rf ' + shQuote(src_work) : '')
+      await hostRun(src_host, clean_src, 15000).catch(() => {})
+      if (Array.isArray(err) && err[0] === ERR_TIMEOUT) {
+        await hostRun(dst_host, 'rm -rf ' + shQuote(dst_dir), 15000).catch(() => {})
+        return { wall_s: null, timeout_s: Math.round(rsync_timeout_ms / 1000) }
+      }
+      if (!use_ssh) {
+        const daemon_log = await logRead(dst_host, work_root + '/rsyncd.log')
+        throw Array.isArray(err) ? [...err, daemon_log] : [ERR_EXEC, label, String(err), daemon_log]
+      }
+      throw err
+    }
+    return { wall_s: Number(((performance.now() - t0) / 1000).toFixed(3)), timeout_s: null }
+  },
+  rsyncPush = async (
+    src_host,
+    dst_host,
+    conf,
+    src_path,
+    sub_dir,
+    flags,
+    use_ssh,
+    expected_sha,
+    kind
+  ) => {
+    const dst_dir = conf.work_root + '/r_dst/' + sub_dir,
+      src_arg = kind === KIND_DIR ? shQuote(src_path + '/') : shQuote(src_path),
+      label = 'rsync ' + flags + ' ' + src_host.id + '->' + dst_host.id + ' ' + basename(src_path)
+    await hostMust(dst_host, 'rm -rf ' + shQuote(dst_dir) + ' && mkdir -p ' + shQuote(dst_dir))
+    const res = await rsyncExec({
+      src_host,
+      dst_host,
+      conf,
+      src_arg,
+      sub_dir,
+      flags,
+      use_ssh,
+      src_work: '',
+      dst_dir,
+      label
+    })
+    if (res.wall_s === null) {
+      return res
+    }
+    const got =
+      kind === KIND_DIR
+        ? await treeSha256(dst_host, dst_dir)
+        : await fileSha256(dst_host, dst_dir + '/' + basename(src_path))
+    shaAssert(label, expected_sha, got)
+    return res
+  },
+  rsyncInc = async (
+    src_host,
+    dst_host,
+    conf,
+    base_name,
+    new_name,
+    sub_dir,
+    flags,
+    use_ssh,
+    expected_sha
+  ) => {
+    const { work_root } = conf,
+      corpus_dir = work_root + '/corpus',
+      src_work = work_root + '/inc_rs/' + sub_dir,
+      inc_file = src_work + '/inc.tar',
+      dst_dir = work_root + '/r_dst/' + sub_dir,
+      label = 'rsync ' + flags + ' ' + src_host.id + '->' + dst_host.id + ' ' + new_name
+    await hostMust(
+      src_host,
+      'rm -rf ' +
+        shQuote(src_work) +
+        ' && mkdir -p ' +
+        shQuote(src_work) +
+        ' && cp ' +
+        shQuote(corpus_dir + '/' + new_name) +
+        ' ' +
+        shQuote(inc_file) +
+        ' && touch ' +
+        shQuote(inc_file)
+    )
+    await hostMust(
+      dst_host,
+      'rm -rf ' +
+        shQuote(dst_dir) +
+        ' && mkdir -p ' +
+        shQuote(dst_dir) +
+        ' && cp ' +
+        shQuote(corpus_dir + '/' + base_name) +
+        ' ' +
+        shQuote(dst_dir + '/inc.tar') +
+        ' && touch -t 202501010000 ' +
+        shQuote(dst_dir + '/inc.tar')
+    )
+    const res = await rsyncExec({
+      src_host,
+      dst_host,
+      conf,
+      src_arg: shQuote(inc_file),
+      sub_dir,
+      flags,
+      use_ssh,
+      src_work,
+      dst_dir,
+      label
+    })
+    if (res.wall_s === null) {
+      return res
+    }
+    const got = await fileSha256(dst_host, dst_dir + '/inc.tar')
+    shaAssert(label, expected_sha, got)
+    await hostRun(src_host, 'rm -rf ' + shQuote(src_work))
+    return res
+  },
+  rsyncStepFmt = ({ wall_s, timeout_s }) =>
+    wall_s !== null ? wall_s + 's' : '>' + timeout_s + 's',
+  pairRun = async (pair, conf, digest_map) => {
+    const { src, dst, use_ssh_rsync } = pair,
+      { host_map, work_root, rsync_port, cc_default } = conf,
+      src_host = host_map[src],
+      dst_host = host_map[dst],
+      tag = src + '_' + dst,
+      corpus_dir = work_root + '/corpus',
+      scenario_map = {}
+    if (!use_ssh_rsync) {
+      await rsyncDaemonStart(dst_host, work_root, work_root + '/r_dst', rsync_port)
+    }
+    try {
+      for (const { key, fname, kind, has_az } of SCENARIO_LI) {
+        const expected_sha = digest_map[key],
+          run_rs =
+            kind === KIND_INC
+              ? (suffix, flags) =>
+                  rsyncInc(
+                    src_host,
+                    dst_host,
+                    conf,
+                    's2_comp.tar',
+                    fname,
+                    tag + '_' + key + suffix,
+                    flags,
+                    use_ssh_rsync,
+                    expected_sha
+                  )
+              : (suffix, flags) =>
+                  rsyncPush(
+                    src_host,
+                    dst_host,
+                    conf,
+                    corpus_dir + '/' + fname,
+                    tag + '_' + key + suffix,
+                    flags,
+                    use_ssh_rsync,
+                    expected_sha,
+                    kind
+                  ),
+          n3 =
+            kind === KIND_INC
+              ? await net3Inc(
+                  src_host,
+                  dst_host,
+                  conf,
+                  digest_map.s2_tar,
+                  's2_comp.tar',
+                  fname,
+                  tag,
+                  expected_sha,
+                  cc_default
+                )
+              : await net3Push(
+                  src_host,
+                  dst_host,
+                  conf,
+                  corpus_dir + '/' + fname,
+                  work_root + '/n3_dst/' + tag + '/' + key,
+                  expected_sha,
+                  kind,
+                  cc_default,
+                  CLEAN_WIPE
+                ),
+          ra = await run_rs('_a', '-a'),
+          raz = has_az ? await run_rs('_az', '-az') : null
+        scenario_map[key] = {
+          msync: n3,
+          rsync_a_s: ra.wall_s,
+          rsync_a_timeout_s: ra.timeout_s,
+          rsync_az_s: raz?.wall_s ?? null,
+          rsync_az_timeout_s: raz?.timeout_s ?? null
+        }
+        console.log(
+          '[step] ' + src + '->' + dst + ' ' + key + ' n3=' + n3.wall_s + 's ra=' + rsyncStepFmt(ra)
+        )
+      }
+    } finally {
+      if (!use_ssh_rsync) {
+        await rsyncDaemonStop(dst_host, work_root)
+      }
+      await hostRun(
+        dst_host,
+        'rm -rf ' + shQuote(work_root + '/n3_dst/' + tag) + ' ' + shQuote(work_root + '/r_dst')
+      )
+    }
+    return {
+      pair: src + '->' + dst,
+      src,
+      dst,
+      rsync_mode: use_ssh_rsync ? 'ssh' : 'daemon',
+      scenarios: scenario_map
+    }
+  },
+  smoothCheck = async (src_host, dst_host, conf, expected_sha) => {
+    const { work_root } = conf,
+      dst_dir = work_root + '/n3_dst/smooth_' + src_host.id + '_' + dst_host.id,
+      res = await net3Push(
+        src_host,
+        dst_host,
+        conf,
+        work_root + '/corpus/s1_incomp.tar.xz',
+        dst_dir,
+        expected_sha,
+        KIND_FILE,
+        'smooth',
+        CLEAN_WIPE
+      )
+    await hostRun(dst_host, 'rm -rf ' + shQuote(dst_dir))
+    return {
+      pair: src_host.id + '->' + dst_host.id,
+      ...res
+    }
+  },
+  pullCheck = async (cli_host, srv_host, conf, expected_sha) => {
+    const { work_root, udp_port, udp_ports, cc_default, timeout_ms } = conf,
+      srv_dir = work_root + '/pull_src',
+      dst_dir = work_root + '/pull_dst',
+      label = 'msync pull ' + cli_host.id + '<-' + srv_host.id,
+      cmd =
+        shQuote(work_root + '/bin/msync') +
+        ' pull ' +
+        shQuote(srv_host.ip + ':' + udp_port) +
+        ' ' +
+        shQuote(dst_dir) +
+        ' --ports ' +
+        udp_ports +
+        ' --cc ' +
+        cc_default +
+        ' --no-gitignore --json'
+    await hostMust(
+      srv_host,
+      'rm -rf ' +
+        shQuote(srv_dir) +
+        ' && mkdir -p ' +
+        shQuote(srv_dir) +
+        ' && cp ' +
+        shQuote(work_root + '/corpus/s1_incomp.tar.xz') +
+        ' ' +
+        shQuote(srv_dir + '/s1_incomp.tar.xz')
+    )
+    await hostMust(cli_host, 'rm -rf ' + shQuote(dst_dir) + ' && mkdir -p ' + shQuote(dst_dir))
+    await serveStart(srv_host, work_root, srv_dir, udp_port, udp_ports, cc_default, CLEAN_KEEP)
+    const tele = await net3CmdExec(
+        cli_host,
+        srv_host,
+        work_root,
+        cmd,
+        timeout_ms,
+        label,
+        '[m]sync pull.*' + srv_host.ip + ':' + udp_port
+      ),
+      got = await fileSha256(cli_host, dst_dir + '/s1_incomp.tar.xz')
+    shaAssert(label, expected_sha, got)
+    await hostRun(srv_host, 'rm -rf ' + shQuote(srv_dir))
+    await hostRun(cli_host, 'rm -rf ' + shQuote(dst_dir))
+    return {
+      pair: cli_host.id + '<-' + srv_host.id,
+      ...tele
+    }
+  }
+
+export { pairRun, pullCheck, smoothCheck }

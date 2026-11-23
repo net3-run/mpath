@@ -1,0 +1,193 @@
+use std::{
+  fs::{self, OpenOptions},
+  io::Write,
+  path::Path,
+};
+
+use hmac::{Hmac, Mac};
+use sha1::Sha1;
+use ssh_key::{
+  HashAlg, PublicKey,
+  known_hosts::{Entry, HostPatterns, KnownHosts, Marker},
+};
+use subtle::ConstantTimeEq;
+
+use crate::{Error, Result, config::wildcard_match};
+
+type HmacSha1 = Hmac<Sha1>;
+
+/// Verification policy applied to remote SSH server host keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostKeyPolicy {
+  /// Reject unknown or mismatched host keys (`StrictHostKeyChecking yes`).
+  Strict,
+  /// Trust on first use (`accept-new`), persist key, reject later mismatches.
+  #[default]
+  AcceptNew,
+  /// Skip host key checks (`StrictHostKeyChecking no`).
+  Insecure,
+}
+
+impl HostKeyPolicy {
+  /// Parses CLI `--strict-host-key` value.
+  pub fn parse_str(raw: &str) -> Result<Self> {
+    match raw.to_ascii_lowercase().as_str() {
+      "strict" | "yes" => Ok(Self::Strict),
+      "accept-new" | "tofu" => Ok(Self::AcceptNew),
+      "no" | "insecure" | "off" => Ok(Self::Insecure),
+      _ => Err(Error::Config(format!("unknown host key policy: {raw}"))),
+    }
+  }
+}
+
+/// Verifies `server_key` against `known_hosts_path` according to `policy`.
+pub fn verify_known_host(
+  host: &str,
+  port: u16,
+  server_key: &PublicKey,
+  known_hosts_path: Option<&Path>,
+  policy: HostKeyPolicy,
+) -> Result<()> {
+  verify_known_host_pair(host, host, port, server_key, known_hosts_path, policy)
+}
+
+pub(crate) fn verify_known_host_pair(
+  host: &str,
+  hostname: &str,
+  port: u16,
+  server_key: &PublicKey,
+  known_hosts_path: Option<&Path>,
+  policy: HostKeyPolicy,
+) -> Result<()> {
+  if policy == HostKeyPolicy::Insecure {
+    return Ok(());
+  }
+
+  let host_norm = validate_host_token(host)?;
+  let hostname_norm = validate_host_token(hostname)?;
+  let fp = server_key.fingerprint(HashAlg::Sha256).to_string();
+  let write_label = host_label(&hostname_norm, port);
+
+  let Some(path) = known_hosts_path else {
+    return Err(Error::HostKeyUnknown {
+      host: write_label,
+      fingerprint: fp,
+    });
+  };
+
+  let mut probe_li = vec![&host_norm];
+  if hostname_norm != host_norm {
+    probe_li.push(&hostname_norm);
+  }
+
+  if path.exists() {
+    let raw = fs::read_to_string(path)?;
+    let mut matched = false;
+    for item in KnownHosts::new(&raw) {
+      let Ok(entry) = item else {
+        continue;
+      };
+      let hit_host = probe_li.iter().find(|h| entry_matches(&entry, h, port));
+      let Some(matched_h) = hit_host else {
+        continue;
+      };
+      let mismatch_label = host_label(matched_h, port);
+      if entry.marker() == Some(&Marker::Revoked) {
+        return Err(Error::HostKeyMismatch {
+          host: mismatch_label,
+          actual: fp,
+        });
+      }
+      if entry.marker() == Some(&Marker::CertAuthority) {
+        continue;
+      }
+      if entry.public_key().key_data() == server_key.key_data() {
+        matched = true;
+      } else {
+        return Err(Error::HostKeyMismatch {
+          host: mismatch_label,
+          actual: fp,
+        });
+      }
+    }
+    if matched {
+      return Ok(());
+    }
+  }
+
+  if policy == HostKeyPolicy::Strict {
+    return Err(Error::HostKeyUnknown {
+      host: write_label,
+      fingerprint: fp,
+    });
+  }
+
+  if let Some(parent) = path.parent() {
+    fs::create_dir_all(parent)?;
+  }
+  let mut line = String::new();
+  line.push_str(&write_label);
+  line.push(' ');
+  line.push_str(&server_key.to_openssh()?);
+  line.push('\n');
+  let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+  let _ = f.lock();
+  f.write_all(line.as_bytes())?;
+  Ok(())
+}
+
+fn validate_host_token(raw: &str) -> Result<String> {
+  if raw.is_empty()
+    || raw
+      .bytes()
+      .any(|b| b <= 0x20 || b == 0x7f || b == b',' || b == b'*' || b == b'?')
+  {
+    return Err(Error::Protocol("invalid ssh host name token".into()));
+  }
+  Ok(raw.to_ascii_lowercase())
+}
+
+fn host_label(host: &str, port: u16) -> String {
+  if port == 22 {
+    host.to_string()
+  } else {
+    format!("[{host}]:{port}")
+  }
+}
+
+fn entry_matches(entry: &Entry, host: &str, port: u16) -> bool {
+  let target = host_label(host, port);
+  match entry.host_patterns() {
+    HostPatterns::Patterns(pattern_li) => {
+      let mut hit = false;
+      for pat in pattern_li {
+        let pat_low = pat.to_ascii_lowercase();
+        if let Some(neg) = pat_low.strip_prefix('!') {
+          if pattern_match_host(neg, &target, host, port) {
+            return false;
+          }
+        } else if pattern_match_host(&pat_low, &target, host, port) {
+          hit = true;
+        }
+      }
+      hit
+    }
+    HostPatterns::HashedName { salt, hash } => {
+      let Ok(mut mac) = HmacSha1::new_from_slice(salt) else {
+        return false;
+      };
+      mac.update(target.as_bytes());
+      mac.finalize().into_bytes().ct_eq(hash).unwrap_u8() == 1
+    }
+  }
+}
+
+fn pattern_match_host(pat: &str, target: &str, host: &str, port: u16) -> bool {
+  if pat.starts_with('[') {
+    wildcard_match(pat, target)
+  } else if port == 22 {
+    wildcard_match(pat, host)
+  } else {
+    false
+  }
+}

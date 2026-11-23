@@ -1,0 +1,686 @@
+{
+  "generated_at": "2026-11-23T06:19:41.807Z",
+  "s3_file_cnt": 2223,
+  "blocked_li": [
+    {
+      "src": "local",
+      "dst": "c1",
+      "reason": 2
+    },
+    {
+      "src": "local",
+      "dst": "n1",
+      "reason": 1
+    },
+    {
+      "src": "c1",
+      "dst": "local",
+      "reason": 2
+    },
+    {
+      "src": "n1",
+      "dst": "local",
+      "reason": 2
+    },
+    {
+      "src": "n1",
+      "dst": "c1",
+      "reason": 2
+    },
+    {
+      "src": "sea",
+      "dst": "local",
+      "reason": 2
+    },
+    {
+      "src": "sea",
+      "dst": "c1",
+      "reason": 2
+    }
+  ],
+  "pair_res_li": [
+    {
+      "pair": "local->sea",
+      "src": "local",
+      "dst": "sea",
+      "rsync_mode": "ssh",
+      "scenarios": {
+        "s1_xz": {
+          "msync": {
+            "wall_s": 2.19,
+            "elapsed_ms": 2180,
+            "total_files": 1,
+            "logical_bytes": 17682064,
+            "wire_bytes": 17710295,
+            "compressed_bytes": 17691280,
+            "reused_bytes": 0,
+            "throughput_mbps": 64.992,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 1794,
+            "loss_ppm": 112201,
+            "dry_run": false,
+            "root_digest": "3570bd8de22d853cbca67bde7aab8d32f0f3019e0f90ab3fd29fff905d9e2568"
+          },
+          "rsync_a_s": 3.126,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": null,
+          "rsync_az_timeout_s": null
+        },
+        "s2_tar": {
+          "msync": {
+            "wall_s": 0.552,
+            "elapsed_ms": 545,
+            "total_files": 1,
+            "logical_bytes": 22446080,
+            "wire_bytes": 4300998,
+            "compressed_bytes": 4283053,
+            "reused_bytes": 0,
+            "throughput_mbps": 63.134,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 0,
+            "loss_ppm": 0,
+            "dry_run": false,
+            "root_digest": "3e11675882ba869023bc5cb828b3f2d65ce44f71098bb460f6484a3d3e3d6aa0"
+          },
+          "rsync_a_s": 1.341,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": 0.252,
+          "rsync_az_timeout_s": null
+        },
+        "s3_small": {
+          "msync": {
+            "wall_s": 0.536,
+            "elapsed_ms": 529,
+            "total_files": 2223,
+            "logical_bytes": 17611730,
+            "wire_bytes": 3605575,
+            "compressed_bytes": 3580811,
+            "reused_bytes": 0,
+            "throughput_mbps": 54.527,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 0,
+            "loss_ppm": 0,
+            "dry_run": false,
+            "root_digest": "a25c88e87c3842ff82936a02bd04122ba7e01ddff6c285603dd4b5e4a736219c"
+          },
+          "rsync_a_s": 0.985,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": 0.432,
+          "rsync_az_timeout_s": null
+        },
+        "s4_inc_tail": {
+          "msync": {
+            "wall_s": 0.219,
+            "elapsed_ms": 213,
+            "total_files": 1,
+            "logical_bytes": 22511616,
+            "wire_bytes": 50748,
+            "compressed_bytes": 49650,
+            "reused_bytes": 0,
+            "throughput_mbps": 1.906,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 0,
+            "loss_ppm": 0,
+            "dry_run": false,
+            "root_digest": "eca5e976712b5b770e9e2ed7e0eedaffc3e548f6573a73e9760547087a419c4a"
+          },
+          "rsync_a_s": 0.328,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": 0.221,
+          "rsync_az_timeout_s": null
+        },
+        "s5_inc_mid": {
+          "msync": {
+            "wall_s": 0.119,
+            "elapsed_ms": 112,
+            "total_files": 1,
+            "logical_bytes": 22511616,
+            "wire_bytes": 73609,
+            "compressed_bytes": 72583,
+            "reused_bytes": 0,
+            "throughput_mbps": 5.258,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 0,
+            "loss_ppm": 0,
+            "dry_run": false,
+            "root_digest": "3495c1605c24058773a143d22c50a9844f1f9c8831752559b6eb8c45ed1c8d21"
+          },
+          "rsync_a_s": 0.192,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": 0.25,
+          "rsync_az_timeout_s": null
+        }
+      }
+    },
+    {
+      "pair": "c1->n1",
+      "src": "c1",
+      "dst": "n1",
+      "rsync_mode": "ssh",
+      "scenarios": {
+        "s1_xz": {
+          "msync": {
+            "wall_s": 8.816,
+            "elapsed_ms": 7655,
+            "total_files": 1,
+            "logical_bytes": 17682064,
+            "wire_bytes": 17710295,
+            "compressed_bytes": 17691280,
+            "reused_bytes": 0,
+            "throughput_mbps": 18.508,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 0,
+            "loss_ppm": 0,
+            "dry_run": false,
+            "root_digest": "3570bd8de22d853cbca67bde7aab8d32f0f3019e0f90ab3fd29fff905d9e2568"
+          },
+          "rsync_a_s": 7.815,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": null,
+          "rsync_az_timeout_s": null
+        },
+        "s2_tar": {
+          "msync": {
+            "wall_s": 1.331,
+            "elapsed_ms": 880,
+            "total_files": 1,
+            "logical_bytes": 22446080,
+            "wire_bytes": 4702300,
+            "compressed_bytes": 4684328,
+            "reused_bytes": 0,
+            "throughput_mbps": 42.748,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 0,
+            "loss_ppm": 0,
+            "dry_run": false,
+            "root_digest": "3e11675882ba869023bc5cb828b3f2d65ce44f71098bb460f6484a3d3e3d6aa0"
+          },
+          "rsync_a_s": 4.267,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": 1.534,
+          "rsync_az_timeout_s": null
+        },
+        "s3_small": {
+          "msync": {
+            "wall_s": 2.079,
+            "elapsed_ms": 1586,
+            "total_files": 2223,
+            "logical_bytes": 17611730,
+            "wire_bytes": 4001338,
+            "compressed_bytes": 3976571,
+            "reused_bytes": 0,
+            "throughput_mbps": 20.183,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 0,
+            "loss_ppm": 0,
+            "dry_run": false,
+            "root_digest": "a25c88e87c3842ff82936a02bd04122ba7e01ddff6c285603dd4b5e4a736219c"
+          },
+          "rsync_a_s": 3.501,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": 5.224,
+          "rsync_az_timeout_s": null
+        },
+        "s4_inc_tail": {
+          "msync": {
+            "wall_s": 1.799,
+            "elapsed_ms": 378,
+            "total_files": 1,
+            "logical_bytes": 22511616,
+            "wire_bytes": 51854,
+            "compressed_bytes": 50756,
+            "reused_bytes": 0,
+            "throughput_mbps": 1.097,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 0,
+            "loss_ppm": 0,
+            "dry_run": false,
+            "root_digest": "eca5e976712b5b770e9e2ed7e0eedaffc3e548f6573a73e9760547087a419c4a"
+          },
+          "rsync_a_s": 5.477,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": 3.607,
+          "rsync_az_timeout_s": null
+        },
+        "s5_inc_mid": {
+          "msync": {
+            "wall_s": 1.65,
+            "elapsed_ms": 770,
+            "total_files": 1,
+            "logical_bytes": 22511616,
+            "wire_bytes": 77642,
+            "compressed_bytes": 76616,
+            "reused_bytes": 0,
+            "throughput_mbps": 0.807,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 0,
+            "loss_ppm": 0,
+            "dry_run": false,
+            "root_digest": "3495c1605c24058773a143d22c50a9844f1f9c8831752559b6eb8c45ed1c8d21"
+          },
+          "rsync_a_s": 1.552,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": 1.96,
+          "rsync_az_timeout_s": null
+        }
+      }
+    },
+    {
+      "pair": "c1->sea",
+      "src": "c1",
+      "dst": "sea",
+      "rsync_mode": "daemon",
+      "scenarios": {
+        "s1_xz": {
+          "msync": {
+            "wall_s": 22.136,
+            "elapsed_ms": 21124,
+            "total_files": 1,
+            "logical_bytes": 17682064,
+            "wire_bytes": 17710295,
+            "compressed_bytes": 17691280,
+            "reused_bytes": 0,
+            "throughput_mbps": 6.707,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 2013,
+            "loss_ppm": 149444,
+            "dry_run": false,
+            "root_digest": "3570bd8de22d853cbca67bde7aab8d32f0f3019e0f90ab3fd29fff905d9e2568"
+          },
+          "rsync_a_s": null,
+          "rsync_a_timeout_s": 30,
+          "rsync_az_s": null,
+          "rsync_az_timeout_s": null
+        },
+        "s2_tar": {
+          "msync": {
+            "wall_s": 14.476,
+            "elapsed_ms": 11449,
+            "total_files": 1,
+            "logical_bytes": 22446080,
+            "wire_bytes": 4701084,
+            "compressed_bytes": 4683112,
+            "reused_bytes": 0,
+            "throughput_mbps": 3.285,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 460,
+            "loss_ppm": 63237,
+            "dry_run": false,
+            "root_digest": "3e11675882ba869023bc5cb828b3f2d65ce44f71098bb460f6484a3d3e3d6aa0"
+          },
+          "rsync_a_s": null,
+          "rsync_a_timeout_s": 30,
+          "rsync_az_s": 10.904,
+          "rsync_az_timeout_s": null
+        },
+        "s3_small": {
+          "msync": {
+            "wall_s": 5.798,
+            "elapsed_ms": 5293,
+            "total_files": 2223,
+            "logical_bytes": 17611730,
+            "wire_bytes": 4007225,
+            "compressed_bytes": 3982458,
+            "reused_bytes": 0,
+            "throughput_mbps": 6.057,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 463,
+            "loss_ppm": 147145,
+            "dry_run": false,
+            "root_digest": "a25c88e87c3842ff82936a02bd04122ba7e01ddff6c285603dd4b5e4a736219c"
+          },
+          "rsync_a_s": null,
+          "rsync_a_timeout_s": 30,
+          "rsync_az_s": 26.141,
+          "rsync_az_timeout_s": null
+        },
+        "s4_inc_tail": {
+          "msync": {
+            "wall_s": 4.512,
+            "elapsed_ms": 3276,
+            "total_files": 1,
+            "logical_bytes": 22511616,
+            "wire_bytes": 51854,
+            "compressed_bytes": 50756,
+            "reused_bytes": 0,
+            "throughput_mbps": 0.127,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 11,
+            "loss_ppm": 62171,
+            "dry_run": false,
+            "root_digest": "eca5e976712b5b770e9e2ed7e0eedaffc3e548f6573a73e9760547087a419c4a"
+          },
+          "rsync_a_s": 13.691,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": 6.972,
+          "rsync_az_timeout_s": null
+        },
+        "s5_inc_mid": {
+          "msync": {
+            "wall_s": 2.996,
+            "elapsed_ms": 2379,
+            "total_files": 1,
+            "logical_bytes": 22511616,
+            "wire_bytes": 77642,
+            "compressed_bytes": 76616,
+            "reused_bytes": 0,
+            "throughput_mbps": 0.261,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 8,
+            "loss_ppm": 113225,
+            "dry_run": false,
+            "root_digest": "3495c1605c24058773a143d22c50a9844f1f9c8831752559b6eb8c45ed1c8d21"
+          },
+          "rsync_a_s": 6.453,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": 8.411,
+          "rsync_az_timeout_s": null
+        }
+      }
+    },
+    {
+      "pair": "n1->sea",
+      "src": "n1",
+      "dst": "sea",
+      "rsync_mode": "daemon",
+      "scenarios": {
+        "s1_xz": {
+          "msync": {
+            "wall_s": 8.64,
+            "elapsed_ms": 7441,
+            "total_files": 1,
+            "logical_bytes": 17682064,
+            "wire_bytes": 17710295,
+            "compressed_bytes": 17691280,
+            "reused_bytes": 0,
+            "throughput_mbps": 19.041,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 4854,
+            "loss_ppm": 386511,
+            "dry_run": false,
+            "root_digest": "3570bd8de22d853cbca67bde7aab8d32f0f3019e0f90ab3fd29fff905d9e2568"
+          },
+          "rsync_a_s": null,
+          "rsync_a_timeout_s": 30,
+          "rsync_az_s": null,
+          "rsync_az_timeout_s": null
+        },
+        "s2_tar": {
+          "msync": {
+            "wall_s": 4.445,
+            "elapsed_ms": 3898,
+            "total_files": 1,
+            "logical_bytes": 22446080,
+            "wire_bytes": 4702300,
+            "compressed_bytes": 4684328,
+            "reused_bytes": 0,
+            "throughput_mbps": 9.651,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 561,
+            "loss_ppm": 88923,
+            "dry_run": false,
+            "root_digest": "3e11675882ba869023bc5cb828b3f2d65ce44f71098bb460f6484a3d3e3d6aa0"
+          },
+          "rsync_a_s": null,
+          "rsync_a_timeout_s": 30,
+          "rsync_az_s": null,
+          "rsync_az_timeout_s": 30
+        },
+        "s3_small": {
+          "msync": {
+            "wall_s": 5.104,
+            "elapsed_ms": 4189,
+            "total_files": 2223,
+            "logical_bytes": 17611730,
+            "wire_bytes": 4002824,
+            "compressed_bytes": 3978057,
+            "reused_bytes": 0,
+            "throughput_mbps": 7.644,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 384,
+            "loss_ppm": 89337,
+            "dry_run": false,
+            "root_digest": "a25c88e87c3842ff82936a02bd04122ba7e01ddff6c285603dd4b5e4a736219c"
+          },
+          "rsync_a_s": null,
+          "rsync_a_timeout_s": 30,
+          "rsync_az_s": null,
+          "rsync_az_timeout_s": 30
+        },
+        "s4_inc_tail": {
+          "msync": {
+            "wall_s": 2.622,
+            "elapsed_ms": 1996,
+            "total_files": 1,
+            "logical_bytes": 22511616,
+            "wire_bytes": 51854,
+            "compressed_bytes": 50756,
+            "reused_bytes": 0,
+            "throughput_mbps": 0.208,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 2,
+            "loss_ppm": 22610,
+            "dry_run": false,
+            "root_digest": "eca5e976712b5b770e9e2ed7e0eedaffc3e548f6573a73e9760547087a419c4a"
+          },
+          "rsync_a_s": 11.129,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": 5.394,
+          "rsync_az_timeout_s": null
+        },
+        "s5_inc_mid": {
+          "msync": {
+            "wall_s": 2.211,
+            "elapsed_ms": 1698,
+            "total_files": 1,
+            "logical_bytes": 22511616,
+            "wire_bytes": 77642,
+            "compressed_bytes": 76616,
+            "reused_bytes": 0,
+            "throughput_mbps": 0.366,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 5,
+            "loss_ppm": 13888,
+            "dry_run": false,
+            "root_digest": "3495c1605c24058773a143d22c50a9844f1f9c8831752559b6eb8c45ed1c8d21"
+          },
+          "rsync_a_s": 6.834,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": 5.365,
+          "rsync_az_timeout_s": null
+        }
+      }
+    },
+    {
+      "pair": "sea->n1",
+      "src": "sea",
+      "dst": "n1",
+      "rsync_mode": "daemon",
+      "scenarios": {
+        "s1_xz": {
+          "msync": {
+            "wall_s": 3.991,
+            "elapsed_ms": 3934,
+            "total_files": 1,
+            "logical_bytes": 17682064,
+            "wire_bytes": 17710295,
+            "compressed_bytes": 17691280,
+            "reused_bytes": 0,
+            "throughput_mbps": 36.015,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 1,
+            "loss_ppm": 7964,
+            "dry_run": false,
+            "root_digest": "3570bd8de22d853cbca67bde7aab8d32f0f3019e0f90ab3fd29fff905d9e2568"
+          },
+          "rsync_a_s": 6.147,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": null,
+          "rsync_az_timeout_s": null
+        },
+        "s2_tar": {
+          "msync": {
+            "wall_s": 2.774,
+            "elapsed_ms": 2723,
+            "total_files": 1,
+            "logical_bytes": 22446080,
+            "wire_bytes": 4702300,
+            "compressed_bytes": 4684328,
+            "reused_bytes": 0,
+            "throughput_mbps": 13.815,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 0,
+            "loss_ppm": 0,
+            "dry_run": false,
+            "root_digest": "3e11675882ba869023bc5cb828b3f2d65ce44f71098bb460f6484a3d3e3d6aa0"
+          },
+          "rsync_a_s": 9.279,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": 7.688,
+          "rsync_az_timeout_s": null
+        },
+        "s3_small": {
+          "msync": {
+            "wall_s": 3.771,
+            "elapsed_ms": 3721,
+            "total_files": 2223,
+            "logical_bytes": 17611730,
+            "wire_bytes": 3994984,
+            "compressed_bytes": 3970218,
+            "reused_bytes": 0,
+            "throughput_mbps": 8.589,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 0,
+            "loss_ppm": 0,
+            "dry_run": false,
+            "root_digest": "a25c88e87c3842ff82936a02bd04122ba7e01ddff6c285603dd4b5e4a736219c"
+          },
+          "rsync_a_s": 21.148,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": null,
+          "rsync_az_timeout_s": 30
+        },
+        "s4_inc_tail": {
+          "msync": {
+            "wall_s": 2.146,
+            "elapsed_ms": 2101,
+            "total_files": 1,
+            "logical_bytes": 22511616,
+            "wire_bytes": 51854,
+            "compressed_bytes": 50756,
+            "reused_bytes": 0,
+            "throughput_mbps": 0.197,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 0,
+            "loss_ppm": 0,
+            "dry_run": false,
+            "root_digest": "eca5e976712b5b770e9e2ed7e0eedaffc3e548f6573a73e9760547087a419c4a"
+          },
+          "rsync_a_s": 5.355,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": 4.247,
+          "rsync_az_timeout_s": null
+        },
+        "s5_inc_mid": {
+          "msync": {
+            "wall_s": 1.378,
+            "elapsed_ms": 1332,
+            "total_files": 1,
+            "logical_bytes": 22511616,
+            "wire_bytes": 77642,
+            "compressed_bytes": 76616,
+            "reused_bytes": 0,
+            "throughput_mbps": 0.466,
+            "cc_mode": "highspeed",
+            "ports_used": 4,
+            "loss_retransmits": 0,
+            "loss_ppm": 0,
+            "dry_run": false,
+            "root_digest": "3495c1605c24058773a143d22c50a9844f1f9c8831752559b6eb8c45ed1c8d21"
+          },
+          "rsync_a_s": 4.623,
+          "rsync_a_timeout_s": null,
+          "rsync_az_s": 4.26,
+          "rsync_az_timeout_s": null
+        }
+      }
+    }
+  ],
+  "smooth_li": [
+    {
+      "pair": "local->sea",
+      "wall_s": 0.829,
+      "elapsed_ms": 821,
+      "total_files": 1,
+      "logical_bytes": 17682064,
+      "wire_bytes": 17710295,
+      "compressed_bytes": 17691280,
+      "reused_bytes": 0,
+      "throughput_mbps": 172.573,
+      "cc_mode": "smooth",
+      "ports_used": 4,
+      "loss_retransmits": 0,
+      "loss_ppm": 0,
+      "dry_run": false,
+      "root_digest": "3570bd8de22d853cbca67bde7aab8d32f0f3019e0f90ab3fd29fff905d9e2568"
+    },
+    {
+      "pair": "c1->n1",
+      "wall_s": 3.34,
+      "elapsed_ms": 1450,
+      "total_files": 1,
+      "logical_bytes": 17682064,
+      "wire_bytes": 17710295,
+      "compressed_bytes": 17691280,
+      "reused_bytes": 0,
+      "throughput_mbps": 97.712,
+      "cc_mode": "smooth",
+      "ports_used": 4,
+      "loss_retransmits": 1015,
+      "loss_ppm": 63737,
+      "dry_run": false,
+      "root_digest": "3570bd8de22d853cbca67bde7aab8d32f0f3019e0f90ab3fd29fff905d9e2568"
+    }
+  ],
+  "pull_res": {
+    "pair": "local<-sea",
+    "wall_s": 0.888,
+    "elapsed_ms": 882,
+    "total_files": 1,
+    "logical_bytes": 17682064,
+    "wire_bytes": 17710246,
+    "compressed_bytes": 17691279,
+    "reused_bytes": 0,
+    "throughput_mbps": 160.637,
+    "cc_mode": "highspeed",
+    "ports_used": 4,
+    "loss_retransmits": 0,
+    "loss_ppm": 0,
+    "dry_run": false,
+    "root_digest": "3570bd8de22d853cbca67bde7aab8d32f0f3019e0f90ab3fd29fff905d9e2568"
+  }
+}
