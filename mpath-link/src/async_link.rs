@@ -1,0 +1,141 @@
+use std::future::Future;
+
+use crate::{
+  addr::{LinkAddr, LinkMeta},
+  error::Result,
+};
+
+/// Pooled owned byte buffer handed back to callers across completion-style async I/O.
+pub trait OwnedBuf: Sized + 'static {
+  fn as_slice(&self) -> &[u8];
+
+  fn as_mut_slice(&mut self) -> &mut [u8];
+
+  fn len(&self) -> usize {
+    self.as_slice().len()
+  }
+
+  fn is_empty(&self) -> bool {
+    self.as_slice().is_empty()
+  }
+
+  fn clear(&mut self);
+
+  fn copy_from(&mut self, src: &[u8]);
+
+  fn truncate(&mut self, len: usize);
+
+  fn capacity(&self) -> usize;
+
+  /// Shifts `start..end` to offset `0` in-place and truncates to `end - start`.
+  #[inline]
+  fn copy_within_front(&mut self, start: usize, end: usize) {
+    let len = end.saturating_sub(start);
+    self.as_mut_slice().copy_within(start..end, 0);
+    self.truncate(len);
+  }
+
+  /// Prepends `prefix` ahead of existing initialized bytes in-place.
+  fn prepend(&mut self, prefix: &[u8]);
+}
+
+impl OwnedBuf for Vec<u8> {
+  #[inline]
+  fn as_slice(&self) -> &[u8] {
+    self
+  }
+
+  #[inline]
+  fn as_mut_slice(&mut self) -> &mut [u8] {
+    self
+  }
+
+  #[inline]
+  fn clear(&mut self) {
+    Vec::clear(self);
+  }
+
+  #[inline]
+  fn copy_from(&mut self, src: &[u8]) {
+    Vec::clear(self);
+    self.extend_from_slice(src);
+  }
+
+  #[inline]
+  fn truncate(&mut self, len: usize) {
+    Vec::truncate(self, len);
+  }
+
+  #[inline]
+  fn capacity(&self) -> usize {
+    Vec::capacity(self)
+  }
+
+  #[inline]
+  fn prepend(&mut self, prefix: &[u8]) {
+    let old_len = self.len();
+    let p_len = prefix.len();
+    self.resize(old_len + p_len, 0);
+    self.copy_within(0..old_len, p_len);
+    self[..p_len].copy_from_slice(prefix);
+  }
+}
+
+/// Zero-copy ownership-passing async carrier link (UDP, framed TCP, relay, or simulator).
+///
+/// The RPITIT futures carry no `Send` bound so thread-per-core `compio` reactors
+/// avoid cross-thread synchronization on the hot path.
+pub trait AsyncLink<B: OwnedBuf> {
+  fn meta(&self) -> &LinkMeta;
+
+  /// Sends initialized bytes of `buf` to `dst`, returning `(result, buf)` so the
+  /// caller immediately recycles `buf` back into its slab pool.
+  fn send_to(&self, dst: &LinkAddr, buf: B) -> impl Future<Output = (Result<usize>, B)>;
+
+  /// Receives one message/datagram into `buf`, returning `((len, src), buf)`.
+  fn recv_from(&self, buf: B) -> impl Future<Output = (Result<(usize, LinkAddr)>, B)>;
+
+  /// Fast non-blocking send bypassing async op overhead when space is free;
+  /// returns `None` on `WouldBlock` or when the carrier is async-only.
+  fn try_send_to(&self, _dst: &LinkAddr, _buf: &[u8]) -> Option<Result<usize>> {
+    None
+  }
+
+  /// Non-blocking datagram receive for draining queued kernel packets; returns
+  /// `None` on `WouldBlock` or when unsupported.
+  fn try_recv_from(&self, _buf: &mut [u8]) -> Option<Result<(usize, LinkAddr)>> {
+    None
+  }
+
+  /// Vectored kernel UDP GSO coalesced send of segments sharing `seg_len`;
+  /// returns `None` on `WouldBlock`, latch-off, or unsupported carriers.
+  fn try_send_gso_vectored(
+    &self,
+    _dst: &LinkAddr,
+    _seg_li: &[&[u8]],
+    _seg_len: u16,
+  ) -> Option<Result<usize>> {
+    None
+  }
+
+  /// Batch non-blocking datagram send (`sendmmsg` on Linux); returns the accepted
+  /// packet count. `None` means `WouldBlock` or an unsupported carrier.
+  fn try_send_mmsg(&self, _dst: &LinkAddr, _pkt_li: &[&[u8]]) -> Option<Result<usize>> {
+    None
+  }
+
+  /// Batch non-blocking datagram receive (`recvmmsg` on Linux) into `buf_li`, filling `out_li`.
+  /// `None` means the carrier does not support batch receive, whereas `Some(Ok(0))`
+  /// reports `WouldBlock` (no queued datagrams).
+  fn try_recv_mmsg(
+    &self,
+    _buf_li: &mut [&mut [u8]],
+    _out_li: &mut [(usize, LinkAddr)],
+  ) -> Option<Result<usize>> {
+    None
+  }
+
+  fn gso_enabled(&self) -> bool {
+    false
+  }
+}

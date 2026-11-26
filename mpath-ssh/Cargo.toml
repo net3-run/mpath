@@ -1,0 +1,49 @@
+[package]
+name = "mpath-ssh"
+homepage.workspace = true
+description = "Pure-Rust compio async SSHv2 client and control-plane channel for mpath."
+keywords = ["ssh", "compio", "async", "control-plane", "networking"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+aes-gcm = "0.10.3"
+chacha20 = "0.9.1"
+compio = { version = "0.19.2", features = ["net", "io", "time", "runtime"] }
+crossfire = "3.1.23"
+getrandom = "0.4.3"
+hmac = "0.12.1"
+mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
+mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
+poly1305 = "0.8.0"
+sha1 = "0.10"
+sha2 = "0.10.8"
+signature = "2"
+ssh-encoding = { version = "0.2.0", features = ["std", "base64", "pem", "sha2"] }
+ssh-key = { version = "0.6.7", features = [
+  "std",
+  "ed25519",
+  "rsa",
+  "p256",
+  "encryption",
+  "getrandom"
+] }
+subtle = "2"
+thiserror = "2"
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+zeroize = "1"
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log_init = "0.1"

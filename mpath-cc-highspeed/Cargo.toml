@@ -1,0 +1,25 @@
+[package]
+name = "mpath-cc-highspeed"
+homepage.workspace = true
+description = "Loss-tolerant BBR/Vivace/LADR hybrid highspeed congestion control strategy for mpath."
+keywords = ["congestion", "bbr", "multipath", "networking", "transport"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+mpath-cc = { version = "0.1.0", path = "../mpath-cc" }
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log_init = "0.1"

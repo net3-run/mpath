@@ -1,0 +1,33 @@
+[package]
+name = "mpath-sim-case"
+publish = false
+homepage.workspace = true
+description = "Deterministic offline network regression scenario suite for mpath."
+keywords = ["simulation", "regression", "multipath", "nat", "congestion"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+
+[dev-dependencies]
+aok = "0.1"
+bytes = "1.12.2"
+ctor = "1"
+ihash = "0.1.2"
+log_init = "0.1"
+mpath-core = { version = "0.1.0", path = "../mpath-core" }
+mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
+mpath-link = { version = "0.1.0", path = "../mpath-link" }
+mpath-link-relay = { version = "0.1.0", path = "../mpath-link-relay" }
+mpath-nat = { version = "0.1.0", path = "../mpath-nat" }
+mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
+mpath-punch-cone = { version = "0.1.0", path = "../mpath-punch-cone" }
+mpath-punch-sym = { version = "0.1.0", path = "../mpath-punch-sym" }
+mpath-punch-tcp = { version = "0.1.0", path = "../mpath-punch-tcp" }
+mpath-sim-net = { version = "0.1.0", path = "../mpath-sim-net" }

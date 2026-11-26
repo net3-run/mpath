@@ -1,0 +1,514 @@
+use std::{
+  collections::VecDeque,
+  mem,
+  time::{Duration, Instant},
+};
+
+use bytes::Bytes;
+use ihash::{HashMap, HashMapExt};
+use mpath_cc::CongestionMode;
+use mpath_link::LinkAddr;
+
+use crate::{
+  class::StreamClass,
+  config::MpConfig,
+  error::Result,
+  path::{LinkPath, PathState, SentBody},
+  stream::{Chunk, Stream},
+  wire::{CloseReason, Frame, PacketKind, SkipSeq},
+};
+
+mod handshake;
+mod rx;
+mod rx_seq;
+mod stats;
+mod stream;
+mod tx;
+mod tx_data;
+mod tx_sched;
+
+/// Endpoint role; determines stream-id parity and handshake order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+  Client,
+  Server,
+}
+
+/// Lifecycle of one session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionState {
+  Handshaking,
+  Active,
+  Closed(CloseReason),
+}
+
+/// Sans-I/O protocol state machine. Every clock read is a caller-supplied
+/// `Instant`; every socket byte enters through [`MpSession::on_datagram`]
+/// and leaves through [`MpSession::poll_transmit`].
+pub struct MpSession {
+  pub cfg: MpConfig,
+  role: Role,
+  /// `ts_us` base of the truncated microsecond clock.
+  base: Instant,
+  state: SessionState,
+  conv: u32,
+  nonce: [u8; 16],
+  peer_nonce: [u8; 16],
+  peer_cap_bits: u32,
+  peer_port_li: Vec<u16>,
+  peer_mtu: u16,
+  peer_wnd: u64,
+  path_li: Vec<LinkPath>,
+  known_peer_li: Vec<LinkAddr>,
+  stream_of: HashMap<u32, Stream>,
+  next_stream: u32,
+  local_port_li: Vec<u16>,
+  /// Reinject queue of `(class, body)` waiting for a healthy path.
+  pub(crate) rtx_li: VecDeque<RtxJob>,
+  /// Control packets queued in receive context, flushed at transmit time.
+  pub(crate) pending_ctl: VecDeque<(usize, PacketKind, Vec<Frame>)>,
+  /// Reliable `SkipSeq` retirements flushed in batched `Ack+SkipSeq` packets.
+  pub(crate) pending_skip: VecDeque<SkipSeq>,
+  /// Application chunks delivered by the receive path.
+  ready: VecDeque<Chunk>,
+  scratch: Vec<u8>,
+  rate_byte: u64,
+  rate_at: Instant,
+  rate_bps: u64,
+  last_ping: Instant,
+  last_xmit: Instant,
+  last_recv: Instant,
+  last_smooth_tx: Instant,
+  /// Round-robin cursor breaking score ties across equal paths.
+  pub(crate) rr_path: usize,
+  /// Transmit calls made while seeding every path with traffic.
+  pub(crate) seed_xmit_cnt: u32,
+  /// Bytes in flight charged against the peer-advertised window.
+  pub(crate) peer_wnd_used: u64,
+  pub(crate) retransmit_pkt_cnt: u64,
+  wnd_announced: u64,
+  close_flush: bool,
+  /// True while at least one path retains handshake flight packets.
+  pub(crate) handshake_flight_live: bool,
+  /// Peer-port expansion already consumed by the driver.
+  expanded: bool,
+}
+
+/// One pending cross-path reinjection.
+pub(crate) struct RtxJob {
+  pub kind: PacketKind,
+  pub class: StreamClass,
+  pub body: SentBody,
+  pub try_cnt: u8,
+  /// Path the packet originally flew on; guaranteed to fit its size.
+  pub home: usize,
+  /// Original wire seq; reused on the home path so the receiver's cumulative
+  /// `una` can close over the hole.
+  pub orig_seq: u32,
+}
+
+/// Receive-rate measurement window.
+pub(crate) const RATE_WIN: Duration = Duration::from_millis(100);
+/// WindowUpdate emitted when the advertised credit grew by one MB.
+const WND_ANNOUNCE_STEP: u64 = 1024 * 1024;
+/// Cap on control packets queued by the receive path.
+const PENDING_CTL_CAP: usize = 64;
+/// Cap on reliable wire-seq retirements awaiting batched transmission.
+const PENDING_SKIP_CAP: usize = 8_192;
+/// Refresh cadence of sack updates while holes stay open.
+pub(crate) const SACK_REFRESH: Duration = Duration::from_millis(80);
+/// Initial slow-start packets per path ACKed immediately (`every = 1`).
+const ACK_IMMEDIATE_PKT: u64 = 8;
+/// Cold-start receive packet threshold before ACK decimation switches from 2 to `ack_every_pkt`.
+const ACK_WARMUP_PKT: u64 = 32;
+const ACK_WARMUP_EVERY: u16 = 2;
+
+impl MpSession {
+  /// Fresh session with a random 16-byte handshake nonce.
+  pub fn new(role: Role, cfg: MpConfig, local_port_li: Vec<u16>, now: Instant) -> Result<Self> {
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce)?;
+    let mut conv = u32::from_be_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]) | 1;
+    if role == Role::Server && conv == 0 {
+      conv = 1;
+    }
+    let next_stream = match role {
+      Role::Client => 1,
+      Role::Server => 2,
+    };
+    let init_wnd = cfg.init_wnd_clamped();
+    Ok(Self {
+      peer_wnd: init_wnd,
+      role,
+      base: now,
+      state: SessionState::Handshaking,
+      conv,
+      nonce,
+      peer_nonce: [0; 16],
+      peer_cap_bits: 0,
+      peer_port_li: Vec::new(),
+      peer_mtu: cfg.mtu_clamped(cfg.mtu_max),
+      path_li: Vec::new(),
+      known_peer_li: Vec::new(),
+      stream_of: HashMap::new(),
+      next_stream,
+      local_port_li,
+      rtx_li: VecDeque::new(),
+      pending_ctl: VecDeque::new(),
+      pending_skip: VecDeque::new(),
+      ready: VecDeque::new(),
+      scratch: Vec::new(),
+      rate_byte: 0,
+      rate_at: now,
+      rate_bps: 0,
+      last_ping: now,
+      last_xmit: now,
+      last_recv: now,
+      last_smooth_tx: now,
+      rr_path: 0,
+      seed_xmit_cnt: 0,
+      peer_wnd_used: 0,
+      retransmit_pkt_cnt: 0,
+      wnd_announced: 0,
+      close_flush: false,
+      handshake_flight_live: false,
+      expanded: false,
+      cfg,
+    })
+  }
+
+  #[must_use]
+  pub const fn role(&self) -> Role {
+    self.role
+  }
+
+  #[must_use]
+  pub const fn state(&self) -> SessionState {
+    self.state
+  }
+
+  #[must_use]
+  pub const fn conv(&self) -> u32 {
+    self.conv
+  }
+
+  #[must_use]
+  pub const fn is_active(&self) -> bool {
+    matches!(self.state, SessionState::Active)
+  }
+
+  #[must_use]
+  pub const fn is_closed(&self) -> bool {
+    matches!(self.state, SessionState::Closed(_))
+  }
+
+  #[must_use]
+  pub const fn peer_caps(&self) -> u32 {
+    self.peer_cap_bits
+  }
+
+  #[must_use]
+  pub const fn peer_mtu(&self) -> u16 {
+    self.peer_mtu
+  }
+
+  /// Marks expansion done, registers all peer-advertised ports on `base.ip`,
+  /// and returns diagonal `(link_idx, remote)` pairs ready to bind.
+  #[must_use]
+  pub fn plan_peer_port_expansion(
+    &mut self,
+    base: LinkAddr,
+    link_cnt: usize,
+  ) -> Vec<(usize, LinkAddr)> {
+    if !self.is_active() || self.expanded || self.path_li.is_empty() || link_cnt == 0 {
+      return Vec::new();
+    }
+    self.expanded = true;
+    let port_li = mem::take(&mut self.peer_port_li);
+    if port_li.is_empty() {
+      return Vec::new();
+    }
+    for &port in &port_li {
+      let mut remote = base;
+      remote.port_hint = port;
+      self.register_peer_addr(remote);
+    }
+    let avail = self.cfg.path_max.saturating_sub(self.path_li.len());
+    let pair_cnt = link_cnt.max(port_li.len()).min(avail);
+    let mut out = Vec::with_capacity(pair_cnt);
+    for (link_idx, &port) in (0..link_cnt)
+      .cycle()
+      .zip(port_li.iter().cycle())
+      .take(pair_cnt)
+    {
+      let mut remote = base;
+      remote.port_hint = port;
+      out.push((link_idx, remote));
+    }
+    out
+  }
+
+  #[must_use]
+  pub const fn path_li_len(&self) -> usize {
+    self.path_li.len()
+  }
+
+  #[must_use]
+  pub const fn path_max(&self) -> usize {
+    self.cfg.path_max
+  }
+
+  pub fn mark_expanded(&mut self) {
+    self.expanded = true;
+  }
+
+  // ---- internal helpers shared by the rx/tx halves ----
+
+  pub(crate) fn note_recv(&mut self, now: Instant) {
+    self.last_recv = now;
+  }
+
+  pub(crate) fn stream_mut(&mut self, id: u32) -> Option<&mut Stream> {
+    self.stream_of.get_mut(&id)
+  }
+
+  pub(crate) fn push_chunk(&mut self, chunk: Chunk) {
+    self.ready.push_back(chunk);
+  }
+
+  pub(crate) fn set_peer_wnd(&mut self, wnd: u64) {
+    self.peer_wnd = wnd;
+  }
+
+  pub(crate) fn set_closed(&mut self, reason: CloseReason) {
+    if !self.is_closed() {
+      self.state = SessionState::Closed(reason);
+    }
+    self.close_flush = false;
+  }
+
+  /// Queues a control packet built in receive context.
+  pub(crate) fn queue_ctl(&mut self, path_id: usize, kind: PacketKind, frame_li: Vec<Frame>) {
+    if self.pending_ctl.len() < PENDING_CTL_CAP {
+      self.pending_ctl.push_back((path_id, kind, frame_li));
+    }
+  }
+
+  /// Queues a wire-seq retirement for reliable batched transmission.
+  pub(crate) fn queue_skip(&mut self, skip: SkipSeq) {
+    if self.pending_skip.len() < PENDING_SKIP_CAP {
+      self.pending_skip.push_back(skip);
+    }
+  }
+
+  /// Minimum usable MTU across all currently active paths (clamped by `peer_mtu`),
+  /// ensuring every data datagram fits any active path during cross-path repair.
+  #[must_use]
+  pub(crate) fn min_active_mtu(&self) -> u16 {
+    self
+      .path_li
+      .iter()
+      .filter(|p| p.state == PathState::Active)
+      .map(|p| p.mtu)
+      .min()
+      .unwrap_or_else(|| self.cfg.mtu_clamped(self.cfg.mtu_base))
+      .min(self.peer_mtu())
+  }
+
+  /// Announces receive-window growth via a `WindowUpdate` on the first path.
+  pub(crate) fn maybe_announce_wnd(&mut self) {
+    let wnd = self.advertised_wnd();
+    if wnd > self.wnd_announced + WND_ANNOUNCE_STEP {
+      self.wnd_announced = wnd;
+      self.queue_ctl(0, PacketKind::WindowUpdate, vec![Frame::WindowUpdate(wnd)]);
+    }
+  }
+
+  /// Refills every path's control token bucket.
+  pub(crate) fn refill_ctl_all(&mut self, now: Instant) {
+    for path in &mut self.path_li {
+      path.refill_ctl(&self.cfg, now);
+    }
+  }
+
+  #[must_use]
+  pub(crate) fn close_reason(&self) -> CloseReason {
+    match self.state {
+      SessionState::Closed(reason) => reason,
+      _ => CloseReason::Normal,
+    }
+  }
+
+  pub(crate) fn finish_close_flush(&mut self) {
+    self.close_flush = false;
+  }
+
+  pub(crate) fn clear_ack_due(&mut self, path_id: usize, now: Instant) {
+    if let Some(path) = self.path_li.get_mut(path_id) {
+      path.rcv.ack_due = false;
+      path.rcv.ack_from = None;
+      path.rcv.ack_eliciting_cnt = 0;
+      path.rcv.ack_immediate = false;
+      path.rcv.ooo_run = 0;
+      path.rcv.last_ack_at = Some(now);
+    }
+  }
+
+  /// Clears pending ACK state and records whether the transmitted ACK reported holes
+  /// so redundant early-NACK wakeups do not fire until `una` or SACK state advances.
+  pub(crate) fn note_ack_sent(&mut self, path_id: usize, has_holes: bool, now: Instant) {
+    self.clear_ack_due(path_id, now);
+    if let Some(path) = self.path_li.get_mut(path_id) {
+      if has_holes {
+        path.rcv.snack_una = Some(path.rcv.bm.una());
+        path.rcv.snack_hole_epoch = path.rcv.bm.hole_epoch();
+      } else {
+        path.rcv.snack_una = None;
+        path.rcv.snack_hole_epoch = 0;
+      }
+    }
+  }
+
+  /// Effective ACK-frequency threshold for `path` (immediate for initial
+  /// 8 slow-start packets, every 2 through 32, then `ack_every_pkt`).
+  #[must_use]
+  pub(crate) fn ack_every_thresh(&self, path: &LinkPath) -> u16 {
+    if path.rcv.recv_pkt <= ACK_IMMEDIATE_PKT {
+      1
+    } else if path.rcv.recv_pkt < ACK_WARMUP_PKT {
+      ACK_WARMUP_EVERY.min(self.cfg.ack_every_pkt.max(1))
+    } else {
+      self.cfg.ack_every_pkt.max(1)
+    }
+  }
+
+  /// Count of currently active paths.
+  #[must_use]
+  pub(crate) fn active_path_cnt(&self) -> usize {
+    self
+      .path_li
+      .iter()
+      .filter(|p| p.state == PathState::Active)
+      .count()
+  }
+
+  /// True when `stream_id` has no remaining queued or half-fragmented messages.
+  #[must_use]
+  pub(crate) fn stream_queue_empty(&self, stream_id: u32) -> bool {
+    self
+      .stream_of
+      .get(&stream_id)
+      .is_some_and(|s| s.tx.is_empty() && s.frag.is_none())
+  }
+
+  pub(crate) fn note_ping(&mut self, now: Instant) {
+    self.last_ping = now;
+  }
+
+  /// Releases peer-window credit of acked or lost bytes.
+  pub(crate) fn credit_wnd(&mut self, byte: u64) {
+    self.peer_wnd_used = self.peer_wnd_used.saturating_sub(byte);
+  }
+
+  /// Charges the peer-advertised window with bytes just sent.
+  pub(crate) fn charge_wnd(&mut self, byte: u64) {
+    self.peer_wnd_used = self.peer_wnd_used.saturating_add(byte);
+  }
+
+  /// True when the `Smooth` lane holds data and stayed silent past its
+  /// anti-starvation floor.
+  pub(crate) fn smooth_starved(&self, now: Instant) -> bool {
+    self.has_pending(StreamClass::Smooth)
+      && now.saturating_duration_since(self.last_smooth_tx) >= self.cfg.smooth_floor
+  }
+
+  pub(crate) fn note_smooth_tx(&mut self, now: Instant) {
+    self.last_smooth_tx = now;
+  }
+
+  /// Receiver-side application delivery rate of the last window, bps.
+  #[must_use]
+  pub const fn recv_rate_bps(&self) -> u64 {
+    self.rate_bps
+  }
+
+  /// Sum of per-path max-filtered delivery rates, bps.
+  #[must_use]
+  pub fn delivery_rate_bps(&self) -> u64 {
+    self.path_li.iter().map(|p| p.sensor.bw_bps()).sum()
+  }
+
+  /// Applies one incoming datagram received on `path_id`.
+  pub fn on_datagram(&mut self, path_id: usize, data: &[u8], now: Instant) -> Result<usize> {
+    rx::on_datagram(self, path_id, data, None, now)
+  }
+
+  /// Zero-copy receive path slicing `DataFrame` payloads straight out of an owned `Bytes` datagram.
+  pub fn on_datagram_bytes(&mut self, path_id: usize, data: Bytes, now: Instant) -> Result<usize> {
+    rx::on_datagram(self, path_id, &data, Some(&data), now)
+  }
+
+  /// Emits every schedulable datagram through `out(path_id, bytes)`; returns
+  /// the datagram count handed out.
+  pub fn poll_transmit(
+    &mut self,
+    now: Instant,
+    out: &mut impl FnMut(usize, &[u8]) -> usize,
+  ) -> usize {
+    tx::poll_transmit(self, now, out)
+  }
+
+  /// Next deadline worth waking for, or `None` when fully idle.
+  #[must_use]
+  pub fn next_timer(&self, now: Instant) -> Option<Instant> {
+    tx_sched::next_timer(self, now)
+  }
+
+  /// Switches the congestion engine family of both lanes on every path.
+  /// Non-`Smooth` modes apply to the foreground lane, `Smooth` to the
+  /// background lane.
+  pub fn set_congestion_mode(&mut self, mode: CongestionMode, now: Instant) {
+    let lane_idx = usize::from(mode == CongestionMode::Smooth);
+    for path in &mut self.path_li {
+      if path.reliable {
+        continue;
+      }
+      path.lane[lane_idx].switch_mode(mode, now);
+    }
+  }
+
+  /// Starts a graceful shutdown; `poll_transmit` flushes one `Close` per
+  /// active path.
+  pub fn close(&mut self, reason: CloseReason, now: Instant) {
+    if self.is_closed() {
+      return;
+    }
+    self.state = SessionState::Closed(reason);
+    self.close_flush = true;
+    let _ = now;
+  }
+
+  /// True while `Close` frames still need flushing.
+  #[must_use]
+  pub const fn close_pending(&self) -> bool {
+    self.close_flush
+  }
+
+  /// True while queued stream payloads, FINs, retransmissions, or in-flight data packets remain.
+  #[must_use]
+  pub fn has_tx_backlog(&self) -> bool {
+    !self.rtx_li.is_empty()
+      || !self.pending_skip.is_empty()
+      || self
+        .stream_of
+        .values()
+        .any(|s| !s.tx.is_empty() || s.frag.is_some() || (s.fin_requested && !s.fin_sent))
+      || self.path_li.iter().any(|p| p.flight.has_data())
+  }
+
+  /// Truncated microsecond monotonic timestamp of `now`.
+  pub(crate) fn ts_us(&self, now: Instant) -> u32 {
+    let us = now.saturating_duration_since(self.base).as_micros() as u64;
+    (us & 0xFFFF_FFFF) as u32
+  }
+}

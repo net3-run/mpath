@@ -1,0 +1,270 @@
+import { basename } from 'path'
+
+const CLEAN_KEEP = 0,
+  CLEAN_WIPE = 1,
+  ERR_EXEC = 1,
+  ERR_HASH = 2,
+  ERR_TIMEOUT = 6,
+  RSYNC_SSH = 0,
+  RSYNC_DAEMON = 1,
+  shQuote = (val) => "'" + String(val).replaceAll("'", "'\"'\"'") + "'",
+  spawnProc = async (argv, timeout_ms) => {
+    const proc = Bun.spawn(argv, {
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe'
+    })
+    let timer
+    const timeout_p =
+      timeout_ms > 0
+        ? new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              proc.kill(9)
+              reject([ERR_TIMEOUT, argv.join(' '), 'timeout after ' + timeout_ms + 'ms'])
+            }, timeout_ms)
+          })
+        : null
+    try {
+      const [stdout, stderr, code] = timeout_p
+        ? await Promise.race([
+            Promise.all([
+              new Response(proc.stdout).text(),
+              new Response(proc.stderr).text(),
+              proc.exited
+            ]),
+            timeout_p
+          ])
+        : await Promise.all([
+            new Response(proc.stdout).text(),
+            new Response(proc.stderr).text(),
+            proc.exited
+          ])
+      return [code, stdout, stderr]
+    } finally {
+      if (timer) {
+        clearTimeout(timer)
+      }
+    }
+  },
+  remoteCmd = (cmd) =>
+    'printf %s ' + Buffer.from(cmd, 'utf8').toString('base64') + ' | base64 -d | sh',
+  hostRun = async (host, cmd, timeout_ms = 180000) => {
+    const { ssh } = host,
+      argv = ssh
+        ? ['ssh', '-n', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', ssh, remoteCmd(cmd)]
+        : ['bash', '-c', cmd],
+      [code, stdout, stderr] = await spawnProc(argv, timeout_ms)
+    return [code, stdout.trim(), stderr.trim()]
+  },
+  hostMust = async (host, cmd, timeout_ms = 180000) => {
+    const [code, stdout, stderr] = await hostRun(host, cmd, timeout_ms)
+    if (code !== 0) {
+      throw [ERR_EXEC, host.id, cmd, code, stderr || stdout]
+    }
+    return stdout
+  },
+  scpSend = async (src_path, host, dst_path, timeout_ms = 180000) => {
+    const { ssh, id } = host
+    if (!ssh) {
+      await hostMust(host, 'cp ' + shQuote(src_path) + ' ' + shQuote(dst_path), timeout_ms)
+      return
+    }
+    const [code, stdout, stderr] = await spawnProc(
+      ['scp', '-q', '-C', src_path, ssh + ':' + dst_path],
+      timeout_ms
+    )
+    if (code !== 0) {
+      throw [ERR_EXEC, id, 'scp ' + basename(src_path), code, stderr || stdout]
+    }
+  },
+  fileSha256 = async (host, path) => {
+    const out = await hostMust(
+      host,
+      '(command -v sha256sum >/dev/null && sha256sum ' +
+        shQuote(path) +
+        ' || shasum -a 256 ' +
+        shQuote(path) +
+        ')'
+    )
+    return out.split(/\s+/)[0]
+  },
+  treeSha256 = async (host, dir_path) => {
+    const py =
+        'import os,hashlib;root=' +
+        JSON.stringify(dir_path) +
+        ';h=hashlib.sha256();items=[]\n' +
+        'for r,d,fs in os.walk(root):\n' +
+        '  d[:]=sorted(x for x in d if x!=".msync")\n' +
+        '  for fn in sorted(fs):\n' +
+        '    p=os.path.join(r,fn);rel=os.path.relpath(p,root)\n' +
+        '    items.append((rel,hashlib.sha256(open(p,"rb").read()).hexdigest()))\n' +
+        'items.sort()\n' +
+        'for rel,fh in items:h.update((rel+":"+fh+"\\n").encode())\n' +
+        'print(len(items),h.hexdigest())',
+      out = await hostMust(host, 'python3 -c ' + shQuote(py))
+    return out
+  },
+  pidStopLines = (pid_file) => [
+    'pid=$(cat ' + shQuote(pid_file) + ' 2>/dev/null || true)',
+    'if [ -n "$pid" ]; then',
+    '  kill "$pid" 2>/dev/null || true',
+    '  i=0',
+    '  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do',
+    '    sleep 0.1',
+    '    i=$((i + 1))',
+    '  done',
+    'fi'
+  ],
+  portProbeCmd = (port) =>
+    '{ (ss -tln 2>/dev/null || netstat -an 2>/dev/null) | grep -q ' +
+    shQuote('0.0.0.0:' + port + ' ') +
+    ' || python3 -c ' +
+    shQuote(
+      "import socket; s=socket.socket(); s.settimeout(0.2); s.connect(('127.0.0.1', " +
+        port +
+        ')); s.close()'
+    ) +
+    ' 2>/dev/null; }',
+  serveStart = async (host, work_root, srv_dir, udp_port, udp_ports, cc, clean_mode) => {
+    const pid_file = work_root + '/srv.pid',
+      log_file = work_root + '/srv.log',
+      prep =
+        clean_mode === CLEAN_WIPE
+          ? 'rm -rf ' + shQuote(srv_dir) + '\nmkdir -p ' + shQuote(srv_dir)
+          : 'mkdir -p ' + shQuote(srv_dir),
+      script = [
+        'set -e',
+        prep,
+        ...pidStopLines(pid_file),
+        'rm -f ' + shQuote(pid_file) + ' ' + shQuote(log_file),
+        'nohup ' +
+          shQuote(work_root + '/bin/msync') +
+          ' serve ' +
+          shQuote(srv_dir) +
+          ' --listen ' +
+          shQuote('0.0.0.0:' + udp_port) +
+          ' --ports ' +
+          udp_ports +
+          ' --once --no-gitignore --cc ' +
+          cc +
+          ' --json >' +
+          shQuote(log_file) +
+          ' 2>&1 </dev/null &',
+        'pid=$!',
+        'printf %s "$pid" > ' + shQuote(pid_file),
+        'i=0',
+        'while [ "$i" -lt 50 ]; do',
+        '  if grep -qE "listening|ready" ' + shQuote(log_file) + ' 2>/dev/null; then',
+        '    kill -0 "$pid" 2>/dev/null && exit 0',
+        '  fi',
+        '  if ! kill -0 "$pid" 2>/dev/null; then',
+        '    cat ' + shQuote(log_file) + ' >&2 2>/dev/null || true',
+        '    exit 1',
+        '  fi',
+        '  sleep 0.1',
+        '  i=$((i + 1))',
+        'done',
+        'cat ' + shQuote(log_file) + ' >&2 2>/dev/null || true',
+        'exit 1'
+      ].join('\n')
+    await hostMust(host, script, 30000)
+  },
+  serveStop = async (host, work_root) => {
+    const pid_file = work_root + '/srv.pid',
+      log_file = work_root + '/srv.log',
+      script = [
+        ...pidStopLines(pid_file),
+        'rm -f ' + shQuote(pid_file) + ' ' + shQuote(log_file)
+      ].join('\n')
+    await hostRun(host, script, 15000)
+  },
+  rsyncDaemonStart = async (host, work_root, root_dir, port) => {
+    const pid_file = work_root + '/rsyncd.pid',
+      log_file = work_root + '/rsyncd.log',
+      conf_file = work_root + '/rsyncd.conf',
+      conf_base =
+        'use chroot = no\n' +
+        'max connections = 4\n' +
+        '[bench]\n' +
+        'path = ' +
+        root_dir +
+        '\n' +
+        'read only = no\n',
+      script = [
+        'set -e',
+        'mkdir -p ' + shQuote(root_dir),
+        ...pidStopLines(pid_file),
+        'pkill -f ' + shQuote('[r]sync.*rsyncd\\.conf') + ' 2>/dev/null || true',
+        'i=0',
+        'while [ "$i" -lt 30 ] && ' + portProbeCmd(port) + '; do',
+        '  sleep 0.1',
+        '  i=$((i + 1))',
+        'done',
+        'rm -f ' + shQuote(pid_file) + ' ' + shQuote(log_file),
+        'printf %s ' + shQuote(conf_base) + ' > ' + shQuote(conf_file),
+        'if [ "$(id -u)" -eq 0 ]; then printf "uid = root\\ngid = root\\n" >> ' +
+          shQuote(conf_file) +
+          '; fi',
+        'nohup rsync --daemon --no-detach --address=0.0.0.0 --config=' +
+          shQuote(conf_file) +
+          ' --port=' +
+          port +
+          ' >' +
+          shQuote(log_file) +
+          ' 2>&1 </dev/null &',
+        'pid=$!',
+        'printf %s "$pid" > ' + shQuote(pid_file),
+        'i=0',
+        'while [ "$i" -lt 50 ]; do',
+        '  if ' + portProbeCmd(port) + ' && kill -0 "$pid" 2>/dev/null; then',
+        '    exit 0',
+        '  fi',
+        '  if ! kill -0 "$pid" 2>/dev/null; then',
+        '    cat ' + shQuote(log_file) + ' >&2 2>/dev/null || true',
+        '    exit 1',
+        '  fi',
+        '  sleep 0.1',
+        '  i=$((i + 1))',
+        'done',
+        'cat ' + shQuote(log_file) + ' >&2 2>/dev/null || true',
+        'exit 1'
+      ].join('\n')
+    await hostMust(host, script, 30000)
+  },
+  rsyncDaemonStop = async (host, work_root) => {
+    const pid_file = work_root + '/rsyncd.pid',
+      log_file = work_root + '/rsyncd.log',
+      conf_file = work_root + '/rsyncd.conf',
+      script = [
+        'pkill -f ' + shQuote('[r]sync.*rsyncd\\.conf') + ' 2>/dev/null || true',
+        ...pidStopLines(pid_file),
+        'rm -f ' + shQuote(pid_file) + ' ' + shQuote(conf_file) + ' ' + shQuote(log_file)
+      ].join('\n')
+    await hostRun(host, script, 15000)
+  },
+  shaAssert = (label, expected, actual) => {
+    if (expected !== actual) {
+      throw [ERR_HASH, label, expected, actual]
+    }
+  }
+
+export {
+  CLEAN_KEEP,
+  CLEAN_WIPE,
+  ERR_EXEC,
+  ERR_HASH,
+  ERR_TIMEOUT,
+  RSYNC_DAEMON,
+  RSYNC_SSH,
+  fileSha256,
+  hostMust,
+  hostRun,
+  rsyncDaemonStart,
+  rsyncDaemonStop,
+  scpSend,
+  serveStart,
+  serveStop,
+  shQuote,
+  shaAssert,
+  treeSha256
+}

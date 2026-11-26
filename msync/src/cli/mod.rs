@@ -1,0 +1,182 @@
+mod parse;
+mod spec;
+
+use std::{fmt, net::SocketAddr, path::PathBuf};
+
+use autozstd::Level;
+use mpath_cc::CongestionMode;
+use mpath_ssh::HostKeyPolicy;
+pub use parse::parse_match;
+pub use spec::build_cli;
+
+use crate::{
+  error::{Error, Result},
+  proto::ConflictPolicy,
+};
+
+pub(super) const DEFAULT_LISTEN: &str = "0.0.0.0:60000";
+pub(super) const DEFAULT_PORT_STR: &str = "4";
+pub(super) const DEFAULT_WORKER_STR: &str = "0";
+pub(super) const DEFAULT_REMOTE_BIN: &str = "msync";
+
+/// Compression strategy selected on the CLI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompressMode {
+  #[default]
+  Auto,
+  Off,
+  Fastest,
+  Fast,
+  Balanced,
+  Strong,
+}
+
+impl CompressMode {
+  /// Parses `--compress` flag text.
+  pub fn parse_str(value: &str) -> Result<Self> {
+    match value {
+      "auto" => Ok(Self::Auto),
+      "off" => Ok(Self::Off),
+      "fastest" => Ok(Self::Fastest),
+      "fast" => Ok(Self::Fast),
+      "balanced" => Ok(Self::Balanced),
+      "strong" => Ok(Self::Strong),
+      other => Err(Error::InvalidArg(format!("unknown compress mode: {other}"))),
+    }
+  }
+
+  /// Maps to `SyncConfig::compression_level` (`None` uses adaptive passthrough).
+  #[must_use]
+  pub const fn to_level(self) -> Option<Level> {
+    match self {
+      Self::Auto | Self::Off => None,
+      Self::Fastest => Some(Level::Fastest),
+      Self::Fast => Some(Level::Fast),
+      Self::Balanced => Some(Level::Balanced),
+      Self::Strong => Some(Level::Strong),
+    }
+  }
+
+  /// Returns `true` when `--compress off` explicitly disables compression.
+  #[must_use]
+  pub const fn is_disabled(self) -> bool {
+    matches!(self, Self::Off)
+  }
+}
+
+/// Shared options accepted across `msync` subcommands and rsync mode.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CommonOpt {
+  pub port_cnt: usize,
+  pub worker_cnt: usize,
+  pub pin_cpu: bool,
+  pub cc_mode: CongestionMode,
+  pub compress: CompressMode,
+  pub subdir: Option<String>,
+  pub respect_gitignore: bool,
+  pub ignore_file: Option<PathBuf>,
+  pub exclude_li: Vec<String>,
+  pub delete: bool,
+  pub dry_run: bool,
+  pub verbose: bool,
+  pub quiet: bool,
+  pub progress: bool,
+  pub conflict: ConflictPolicy,
+  pub watch: bool,
+  pub secret: Option<String>,
+  pub secret_ro: bool,
+  pub secret_file: Option<PathBuf>,
+  pub json: bool,
+}
+
+impl fmt::Debug for CommonOpt {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("CommonOpt")
+      .field("port_cnt", &self.port_cnt)
+      .field("worker_cnt", &self.worker_cnt)
+      .field("pin_cpu", &self.pin_cpu)
+      .field("cc_mode", &self.cc_mode)
+      .field("compress", &self.compress)
+      .field("subdir", &self.subdir)
+      .field("respect_gitignore", &self.respect_gitignore)
+      .field("ignore_file", &self.ignore_file)
+      .field("exclude_li", &self.exclude_li)
+      .field("delete", &self.delete)
+      .field("dry_run", &self.dry_run)
+      .field("verbose", &self.verbose)
+      .field("quiet", &self.quiet)
+      .field("progress", &self.progress)
+      .field("conflict", &self.conflict)
+      .field("watch", &self.watch)
+      .field("has_secret", &self.secret.is_some())
+      .field("secret_ro", &self.secret_ro)
+      .field("secret_file", &self.secret_file)
+      .field("json", &self.json)
+      .finish()
+  }
+}
+
+/// Options for `msync serve`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServeOpt {
+  pub dir: PathBuf,
+  pub listen: SocketAddr,
+  pub max_session_cnt: Option<u64>,
+  pub common: CommonOpt,
+}
+
+/// Options for `msync push`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushOpt {
+  pub src: PathBuf,
+  pub peer: String,
+  pub common: CommonOpt,
+}
+
+/// Options for `msync pull`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullOpt {
+  pub peer: String,
+  pub dst: PathBuf,
+  pub common: CommonOpt,
+}
+
+/// Options for `msync sync`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncOpt {
+  pub local_dir: PathBuf,
+  pub peer: String,
+  pub common: CommonOpt,
+}
+
+/// Options for rsync-style SSH control-plane transfers (`msync [OPTS] <SRC> <DST>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshTransferOpt {
+  pub src: String,
+  pub dst: String,
+  pub push: bool,
+  pub ssh_port: Option<u16>,
+  pub identity_li: Vec<PathBuf>,
+  pub remote_bin: String,
+  pub host_key_policy: HostKeyPolicy,
+  pub tcp_only: bool,
+  pub common: CommonOpt,
+}
+
+/// Options for `msync --server` SSH stdio control receiver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerOpt {
+  pub dir: Option<PathBuf>,
+  pub common: CommonOpt,
+}
+
+/// Parsed CLI command ready for execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandOpt {
+  Serve(ServeOpt),
+  Push(PushOpt),
+  Pull(PullOpt),
+  Sync(SyncOpt),
+  SshTransfer(SshTransferOpt),
+  Server(ServerOpt),
+}
