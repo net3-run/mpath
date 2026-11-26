@@ -1,8 +1,8 @@
 [package]
-name = "mpath-compio"
+name = "mpath-qio"
 homepage.workspace = true
-description = "Completion-based compio async runtime, zero-copy slab pool, and driver for mpath."
-keywords = ["compio", "io_uring", "multipath", "networking", "async"]
+description = "Completion-based qio async runtime, zero-copy slab pool, and driver for mpath."
+keywords = ["qio", "io_uring", "multipath", "networking", "async"]
 categories = ["network-programming"]
 version.workspace = true
 edition.workspace = true
@@ -18,16 +18,13 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 bytes = "1.12.2"
-compio = { version = "0.19.2", features = ["net", "time", "runtime", "bytes", "io"] }
-crossfire = "3.1.23"
 libc = "0.2.191"
 mpath-cc = { version = "0.1.0", path = "../mpath-cc" }
 mpath-core = { version = "0.1.0", path = "../mpath-core" }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
 mpath-link-tcp = { version = "0.1.0", path = "../mpath-link-tcp" }
-mpath-link-udp = { version = "0.1.0", path = "../mpath-link-udp" }
 mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
-socket2 = "0.6.5"
+qio = { workspace = true, features = ["chan", "sync", "udp"] }
 
 [dev-dependencies]
 aok = "0.1"

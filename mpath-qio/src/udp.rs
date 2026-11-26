@@ -1,0 +1,290 @@
+use std::{
+  cell::Cell,
+  net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdp},
+};
+
+use mpath_core::{Error, Result};
+use mpath_link::{
+  AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta,
+  Result as LinkResult,
+};
+use qio::{
+  net::{NetCore, SockOpt, current_net_core},
+  udp::{BATCH_CAP, UdpPktMeta, UdpSock},
+};
+
+use super::slab::SlabPage;
+
+/// Default MTU hint advertised for unbound/loopback UDP sockets.
+const UDP_MTU_HINT: u16 = 1472;
+/// Max GSO segments packed per send; mirrors the `LinkMeta` contract.
+const GSO_MAX_SEG: u16 = 64;
+/// Best-effort `SO_SNDBUF` target (4 MiB, clamped by the OS).
+pub const SNDBUF_TARGET: usize = 4 << 20;
+/// Best-effort `SO_RCVBUF` target (8 MiB, clamped by the OS).
+pub const RCVBUF_TARGET: usize = 8 << 20;
+
+/// One tuned UDP socket wrapped for the `qio` reactor.
+pub struct QioUdpLink {
+  sock: UdpSock,
+  meta: LinkMeta,
+  /// GSO was probed once at construction and latched off after a hard failure.
+  gso_ok: Cell<bool>,
+}
+
+impl QioUdpLink {
+  /// Wraps a bound socket, probing GSO availability exactly once.
+  fn from_sock(sock: UdpSock, id: LinkId) -> Result<Self> {
+    let local = sock.local_addr().map_err(std::io::Error::from)?;
+    let local_link = LinkAddr::from_socket_addr(local);
+    let gso_ok = sock.gso_max_seg() > 1;
+    let caps = if gso_ok {
+      LinkCaps::GSO
+    } else {
+      LinkCaps::NONE
+    };
+    let meta = LinkMeta {
+      id,
+      kind: local_link.kind,
+      caps,
+      mtu: UDP_MTU_HINT,
+      gso_max_seg: if gso_ok { GSO_MAX_SEG } else { 1 },
+      local: local_link,
+    };
+    Ok(Self {
+      sock,
+      meta,
+      gso_ok: Cell::new(gso_ok),
+    })
+  }
+
+  /// Binds one tuned socket with explicit [`LinkId`] (must run inside a `qio` runtime).
+  pub fn bind_with_id(addr: SocketAddr, id: LinkId) -> Result<Self> {
+    let core = current_net_core();
+    let sock = bind_one(&core, addr)?;
+    Self::from_sock(sock, id)
+  }
+
+  /// Binds one tuned socket (must run inside a `qio` runtime).
+  pub fn bind(addr: SocketAddr) -> Result<Self> {
+    Self::bind_with_id(addr, LinkId(0))
+  }
+
+  /// Binds `cnt` sockets on `addr` with sequential ports starting at
+  /// `addr.port()`; port 0 binds independent ephemeral sockets so a pool never
+  /// depends on the kernel handing out a whole contiguous port run.
+  pub fn bind_pool(addr: SocketAddr, cnt: usize) -> Result<Vec<Self>> {
+    let mut li = Vec::with_capacity(cnt);
+    if cnt == 0 {
+      return Ok(li);
+    }
+    let core = current_net_core();
+    if addr.port() == 0 {
+      for offset in 0..cnt {
+        let id = LinkId(u32::try_from(offset).unwrap_or(u32::MAX));
+        let sock = bind_one(&core, addr)?;
+        li.push(Self::from_sock(sock, id)?);
+      }
+      return Ok(li);
+    }
+    // An explicit base port keeps the contiguous-pool contract of `qio`.
+    let sock_li = bind_pool_at(&core, addr, cnt)?;
+    for (offset, sock) in sock_li.into_iter().enumerate() {
+      let id = LinkId(u32::try_from(offset).unwrap_or(u32::MAX));
+      li.push(Self::from_sock(sock, id)?);
+    }
+    Ok(li)
+  }
+
+  /// Bound local address.
+  #[must_use]
+  pub const fn local(&self) -> &LinkAddr {
+    &self.meta.local
+  }
+
+  /// Kind of the wrapped socket.
+  #[must_use]
+  pub const fn kind(&self) -> LinkKind {
+    self.meta.kind
+  }
+
+  /// Wraps an already-bound `std::net::UdpSocket` (e.g. handed off from hole
+  /// punching) into a [`QioUdpLink`] without reopening its file descriptor.
+  pub fn from_std_with_id(std_sock: StdUdp, id: LinkId) -> Result<Self> {
+    let sock = UdpSock::from_std(current_net_core(), std_sock).map_err(std::io::Error::from)?;
+    Self::from_sock(sock, id)
+  }
+}
+
+/// Builds the fully tuned options applied to every bound socket.
+fn tuned_opt() -> SockOpt {
+  SockOpt::new()
+    .with_reuse_addr(true)
+    .with_dont_frag(true)
+    .with_snd_buf(SNDBUF_TARGET)
+    .with_rcv_buf(RCVBUF_TARGET)
+}
+
+/// Builds the OS-default fallback used when large buffers exhaust kernel memory.
+fn plain_opt() -> SockOpt {
+  SockOpt::new().with_reuse_addr(true).with_dont_frag(true)
+}
+
+/// Binds one socket, retreating to OS-default buffers when tuning is rejected.
+fn bind_one(core: &NetCore, addr: SocketAddr) -> Result<UdpSock> {
+  match UdpSock::bind_with_cfg(core.clone(), addr, &tuned_opt()) {
+    Ok(sock) => Ok(sock),
+    // macOS can report `ENOBUFS`/`EINVAL` for an oversized `SO_SNDBUF`, so a
+    // second attempt with operating-system defaults keeps the link usable.
+    Err(_) => UdpSock::bind_with_cfg(core.clone(), addr, &plain_opt())
+      .map_err(std::io::Error::from)
+      .map_err(Error::from),
+  }
+}
+
+/// Binds a contiguous port run, retreating to OS-default buffers as a whole.
+fn bind_pool_at(core: &NetCore, addr: SocketAddr, cnt: usize) -> Result<Vec<UdpSock>> {
+  match UdpSock::bind_pool_with_cfg(core.clone(), addr, cnt, &tuned_opt()) {
+    Ok(sock_li) => Ok(sock_li),
+    Err(_) => UdpSock::bind_pool_with_cfg(core.clone(), addr, cnt, &plain_opt())
+      .map_err(std::io::Error::from)
+      .map_err(Error::from),
+  }
+}
+
+/// Maps a `qio` I/O failure onto the link error surface.
+fn link_io(err: qio::IoError) -> LinkError {
+  LinkError::Io(err.into())
+}
+
+impl AsyncLink<SlabPage> for QioUdpLink {
+  fn meta(&self) -> &LinkMeta {
+    &self.meta
+  }
+
+  async fn send_to(&self, dst: &LinkAddr, buf: SlabPage) -> (LinkResult<usize>, SlabPage) {
+    let Ok(sa) = dst.to_socket_addr() else {
+      return (Err(LinkError::Addr), buf);
+    };
+    let (sent, buf) = self.sock.send_to(buf, sa).await;
+    (sent.map_err(link_io), buf)
+  }
+
+  async fn recv_from(&self, mut buf: SlabPage) -> (LinkResult<(usize, LinkAddr)>, SlabPage) {
+    buf.clear();
+    let (res, buf) = self.sock.recv_from(buf).await;
+    let out = res
+      .map(|(len, src)| (len, LinkAddr::from_socket_addr(src)))
+      .map_err(link_io);
+    (out, buf)
+  }
+
+  fn try_send_to(&self, dst: &LinkAddr, buf: &[u8]) -> Option<LinkResult<usize>> {
+    let Ok(sa) = dst.to_socket_addr() else {
+      return Some(Err(LinkError::Addr));
+    };
+    self
+      .sock
+      .try_send_to(buf, sa)
+      .map(|res| res.map_err(link_io))
+  }
+
+  fn try_recv_from(&self, buf: &mut [u8]) -> Option<LinkResult<(usize, LinkAddr)>> {
+    self.sock.try_recv_from(buf).map(|res| {
+      res
+        .map(|(len, src)| (len, LinkAddr::from_socket_addr(src)))
+        .map_err(link_io)
+    })
+  }
+
+  fn try_send_gso_vectored(
+    &self,
+    dst: &LinkAddr,
+    seg_li: &[&[u8]],
+    seg_len: u16,
+  ) -> Option<LinkResult<usize>> {
+    if !self.gso_ok.get() {
+      return None;
+    }
+    let Ok(sa) = dst.to_socket_addr() else {
+      return Some(Err(LinkError::Addr));
+    };
+    match self.sock.try_send_gso_vec(seg_li, sa, seg_len) {
+      Some(Err(err)) => {
+        let err = std::io::Error::from(err);
+        // A backend that rejects the offload never accepts it later, so one
+        // hard failure latches the fast path off for the rest of the link.
+        let reject = err.raw_os_error().is_some_and(|code| {
+          #[cfg(unix)]
+          {
+            code == libc::EIO
+              || code == libc::EINVAL
+              || code == libc::ENOPROTOOPT
+              || code == libc::EOPNOTSUPP
+          }
+          #[cfg(not(unix))]
+          {
+            let _ = code;
+            true
+          }
+        });
+        if reject {
+          self.gso_ok.set(false);
+        }
+        Some(Err(LinkError::Io(err)))
+      }
+      Some(Ok(sent)) => Some(Ok(sent)),
+      None => None,
+    }
+  }
+
+  fn try_send_mmsg(&self, dst: &LinkAddr, pkt_li: &[&[u8]]) -> Option<LinkResult<usize>> {
+    let Ok(sa) = dst.to_socket_addr() else {
+      return Some(Err(LinkError::Addr));
+    };
+    // One destination broadcasts to every packet in the batch.
+    let addr_li = [sa];
+    self
+      .sock
+      .try_send_slice_batch(pkt_li, &addr_li)
+      .map(|res| res.map_err(link_io))
+  }
+
+  fn try_recv_mmsg(
+    &self,
+    buf_li: &mut [&mut [u8]],
+    out_li: &mut [(usize, LinkAddr)],
+  ) -> Option<LinkResult<usize>> {
+    let cnt = buf_li.len().min(out_li.len()).min(BATCH_CAP);
+    if cnt == 0 {
+      return Some(Ok(0));
+    }
+    let placeholder = UdpPktMeta {
+      addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+      len: 0,
+      gso_seg: 0,
+      ecn: 0,
+    };
+    let mut meta_li = [placeholder; BATCH_CAP];
+    match self
+      .sock
+      .try_recv_slice_batch(&mut buf_li[..cnt], &mut meta_li[..cnt])
+    {
+      Some(Ok(n)) => {
+        for (slot, meta) in out_li.iter_mut().zip(meta_li.iter()).take(n) {
+          *slot = (meta.len, LinkAddr::from_socket_addr(meta.addr));
+        }
+        Some(Ok(n))
+      }
+      Some(Err(err)) => Some(Err(link_io(err))),
+      // `qio` reports an empty socket as `None`, while the `AsyncLink` contract
+      // reserves `None` for an unsupported carrier and uses `Ok(0)` for
+      // `WouldBlock`, so the two must be translated here.
+      None => Some(Ok(0)),
+    }
+  }
+
+  fn gso_enabled(&self) -> bool {
+    self.gso_ok.get()
+  }
+}

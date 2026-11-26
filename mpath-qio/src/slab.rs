@@ -1,7 +1,7 @@
-use std::{mem::MaybeUninit, result::Result};
+use std::mem::MaybeUninit;
 
-use compio::buf::{IoBuf, IoBufMut, ReserveError, ReserveExactError, SetLen};
 use mpath_link::OwnedBuf;
+use qio::buf::{IoBuf, IoBufMut, SetLen};
 
 /// Default preallocated capacity per slab page (covers 1500B MTU + headers + alignment).
 pub const SLAB_CAP: usize = 2048;
@@ -10,7 +10,7 @@ const POOL_CAP_MAX: usize = 1024;
 /// Ceiling above which oversized pages are dropped rather than retained in the pool.
 const RETAIN_CAP_MAX: usize = SLAB_CAP * 2;
 
-/// Reusable datagram page owned cleanly across `compio` completion submissions.
+/// Reusable datagram page owned cleanly across `qio` completion submissions.
 #[derive(Debug)]
 pub struct SlabPage {
   buf: Vec<u8>,
@@ -92,38 +92,64 @@ impl Default for SlabPage {
   }
 }
 
-// SAFETY: `buf` is `'static`, owns a heap allocation on `Vec<u8>`, and `as_init`
-// always returns the valid initialized prefix `0..self.buf.len()`.
-impl IoBuf for SlabPage {
+// SAFETY: `buf` owns a heap allocation whose data address stays stable while
+// the page is alive, `as_init` exposes exactly the initialized prefix, and the
+// raw triple is the one `Vec<u8>` itself produces.
+unsafe impl IoBuf for SlabPage {
+  type Raw = <Vec<u8> as IoBuf>::Raw;
+
   #[inline]
   fn as_init(&self) -> &[u8] {
     self.buf.as_init()
   }
+
+  #[inline]
+  fn into_raw(self) -> (Self::Raw, *const u8, usize) {
+    let len = self.buf.len();
+    // Decomposition moves the whole vector into `Raw`, which keeps the
+    // allocation alive until `from_raw` restores it.
+    let (raw, ptr, _cap) = IoBufMut::into_raw_mut(self.buf);
+    (raw, ptr.cast_const(), len)
+  }
+
+  #[inline]
+  unsafe fn from_raw(raw: Self::Raw) -> Self {
+    // SAFETY: the caller passes one un-restored token produced by the
+    // decomposition above, so the vector is rebuilt over the same allocation.
+    Self {
+      buf: unsafe { <Vec<u8> as IoBuf>::from_raw(raw) },
+    }
+  }
 }
 
-impl SetLen for SlabPage {
+// SAFETY: `set_len` only forwards to `Vec<u8>`, whose contract requires the same
+// conditions the caller already guarantees for this page.
+unsafe impl SetLen for SlabPage {
   #[inline]
   unsafe fn set_len(&mut self, len: usize) {
-    unsafe { self.buf.set_len(len) }
+    // SAFETY: the vector owns `capacity()` bytes and the caller guarantees that
+    // every byte below `len` is initialized.
+    unsafe { self.buf.set_len(len) };
   }
 }
 
-// SAFETY: `as_uninit` exposes the full `0..capacity` region of `self.buf`, and
-// `reserve`/`reserve_exact` delegate straight to `Vec<u8>`.
-impl IoBufMut for SlabPage {
+// SAFETY: `as_uninit` exposes exactly the `0..capacity` region of the vector,
+// `buf_cap` reports the same capacity, and `into_raw_mut` moves the whole
+// owning vector into the token while the data address stays stable.
+unsafe impl IoBufMut for SlabPage {
   #[inline]
   fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
-    self.buf.as_uninit()
+    IoBufMut::as_uninit(&mut self.buf)
   }
 
   #[inline]
-  fn reserve(&mut self, len: usize) -> Result<(), ReserveError> {
-    IoBufMut::reserve(&mut self.buf, len)
+  fn buf_cap(&self) -> usize {
+    self.buf.capacity()
   }
 
   #[inline]
-  fn reserve_exact(&mut self, len: usize) -> Result<(), ReserveExactError> {
-    IoBufMut::reserve_exact(&mut self.buf, len)
+  fn into_raw_mut(self) -> (Self::Raw, *mut u8, usize) {
+    IoBufMut::into_raw_mut(self.buf)
   }
 }
 
@@ -156,6 +182,12 @@ impl OwnedBuf for SlabPage {
   #[inline]
   fn capacity(&self) -> usize {
     SlabPage::capacity(self)
+  }
+
+  /// The backing vector already holds `capacity()` bytes, so no growth is needed.
+  #[inline]
+  fn ensure_cap(&mut self, cap: usize) -> bool {
+    self.capacity() >= cap
   }
 
   #[inline]

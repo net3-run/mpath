@@ -1,4 +1,4 @@
-//! End-to-end tests for the `compio` completion-I/O driver and cross-thread
+//! End-to-end tests for the `qio` completion-I/O driver and cross-thread
 //! `MpShardHandle`.
 
 use std::{
@@ -13,21 +13,21 @@ use std::{
 
 use aok::{OK, Void, anyhow};
 use bytes::Bytes;
-use compio::{
-  buf::{IoBuf, IoBufMut, SetLen},
-  runtime::Runtime,
-  time::{sleep, timeout},
-};
 use ihash::hash64;
-use mpath_compio::{
-  CompioMpConn, CompioMpListener, CompioUdpLink, LocalSlabPool, MpShardHandle, SLAB_CAP, SlabPage,
-};
 use mpath_core::{Chunk, MpConfig, Role, StreamClass};
 use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta,
   Result as LinkResult,
 };
 use mpath_punch::PunchedPath;
+use mpath_qio::{
+  LocalSlabPool, MpShardHandle, QioMpConn, QioMpListener, QioUdpLink, SLAB_CAP, SlabPage,
+};
+use qio::{
+  Runtime,
+  buf::{IoBuf, IoBufMut, SetLen},
+  time::{sleep, timeout},
+};
 
 #[ctor::ctor(unsafe)]
 fn _log_init() {
@@ -72,9 +72,9 @@ async fn tokio_like_recv(handle: &MpShardHandle, step: Duration) -> Option<Chunk
   timeout(step, handle.recv()).await.ok().flatten()
 }
 
-/// (a) 4-port `CompioUdpLink` + `CompioMpListener` + `CompioMpConn` bulk transfer.
+/// (a) 4-port `QioUdpLink` + `QioMpListener` + `QioMpConn` bulk transfer.
 #[test]
-fn compio_4port_udp_bulk_transfer() -> Void {
+fn qio_4port_udp_bulk_transfer() -> Void {
   Runtime::new()?.block_on(async {
     let block_len = 128 * 1024;
     let total_byte = 32 * block_len; // 4 MiB
@@ -82,14 +82,14 @@ fn compio_4port_udp_bulk_transfer() -> Void {
     let expected_digest = hash64(&expected);
 
     let listen_addr: SocketAddr = "127.0.0.1:0".parse()?;
-    let server = CompioMpListener::plan(listen_addr, 4, MpConfig::default())
+    let server = QioMpListener::plan(listen_addr, 4, MpConfig::default())
       .accept()
       .await?;
     let peer_addrs = server.local_addr_li();
     assert_eq!(peer_addrs.len(), 4);
 
-    let client_links = CompioUdpLink::bind_pool(listen_addr, 4)?;
-    let client = CompioMpConn::connect(client_links, peer_addrs, MpConfig::default())?;
+    let client_links = QioUdpLink::bind_pool(listen_addr, 4)?;
+    let client = QioMpConn::connect(client_links, peer_addrs, MpConfig::default())?;
 
     client.wait_established(IO_TIMEOUT).await?;
     server.wait_established(IO_TIMEOUT).await?;
@@ -114,7 +114,7 @@ fn compio_4port_udp_bulk_transfer() -> Void {
     let delivered_li = client.path_delivered_li();
     assert!(
       delivered_li.len() == 4 && delivered_li.iter().all(|&d| d > 0),
-      "expected exactly 4 symmetric compio UDP paths active, got {delivered_li:?}"
+      "expected exactly 4 symmetric qio UDP paths active, got {delivered_li:?}"
     );
 
     client.handle().close().await?;
@@ -123,21 +123,21 @@ fn compio_4port_udp_bulk_transfer() -> Void {
   })
 }
 
-async fn run_compio_asymmetric(cli_ports: usize, srv_ports: usize) -> Void {
+async fn run_qio_asymmetric(cli_ports: usize, srv_ports: usize) -> Void {
   let block_len = 64 * 1024;
   let total_byte = 8 * block_len;
   let expected = make_payload(total_byte, 0xA5A5_5A5A_1234_5678);
   let expected_digest = hash64(&expected);
 
   let listen_addr: SocketAddr = "127.0.0.1:0".parse()?;
-  let server = CompioMpListener::plan(listen_addr, srv_ports, MpConfig::default())
+  let server = QioMpListener::plan(listen_addr, srv_ports, MpConfig::default())
     .accept()
     .await?;
   let peer_addrs = server.local_addr_li();
   assert_eq!(peer_addrs.len(), srv_ports);
 
-  let client_links = CompioUdpLink::bind_pool(listen_addr, cli_ports)?;
-  let client = CompioMpConn::connect(client_links, peer_addrs, MpConfig::default())?;
+  let client_links = QioUdpLink::bind_pool(listen_addr, cli_ports)?;
+  let client = QioMpConn::connect(client_links, peer_addrs, MpConfig::default())?;
 
   client.wait_established(IO_TIMEOUT).await?;
   server.wait_established(IO_TIMEOUT).await?;
@@ -172,11 +172,11 @@ async fn run_compio_asymmetric(cli_ports: usize, srv_ports: usize) -> Void {
 }
 
 #[test]
-fn compio_asymmetric_multiport_no_blackhole() -> Void {
+fn qio_asymmetric_multiport_no_blackhole() -> Void {
   Runtime::new()?.block_on(async {
-    run_compio_asymmetric(3, 3).await?;
-    run_compio_asymmetric(4, 1).await?;
-    run_compio_asymmetric(1, 4).await?;
+    run_qio_asymmetric(3, 3).await?;
+    run_qio_asymmetric(4, 1).await?;
+    run_qio_asymmetric(1, 4).await?;
     OK
   })
 }
@@ -206,7 +206,7 @@ fn pipe_addr(port: u16) -> LinkAddr {
 }
 
 /// Explicitly `!Send` link (`Rc<RefCell<PipeBus>>`) proving `AsyncLink`
-/// and `CompioMpConn` carry zero `Send` bounds on futures.
+/// and `QioMpConn` carry zero `Send` bounds on futures.
 struct PipeLink {
   bus: Rc<RefCell<PipeBus>>,
   me: usize,
@@ -318,10 +318,10 @@ fn pipe_pair() -> (PipeLink, PipeLink, LinkAddr, Rc<RefCell<PipeBus>>) {
   )
 }
 
-/// (b) Concurrent `Highspeed` + `Smooth` on one `CompioMpConn` over a
+/// (b) Concurrent `Highspeed` + `Smooth` on one `QioMpConn` over a
 /// bottlenecked `!Send` link, plus `Smooth` rebound and `set_stream_class`.
 #[test]
-fn compio_dual_lane_yield_rebound_and_hotswitch() -> Void {
+fn qio_dual_lane_yield_rebound_and_hotswitch() -> Void {
   Runtime::new()?.block_on(async {
     let (cli_link, srv_link, srv_addr, bus) = pipe_pair();
     let cfg = MpConfig {
@@ -332,8 +332,8 @@ fn compio_dual_lane_yield_rebound_and_hotswitch() -> Void {
       ..Default::default()
     };
 
-    let server = CompioMpConn::listen(vec![srv_link], cfg.clone())?;
-    let client = CompioMpConn::connect(vec![cli_link], vec![srv_addr], cfg)?;
+    let server = QioMpConn::listen(vec![srv_link], cfg.clone())?;
+    let client = QioMpConn::connect(vec![cli_link], vec![srv_addr], cfg)?;
 
     client.wait_established(IO_TIMEOUT).await?;
     server.wait_established(IO_TIMEOUT).await?;
@@ -380,7 +380,7 @@ fn compio_dual_lane_yield_rebound_and_hotswitch() -> Void {
 
     let deadline = Instant::now() + IO_TIMEOUT;
     while !(high_fin && smooth_fin) {
-      assert!(Instant::now() < deadline, "compio dual-lane timed out");
+      assert!(Instant::now() < deadline, "qio dual-lane timed out");
       if let Some(chunk) = tokio_like_recv(server.handle(), Duration::from_millis(50)).await {
         if chunk.stream == high_id {
           got_high.extend_from_slice(&chunk.data);
@@ -452,9 +452,9 @@ fn compio_dual_lane_yield_rebound_and_hotswitch() -> Void {
   })
 }
 
-/// (c) Cross-thread `MpShardHandle` (`crossfire`) transfer across OS threads.
+/// (c) Cross-thread `MpShardHandle` (`qio::chan`) transfer across OS threads.
 #[test]
-fn compio_cross_thread_shard_handle() -> Void {
+fn qio_cross_thread_shard_handle() -> Void {
   Runtime::new()?.block_on(async {
     let block_len = 64 * 1024;
     let total_byte = 32 * block_len; // 2 MiB
@@ -462,12 +462,12 @@ fn compio_cross_thread_shard_handle() -> Void {
     let expected_digest = hash64(&expected);
 
     let listen_addr: SocketAddr = "127.0.0.1:0".parse()?;
-    let server = CompioMpListener::plan(listen_addr, 4, MpConfig::default())
+    let server = QioMpListener::plan(listen_addr, 4, MpConfig::default())
       .accept()
       .await?;
     let peer_addrs = server.local_addr_li();
-    let client_links = CompioUdpLink::bind_pool(listen_addr, 4)?;
-    let client = CompioMpConn::connect(client_links, peer_addrs, MpConfig::default())?;
+    let client_links = QioUdpLink::bind_pool(listen_addr, 4)?;
+    let client = QioMpConn::connect(client_links, peer_addrs, MpConfig::default())?;
 
     client.wait_established(IO_TIMEOUT).await?;
     server.wait_established(IO_TIMEOUT).await?;
@@ -555,9 +555,9 @@ fn slab_pool_zero_leak_roundtrip() -> Void {
 }
 
 /// (e) Transient UDP RX errors (`ConnectionRefused`, `Interrupted`, `WouldBlock`)
-/// must never kill the compio RX loop on an active session.
+/// must never kill the qio RX loop on an active session.
 #[test]
-fn compio_rx_survives_transient_io_errors() -> Void {
+fn qio_rx_survives_transient_io_errors() -> Void {
   Runtime::new()?.block_on(async {
     let (cli_link, srv_link, srv_addr, bus) = pipe_pair();
     {
@@ -573,8 +573,8 @@ fn compio_rx_survives_transient_io_errors() -> Void {
       idle_timeout: Duration::from_secs(60),
       ..Default::default()
     };
-    let srv = CompioMpConn::listen(vec![srv_link], cfg.clone())?;
-    let cli = CompioMpConn::connect(vec![cli_link], vec![srv_addr], cfg)?;
+    let srv = QioMpConn::listen(vec![srv_link], cfg.clone())?;
+    let cli = QioMpConn::connect(vec![cli_link], vec![srv_addr], cfg)?;
 
     cli.wait_established(IO_TIMEOUT).await?;
     srv.wait_established(IO_TIMEOUT).await?;
@@ -602,16 +602,16 @@ fn compio_rx_survives_transient_io_errors() -> Void {
   })
 }
 
-/// (f) `CompioMpConn::from_punched` transfers data identically over 1:1 punched UDP paths.
+/// (f) `QioMpConn::from_punched` transfers data identically over 1:1 punched UDP paths.
 #[test]
-fn compio_from_punched_udp_roundtrip() -> Void {
+fn qio_from_punched_udp_roundtrip() -> Void {
   Runtime::new()?.block_on(async {
     let bind_a: SocketAddr = "127.0.0.1:0".parse()?;
     let bind_b: SocketAddr = "127.0.0.1:0".parse()?;
-    let a1 = CompioUdpLink::bind(bind_a)?;
-    let a2 = CompioUdpLink::bind(bind_a)?;
-    let b1 = CompioUdpLink::bind(bind_b)?;
-    let b2 = CompioUdpLink::bind(bind_b)?;
+    let a1 = QioUdpLink::bind(bind_a)?;
+    let a2 = QioUdpLink::bind(bind_a)?;
+    let b1 = QioUdpLink::bind(bind_b)?;
+    let b2 = QioUdpLink::bind(bind_b)?;
 
     let addr_a1 = *a1.local();
     let addr_a2 = *a2.local();
@@ -619,7 +619,7 @@ fn compio_from_punched_udp_roundtrip() -> Void {
     let addr_b2 = *b2.local();
 
     let cfg = MpConfig::default();
-    let srv = CompioMpConn::from_punched(
+    let srv = QioMpConn::from_punched(
       Role::Server,
       vec![
         PunchedPath {
@@ -635,7 +635,7 @@ fn compio_from_punched_udp_roundtrip() -> Void {
       ],
       cfg.clone(),
     )?;
-    let cli = CompioMpConn::from_punched(
+    let cli = QioMpConn::from_punched(
       Role::Client,
       vec![
         PunchedPath {

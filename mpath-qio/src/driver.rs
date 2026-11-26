@@ -16,11 +16,6 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use compio::{
-  runtime::spawn,
-  time::{sleep, timeout_at},
-};
-use crossfire::{TryRecvError, TrySendError, oneshot::TxOneshot};
 #[cfg(unix)]
 use libc::EBADF;
 use mpath_core::{
@@ -28,6 +23,13 @@ use mpath_core::{
   wire::{CloseReason, PacketKind},
 };
 use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkKind};
+use qio::{
+  chan::{OneshotTx, TryRecvErr, TrySendErr},
+  spawn_local,
+  sync::{AbortFut, AbortSource},
+  time::{sleep, timeout_at},
+  yield_now,
+};
 
 use super::{
   shard::{CmdRx, ShardCmd, SigRx, SigTx},
@@ -90,25 +92,6 @@ fn is_fatal_tx_err(err: &LinkError) -> bool {
       | LinkError::MsgTooLarge { .. }
       | LinkError::Config
   )
-}
-
-/// Yields once to the single-threaded compio scheduler so RX and timer tasks
-/// cannot starve behind a continuously ready driver loop.
-async fn yield_once() {
-  struct YieldOnce(bool);
-  impl Future for YieldOnce {
-    type Output = ();
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-      if self.0 {
-        Poll::Ready(())
-      } else {
-        self.0 = true;
-        cx.waker().wake_by_ref();
-        Poll::Pending
-      }
-    }
-  }
-  YieldOnce(false).await;
 }
 
 /// One inbound datagram waiting for the driver.
@@ -181,42 +164,10 @@ impl ConnView {
   }
 }
 
-/// Single-threaded shutdown broadcast waking blocked RX futures on `!alive`.
-pub(crate) struct StopSignal {
-  stopped: Cell<bool>,
-  waker_li: RefCell<Vec<Waker>>,
-}
-
-impl StopSignal {
-  pub(crate) fn new() -> Self {
-    Self {
-      stopped: Cell::new(false),
-      waker_li: RefCell::new(Vec::new()),
-    }
-  }
-
-  fn is_stopped(&self) -> bool {
-    self.stopped.get()
-  }
-
-  fn register(&self, waker: &Waker) {
-    let mut waker_li = self.waker_li.borrow_mut();
-    if !waker_li.iter().any(|w| w.will_wake(waker)) {
-      waker_li.push(waker.clone());
-    }
-  }
-
-  pub(crate) fn trigger(&self) {
-    self.stopped.set(true);
-    let mut waker_li = self.waker_li.borrow_mut();
-    for waker in waker_li.drain(..) {
-      waker.wake();
-    }
-  }
-}
-
+/// Races one receive future against reactor shutdown so blocked RX tasks wake
+/// as soon as the driver stops.
 struct OrStop<'a, F> {
-  stop: &'a StopSignal,
+  wait: AbortFut<'a>,
   fut: Pin<&'a mut F>,
 }
 
@@ -224,19 +175,18 @@ impl<F: Future> Future for OrStop<'_, F> {
   type Output = Option<F::Output>;
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    let me = self.get_mut();
-    if me.stop.is_stopped() {
+    // SAFETY: the fields are only accessed through mutable references and never
+    // moved out, so both pinned futures keep their original addresses.
+    let me = unsafe { self.get_unchecked_mut() };
+    // SAFETY: `wait` has not been moved since `OrStop` was pinned.
+    let wait = unsafe { Pin::new_unchecked(&mut me.wait) };
+    if wait.poll(cx).is_ready() {
       return Poll::Ready(None);
     }
     if let Poll::Ready(out) = me.fut.as_mut().poll(cx) {
       return Poll::Ready(Some(out));
     }
-    me.stop.register(cx.waker());
-    if me.stop.is_stopped() {
-      Poll::Ready(None)
-    } else {
-      Poll::Pending
-    }
+    Poll::Pending
   }
 }
 
@@ -248,12 +198,12 @@ pub(crate) struct Core<L: AsyncLink<SlabPage>> {
   pub tx_bucket_li: RefCell<Vec<VecDeque<SlabPage>>>,
   pub pending_send: RefCell<VecDeque<(u32, Bytes, bool)>>,
   pub rx_arena: RefCell<BytesMut>,
-  pub stop: StopSignal,
+  pub stop: AbortSource,
   pub disconnected_deadline: Cell<Option<Instant>>,
   pub last_pub: Cell<Instant>,
   pub last_pub_state: Cell<u8>,
   pub last_shrink: Cell<Instant>,
-  pub close_waiter_li: RefCell<Vec<TxOneshot<()>>>,
+  pub close_waiter_li: RefCell<Vec<OneshotTx<()>>>,
   pub link_li: Vec<L>,
   /// Path id -> `(link_idx, remote)`; mirrored for the transmit pump.
   pub bind_li: RefCell<Vec<(usize, LinkAddr)>>,
@@ -381,14 +331,14 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
           reply,
         }) => {
           let id = self.session.borrow_mut().open_stream(class, ordered);
-          reply.send(id);
+          let _ = reply.send(id);
         }
         Ok(ShardCmd::Close { reply }) => {
           self.close_waiter_li.borrow_mut().push(reply);
           self.session.borrow_mut().close(CloseReason::Normal, now);
         }
-        Err(TryRecvError::Empty) => return,
-        Err(TryRecvError::Disconnected) => {
+        Err(TryRecvErr::Empty) => return,
+        Err(TryRecvErr::Closed) => {
           if self.disconnected_deadline.get().is_none() {
             self
               .disconnected_deadline
@@ -443,7 +393,7 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
         }
       };
       if let Err(err) = self.chunk_tx.try_send(chunk) {
-        if let TrySendError::Full(returned) = err {
+        if let TrySendErr::Full(returned) = err {
           *self.pending_chunk.borrow_mut() = Some(returned);
         }
         return;
@@ -650,18 +600,18 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
     };
     if closed_ready {
       for reply in self.close_waiter_li.borrow_mut().drain(..) {
-        reply.send(());
+        let _ = reply.send(());
       }
     }
     (alive, did_tx)
   }
 }
 
-/// Spawns N RX tasks plus the pacing driver on the current compio runtime.
+/// Spawns N RX tasks plus the pacing driver on the current `qio` runtime.
 pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>, sig_rx: SigRx) {
   for link_idx in 0..core.link_li.len() {
     let core = Rc::clone(&core);
-    spawn(async move {
+    spawn_local(async move {
       let Some(link) = core.link_li.get(link_idx) else {
         return;
       };
@@ -671,9 +621,10 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       loop {
         let page = { core.pool.borrow_mut().take() };
         let Some((res, mut page)) = ({
+          let wait = core.stop.aborted();
           let mut fut = pin!(link.recv_from(page));
           OrStop {
-            stop: &core.stop,
+            wait,
             fut: fut.as_mut(),
           }
           .await
@@ -684,7 +635,7 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
           Ok(res) => res,
           Err(err) => {
             core.pool.borrow_mut().put(page);
-            if core.stop.is_stopped() || is_fatal_rx_err(&err) {
+            if core.stop.is_aborted() || is_fatal_rx_err(&err) {
               break;
             }
             let retry_now = matches!(
@@ -787,7 +738,7 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
     })
     .detach();
   }
-  spawn(async move {
+  spawn_local(async move {
     let mut burst_round = 0u16;
     loop {
       // Drain pre-drive wakeups before inbox/command handling so wakeups
@@ -795,9 +746,9 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       while sig_rx.try_recv().is_ok() {}
       let (alive, did_tx) = core.drive(Instant::now()).await;
       if !alive {
-        core.stop.trigger();
+        core.stop.abort();
         for reply in core.close_waiter_li.borrow_mut().drain(..) {
-          reply.send(());
+          let _ = reply.send(());
         }
         break;
       }
@@ -805,7 +756,7 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         burst_round += 1;
         if burst_round >= BURST_ROUND_MAX {
           burst_round = 0;
-          yield_once().await;
+          yield_now().await;
         }
         continue;
       }
@@ -819,7 +770,7 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       let effective = if deadline <= now {
         if did_tx {
           burst_round = 0;
-          yield_once().await;
+          yield_now().await;
           continue;
         }
         now + SPIN_FLOOR
@@ -832,7 +783,7 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         burst_round += 1;
         if burst_round >= BURST_ROUND_MAX {
           burst_round = 0;
-          yield_once().await;
+          yield_now().await;
         }
       } else {
         burst_round = 0;

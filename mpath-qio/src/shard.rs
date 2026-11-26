@@ -4,14 +4,11 @@ use std::sync::{
 };
 
 use bytes::Bytes;
-use crossfire::{
-  AsyncRx, MAsyncTx, MTx, Rx, mpsc,
-  oneshot::{TxOneshot, oneshot},
-};
 use mpath_cc::CongestionMode;
 use mpath_core::{Chunk, Error, Result, StreamClass, wire::CloseReason};
+use qio::chan::{AsyncRx, MAsyncTx, MTx, OneshotTx, Rx, mpsc, oneshot};
 
-/// Cross-core command for the compio reactor thread.
+/// Cross-core command for the `qio` reactor thread.
 pub(crate) enum ShardCmd {
   /// Queue one message on a stream.
   Send { stream: u32, data: Bytes, fin: bool },
@@ -23,19 +20,19 @@ pub(crate) enum ShardCmd {
   Open {
     class: StreamClass,
     ordered: bool,
-    reply: TxOneshot<u32>,
+    reply: OneshotTx<u32>,
   },
   /// Graceful shutdown with flush barrier acknowledgement.
-  Close { reply: TxOneshot<()> },
+  Close { reply: OneshotTx<()> },
 }
 
-pub(crate) type CmdTx = MAsyncTx<mpsc::Array<ShardCmd>>;
-pub(crate) type CmdRx = Rx<mpsc::Array<ShardCmd>>;
-pub(crate) type ChunkTx = MTx<mpsc::Array<Chunk>>;
-pub(crate) type ChunkRx = AsyncRx<mpsc::Array<Chunk>>;
+pub(crate) type CmdTx = MAsyncTx<mpsc::Ring<ShardCmd>>;
+pub(crate) type CmdRx = Rx<mpsc::Ring<ShardCmd>>;
+pub(crate) type ChunkTx = MTx<mpsc::Ring<Chunk>>;
+pub(crate) type ChunkRx = AsyncRx<mpsc::Ring<Chunk>>;
 /// Driver wakeup signal: RX tasks and shard senders `try_send(())`, the driver awaits the rx.
-pub(crate) type SigTx = MTx<mpsc::Array<()>>;
-pub(crate) type SigRx = AsyncRx<mpsc::Array<()>>;
+pub(crate) type SigTx = MTx<mpsc::Ring<()>>;
+pub(crate) type SigRx = AsyncRx<mpsc::Ring<()>>;
 
 /// Handle handed to CPU-pinned worker threads: sends `Bytes` chunks and
 /// lane-switch commands by value with hard backpressure, receives delivered
@@ -51,9 +48,9 @@ const SHARD_CMD_CAP: usize = 128;
 const SHARD_CHUNK_CAP: usize = 256;
 
 pub(crate) fn shard_pair_full() -> (CmdTx, CmdRx, ChunkTx, ChunkRx, SigTx, SigRx) {
-  let (cmd_tx, cmd_rx) = mpsc::bounded_async_blocking(SHARD_CMD_CAP);
-  let (chunk_tx, chunk_rx) = mpsc::bounded_blocking_async(SHARD_CHUNK_CAP);
-  let (sig_tx, sig_rx) = mpsc::bounded_blocking_async(1);
+  let (cmd_tx, cmd_rx) = mpsc::bounded_async_block(SHARD_CMD_CAP);
+  let (chunk_tx, chunk_rx) = mpsc::bounded_block_async(SHARD_CHUNK_CAP);
+  let (sig_tx, sig_rx) = mpsc::bounded_block_async(1);
   (cmd_tx, cmd_rx, chunk_tx, chunk_rx, sig_tx, sig_rx)
 }
 
@@ -124,7 +121,7 @@ impl MpShardHandle {
 
   /// Opens a stream and waits for the assigned id.
   pub async fn open_stream(&self, class: StreamClass, ordered: bool) -> Result<u32> {
-    let (reply, rx) = oneshot();
+    let (reply, rx) = oneshot::channel();
     self
       .cmd_tx
       .send(ShardCmd::Open {
@@ -135,21 +132,19 @@ impl MpShardHandle {
       .await
       .map_err(|_| Error::Closed(CloseReason::Normal))?;
     self.wake();
-    rx.recv_async()
-      .await
-      .map_err(|_| Error::Closed(CloseReason::Normal))
+    rx.await.map_err(|_| Error::Closed(CloseReason::Normal))
   }
 
   /// Closes the session gracefully and waits for Close frames to flush.
   pub async fn close(&self) -> Result<()> {
-    let (reply, rx) = oneshot();
+    let (reply, rx) = oneshot::channel();
     self
       .cmd_tx
       .send(ShardCmd::Close { reply })
       .await
       .map_err(|_| Error::Closed(CloseReason::Normal))?;
     self.wake();
-    let _ = rx.recv_async().await;
+    let _ = rx.await;
     Ok(())
   }
 

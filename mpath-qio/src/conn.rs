@@ -10,26 +10,26 @@ use std::{
 };
 
 use bytes::BytesMut;
-use compio::time::timeout;
 use mpath_core::{Error, MpConfig, MpSession, Result, Role, SessionStats};
 use mpath_link::{AsyncLink, LinkAddr};
 use mpath_punch::PunchedPath;
+use qio::{sync::AbortSource, time::timeout};
 
 use super::{
-  driver::{ConnView, Core, RX_ARENA_CAP, SLAB_PREALLOC, StopSignal, spawn_task_li},
+  driver::{ConnView, Core, RX_ARENA_CAP, SLAB_PREALLOC, spawn_task_li},
   shard::{MpShardHandle, shard_pair_full},
   slab::{LocalSlabPool, SlabPage},
-  udp::CompioUdpLink,
+  udp::QioUdpLink,
 };
 
 /// Connection handle; the driver task keeps running until closed.
-pub struct CompioMpConn<L: AsyncLink<SlabPage>> {
+pub struct QioMpConn<L: AsyncLink<SlabPage>> {
   handle: MpShardHandle,
   view: Rc<ConnView>,
   _core: Weak<Core<L>>,
 }
 
-impl<L: AsyncLink<SlabPage>> CompioMpConn<L> {
+impl<L: AsyncLink<SlabPage>> QioMpConn<L> {
   /// Binds the connection to its live core, keeping the reactor tasks
   /// referenced until the handle drops.
   fn attach(mut self, core: &Rc<Core<L>>) -> Self {
@@ -38,7 +38,7 @@ impl<L: AsyncLink<SlabPage>> CompioMpConn<L> {
   }
 }
 
-impl<L: AsyncLink<SlabPage> + 'static> CompioMpConn<L> {
+impl<L: AsyncLink<SlabPage> + 'static> QioMpConn<L> {
   /// Dials `peer_addr_li` over the given links and spawns the driver tasks.
   pub fn connect(link_li: Vec<L>, peer_addr_li: Vec<LinkAddr>, cfg: MpConfig) -> Result<Self> {
     Ok(build(Role::Client, link_li, peer_addr_li, cfg)?.1)
@@ -188,7 +188,7 @@ fn spawn_built<L: AsyncLink<SlabPage> + 'static>(
   session: MpSession,
   link_li: Vec<L>,
   bind_li: Vec<(usize, LinkAddr)>,
-) -> (Rc<Core<L>>, CompioMpConn<L>) {
+) -> (Rc<Core<L>>, QioMpConn<L>) {
   let (cmd_tx, cmd_rx, chunk_tx, chunk_rx, sig_tx, sig_rx) = shard_pair_full();
   let view = Rc::new(ConnView::new());
   let now = Instant::now();
@@ -199,7 +199,7 @@ fn spawn_built<L: AsyncLink<SlabPage> + 'static>(
     tx_bucket_li: RefCell::new(Vec::new()),
     pending_send: RefCell::new(VecDeque::new()),
     rx_arena: RefCell::new(BytesMut::with_capacity(RX_ARENA_CAP)),
-    stop: StopSignal::new(),
+    stop: AbortSource::new(),
     disconnected_deadline: Cell::new(None),
     last_pub: Cell::new(now),
     last_pub_state: Cell::new(0),
@@ -215,7 +215,7 @@ fn spawn_built<L: AsyncLink<SlabPage> + 'static>(
   });
   spawn_task_li(core.clone(), sig_rx);
   let handle = MpShardHandle::from_parts(cmd_tx, chunk_rx, sig_tx, view.wire_rate_arc());
-  let conn = CompioMpConn {
+  let conn = QioMpConn {
     handle,
     view,
     _core: Weak::new(),
@@ -229,7 +229,7 @@ fn build<L: AsyncLink<SlabPage> + 'static>(
   link_li: Vec<L>,
   peer_addr_li: Vec<LinkAddr>,
   cfg: MpConfig,
-) -> Result<(Rc<Core<L>>, CompioMpConn<L>)> {
+) -> Result<(Rc<Core<L>>, QioMpConn<L>)> {
   if link_li.is_empty() {
     return Err(Error::NoPath);
   }
@@ -263,14 +263,14 @@ fn build<L: AsyncLink<SlabPage> + 'static>(
   Ok(spawn_built(session, link_li, bind_li))
 }
 
-/// Server-side bind plan resolved lazily inside the compio runtime.
-pub struct CompioMpListener {
+/// Server-side bind plan resolved lazily inside the `qio` runtime.
+pub struct QioMpListener {
   addr: SocketAddr,
   port_cnt: usize,
   cfg: MpConfig,
 }
 
-impl CompioMpListener {
+impl QioMpListener {
   /// Stores the bind plan; sockets actually bind inside [`Self::accept`].
   #[must_use]
   pub fn plan(addr: SocketAddr, port_cnt: usize, cfg: MpConfig) -> Self {
@@ -282,8 +282,8 @@ impl CompioMpListener {
   }
 
   /// Binds the pooled tuned UDP links and returns the serving connection.
-  pub async fn accept(self) -> Result<CompioMpConn<CompioUdpLink>> {
-    let link_li = CompioUdpLink::bind_pool(self.addr, self.port_cnt)?;
-    CompioMpConn::listen(link_li, self.cfg)
+  pub async fn accept(self) -> Result<QioMpConn<QioUdpLink>> {
+    let link_li = QioUdpLink::bind_pool(self.addr, self.port_cnt)?;
+    QioMpConn::listen(link_li, self.cfg)
   }
 }
