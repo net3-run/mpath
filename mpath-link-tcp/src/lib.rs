@@ -225,7 +225,6 @@ impl TcpListener {
 
   pub async fn accept(&self, id: LinkId) -> Result<TcpLink> {
     let (stream, _peer) = self.listener.accept().await?;
-    stream.set_nodelay(true)?;
     TcpLink::from_stream(stream, id)
   }
 }

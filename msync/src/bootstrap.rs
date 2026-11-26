@@ -700,8 +700,12 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
     send_err_ack(err.to_string()).await;
     return Err(err);
   }
-  if !req.dry_run && !base_cfg.root.exists() {
-    fs::create_dir_all(&base_cfg.root)?;
+  if !req.dry_run
+    && !base_cfg.root.exists()
+    && let Err(err) = fs::create_dir_all(&base_cfg.root)
+  {
+    send_err_ack(err.to_string()).await;
+    return Err(err.into());
   }
   base_cfg.port_cnt = usize::from(req.port_cnt).max(1);
 

@@ -18,8 +18,8 @@ use mpath_ssh::{
 use qio::{
   Runtime,
   buf::{AsyncReadRent, WriteRentExt},
-  net::NetCore,
-  tcp::{TcpListener, TcpStream},
+  net::current_net_core,
+  tcp::{OwnedReadHalf, TcpListener, TcpStream},
 };
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -192,12 +192,7 @@ impl MockCipher {
     }
   }
 
-  async fn read_pkt(
-    &mut self,
-    rd: &mut qio::tcp::OwnedReadHalf,
-    stash: &mut Vec<u8>,
-    seq: u32,
-  ) -> Vec<u8> {
+  async fn read_pkt(&mut self, rd: &mut OwnedReadHalf, stash: &mut Vec<u8>, seq: u32) -> Vec<u8> {
     use aes_gcm::{
       Aes256Gcm,
       aead::{AeadInPlace, KeyInit},
@@ -668,7 +663,7 @@ fn mock_ssh_kex_both_ciphers_ctl_and_exit_127() -> Void {
     let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[11u8; 32]));
     let client_key = PrivateKey::from(Ed25519Keypair::from_seed(&[22u8; 32]));
     let client_pem = client_key.to_openssh(LineEnding::LF)?.to_string();
-    let core = NetCore::new(qio::current_driver());
+    let core = current_net_core();
 
     for (cipher_kind, missing_cmd) in [
       (CipherKind::ChaCha20Poly1305, false),
@@ -750,7 +745,7 @@ fn strict_kex_rejects_pre_newkeys_ignore_and_validates_alias_hostname() -> Void 
   let rt = Runtime::new()?;
   rt.block_on(async {
     // 1. Pre-NEWKEYS SSH_MSG_IGNORE injection must fail strict KEX (Terrapin mitigation).
-    let core = NetCore::new(qio::current_driver());
+    let core = current_net_core();
     let listener = TcpListener::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))?;
     let addr = listener.local_addr()?;
     let srv_task = rt.spawn(async move {

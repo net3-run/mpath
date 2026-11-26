@@ -30,6 +30,14 @@ struct PendingSmallFile {
   len: u64,
 }
 
+/// Outcome of applying an already-unpacked small-file pack batch.
+pub(crate) enum PackApply {
+  /// Every entry matched expected metadata and was written atomically.
+  Applied(Vec<WillowPath>),
+  /// At least one entry's manifest has not arrived yet; keep the unpacked batch.
+  PendingManifest,
+}
+
 impl TransferCtx {
   /// Pipelined sender for requested chunks of one large file.
   pub async fn stream_file_chunk_li(
@@ -330,24 +338,24 @@ impl TransferCtx {
     Ok(())
   }
 
-  /// Unpacks a `PackBatchFrame`, writes small files atomically, and updates catalog/cache.
-  pub async fn apply_pack_batch_frame<A: SyncAuth>(
+  /// Validates already-unpacked `PackBatchFrame` entries, writes small files
+  /// atomically, and updates catalog/cache without re-decompressing on retry.
+  pub(crate) async fn apply_unpacked_pack_batch<A: SyncAuth>(
     &mut self,
-    comp_type: u8,
-    payload: Bytes,
+    unpacked: &[(PackBatchEntry, Bytes)],
     subspace_fallback: SubspaceId,
     write_auth: Option<(&A, &AuthSession)>,
     expected_set: &HashSet<WillowPath>,
     use_remote_meta_map: bool,
-  ) -> Result<Vec<WillowPath>> {
-    let unpacked = self.unpack_pack_batch(comp_type, payload).await?;
-    let mut write_li = Vec::with_capacity(unpacked.len());
-    let mut meta_li = Vec::with_capacity(unpacked.len());
-    for (entry_meta, data) in unpacked {
+    defer_on_missing: bool,
+  ) -> Result<PackApply> {
+    let mut path_li = Vec::with_capacity(unpacked.len());
+    for (entry_meta, _) in unpacked {
       if !is_valid_sync_rel(&entry_meta.rel_path) {
         return Err(Error::PathEscape);
       }
       if self.is_ignored_rel(&entry_meta.rel_path) {
+        path_li.push(None);
         continue;
       }
       let willow_path = WillowPath::parse(&entry_meta.rel_path)?;
@@ -356,13 +364,28 @@ impl TransferCtx {
       {
         return Err(Error::Permission(willow_path.to_string()));
       }
+      if !expected_set.contains(&willow_path) {
+        if defer_on_missing {
+          return Ok(PackApply::PendingManifest);
+        }
+        return Err(Error::Permission(willow_path.to_string()));
+      }
       let expected_entry = if use_remote_meta_map {
         self.remote_meta_map.get(&willow_path)
       } else {
         self.catalog.get(&willow_path)
       };
-      Self::validate_pack_entry(expected_set, &entry_meta, expected_entry, &willow_path)?;
-      write_li.push((entry_meta.rel_path.clone(), data, random_nonce()?));
+      Self::validate_pack_entry(expected_set, entry_meta, expected_entry, &willow_path)?;
+      path_li.push(Some(willow_path));
+    }
+
+    let mut write_li = Vec::with_capacity(unpacked.len());
+    let mut meta_li = Vec::with_capacity(unpacked.len());
+    for ((entry_meta, data), maybe_path) in unpacked.iter().zip(path_li) {
+      let Some(willow_path) = maybe_path else {
+        continue;
+      };
+      write_li.push((entry_meta.rel_path.clone(), data.clone(), random_nonce()?));
       meta_li.push((entry_meta, willow_path));
     }
     async_write_atomic_batch(
@@ -374,17 +397,43 @@ impl TransferCtx {
     .await?;
 
     let mut applied_li = Vec::with_capacity(meta_li.len());
-    for (mut entry_meta, willow_path) in meta_li {
-      let write_rel = mem::take(&mut entry_meta.rel_path);
+    for (entry_meta, willow_path) in meta_li {
       self.record_packed_entry(
         &willow_path,
         willow_path.clone(),
-        write_rel,
-        &entry_meta,
+        entry_meta.rel_path.clone(),
+        entry_meta,
         subspace_fallback,
       );
       applied_li.push(willow_path);
     }
-    Ok(applied_li)
+    Ok(PackApply::Applied(applied_li))
+  }
+
+  /// Unpacks a `PackBatchFrame`, writes small files atomically, and updates catalog/cache.
+  pub async fn apply_pack_batch_frame<A: SyncAuth>(
+    &mut self,
+    comp_type: u8,
+    payload: Bytes,
+    subspace_fallback: SubspaceId,
+    write_auth: Option<(&A, &AuthSession)>,
+    expected_set: &HashSet<WillowPath>,
+    use_remote_meta_map: bool,
+  ) -> Result<Vec<WillowPath>> {
+    let unpacked = self.unpack_pack_batch(comp_type, payload).await?;
+    match self
+      .apply_unpacked_pack_batch(
+        &unpacked,
+        subspace_fallback,
+        write_auth,
+        expected_set,
+        use_remote_meta_map,
+        false,
+      )
+      .await?
+    {
+      PackApply::Applied(applied_li) => Ok(applied_li),
+      PackApply::PendingManifest => Err(Error::Protocol),
+    }
   }
 }

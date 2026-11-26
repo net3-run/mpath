@@ -4,7 +4,7 @@ use std::{
     Arc,
     atomic::{AtomicU64, AtomicUsize, Ordering},
   },
-  thread::{self, JoinHandle},
+  thread::{self, JoinHandle, available_parallelism},
 };
 
 use autozstd::Level;
@@ -12,7 +12,7 @@ use ihash::HashSet;
 use qio::{
   PlatPlatform,
   chan::{AsyncRx, MAsyncTx, MRx, MTx, mpmc, mpsc},
-  topo::{CpuInfo, Platform, Topology},
+  topo::{CpuInfo, Platform, Topology, pin_current},
 };
 
 use crate::{
@@ -82,15 +82,16 @@ impl ComputePool {
     fixed_level: Option<Level>,
     compress_disabled: bool,
   ) -> Result<Self> {
-    let cpu_li: Vec<CpuInfo> = if pin_cpu {
-      PlatPlatform::probe_topo()
-        .map(|topo| topo.allowed_cpu_li().to_vec())
-        .unwrap_or_default()
-    } else {
-      Vec::new()
-    };
+    let cpu_li: Vec<CpuInfo> = PlatPlatform::probe_topo()
+      .map(|topo| topo.allowed_cpu_li().to_vec())
+      .unwrap_or_default();
     let count = if worker_cnt == 0 {
-      cpu_li.len().saturating_sub(1).max(1)
+      let detected = if cpu_li.is_empty() {
+        available_parallelism().map(usize::from).unwrap_or(1)
+      } else {
+        cpu_li.len()
+      };
+      detected.saturating_sub(1).max(1)
     } else {
       worker_cnt.max(1)
     };
@@ -131,7 +132,7 @@ impl ComputePool {
         .name(format!("msync-w{idx}"))
         .spawn(move || {
           if let Some(cpu) = &pin_core {
-            let _ = qio::topo::pin_current(cpu);
+            let _ = pin_current(cpu);
           }
           let mut compressor = Compressor::with_policy(fixed_level, compress_disabled);
           while let Ok(task) = rx.recv() {

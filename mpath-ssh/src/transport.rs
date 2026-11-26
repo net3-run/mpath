@@ -3,7 +3,7 @@ use std::{net::IpAddr, rc::Rc, str};
 use qio::{
   buf::{AsyncReadRent, WriteRentExt},
   sync::Mutex,
-  tcp::{OwnedReadHalf, OwnedWriteHalf},
+  tcp::{OwnedReadHalf, OwnedWriteHalf, TcpStream},
 };
 
 use crate::{Error, Result, cipher::CipherState};
@@ -53,7 +53,7 @@ impl SshRx {
       Ok(n) => n,
       Err(err) => {
         self.rx_buf = Some(chunk);
-        return Err(Error::from_io(err));
+        return Err(err.into());
       }
     };
     if n == 0 {
@@ -156,7 +156,7 @@ impl SshTx {
   /// Writes an owned buffer without an extra copy into the qio write path.
   pub(crate) async fn write_raw_owned(&mut self, data: Vec<u8>) -> Result<()> {
     let (res, _) = self.wr.write_all(data).await;
-    res.map_err(Error::from_io)?;
+    res?;
     Ok(())
   }
 
@@ -203,9 +203,9 @@ pub(crate) struct SshTransport {
 }
 
 impl SshTransport {
-  pub(crate) fn new(stream: qio::tcp::TcpStream) -> Result<Self> {
+  pub(crate) fn new(stream: TcpStream) -> Result<Self> {
     let _ = stream.set_nodelay(true);
-    let remote_ip = stream.peer_addr().map_err(Error::from_io)?.ip();
+    let remote_ip = stream.peer_addr()?.ip();
     let (rd, wr) = stream.into_split();
     Ok(Self {
       rx: SshRx::new(rd),

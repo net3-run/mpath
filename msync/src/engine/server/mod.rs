@@ -28,16 +28,24 @@ use crate::{
   engine::{
     SyncConfig, SyncStats,
     client::decompress_manifest,
-    common::{MAX_RX_PIPELINE, TransferCtx},
+    common::{MAX_RX_PIPELINE, PackApply, TransferCtx},
   },
   ignore::IgnoreConfig,
   pipeline::ComputePool,
   proto::SyncFrame,
+  slab::PackBatchEntry,
   space::{SyncScope, willow_to_rel_path},
 };
 
 /// Upper bound on pack frames held while waiting for their manifest.
 const MAX_DEFERRED_PACK_CNT: usize = 64;
+/// Upper bound on decoded payload bytes held in deferred pack frames (24 MiB).
+const MAX_DEFERRED_PACK_BYTE_CNT: usize = 24 * 1024 * 1024;
+
+struct DeferredPack {
+  entry_li: Vec<(PackBatchEntry, Bytes)>,
+  byte_cnt: usize,
+}
 
 /// Runs one authenticated server-side sync session over an established or
 /// listening `QioMpConn`.
@@ -103,7 +111,8 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
   let mut dirty = false;
   let mut decompress_inflight: HashSet<u64> = HashSet::new();
   // Pack frames may overtake their manifest on unordered multipath streams.
-  let mut deferred_pack_li: Vec<(u8, Bytes)> = Vec::new();
+  let mut deferred_pack_li: Vec<DeferredPack> = Vec::new();
+  let mut deferred_pack_byte_cnt = 0usize;
   let peer = ServerPeer {
     handle,
     ctrl_tx,
@@ -244,11 +253,42 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           if !session.can_write {
             return Err(Error::Permission("write denied".to_owned()));
           }
+          if deferred_pack_li.len() >= MAX_DEFERRED_PACK_CNT
+            || deferred_pack_byte_cnt.saturating_add(payload.len()) > MAX_DEFERRED_PACK_BYTE_CNT
+          {
+            return Err(Error::Protocol);
+          }
           dirty = true;
-          // The manifest travels on the ordered control stream while pack data
-          // uses unordered high/smooth streams, so the pack can arrive here
-          // first. Defer it until the deferred pass below sees the manifest.
-          deferred_pack_li.push((comp_type, payload));
+          // Unpack once here so waiting for an out-of-order manifest never
+          // re-runs Zstd/BLAKE3 or double-counts frame telemetry.
+          let entry_li = ctx.unpack_pack_batch(comp_type, payload).await?;
+          match ctx
+            .apply_unpacked_pack_batch(
+              &entry_li,
+              session.peer_subspace,
+              Some((&auth, &session)),
+              &pending_small_push_set,
+              true,
+              true,
+            )
+            .await?
+          {
+            PackApply::Applied(applied_li) => {
+              for path in applied_li {
+                pending_small_push_set.remove(&path);
+              }
+            }
+            PackApply::PendingManifest => {
+              let byte_cnt: usize = entry_li.iter().map(|(_, data)| data.len()).sum();
+              if deferred_pack_li.len() >= MAX_DEFERRED_PACK_CNT
+                || deferred_pack_byte_cnt.saturating_add(byte_cnt) > MAX_DEFERRED_PACK_BYTE_CNT
+              {
+                return Err(Error::Protocol);
+              }
+              deferred_pack_byte_cnt += byte_cnt;
+              deferred_pack_li.push(DeferredPack { entry_li, byte_cnt });
+            }
+          }
         }
         SyncFrame::DataFrame {
           path,
@@ -333,34 +373,35 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
 
     if !deferred_pack_li.is_empty() {
       let mut retry_li = Vec::with_capacity(deferred_pack_li.len());
-      for (comp_type, payload) in mem::take(&mut deferred_pack_li) {
-        // Applying consumes the payload, so keep the handle for a later pass
-        // when the matching manifest has not arrived yet.
-        let retry_payload = payload.clone();
+      let mut next_byte_cnt = 0usize;
+      for pack in mem::take(&mut deferred_pack_li) {
         match ctx
-          .apply_pack_batch_frame(
-            comp_type,
-            payload,
+          .apply_unpacked_pack_batch(
+            &pack.entry_li,
             session.peer_subspace,
             Some((&auth, &session)),
             &pending_small_push_set,
             true,
+            true,
           )
-          .await
+          .await?
         {
-          Ok(applied_li) => {
+          PackApply::Applied(applied_li) => {
             for path in applied_li {
               pending_small_push_set.remove(&path);
             }
           }
-          Err(Error::Permission(_)) => retry_li.push((comp_type, retry_payload)),
-          Err(err) => return Err(err),
+          PackApply::PendingManifest => {
+            next_byte_cnt += pack.byte_cnt;
+            retry_li.push(pack);
+          }
         }
       }
-      if retry_li.len() > MAX_DEFERRED_PACK_CNT {
+      deferred_pack_li = retry_li;
+      deferred_pack_byte_cnt = next_byte_cnt;
+      if done_received && !deferred_pack_li.is_empty() {
         return Err(Error::Protocol);
       }
-      deferred_pack_li = retry_li;
     }
 
     if !small_need_li.is_empty() {

@@ -105,11 +105,7 @@ unsafe impl IoBuf for SlabPage {
 
   #[inline]
   fn into_raw(self) -> (Self::Raw, *const u8, usize) {
-    let len = self.buf.len();
-    // Decomposition moves the whole vector into `Raw`, which keeps the
-    // allocation alive until `from_raw` restores it.
-    let (raw, ptr, _cap) = IoBufMut::into_raw_mut(self.buf);
-    (raw, ptr.cast_const(), len)
+    IoBuf::into_raw(self.buf)
   }
 
   #[inline]

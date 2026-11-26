@@ -50,7 +50,7 @@ pub async fn async_read_slice_file(file: &File, offset: u64, len: usize) -> Resu
   Ok(buf)
 }
 
-/// Reads small files in concurrent waves of 32 while preserving exact order.
+/// Reads small files in concurrent waves of 64 while preserving exact order.
 pub async fn async_read_file_batch(path_li: Vec<PathBuf>) -> Result<Vec<Vec<u8>>> {
   if path_li.is_empty() {
     return Ok(Vec::new());
@@ -67,9 +67,19 @@ pub async fn async_read_file_batch(path_li: Vec<PathBuf>) -> Result<Vec<Vec<u8>>
     if handle_li.is_empty() {
       break;
     }
+    // Always drain every spawned handle in the wave so dropping remaining
+    // handles never detaches in-flight tasks on an early failure.
+    let mut first_err = None;
     for handle in handle_li {
-      let data = handle.await.map_err(|_| Error::ChannelClosed)??;
-      out.push(data);
+      match handle.await {
+        Ok(Ok(data)) => out.push(data),
+        Ok(Err(err)) if first_err.is_none() => first_err = Some(err),
+        Err(_) if first_err.is_none() => first_err = Some(Error::ChannelClosed),
+        _ => {}
+      }
+    }
+    if let Some(err) = first_err {
+      return Err(err);
     }
   }
   Ok(out)
@@ -82,13 +92,20 @@ async fn write_part_and_rename(part: &FsPath, target: &FsPath, data: Bytes) -> R
     .truncate(true)
     .open(part)
     .await?;
-  if !data.is_empty() {
-    let (res, _) = file.write_all_at(ByteBuf::from(data), 0).await;
-    res?;
+  let res: Result<()> = async {
+    if !data.is_empty() {
+      let (wres, _) = file.write_all_at(ByteBuf::from(data), 0).await;
+      wres?;
+    }
+    file.close().await?;
+    rename(part, target).await?;
+    Ok(())
   }
-  file.close().await?;
-  rename(part, target).await?;
-  Ok(())
+  .await;
+  if res.is_err() {
+    let _ = async_remove_optional(part).await;
+  }
+  res
 }
 
 /// Writes an entire small file atomically via `.msync.part.<nonce>` + `rename`.
@@ -142,8 +159,17 @@ pub async fn async_write_atomic_batch(
     if handle_li.is_empty() {
       break;
     }
+    let mut first_err = None;
     for handle in handle_li {
-      handle.await.map_err(|_| Error::ChannelClosed)??;
+      match handle.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) if first_err.is_none() => first_err = Some(err),
+        Err(_) if first_err.is_none() => first_err = Some(Error::ChannelClosed),
+        _ => {}
+      }
+    }
+    if let Some(err) = first_err {
+      return Err(err);
     }
   }
   Ok(())
@@ -168,13 +194,20 @@ pub async fn async_save_state_file(path: &FsPath, data: Vec<u8>, nonce: u64) -> 
     .truncate(true)
     .open(&part)
     .await?;
-  if !data.is_empty() {
-    let (res, _) = file.write_all_at(data, 0).await;
-    res?;
+  let res: Result<()> = async {
+    if !data.is_empty() {
+      let (wres, _) = file.write_all_at(data, 0).await;
+      wres?;
+    }
+    file.close().await?;
+    rename(&part, path).await?;
+    Ok(())
   }
-  file.close().await?;
-  rename(&part, path).await?;
-  Ok(())
+  .await;
+  if res.is_err() {
+    let _ = async_remove_optional(&part).await;
+  }
+  res
 }
 
 /// Opens a staging `.msync.part.<nonce>` file and populates all `CopyLocal`
@@ -220,19 +253,31 @@ pub async fn async_prepare_part_with_reuse(
     }
     if !span_li.is_empty() {
       let src_file = OpenOpt::new().read(true).open(src).await?;
+      let mut stage_buf = Vec::with_capacity(
+        span_li
+          .iter()
+          .map(|&(_, _, len)| len)
+          .max()
+          .unwrap_or(0)
+          .min(COPY_SPAN_MAX),
+      );
       for (dst_off, src_off, total_span) in span_li {
         let mut copied = 0usize;
         while copied < total_span {
           let take = (total_span - copied).min(COPY_SPAN_MAX);
           let off_u64 = u64::try_from(copied).unwrap_or(0);
-          // Size the read view to `take` so a larger allocation capacity never
-          // makes `read_exact_at` pull extra bytes from the source.
-          let buf = Vec::with_capacity(take);
-          let slice = buf.slice_mut(0..take);
+          // Reuse one stage allocation across chunks and size each read slice to
+          // `take` so a larger capacity never over-reads the source.
+          stage_buf.clear();
+          if stage_buf.capacity() < take {
+            stage_buf.reserve(take);
+          }
+          let slice = stage_buf.slice_mut(0..take);
           let (res, slice) = src_file.read_exact_at(slice, src_off + off_u64).await;
           let buf = slice.into_inner();
           res?;
-          let (wres, _) = part_file.write_all_at(buf, dst_off + off_u64).await;
+          let (wres, wbuf) = part_file.write_all_at(buf, dst_off + off_u64).await;
+          stage_buf = wbuf;
           wres?;
           copied += take;
         }

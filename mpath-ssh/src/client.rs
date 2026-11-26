@@ -10,7 +10,7 @@ use std::{
 
 use qio::{
   dns::{self, DnsCfg, Resolver, interleave_addr_li, race_connect, race_resolve},
-  net::NetCore,
+  net::{NetCore, try_current_net_core},
   tcp::TcpStream,
 };
 
@@ -55,14 +55,10 @@ static NEXT_CHAN_ID: AtomicU32 = AtomicU32::new(0);
 /// when that layer fails, the system resolver runs on the blocking pool so
 /// `/etc/hosts` and platform name resolution keep working.
 async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream> {
-  let core = NetCore::new(
-    qio::try_current_driver()
-      .ok_or_else(|| Error::Protocol("SshClient::connect requires a qio Runtime".into()))?,
-  );
+  let core = try_current_net_core()
+    .ok_or_else(|| Error::Protocol("SshClient::connect requires a qio Runtime".into()))?;
   if let Ok(ip) = host.parse::<IpAddr>() {
-    return TcpStream::connect(core, SocketAddr::new(ip, port))
-      .await
-      .map_err(Error::from_io);
+    return Ok(TcpStream::connect(core, SocketAddr::new(ip, port)).await?);
   }
   match connect_resolved(&core, host, port).await {
     Ok(stream) => Ok(stream),
@@ -99,9 +95,7 @@ async fn connect_system(core: &NetCore, host: &str, port: u16) -> Result<TcpStre
       .to_socket_addrs()
       .map(|it| it.collect::<Vec<_>>())
   })
-  .await
-  .map_err(Error::from_io)?
-  .map_err(Error::from_io)?;
+  .await??;
   let mut last_err = None;
   for addr in addr_li {
     match TcpStream::connect(core.clone(), addr).await {
@@ -110,7 +104,7 @@ async fn connect_system(core: &NetCore, host: &str, port: u16) -> Result<TcpStre
     }
   }
   match last_err {
-    Some(err) => Err(Error::from_io(err)),
+    Some(err) => Err(err.into()),
     None => Err(Error::Config(format!(
       "ssh hostname '{host}' resolved to no address"
     ))),

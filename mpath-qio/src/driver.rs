@@ -659,9 +659,9 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         if use_mmsg {
           while drained < RX_DRAIN_MAX {
             let need = (RX_DRAIN_MAX - drained).min(RX_MMSG_BATCH);
-            {
+            if rx_batch_page.len() < need {
               let mut pool = core.pool.borrow_mut();
-              for _ in 0..need {
+              while rx_batch_page.len() < need {
                 let mut batch_page = pool.take();
                 batch_page.prepare_for_rx();
                 rx_batch_page.push(batch_page);
@@ -678,22 +678,20 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
                 let take = n.min(need);
                 drained += take;
                 let mut inbox = core.inbox.borrow_mut();
-                let mut extra_drain = rx_batch_page.drain(..);
-                for &(nbyte, extra_src) in &out_arr[..take] {
-                  if let Some(mut extra_page) = extra_drain.next() {
-                    extra_page.truncate(nbyte);
-                    inbox.push(InPkt {
-                      link_idx,
-                      src: extra_src,
-                      page: extra_page,
-                    });
-                  }
+                for (mut extra_page, &(nbyte, extra_src)) in
+                  rx_batch_page.drain(..take).zip(&out_arr[..take])
+                {
+                  extra_page.truncate(nbyte);
+                  inbox.push(InPkt {
+                    link_idx,
+                    src: extra_src,
+                    page: extra_page,
+                  });
                 }
                 drop(inbox);
-                let mut pool = core.pool.borrow_mut();
-                for rem in extra_drain {
-                  pool.put(rem);
-                }
+                // Leave unused pre-prepared pages in `rx_batch_page` across
+                // wakeups so we avoid resetting and re-zeroing `SLAB_CAP` bytes
+                // for slots the kernel did not touch.
                 if take < need {
                   break;
                 }
@@ -707,10 +705,6 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
                 break;
               }
               Some(Err(_)) => {
-                let mut pool = core.pool.borrow_mut();
-                for rem in rx_batch_page.drain(..) {
-                  pool.put(rem);
-                }
                 break;
               }
             }

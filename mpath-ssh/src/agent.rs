@@ -19,7 +19,7 @@ mod imp {
 
   use qio::{
     buf::{ReadRentExt, WriteRentExt},
-    net::NetCore,
+    net::try_current_net_core,
     uds::UnixStream,
   };
 
@@ -35,22 +35,18 @@ mod imp {
   async fn agent_rpc(req: &[u8]) -> Result<Vec<u8>> {
     let sock_path = env::var_os("SSH_AUTH_SOCK")
       .ok_or_else(|| Error::Protocol("SSH_AUTH_SOCK not set".into()))?;
-    let core = NetCore::new(
-      qio::try_current_driver()
-        .ok_or_else(|| Error::Protocol("ssh-agent requires a qio Runtime".into()))?,
-    );
-    let mut stream = UnixStream::connect(core, sock_path)
-      .await
-      .map_err(Error::from_io)?;
+    let core = try_current_net_core()
+      .ok_or_else(|| Error::Protocol("ssh-agent requires a qio Runtime".into()))?;
+    let mut stream = UnixStream::connect(core, sock_path).await?;
     let len =
       u32::try_from(req.len()).map_err(|_| Error::Protocol("agent request too large".into()))?;
     let mut framed = Vec::with_capacity(4 + req.len());
     framed.extend_from_slice(&len.to_be_bytes());
     framed.extend_from_slice(req);
     let (res, _) = stream.write_all(framed).await;
-    res.map_err(Error::from_io)?;
+    res?;
     let (res, len_buf) = stream.read_exact(vec![0u8; 4]).await;
-    res.map_err(Error::from_io)?;
+    res?;
     let resp_len = usize::try_from(u32::from_be_bytes([
       len_buf[0], len_buf[1], len_buf[2], len_buf[3],
     ]))
@@ -59,7 +55,7 @@ mod imp {
       return Err(Error::Protocol("invalid ssh-agent response length".into()));
     }
     let (res, body) = stream.read_exact(vec![0u8; resp_len]).await;
-    res.map_err(Error::from_io)?;
+    res?;
     Ok(body)
   }
 

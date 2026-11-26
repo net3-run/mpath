@@ -1,5 +1,8 @@
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::{
   cell::Cell,
+  io::{self, ErrorKind},
   net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdp},
 };
 
@@ -35,7 +38,7 @@ pub struct QioUdpLink {
 impl QioUdpLink {
   /// Wraps a bound socket, probing GSO availability exactly once.
   fn from_sock(sock: UdpSock, id: LinkId) -> Result<Self> {
-    let local = sock.local_addr().map_err(std::io::Error::from)?;
+    let local = sock.local_addr().map_err(io::Error::from)?;
     let local_link = LinkAddr::from_socket_addr(local);
     let gso_ok = sock.gso_max_seg() > 1;
     let caps = if gso_ok {
@@ -111,9 +114,80 @@ impl QioUdpLink {
   /// Wraps an already-bound `std::net::UdpSocket` (e.g. handed off from hole
   /// punching) into a [`QioUdpLink`] without reopening its file descriptor.
   pub fn from_std_with_id(std_sock: StdUdp, id: LinkId) -> Result<Self> {
-    let sock = UdpSock::from_std(current_net_core(), std_sock).map_err(std::io::Error::from)?;
+    tune_std_udp(&std_sock);
+    let sock = UdpSock::from_std(current_net_core(), std_sock).map_err(io::Error::from)?;
     Self::from_sock(sock, id)
   }
+}
+
+/// Applies best-effort buffer sizing and PMTUD don't-fragment options to an
+/// already-opened standard UDP socket adopted from hole punching.
+#[cfg(unix)]
+fn tune_std_udp(sock: &StdUdp) {
+  let fd = sock.as_raw_fd();
+  let set_i32 = |level: libc::c_int, name: libc::c_int, val: libc::c_int| {
+    // SAFETY: `fd` is an open socket owned by `sock`, and `&val` points to a
+    // valid stack `c_int` for the duration of `setsockopt`.
+    unsafe {
+      libc::setsockopt(
+        fd,
+        level,
+        name,
+        (&raw const val).cast::<libc::c_void>(),
+        size_of::<libc::c_int>() as libc::socklen_t,
+      );
+    }
+  };
+  let snd = i32::try_from(SNDBUF_TARGET).unwrap_or(i32::MAX);
+  let rcv = i32::try_from(RCVBUF_TARGET).unwrap_or(i32::MAX);
+  set_i32(libc::SOL_SOCKET, libc::SO_SNDBUF, snd);
+  set_i32(libc::SOL_SOCKET, libc::SO_RCVBUF, rcv);
+  let is_v6 = sock.local_addr().is_ok_and(|sa| sa.is_ipv6());
+  #[cfg(target_os = "linux")]
+  {
+    set_i32(
+      libc::IPPROTO_IP,
+      libc::IP_MTU_DISCOVER,
+      libc::IP_PMTUDISC_PROBE,
+    );
+    if is_v6 {
+      set_i32(
+        libc::IPPROTO_IPV6,
+        libc::IPV6_MTU_DISCOVER,
+        libc::IPV6_PMTUDISC_PROBE,
+      );
+    }
+  }
+  #[cfg(target_os = "macos")]
+  {
+    set_i32(libc::IPPROTO_IP, libc::IP_DONTFRAG, 1);
+    if is_v6 {
+      set_i32(libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 1);
+    }
+  }
+}
+
+#[cfg(not(unix))]
+fn tune_std_udp(_sock: &StdUdp) {}
+
+/// True when `bind_with_cfg` failed because the OS rejected large socket
+/// buffers or an optional tuning flag (not address-in-use or permission errors).
+fn is_opt_reject(err: &qio::IoError) -> bool {
+  let io_err = io::Error::from(*err);
+  if matches!(
+    io_err.kind(),
+    ErrorKind::InvalidInput | ErrorKind::Unsupported
+  ) {
+    return true;
+  }
+  #[cfg(unix)]
+  if let Some(code) = io_err.raw_os_error() {
+    return code == libc::ENOBUFS
+      || code == libc::ENOMEM
+      || code == libc::EINVAL
+      || code == libc::ENOPROTOOPT;
+  }
+  false
 }
 
 /// Builds the fully tuned options applied to every bound socket.
@@ -136,9 +210,10 @@ fn bind_one(core: &NetCore, addr: SocketAddr) -> Result<UdpSock> {
     Ok(sock) => Ok(sock),
     // macOS can report `ENOBUFS`/`EINVAL` for an oversized `SO_SNDBUF`, so a
     // second attempt with operating-system defaults keeps the link usable.
-    Err(_) => UdpSock::bind_with_cfg(core.clone(), addr, &plain_opt())
-      .map_err(std::io::Error::from)
+    Err(ref err) if is_opt_reject(err) => UdpSock::bind_with_cfg(core.clone(), addr, &plain_opt())
+      .map_err(io::Error::from)
       .map_err(Error::from),
+    Err(err) => Err(Error::from(io::Error::from(err))),
   }
 }
 
@@ -146,9 +221,12 @@ fn bind_one(core: &NetCore, addr: SocketAddr) -> Result<UdpSock> {
 fn bind_pool_at(core: &NetCore, addr: SocketAddr, cnt: usize) -> Result<Vec<UdpSock>> {
   match UdpSock::bind_pool_with_cfg(core.clone(), addr, cnt, &tuned_opt()) {
     Ok(sock_li) => Ok(sock_li),
-    Err(_) => UdpSock::bind_pool_with_cfg(core.clone(), addr, cnt, &plain_opt())
-      .map_err(std::io::Error::from)
-      .map_err(Error::from),
+    Err(ref err) if is_opt_reject(err) => {
+      UdpSock::bind_pool_with_cfg(core.clone(), addr, cnt, &plain_opt())
+        .map_err(io::Error::from)
+        .map_err(Error::from)
+    }
+    Err(err) => Err(Error::from(io::Error::from(err))),
   }
 }
 
@@ -211,7 +289,7 @@ impl AsyncLink<SlabPage> for QioUdpLink {
     };
     match self.sock.try_send_gso_vec(seg_li, sa, seg_len) {
       Some(Err(err)) => {
-        let err = std::io::Error::from(err);
+        let err = io::Error::from(err);
         // A backend that rejects the offload never accepts it later, so one
         // hard failure latches the fast path off for the rest of the link.
         let reject = err.raw_os_error().is_some_and(|code| {
@@ -265,22 +343,30 @@ impl AsyncLink<SlabPage> for QioUdpLink {
       gso_seg: 0,
       ecn: 0,
     };
-    let mut meta_li = [placeholder; BATCH_CAP];
-    match self
-      .sock
-      .try_recv_slice_batch(&mut buf_li[..cnt], &mut meta_li[..cnt])
-    {
-      Some(Ok(n)) => {
-        for (slot, meta) in out_li.iter_mut().zip(meta_li.iter()).take(n) {
-          *slot = (meta.len, LinkAddr::from_socket_addr(meta.addr));
+    let mut recv_into = |meta_li: &mut [UdpPktMeta]| {
+      match self
+        .sock
+        .try_recv_slice_batch(&mut buf_li[..cnt], &mut meta_li[..cnt])
+      {
+        Some(Ok(n)) => {
+          for (slot, meta) in out_li.iter_mut().zip(meta_li.iter()).take(n) {
+            *slot = (meta.len, LinkAddr::from_socket_addr(meta.addr));
+          }
+          Some(Ok(n))
         }
-        Some(Ok(n))
+        Some(Err(err)) => Some(Err(link_io(err))),
+        // `qio` reports an empty socket as `None`, while the `AsyncLink`
+        // contract reserves `None` for an unsupported carrier and uses `Ok(0)`
+        // for `WouldBlock`, so the two must be translated here.
+        None => Some(Ok(0)),
       }
-      Some(Err(err)) => Some(Err(link_io(err))),
-      // `qio` reports an empty socket as `None`, while the `AsyncLink` contract
-      // reserves `None` for an unsupported carrier and uses `Ok(0)` for
-      // `WouldBlock`, so the two must be translated here.
-      None => Some(Ok(0)),
+    };
+    if cnt <= 16 {
+      let mut meta_li = [placeholder; 16];
+      recv_into(&mut meta_li)
+    } else {
+      let mut meta_li = [placeholder; BATCH_CAP];
+      recv_into(&mut meta_li)
     }
   }
 

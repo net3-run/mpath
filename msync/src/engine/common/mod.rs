@@ -17,6 +17,7 @@ use getrandom::fill as rand_fill;
 use ihash::HashSet;
 use mpath_core::StreamClass;
 use qio::{fs::File, time::sleep};
+pub(crate) use transfer::PackApply;
 
 use crate::{
   Result,

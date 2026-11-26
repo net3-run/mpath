@@ -2,6 +2,7 @@ use std::{io::Error as IoError, result::Result as StdResult};
 
 use mpath_codec::Error as CodecError;
 use mpath_ctl::Error as CtlError;
+use qio::{IoError as QioIoError, dns::DnsError, tcp::TcpError, uds::UdsError};
 use ssh_encoding::Error as SshEncodingError;
 use ssh_key::Error as KeyError;
 use thiserror::Error as ThisError;
@@ -43,31 +44,26 @@ pub enum Error {
 
 pub type Result<T> = StdResult<T, Error>;
 
-impl Error {
-  /// Wraps a `qio` transport failure that carries no higher-level vocabulary.
-  ///
-  /// The `qio` contract layer reports failures through its allocation-free
-  /// `IoError`, which converts into [`std::io::Error`] while preserving the raw
-  /// system code. Every read, write and socket operation funnels through here.
-  pub(crate) fn from_io(err: impl Into<IoError>) -> Self {
+impl From<QioIoError> for Error {
+  fn from(err: QioIoError) -> Self {
     Self::Io(err.into())
   }
 }
 
-impl From<qio::tcp::TcpError> for Error {
-  fn from(err: qio::tcp::TcpError) -> Self {
+impl From<TcpError> for Error {
+  fn from(err: TcpError) -> Self {
     Self::Io(err.into())
   }
 }
 
-impl From<qio::uds::UdsError> for Error {
-  fn from(err: qio::uds::UdsError) -> Self {
+impl From<UdsError> for Error {
+  fn from(err: UdsError) -> Self {
     Self::Io(err.into())
   }
 }
 
-impl From<qio::dns::DnsError> for Error {
-  fn from(err: qio::dns::DnsError) -> Self {
+impl From<DnsError> for Error {
+  fn from(err: DnsError) -> Self {
     Self::Io(err.into())
   }
 }
