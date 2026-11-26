@@ -1,12 +1,12 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-//! Pure-Rust `compio`-native SSHv2 client and control-plane bootstrap for `mpath`.
+//! Pure-Rust `qio`-native SSHv2 client and control-plane bootstrap for `mpath`.
 //!
 //! Implements key exchange (`curve25519-sha256`), AEAD packet framing
 //! (`chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`,
 //! `aes128-gcm@openssh.com`), OpenSSH config and `known_hosts` resolution,
 //! Unix `ssh-agent` + keyfile + password authentication, and exec channels
-//! carrying [`mpath_ctl::ControlMsg`] envelopes directly over `compio` I/O
+//! carrying [`mpath_ctl::ControlMsg`] envelopes directly over `qio` I/O
 //! without spawning an external `ssh` subprocess or depending on `tokio`.
 
 mod agent;

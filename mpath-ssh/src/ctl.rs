@@ -6,11 +6,14 @@ use std::{
   thread,
 };
 
-use crossfire::{AsyncRx, MAsyncTx, mpsc};
 use mpath_codec::{decode_exact, encode_u32_framed};
 use mpath_ctl::{
   ControlBootstrap, ControlChannel, ControlMsg, Error as MpathCtlError, MAX_MSG_PAYLOAD,
   PeerEndpoint,
+};
+use qio::{
+  chan::{AsyncRx, MAsyncTx, mpsc},
+  sync::Mutex,
 };
 
 use crate::{
@@ -19,7 +22,6 @@ use crate::{
   client::{SshClient, SshExecChannel, SshExecReader, SshExecWriter},
   config::SshTarget,
   error::to_ctl_err,
-  transport::LocalLock,
 };
 
 /// Magic prelude emitted on remote stdout once `msync --server` enters stdio control mode.
@@ -51,8 +53,8 @@ pub fn shell_quote(raw: &str) -> String {
 
 /// Framed [`ControlChannel`] multiplexed inside an SSHv2 `"exec"` stream (`MPCTL1\n` + `[u32_be len | ControlMsg]`).
 pub struct SshControlChannel {
-  rx: LocalLock<SshExecReader>,
-  tx: LocalLock<SshExecWriter>,
+  rx: Rc<Mutex<SshExecReader>>,
+  tx: Rc<Mutex<SshExecWriter>>,
   stash: Rc<RefCell<Vec<u8>>>,
   remote: PeerEndpoint,
   remote_ip: IpAddr,
@@ -70,8 +72,8 @@ impl SshControlChannel {
     let remote_ip = chan.remote_ip();
     let (reader, writer) = chan.split();
     let ctrl = Self {
-      rx: LocalLock::new(reader),
-      tx: LocalLock::new(writer),
+      rx: Rc::new(Mutex::new(reader)),
+      tx: Rc::new(Mutex::new(writer)),
       stash: Rc::new(RefCell::new(Vec::with_capacity(4096))),
       remote,
       remote_ip,
@@ -195,7 +197,7 @@ impl ControlChannel for SshControlChannel {
   }
 }
 
-/// [`ControlBootstrap`] spawning a remote `exec` command over pure-Rust `compio` SSH.
+/// [`ControlBootstrap`] spawning a remote `exec` command over pure-Rust `qio` SSH.
 pub struct SshControlBootstrap {
   pub target: SshTarget,
   pub auth: SshAuthConfig,
@@ -245,8 +247,8 @@ impl ControlBootstrap for SshControlBootstrap {
 /// over OS `stdin`/`stdout` (or custom blocking streams) via background pipe threads.
 pub struct StdioControlChannel {
   remote: PeerEndpoint,
-  rx: LocalLock<AsyncRx<mpsc::Array<Result<ControlMsg>>>>,
-  tx: MAsyncTx<mpsc::Array<Option<Vec<u8>>>>,
+  rx: Rc<Mutex<AsyncRx<mpsc::Ring<Result<ControlMsg>>>>>,
+  tx: MAsyncTx<mpsc::Ring<Option<Vec<u8>>>>,
 }
 
 impl StdioControlChannel {
@@ -264,7 +266,7 @@ impl StdioControlChannel {
     writer.write_all(CTL_PRELUDE)?;
     writer.flush()?;
 
-    let (in_tx, in_rx) = mpsc::bounded_blocking_async::<Result<ControlMsg>>(64);
+    let (in_tx, in_rx) = mpsc::bounded_block_async::<Result<ControlMsg>>(64);
     thread::Builder::new()
       .name("mpath-ssh-stdio-rx".into())
       .spawn(move || {
@@ -305,7 +307,7 @@ impl StdioControlChannel {
         }
       })?;
 
-    let (out_tx, out_rx) = mpsc::bounded_async_blocking::<Option<Vec<u8>>>(64);
+    let (out_tx, out_rx) = mpsc::bounded_async_block::<Option<Vec<u8>>>(64);
     thread::Builder::new()
       .name("mpath-ssh-stdio-tx".into())
       .spawn(move || {
@@ -319,7 +321,7 @@ impl StdioControlChannel {
 
     Ok(Self {
       remote,
-      rx: LocalLock::new(in_rx),
+      rx: Rc::new(Mutex::new(in_rx)),
       tx: out_tx,
     })
   }

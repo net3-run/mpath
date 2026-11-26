@@ -1,6 +1,6 @@
 # 远程控制面传输客户端
 
-基于 `compio` 完成式异步驱动直接实现 SSHv2 协议栈，不依赖外部 `ssh` 子进程或 `tokio`，即可在远端拉起服务端并通过标准输入输出传递 [mpath-ctl](https://atomgit.com/net3/mpath/tree/main/mpath-ctl) 控制信令。
+基于 `qio` 异步运行时直接实现 SSHv2 协议栈，不依赖外部 `ssh` 子进程或 `tokio`，即可在远端拉起服务端并通过标准输入输出传递 [mpath-ctl](https://atomgit.com/net3/mpath/tree/main/mpath-ctl) 控制信令。
 
 支持 `curve25519-sha256` 密钥交换、`chacha20-poly1305@openssh.com` / `aes256-gcm@openssh.com` / `aes128-gcm@openssh.com` 认证加密、OpenSSH 配置与 `known_hosts` 主机校验，以及 `ssh-agent`、密钥文件与密码认证。
 
