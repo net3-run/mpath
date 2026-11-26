@@ -13,7 +13,10 @@ use super::{build_sync_config, ensure_dir, parse_optional_subdir, resolve_push_t
 use crate::{
   bootstrap::{SyncSetupReq, bootstrap_client_over_ctl, bootstrap_server_over_ctl, level_to_u8},
   cli::{CommonOpt, ServerOpt, SshTransferOpt},
-  engine::{SyncConfig, SyncStats},
+  engine::{
+    DEFAULT_TCP_CONN_CNT, DEFAULT_UDP_PORT_CNT, MAX_TCP_CONN_CNT, MAX_UDP_PORT_CNT, SyncConfig,
+    SyncStats,
+  },
   error::{Error, Result},
   pipeline::build_io_runtime,
   proto::SyncMode,
@@ -135,7 +138,10 @@ pub fn run_ssh_sync_with_target(
     let req = SyncSetupReq {
       mode,
       remote_path,
-      port_cnt: u16::try_from(cfg.port_cnt.max(1)).unwrap_or(4),
+      port_cnt: u16::try_from(cfg.port_cnt.clamp(1, MAX_UDP_PORT_CNT))
+        .unwrap_or(u16::try_from(DEFAULT_UDP_PORT_CNT).unwrap_or(4)),
+      tcp_conn_cnt: u16::try_from(cfg.tcp_conn_cnt.clamp(1, MAX_TCP_CONN_CNT))
+        .unwrap_or(u16::try_from(DEFAULT_TCP_CONN_CNT).unwrap_or(3)),
       cc_mode: cfg.cc_mode,
       delete: cfg.delete,
       dry_run: cfg.dry_run,

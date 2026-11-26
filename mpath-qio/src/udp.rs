@@ -6,6 +6,7 @@ use std::{
   net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdp},
 };
 
+use ihash::{HashSet, HashSetExt};
 use mpath_core::{Error, Result};
 use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta,
@@ -74,8 +75,8 @@ impl QioUdpLink {
   }
 
   /// Binds `cnt` sockets on `addr` with sequential ports starting at
-  /// `addr.port()`; port 0 binds independent ephemeral sockets so a pool never
-  /// depends on the kernel handing out a whole contiguous port run.
+  /// `addr.port()`; port 0 binds independent OS-assigned random sockets
+  /// deduplicating ports across the pool.
   pub fn bind_pool(addr: SocketAddr, cnt: usize) -> Result<Vec<Self>> {
     let mut li = Vec::with_capacity(cnt);
     if cnt == 0 {
@@ -83,9 +84,20 @@ impl QioUdpLink {
     }
     let core = current_net_core();
     if addr.port() == 0 {
-      for offset in 0..cnt {
-        let id = LinkId(u32::try_from(offset).unwrap_or(u32::MAX));
+      let mut seen = HashSet::with_capacity(cnt);
+      let mut dup_li = Vec::new();
+      while li.len() < cnt {
         let sock = bind_one(&core, addr)?;
+        let port = sock.local_addr().map_err(io::Error::from)?.port();
+        if !seen.insert(port) {
+          dup_li.push(sock);
+          // Guard against pathological kernel port wrap on tiny ephemeral ranges.
+          if dup_li.len() >= 16 {
+            return Err(Error::Link(LinkError::Addr));
+          }
+          continue;
+        }
+        let id = LinkId(u32::try_from(li.len()).unwrap_or(u32::MAX));
         li.push(Self::from_sock(sock, id)?);
       }
       return Ok(li);
@@ -94,6 +106,22 @@ impl QioUdpLink {
     let sock_li = bind_pool_at(&core, addr, cnt)?;
     for (offset, sock) in sock_li.into_iter().enumerate() {
       let id = LinkId(u32::try_from(offset).unwrap_or(u32::MAX));
+      li.push(Self::from_sock(sock, id)?);
+    }
+    Ok(li)
+  }
+
+  /// Binds one tuned socket at each exact `SocketAddr` in `addr_li`, keeping
+  /// the exact OS-assigned ports fixed across restarts or multi-session loops.
+  pub fn bind_addr_li(addr_li: &[SocketAddr]) -> Result<Vec<Self>> {
+    let mut li = Vec::with_capacity(addr_li.len());
+    if addr_li.is_empty() {
+      return Ok(li);
+    }
+    let core = current_net_core();
+    for (offset, &addr) in addr_li.iter().enumerate() {
+      let id = LinkId(u32::try_from(offset).unwrap_or(u32::MAX));
+      let sock = bind_one(&core, addr)?;
       li.push(Self::from_sock(sock, id)?);
     }
     Ok(li)

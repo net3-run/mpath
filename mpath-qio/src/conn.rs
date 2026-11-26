@@ -263,10 +263,14 @@ fn build<L: AsyncLink<SlabPage> + 'static>(
   Ok(spawn_built(session, link_li, bind_li))
 }
 
+enum ListenerBind {
+  Pool { addr: SocketAddr, port_cnt: usize },
+  Exact(Vec<SocketAddr>),
+}
+
 /// Server-side bind plan resolved lazily inside the `qio` runtime.
 pub struct QioMpListener {
-  addr: SocketAddr,
-  port_cnt: usize,
+  bind: ListenerBind,
   cfg: MpConfig,
 }
 
@@ -275,15 +279,27 @@ impl QioMpListener {
   #[must_use]
   pub fn plan(addr: SocketAddr, port_cnt: usize, cfg: MpConfig) -> Self {
     Self {
-      addr,
-      port_cnt,
+      bind: ListenerBind::Pool { addr, port_cnt },
+      cfg,
+    }
+  }
+
+  /// Plans binding exact local addresses (e.g. reusing previously assigned
+  /// ephemeral ports across sessions).
+  #[must_use]
+  pub fn plan_addr_li(addr_li: Vec<SocketAddr>, cfg: MpConfig) -> Self {
+    Self {
+      bind: ListenerBind::Exact(addr_li),
       cfg,
     }
   }
 
   /// Binds the pooled tuned UDP links and returns the serving connection.
   pub async fn accept(self) -> Result<QioMpConn<QioUdpLink>> {
-    let link_li = QioUdpLink::bind_pool(self.addr, self.port_cnt)?;
+    let link_li = match self.bind {
+      ListenerBind::Pool { addr, port_cnt } => QioUdpLink::bind_pool(addr, port_cnt)?,
+      ListenerBind::Exact(addr_li) => QioUdpLink::bind_addr_li(&addr_li)?,
+    };
     QioMpConn::listen(link_li, self.cfg)
   }
 }

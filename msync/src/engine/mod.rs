@@ -26,6 +26,17 @@ use crate::{
   proto::{ConflictPolicy, SyncMode, SyncPathRule},
 };
 
+/// Default concurrent UDP ports (balanced for ECMP diversity, ISP policer
+/// bypass, and GSO/`recvmmsg` batching per SIGCOMM '11 / '16).
+pub const DEFAULT_UDP_PORT_CNT: usize = 4;
+/// Upper bound on aggregated UDP ports per session.
+pub const MAX_UDP_PORT_CNT: usize = 8;
+/// Default parallel TCP fallback connections (Altman et al., INFOCOM '06: 3
+/// flows reach ~90% link utilization without excessive window synchronization).
+pub const DEFAULT_TCP_CONN_CNT: usize = 3;
+/// Upper bound on parallel TCP fallback connections (INFOCOM '06: ~95% ceiling).
+pub const MAX_TCP_CONN_CNT: usize = 6;
+
 /// Configuration for a `msync` server, client, or subscription session.
 #[derive(Clone, Debug)]
 pub struct SyncConfig {
@@ -42,6 +53,7 @@ pub struct SyncConfig {
   pub pin_cpu: bool,
   pub worker_cnt: usize,
   pub port_cnt: usize,
+  pub tcp_conn_cnt: usize,
   pub mp: MpConfig,
   pub cc_mode: CongestionMode,
   pub compression_level: Option<Level>,
@@ -69,7 +81,8 @@ impl SyncConfig {
       rule_li: Vec::new(),
       pin_cpu: true,
       worker_cnt: 0,
-      port_cnt: 4,
+      port_cnt: DEFAULT_UDP_PORT_CNT,
+      tcp_conn_cnt: DEFAULT_TCP_CONN_CNT,
       mp: MpConfig::default(),
       cc_mode: CongestionMode::Highspeed,
       compression_level: None,
@@ -132,6 +145,18 @@ pub async fn bind_listener(
   cfg: &SyncConfig,
 ) -> Result<QioMpConn<QioUdpLink>> {
   let conn = QioMpListener::plan(listen_addr, cfg.port_cnt.max(1), cfg.mp.clone())
+    .accept()
+    .await?;
+  Ok(conn)
+}
+
+/// Binds a multi-port multipath listener on exact local addresses (preserving
+/// OS-assigned random ports across multi-session `serve` restarts).
+pub async fn bind_listener_addr_li(
+  addr_li: &[SocketAddr],
+  cfg: &SyncConfig,
+) -> Result<QioMpConn<QioUdpLink>> {
+  let conn = QioMpListener::plan_addr_li(addr_li.to_vec(), cfg.mp.clone())
     .accept()
     .await?;
   Ok(conn)

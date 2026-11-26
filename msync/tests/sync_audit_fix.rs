@@ -657,6 +657,7 @@ fn dir_confinement_rejects_escape_over_ctl_and_resolve() -> Void {
       mode: SyncMode::Push,
       remote_path: escape_req_path,
       port_cnt: 2,
+      tcp_conn_cnt: 3,
       cc_mode: CongestionMode::Highspeed,
       delete: false,
       dry_run: false,

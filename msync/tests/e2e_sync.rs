@@ -161,6 +161,7 @@ fn pick_udp_port_base(port_cnt: usize) -> aok::Result<u16> {
 fn default_common() -> CommonOpt {
   CommonOpt {
     port_cnt: 4,
+    tcp_conn_cnt: 3,
     worker_cnt: 1,
     pin_cpu: false,
     cc_mode: CongestionMode::Highspeed,
@@ -765,7 +766,8 @@ fn bootstrap_udp_punch_and_tcp_fallback_via_stdio_ctl() -> Void {
       let rt = Runtime::new()?;
       let mut cfg = SyncConfig::new(srv_root);
       cfg.pin_cpu = false;
-      cfg.port_cnt = 2;
+      cfg.port_cnt = 4;
+      cfg.tcp_conn_cnt = 3;
       rt.block_on(bootstrap_server_over_ctl(&srv_ctl, cfg))
     });
 
@@ -773,12 +775,14 @@ fn bootstrap_udp_punch_and_tcp_fallback_via_stdio_ctl() -> Void {
     let cli_stat = Runtime::new()?.block_on(async move {
       let mut cfg = SyncConfig::new(cli_root);
       cfg.pin_cpu = false;
-      cfg.port_cnt = 2;
+      cfg.port_cnt = 4;
+      cfg.tcp_conn_cnt = 3;
       cfg.mode = SyncMode::Push;
       let req = SyncSetupReq {
         mode: SyncMode::Push,
         remote_path: String::new(),
-        port_cnt: 2,
+        port_cnt: 4,
+        tcp_conn_cnt: 3,
         cc_mode: CongestionMode::Highspeed,
         delete: false,
         dry_run: false,
@@ -799,6 +803,13 @@ fn bootstrap_udp_punch_and_tcp_fallback_via_stdio_ctl() -> Void {
       .join()
       .map_err(|_| anyhow!("bootstrap server panicked"))??;
     assert_eq!(cli_stat.total_files, 1);
+    if tcp_only {
+      assert!(
+        (1..=3).contains(&cli_stat.ports_used),
+        "expected 1..=3 concurrent TCP fallback paths, got {}",
+        cli_stat.ports_used
+      );
+    }
     assert_eq!(fs::read(dst_dir.path().join("data.bin"))?, payload);
   }
   OK

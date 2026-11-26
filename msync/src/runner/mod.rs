@@ -19,8 +19,8 @@ use crate::{
   auth::StandaloneSecretAuth,
   cli::{CommandOpt, CommonOpt, PullOpt, PushOpt, ServeOpt, SyncOpt},
   engine::{
-    SyncConfig, SyncStats, bind_listener, run_bidi_sync_blocking, run_pull_blocking,
-    run_push_blocking, serve_conn,
+    SyncConfig, SyncStats, bind_listener, bind_listener_addr_li, run_bidi_sync_blocking,
+    run_pull_blocking, run_push_blocking, serve_conn,
   },
   error::{Error, Result},
   json::format_stat_json,
@@ -42,22 +42,50 @@ pub fn resolve_socket_addr(spec: &str) -> Result<SocketAddr> {
     .ok_or_else(|| Error::InvalidArg(format!("unable to resolve address: {spec}")))
 }
 
-/// Builds `port_cnt` sequential peer addresses `[base.ip():base.port() .. +port_cnt)`.
-#[must_use]
-pub fn build_peer_addr_li(base: SocketAddr, port_cnt: usize) -> Vec<LinkAddr> {
-  let cnt = port_cnt.max(1);
-  let mut addr_li = Vec::with_capacity(cnt);
-  for offset in 0..cnt {
-    let mut addr = base;
-    if base.port() != 0 {
-      let port = base
-        .port()
-        .saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
-      addr.set_port(port);
+/// Resolves a peer endpoint specification (`IP:PORT`, `HOST:PORT`, or
+/// `HOST:P1,P2,...`) into initial [`LinkAddr`] entries.
+///
+/// A single `host:port` entry is sufficient for both consecutive static ports
+/// and OS-assigned random-fixed server ports: the 1-RTT `Hello`/`HelloAck`
+/// handshake automatically discovers and expands to all advertised server ports.
+/// Passing comma-separated ports (`host:p1,p2,...`) seeds all paths upfront.
+pub fn resolve_peer_addr_li(spec: &str) -> Result<Vec<LinkAddr>> {
+  if let Some((host_raw, port_spec)) = spec.rsplit_once(':')
+    && port_spec.contains(',')
+    && !port_spec.contains(']')
+  {
+    let mut port_li = Vec::new();
+    for raw_port in port_spec.split(',') {
+      let port: u16 = raw_port
+        .trim()
+        .parse()
+        .map_err(|_| Error::InvalidArg(format!("invalid port '{raw_port}' in address: {spec}")))?;
+      if port == 0 {
+        return Err(Error::InvalidArg(format!(
+          "port must be >= 1 in address: {spec}"
+        )));
+      }
+      if !port_li.contains(&port) {
+        port_li.push(port);
+      }
     }
-    addr_li.push(LinkAddr::from_socket_addr(addr));
+    let first_port = port_li
+      .first()
+      .copied()
+      .ok_or_else(|| Error::InvalidArg(format!("empty port list in address: {spec}")))?;
+    let base_sa = resolve_socket_addr(&format!("{host_raw}:{first_port}"))?;
+    let addr_li = port_li
+      .into_iter()
+      .map(|port| {
+        let mut sa = base_sa;
+        sa.set_port(port);
+        LinkAddr::from_socket_addr(sa)
+      })
+      .collect();
+    return Ok(addr_li);
   }
-  addr_li
+  let base = resolve_socket_addr(spec)?;
+  Ok(vec![LinkAddr::from_socket_addr(base)])
 }
 
 /// Executes a parsed [`CommandOpt`] and returns final [`SyncStats`] when applicable.
@@ -94,6 +122,9 @@ pub fn run_serve_notify(
   let subdir = parse_optional_subdir(opt.common.subdir.as_deref())?;
   let mut completed_cnt: u64 = 0;
   let mut printed_ready = false;
+  // Once OS assigns ports (including when `--listen` uses port 0), keep those
+  // exact sockets fixed across idle accept timeouts and subsequent sessions.
+  let mut fixed_addr_li: Option<Vec<SocketAddr>> = None;
 
   loop {
     let mut cfg = build_sync_config(&opt.dir, subdir.clone(), &opt.common);
@@ -102,29 +133,45 @@ pub fn run_serve_notify(
     }
     let auth = build_auth("serve", &opt.dir, &opt.common)?;
     let listen = opt.listen;
+    let saved_addr_li = fixed_addr_li.clone();
     let rt = build_io_runtime(cfg.pin_cpu)?;
-    let outcome = rt.block_on(async {
-      let conn = match bind_listener(listen, &cfg).await {
-        Ok(c) => c,
-        Err(err) => return ServeOutcome::BindErr(err),
+    let (bound_addr_li, outcome) = rt.block_on(async {
+      let conn_res = match saved_addr_li {
+        Some(ref addr_li) => bind_listener_addr_li(addr_li, &cfg).await,
+        None => bind_listener(listen, &cfg).await,
       };
-      let bound_addr = conn
+      let conn = match conn_res {
+        Ok(c) => c,
+        Err(err) => return (None, ServeOutcome::BindErr(err)),
+      };
+      let sa_li: Vec<SocketAddr> = conn
         .local_addr_li()
-        .first()
-        .and_then(|a| a.to_socket_addr().ok())
-        .unwrap_or(listen);
+        .iter()
+        .filter_map(|a| a.to_socket_addr().ok())
+        .collect();
+      let bound_addr = sa_li.first().copied().unwrap_or(listen);
       let port_cnt = conn.local_addr_li().len().max(1);
       if !printed_ready {
-        eprintln!("msync serve listening on {bound_addr} (ports={port_cnt})");
+        let port_li: Vec<u16> = sa_li.iter().map(SocketAddr::port).collect();
+        eprintln!("msync serve listening on {bound_addr} (ports={port_cnt}, udp={port_li:?})");
         let _ = io::stderr().flush();
         printed_ready = true;
       }
       if let Some(ref tx) = ready_tx {
         let _ = tx.send(bound_addr);
       }
-      ServeOutcome::Session(serve_conn(conn, cfg, auth).await)
+      (
+        Some(sa_li),
+        ServeOutcome::Session(serve_conn(conn, cfg, auth).await),
+      )
     });
     drop(rt);
+    if fixed_addr_li.is_none()
+      && let Some(sa_li) = bound_addr_li
+      && !sa_li.is_empty()
+    {
+      fixed_addr_li = Some(sa_li);
+    }
 
     match outcome {
       ServeOutcome::BindErr(err) => return Err(err),
@@ -156,8 +203,7 @@ pub fn run_serve_notify(
 /// Runs a `push` command (directory or single-file, optional `--watch`).
 pub fn run_push_cmd(opt: PushOpt) -> Result<SyncStats> {
   let (root, subdir, single_file) = resolve_push_target(&opt.src, opt.common.subdir.as_deref())?;
-  let peer_base = resolve_socket_addr(&opt.peer)?;
-  let peer_addr_li = build_peer_addr_li(peer_base, opt.common.port_cnt);
+  let peer_addr_li = resolve_peer_addr_li(&opt.peer)?;
   let cfg = build_sync_config(&root, subdir.clone(), &opt.common);
   let auth = build_auth("push", &root, &opt.common)?;
   let stat = run_push_blocking(peer_addr_li.clone(), cfg.clone(), auth)?;
@@ -174,8 +220,7 @@ pub fn run_pull_cmd(opt: PullOpt) -> Result<SyncStats> {
     ensure_dir(&opt.dst)?;
   }
   let subdir = parse_optional_subdir(opt.common.subdir.as_deref())?;
-  let peer_base = resolve_socket_addr(&opt.peer)?;
-  let peer_addr_li = build_peer_addr_li(peer_base, opt.common.port_cnt);
+  let peer_addr_li = resolve_peer_addr_li(&opt.peer)?;
   let cfg = build_sync_config(&opt.dst, subdir, &opt.common);
   let auth = build_auth("pull", &opt.dst, &opt.common)?;
   run_pull_blocking(peer_addr_li, cfg, auth)
@@ -187,8 +232,7 @@ pub fn run_bidi_cmd(opt: SyncOpt) -> Result<SyncStats> {
     ensure_dir(&opt.local_dir)?;
   }
   let subdir = parse_optional_subdir(opt.common.subdir.as_deref())?;
-  let peer_base = resolve_socket_addr(&opt.peer)?;
-  let peer_addr_li = build_peer_addr_li(peer_base, opt.common.port_cnt);
+  let peer_addr_li = resolve_peer_addr_li(&opt.peer)?;
   let cfg = build_sync_config(&opt.local_dir, subdir.clone(), &opt.common);
   let auth = build_auth("sync", &opt.local_dir, &opt.common)?;
   let stat = run_bidi_sync_blocking(peer_addr_li.clone(), cfg.clone(), auth)?;
@@ -284,6 +328,7 @@ pub fn build_sync_config(
   cfg.pin_cpu = common.pin_cpu;
   cfg.worker_cnt = common.worker_cnt;
   cfg.port_cnt = common.port_cnt;
+  cfg.tcp_conn_cnt = common.tcp_conn_cnt;
   cfg.cc_mode = common.cc_mode;
   cfg.compression_level = common.compress.to_level();
   cfg.compress_disabled = common.compress.is_disabled();

@@ -459,13 +459,24 @@ fn adaptive_compressor_fast_only_learns_ratio_and_keeps_compressing() -> Void {
   assert_eq!(comp.choice(150 * 1024 * 1024), Choice::Off);
 
   let chunk = make_compressible_payload(64 * 1024);
+  // Unoptimized debug builds under parallel test CPU load encode slower than 16 MB/s.
+  let train_bps = if cfg!(debug_assertions) {
+    4 * 1024 * 1024
+  } else {
+    16 * 1024 * 1024
+  };
+  let check_bps = if cfg!(debug_assertions) {
+    2 * 1024 * 1024
+  } else {
+    8 * 1024 * 1024
+  };
   for _ in 0..24 {
-    let (kind, out) = comp.encode_owned_bounded(chunk.clone(), 16 * 1024 * 1024, true);
+    let (kind, out) = comp.encode_owned_bounded(chunk.clone(), train_bps, true);
     assert_eq!(kind, Type::Zstd);
     assert!(out.len() < chunk.len() / 2);
   }
   // The learned high compression ratio keeps Zstd active at 8 MB/s.
-  assert!(matches!(comp.choice(8 * 1024 * 1024), Choice::Level(_)));
+  assert!(matches!(comp.choice(check_bps), Choice::Level(_)));
   // The ratio model learned by `fast_only` also beats the cold `Off` baseline
   // at 150 MB/s; unoptimized debug builds encode too slowly to reach it.
   #[cfg(not(debug_assertions))]
@@ -475,13 +486,13 @@ fn adaptive_compressor_fast_only_learns_ratio_and_keeps_compressing() -> Void {
   for i in 0..4u64 {
     let (kind, _) = comp.encode_owned_bounded(
       make_random_payload(64 * 1024, 0xCAFE_0000 + i),
-      16 * 1024 * 1024,
+      train_bps,
       true,
     );
     assert_eq!(kind, Type::Raw);
   }
 
-  let (kind, out) = comp.encode_owned_bounded(chunk.clone(), 16 * 1024 * 1024, true);
+  let (kind, out) = comp.encode_owned_bounded(chunk.clone(), train_bps, true);
   assert_eq!(kind, Type::Zstd);
   assert!(out.len() < chunk.len() / 2);
   OK

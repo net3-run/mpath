@@ -213,7 +213,7 @@ impl MpSession {
   }
 
   /// Marks expansion done, registers all peer-advertised ports on `base.ip`,
-  /// and returns diagonal `(link_idx, remote)` pairs ready to bind.
+  /// and returns diagonal `(link_idx, remote)` pairs not already registered.
   #[must_use]
   pub fn plan_peer_port_expansion(
     &mut self,
@@ -234,16 +234,29 @@ impl MpSession {
       self.register_peer_addr(remote);
     }
     let avail = self.cfg.path_max.saturating_sub(self.path_li.len());
-    let pair_cnt = link_cnt.max(port_li.len()).min(avail);
-    let mut out = Vec::with_capacity(pair_cnt);
+    if avail == 0 {
+      return Vec::new();
+    }
+    let candidate_cnt = link_cnt.max(port_li.len());
+    let mut out = Vec::with_capacity(avail.min(candidate_cnt));
     for (link_idx, &port) in (0..link_cnt)
       .cycle()
       .zip(port_li.iter().cycle())
-      .take(pair_cnt)
+      .take(candidate_cnt)
     {
+      if out.len() >= avail {
+        break;
+      }
       let mut remote = base;
       remote.port_hint = port;
-      out.push((link_idx, remote));
+      let link_u16 = u16::try_from(link_idx).unwrap_or(u16::MAX);
+      let exists = self
+        .path_li
+        .iter()
+        .any(|p| p.link_idx == link_u16 && p.remote == remote);
+      if !exists {
+        out.push((link_idx, remote));
+      }
     }
     out
   }

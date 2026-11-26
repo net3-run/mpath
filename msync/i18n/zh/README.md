@@ -54,10 +54,11 @@ msync -avz user@host:/srv/assets ./dst
 ### 直连监听与子命令
 
 ```bash
-# 远端监听多端口 UDP 服务
+# 远端监听多端口 UDP 服务（支持固定起始端口，也支持 :0 由操作系统分配并跨会话固定随机端口）
 msync serve /srv/assets --listen 0.0.0.0:60000 --secret demo-secret
+msync serve /srv/assets --listen 0.0.0.0:0 --secret demo-secret
 
-# 客户端直连推送、拉取或双向合并
+# 客户端只需传入单个入口 host:port，在 1-RTT 握手阶段自动扩展到服务端全部端口（也可用 host:p1,p2,... 显式指定）
 msync push ./src 203.0.113.10:60000 --secret demo-secret
 msync pull 203.0.113.10:60000 ./dst --secret demo-secret
 msync sync ./dir 203.0.113.10:60000 --secret demo-secret
@@ -145,7 +146,8 @@ fn main() -> aok::Result<()> {
 - `--remote-bin <BIN>`：覆盖远端运行的 `msync` 路径，默认 `msync`。
 - `--strict-host-key <POLICY>`：SSH 主机密钥验证策略，可选 `accept-new`、`strict`、`insecure`，默认 `accept-new`。
 - `--tcp-only`：跳过 UDP 打洞，直接经 SSH 控制协调启用 [mpath-link-tcp](https://atomgit.com/net3/mpath/tree/main/mpath-link-tcp) 多路聚合。
-- `--ports <N>`：聚合的并发多路径端口数量，默认 `4`。
+- `--ports <N>`：聚合的并发 UDP 多路径端口数量（范围 `1..=8`，默认 `4`）。
+- `--tcp-conns <N>`：TCP 回退或 `--tcp-only` 模式下的并发 TCP 连接数量（范围 `1..=6`，默认 `3`；共享单个操作系统分配并固定的随机监听端口）。
 - `--workers <N>`：计算线程数量，`0` 为自动分配。
 - `--no-pin`：关闭 CPU 绑核亲和性。
 - `--cc <MODE>`：拥塞控制模式，可选 `highspeed`、`smooth`、`balanced`，默认 `highspeed`。

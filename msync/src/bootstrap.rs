@@ -1,9 +1,10 @@
 use std::{
-  cell::{Cell, RefCell},
+  cell::RefCell,
   collections::VecDeque,
   env, fs,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket},
   path::{Component, Path as FsPath, PathBuf},
+  rc::Rc,
   time::{Duration, Instant},
 };
 
@@ -21,8 +22,8 @@ use mpath_link::{LinkAddr, LinkId};
 use mpath_link_tcp::TcpLink;
 use mpath_nat::NatType;
 use mpath_punch::{
-  Candidate, CtlPunchSignal, GlareRole, PunchContext, PunchCoordinator, PunchHost, PunchMethod,
-  PunchProfile, PunchedPath, Result as PunchResult,
+  Candidate, CtlPunchSignal, Either, GlareRole, PunchContext, PunchCoordinator, PunchHost,
+  PunchMethod, PunchProfile, PunchedPath, Result as PunchResult, select2,
 };
 use mpath_punch_cone::ConePuncher;
 use mpath_punch_sym::SymPuncher;
@@ -31,6 +32,8 @@ use mpath_qio::{QioLink, QioMpConn, QioPunchHost, QioUdpLink, SlabPage};
 use qio::{
   buf::{ReadRentExt, WriteRentExt},
   net::current_net_core,
+  spawn_local,
+  sync::{AbortSource, Notify},
   tcp::{TcpListener, TcpStream},
   time::timeout,
 };
@@ -38,7 +41,9 @@ use qio::{
 use crate::{
   Error, Result,
   auth::StandaloneSecretAuth,
-  engine::{SyncConfig, SyncStats, run_client_conn, serve_conn},
+  engine::{
+    MAX_TCP_CONN_CNT, MAX_UDP_PORT_CNT, SyncConfig, SyncStats, run_client_conn, serve_conn,
+  },
   model::{Path as WillowPath, derive_key},
   proto::{ConflictPolicy, SyncMode},
 };
@@ -53,11 +58,18 @@ pub const MSG_SYNC_TCP_READY: u16 = 0x8102;
 const DEFAULT_PUNCH_TIMEOUT: Duration = Duration::from_millis(2500);
 const CLIENT_GLARE_NONCE: u64 = 2;
 const SERVER_GLARE_NONCE: u64 = 1;
-const MAX_TCP_FALLBACK_PATH_CNT: usize = 4;
 const MAX_TCP_ACCEPT_ATTEMPT_CNT: usize = 16;
 const MAX_EXCLUDE_RULE_CNT: usize = 1024;
 const DOMAIN_PUNCH_TOKEN: &str = "mpath/sync-punch-token/v1";
 const DOMAIN_TCP_AUTH: &str = "mpath/sync-tcp-auth/v1";
+
+struct AbortOnDrop(Rc<AbortSource>);
+
+impl Drop for AbortOnDrop {
+  fn drop(&mut self) {
+    self.0.abort();
+  }
+}
 
 /// Converts [`autozstd::Level`] into its wire-serializable tag.
 #[cfg(feature = "cli")]
@@ -92,6 +104,7 @@ pub struct SyncSetupReq {
   pub mode: SyncMode,
   pub remote_path: String,
   pub port_cnt: u16,
+  pub tcp_conn_cnt: u16,
   pub cc_mode: CongestionMode,
   pub delete: bool,
   pub dry_run: bool,
@@ -111,6 +124,7 @@ impl Encode for SyncSetupReq {
     self.mode.encode(w)?;
     self.remote_path.encode(w)?;
     w.u16_be(self.port_cnt)?;
+    w.u16_be(self.tcp_conn_cnt)?;
     self.cc_mode.encode(w)?;
     w.bool(self.delete)?;
     w.bool(self.dry_run)?;
@@ -131,6 +145,7 @@ impl<'de> Decode<'de> for SyncSetupReq {
     let mode = SyncMode::decode(r)?;
     let remote_path = String::decode(r)?;
     let port_cnt = r.u16_be()?;
+    let tcp_conn_cnt = r.u16_be()?;
     let cc_mode = CongestionMode::decode(r)?;
     let delete = r.bool()?;
     let dry_run = r.bool()?;
@@ -147,6 +162,7 @@ impl<'de> Decode<'de> for SyncSetupReq {
       mode,
       remote_path,
       port_cnt,
+      tcp_conn_cnt,
       cc_mode,
       delete,
       dry_run,
@@ -539,7 +555,8 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
     return Err(Error::Permission(ack.err_msg));
   }
 
-  let port_cnt = usize::from(req.port_cnt).max(1);
+  let port_cnt = usize::from(req.port_cnt).clamp(1, MAX_UDP_PORT_CNT);
+  let tcp_cnt = usize::from(req.tcp_conn_cnt).clamp(1, MAX_TCP_CONN_CNT);
   let mut path_li: Option<Vec<PunchedPath<QioLink>>> = None;
 
   if !req.tcp_only {
@@ -630,28 +647,94 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
       let remote_sa = SocketAddr::new(rip, ack.tcp_port);
       let remote_addr = LinkAddr::from_tcp_addr(remote_sa);
       let expected_tok = derive_key(DOMAIN_TCP_AUTH, &req.secret);
-      let tcp_cnt = port_cnt.clamp(1, MAX_TCP_FALLBACK_PATH_CNT);
-      let id_counter = Cell::new(1u32);
+      struct TcpDialState {
+        done_cnt: usize,
+        path_li: Vec<PunchedPath<QioLink>>,
+        err: Option<Error>,
+      }
+
+      let deadline = Instant::now() + cfg.io_timeout;
+      let stop = Rc::new(AbortSource::new());
+      let _stop_guard = AbortOnDrop(Rc::clone(&stop));
+      let state = Rc::new(RefCell::new(TcpDialState {
+        done_cnt: 0,
+        path_li: Vec::with_capacity(tcp_cnt),
+        err: None,
+      }));
+      let notify = Rc::new(Notify::new());
+      for idx in 0..tcp_cnt {
+        let id = LinkId(u32::try_from(idx + 1).unwrap_or(u32::MAX));
+        let tok = expected_tok.to_vec();
+        let task_stop = Rc::clone(&stop);
+        let task_state = Rc::clone(&state);
+        let task_notify = Rc::clone(&notify);
+        spawn_local(async move {
+          let outcome: Result<PunchedPath<QioLink>> = async {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+              return Err(Error::Timeout);
+            }
+            let mut stream = match select2(
+              task_stop.aborted(),
+              timeout(rem, TcpStream::connect(current_net_core(), remote_sa)),
+            )
+            .await
+            {
+              Either::Left(()) => return Err(Error::ChannelClosed),
+              Either::Right(res) => res.map_err(|_| Error::Timeout)??,
+            };
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+              return Err(Error::Timeout);
+            }
+            let write_res =
+              match select2(task_stop.aborted(), timeout(rem, stream.write_all(tok))).await {
+                Either::Left(()) => return Err(Error::ChannelClosed),
+                Either::Right(res) => res.map_err(|_| Error::Timeout)?,
+              };
+            write_res.0?;
+            let link = TcpLink::from_stream(stream, id)?;
+            Ok(PunchedPath {
+              link: QioLink::Tcp(link),
+              remote: remote_addr,
+              rtt: Duration::from_millis(1),
+            })
+          }
+          .await;
+          {
+            let mut st = task_state.borrow_mut();
+            st.done_cnt += 1;
+            match outcome {
+              Ok(path) => st.path_li.push(path),
+              Err(err) if st.err.is_none() => {
+                st.err = Some(err);
+                task_stop.abort();
+              }
+              Err(_) => {}
+            }
+          }
+          task_notify.notify_one();
+        })
+        .detach();
+      }
       let mut out = Vec::with_capacity(tcp_cnt);
-      for _ in 0..tcp_cnt {
-        let id = LinkId(id_counter.get());
-        id_counter.set(id.0 + 1);
-        let mut stream = timeout(
-          cfg.io_timeout,
-          TcpStream::connect(current_net_core(), remote_sa),
-        )
-        .await
-        .map_err(|_| Error::Timeout)??;
-        let (res, _) = timeout(cfg.io_timeout, stream.write_all(expected_tok.to_vec()))
-          .await
-          .map_err(|_| Error::Timeout)?;
-        res?;
-        let link = TcpLink::from_stream(stream, id)?;
-        out.push(PunchedPath {
-          link: QioLink::Tcp(link),
-          remote: remote_addr,
-          rtt: Duration::from_millis(1),
-        });
+      loop {
+        {
+          let mut st = state.borrow_mut();
+          if let Some(err) = st.err.take() {
+            return Err(err);
+          }
+          if st.done_cnt >= tcp_cnt {
+            out.append(&mut st.path_li);
+            break;
+          }
+        }
+        let wait = notify.notified();
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() || timeout(rem, wait).await.is_err() {
+          stop.abort();
+          return Err(Error::Timeout);
+        }
       }
       out
     }
@@ -707,7 +790,8 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
     send_err_ack(err.to_string()).await;
     return Err(err.into());
   }
-  base_cfg.port_cnt = usize::from(req.port_cnt).max(1);
+  base_cfg.port_cnt = usize::from(req.port_cnt).clamp(1, MAX_UDP_PORT_CNT);
+  base_cfg.tcp_conn_cnt = usize::from(req.tcp_conn_cnt).clamp(1, MAX_TCP_CONN_CNT);
 
   let bind_sa: SocketAddr = match req.peer_visible_ip {
     Some(ip) if ip.is_loopback() => SocketAddr::new(ip, 0),
@@ -715,7 +799,11 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
     _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
   };
 
-  let udp_li = QioUdpLink::bind_pool(bind_sa, base_cfg.port_cnt)?;
+  let udp_li = if req.tcp_only {
+    Vec::new()
+  } else {
+    QioUdpLink::bind_pool(bind_sa, base_cfg.port_cnt)?
+  };
   let udp_port_li: Vec<u16> = udp_li
     .iter()
     .filter_map(|l| {
@@ -783,48 +871,117 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
     if !use_tcp && let Ok(paths) = punch_res {
       path_li = Some(paths);
     }
-  } else {
-    drop(udp_li);
   }
 
   let final_path_li = match path_li {
     Some(paths) => paths,
     None => {
       let expected_tok = derive_key(DOMAIN_TCP_AUTH, &req.secret);
-      let tcp_cnt = base_cfg.port_cnt.clamp(1, MAX_TCP_FALLBACK_PATH_CNT);
-      let mut out = Vec::with_capacity(tcp_cnt);
+      let tcp_cnt = base_cfg.tcp_conn_cnt.clamp(1, MAX_TCP_CONN_CNT);
       let deadline = Instant::now() + base_cfg.io_timeout;
-      let mut attempt = 0usize;
-      while out.len() < tcp_cnt && attempt < MAX_TCP_ACCEPT_ATTEMPT_CNT {
-        attempt += 1;
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-          return Err(Error::Timeout);
+      struct TcpAuthState {
+        queue: VecDeque<Option<(TcpStream, SocketAddr)>>,
+        in_flight: usize,
+        listener_done: bool,
+      }
+
+      let stop = Rc::new(AbortSource::new());
+      let _stop_guard = AbortOnDrop(Rc::clone(&stop));
+      let state = Rc::new(RefCell::new(TcpAuthState {
+        queue: VecDeque::with_capacity(MAX_TCP_ACCEPT_ATTEMPT_CNT),
+        in_flight: 0,
+        listener_done: false,
+      }));
+      let ready_notify = Rc::new(Notify::new());
+      let accept_stop = Rc::clone(&stop);
+      let accept_state = Rc::clone(&state);
+      let accept_notify = Rc::clone(&ready_notify);
+      let accept_handle = spawn_local(async move {
+        let mut spawned = 0usize;
+        while spawned < MAX_TCP_ACCEPT_ATTEMPT_CNT {
+          let accepted = match select2(accept_stop.aborted(), tcp_listener.accept()).await {
+            Either::Left(()) | Either::Right(Err(_)) => break,
+            Either::Right(Ok(pair)) => pair,
+          };
+          spawned += 1;
+          accept_state.borrow_mut().in_flight += 1;
+          let (mut stream, peer_sa) = accepted;
+          let task_state = Rc::clone(&accept_state);
+          let task_notify = Rc::clone(&accept_notify);
+          let task_stop = Rc::clone(&accept_stop);
+          spawn_local(async move {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let authed = if rem.is_zero() {
+              None
+            } else {
+              match select2(
+                task_stop.aborted(),
+                timeout(rem, stream.read_exact(Box::new([0u8; 32]))),
+              )
+              .await
+              {
+                Either::Right(Ok((Ok(()), got_tok)))
+                  if Blake3Hash::from(*got_tok) == Blake3Hash::from(expected_tok) =>
+                {
+                  Some((stream, peer_sa))
+                }
+                _ => None,
+              }
+            };
+            {
+              let mut st = task_state.borrow_mut();
+              st.in_flight = st.in_flight.saturating_sub(1);
+              st.queue.push_back(authed);
+            }
+            task_notify.notify_one();
+          })
+          .detach();
         }
-        let (mut stream, peer_sa) = timeout(rem, tcp_listener.accept())
-          .await
-          .map_err(|_| Error::Timeout)??;
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-          return Err(Error::Timeout);
-        }
-        let (res, got_tok) = match timeout(rem, stream.read_exact(Box::new([0u8; 32]))).await {
-          Ok(r) => r,
-          Err(_) => continue,
+        accept_state.borrow_mut().listener_done = true;
+        accept_notify.notify_one();
+      });
+
+      let mut authed_li = Vec::with_capacity(tcp_cnt);
+      while authed_li.len() < tcp_cnt {
+        let item = loop {
+          {
+            let mut st = state.borrow_mut();
+            if let Some(entry) = st.queue.pop_front() {
+              break Some(entry);
+            }
+            if st.listener_done && st.in_flight == 0 {
+              break None;
+            }
+          }
+          let wait = ready_notify.notified();
+          let rem = deadline.saturating_duration_since(Instant::now());
+          if rem.is_zero() || timeout(rem, wait).await.is_err() {
+            stop.abort();
+            let _ = accept_handle.await;
+            return Err(Error::Timeout);
+          }
         };
-        if res.is_err() || Blake3Hash::from(*got_tok) != Blake3Hash::from(expected_tok) {
-          continue;
+        let Some(entry) = item else {
+          break;
+        };
+        if let Some(pair) = entry {
+          authed_li.push(pair);
         }
-        let id = LinkId(u32::try_from(out.len() + 1).unwrap_or(u32::MAX));
+      }
+      stop.abort();
+      let _ = accept_handle.await;
+      if authed_li.len() < tcp_cnt {
+        return Err(Error::Auth);
+      }
+      let mut out = Vec::with_capacity(tcp_cnt);
+      for (idx, (stream, peer_sa)) in authed_li.into_iter().enumerate() {
+        let id = LinkId(u32::try_from(idx + 1).unwrap_or(u32::MAX));
         let link = TcpLink::from_stream(stream, id)?;
         out.push(PunchedPath {
           link: QioLink::Tcp(link),
           remote: LinkAddr::from_tcp_addr(peer_sa),
           rtt: Duration::from_millis(1),
         });
-      }
-      if out.len() < tcp_cnt {
-        return Err(Error::Auth);
       }
       out
     }

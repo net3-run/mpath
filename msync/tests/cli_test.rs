@@ -21,7 +21,7 @@ use msync::{
   ConflictPolicy, Error, PayloadDigest, Result as MsyncResult, SyncStats,
   cli::{CommandOpt, CommonOpt, CompressMode, PushOpt, ServeOpt, build_cli, parse_match},
   json::format_stat_json,
-  runner::{build_peer_addr_li, build_sync_config, run_push_cmd, run_serve_notify},
+  runner::{build_sync_config, resolve_peer_addr_li, run_push_cmd, run_serve_notify},
 };
 
 #[ctor::ctor(unsafe)]
@@ -144,6 +144,7 @@ fn spawn_serve_retry(
 fn default_common() -> CommonOpt {
   CommonOpt {
     port_cnt: 4,
+    tcp_conn_cnt: 3,
     worker_cnt: 1,
     pin_cpu: false,
     cc_mode: CongestionMode::Highspeed,
@@ -220,6 +221,7 @@ fn cli_parses_serve_and_shared_flags() -> Void {
   assert_eq!(opt.listen, "127.0.0.1:60100".parse::<SocketAddr>()?);
   assert_eq!(opt.max_session_cnt, Some(1));
   assert_eq!(opt.common.port_cnt, 4);
+  assert_eq!(opt.common.tcp_conn_cnt, 3);
   assert_eq!(opt.common.worker_cnt, 2);
   assert!(!opt.common.pin_cpu);
   assert_eq!(opt.common.cc_mode, CongestionMode::Smooth);
@@ -253,6 +255,8 @@ fn cli_parses_push_pull_sync_variants() -> Void {
     "strong",
     "--ports",
     "8",
+    "--tcp-conns",
+    "6",
     "--json",
   ])?;
   let CommandOpt::Push(push_opt) = push else {
@@ -264,7 +268,33 @@ fn cli_parses_push_pull_sync_variants() -> Void {
   assert_eq!(push_opt.common.cc_mode, CongestionMode::Balanced);
   assert_eq!(push_opt.common.compress, CompressMode::Strong);
   assert_eq!(push_opt.common.port_cnt, 8);
+  assert_eq!(push_opt.common.tcp_conn_cnt, 6);
   assert!(push_opt.common.json);
+
+  assert!(parse_argv(&["msync", "push", "/tmp/a", "127.0.0.1:60000", "--ports", "0"]).is_err());
+  assert!(parse_argv(&["msync", "push", "/tmp/a", "127.0.0.1:60000", "--ports", "9"]).is_err());
+  assert!(
+    parse_argv(&[
+      "msync",
+      "push",
+      "/tmp/a",
+      "127.0.0.1:60000",
+      "--tcp-conns",
+      "0"
+    ])
+    .is_err()
+  );
+  assert!(
+    parse_argv(&[
+      "msync",
+      "push",
+      "/tmp/a",
+      "127.0.0.1:60000",
+      "--tcp-conns",
+      "7"
+    ])
+    .is_err()
+  );
 
   let pull = parse_argv(&[
     "msync",
@@ -518,15 +548,88 @@ fn delete_flag_propagates_deletions_only_when_enabled() -> Void {
 }
 
 #[test]
-fn peer_addr_list_spans_consecutive_ports() -> Void {
-  let base: SocketAddr = "127.0.0.1:60000".parse()?;
-  let addr_li = build_peer_addr_li(base, 4);
-  assert_eq!(addr_li.len(), 4);
-  let ports: Vec<u16> = addr_li
+fn resolve_peer_addr_li_supports_single_entry_and_explicit_port_li() -> Void {
+  let single = resolve_peer_addr_li("127.0.0.1:49102")?;
+  assert_eq!(single.len(), 1);
+  assert_eq!(single[0].to_socket_addr()?.port(), 49_102);
+
+  let explicit = resolve_peer_addr_li("127.0.0.1: 49102, 54311, 38219, 54311, 61004")?;
+  let port_li: Vec<u16> = explicit
     .iter()
     .map(|addr| addr.to_socket_addr().expect("valid").port())
     .collect();
-  assert_eq!(ports, vec![60000, 60001, 60002, 60003]);
+  assert_eq!(port_li, vec![49_102, 54_311, 38_219, 61_004]);
+  assert!(resolve_peer_addr_li("127.0.0.1:0,54311").is_err());
+  assert!(resolve_peer_addr_li("127.0.0.1:49102,0,54311").is_err());
+  OK
+}
+
+#[test]
+fn serve_random_fixed_ports_persist_across_sessions() -> Void {
+  let src_dir = TempDir::new("rand-fix-src")?;
+  let dst_dir = TempDir::new("rand-fix-dst")?;
+  fs::write(src_dir.path().join("a.bin"), vec![0x11u8; 64 * 1024])?;
+
+  let (ready_tx, ready_rx) = channel();
+  let srv_dir = dst_dir.path().to_path_buf();
+  let srv_handle = thread::spawn(move || {
+    run_serve_notify(
+      ServeOpt {
+        dir: srv_dir,
+        listen: "127.0.0.1:0".parse().expect("valid"),
+        max_session_cnt: Some(2),
+        common: default_common(),
+      },
+      Some(ready_tx),
+    )
+  });
+
+  let bound1 = ready_rx
+    .recv_timeout(Duration::from_secs(10))
+    .map_err(|err| anyhow!("serve ready #1 timeout: {err}"))?;
+  assert_ne!(bound1.port(), 0);
+  let stat1 = run_push_cmd(PushOpt {
+    src: src_dir.path().to_path_buf(),
+    peer: bound1.to_string(),
+    common: default_common(),
+  })?;
+  assert!(
+    stat1.ports_used >= 4,
+    "expected expansion across all 4 random ports, got {}",
+    stat1.ports_used
+  );
+
+  let bound2 = ready_rx
+    .recv_timeout(Duration::from_secs(10))
+    .map_err(|err| anyhow!("serve ready #2 timeout: {err}"))?;
+  assert_eq!(
+    bound2, bound1,
+    "OS-assigned entry port must stay fixed across sessions"
+  );
+
+  fs::write(src_dir.path().join("b.bin"), vec![0x22u8; 64 * 1024])?;
+  let stat2 = run_push_cmd(PushOpt {
+    src: src_dir.path().to_path_buf(),
+    peer: bound2.to_string(),
+    common: default_common(),
+  })?;
+  assert!(
+    stat2.ports_used >= 4,
+    "expected session #2 expansion across all 4 ports, got {}",
+    stat2.ports_used
+  );
+
+  let _ = srv_handle
+    .join()
+    .map_err(|_| anyhow!("serve thread panicked"))??;
+  assert_eq!(
+    fs::read(dst_dir.path().join("a.bin"))?,
+    vec![0x11u8; 64 * 1024]
+  );
+  assert_eq!(
+    fs::read(dst_dir.path().join("b.bin"))?,
+    vec![0x22u8; 64 * 1024]
+  );
   OK
 }
 

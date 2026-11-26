@@ -1863,6 +1863,7 @@ dependencies = [
  "ihash 0.2.3",
  "libc",
  "qio_trait",
+ "thiserror",
 ]
 
 [[package]]

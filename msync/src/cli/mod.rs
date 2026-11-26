@@ -16,6 +16,7 @@ use crate::{
 
 pub(super) const DEFAULT_LISTEN: &str = "0.0.0.0:60000";
 pub(super) const DEFAULT_PORT_STR: &str = "4";
+pub(super) const DEFAULT_TCP_CONN_STR: &str = "3";
 pub(super) const DEFAULT_WORKER_STR: &str = "0";
 pub(super) const DEFAULT_REMOTE_BIN: &str = "msync";
 
@@ -68,6 +69,7 @@ impl CompressMode {
 #[derive(Clone, PartialEq, Eq)]
 pub struct CommonOpt {
   pub port_cnt: usize,
+  pub tcp_conn_cnt: usize,
   pub worker_cnt: usize,
   pub pin_cpu: bool,
   pub cc_mode: CongestionMode,
@@ -93,6 +95,7 @@ impl fmt::Debug for CommonOpt {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("CommonOpt")
       .field("port_cnt", &self.port_cnt)
+      .field("tcp_conn_cnt", &self.tcp_conn_cnt)
       .field("worker_cnt", &self.worker_cnt)
       .field("pin_cpu", &self.pin_cpu)
       .field("cc_mode", &self.cc_mode)

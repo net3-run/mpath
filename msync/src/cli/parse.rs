@@ -9,6 +9,7 @@ use super::{
   ServeOpt, ServerOpt, SshTransferOpt, SyncOpt,
 };
 use crate::{
+  engine::{DEFAULT_TCP_CONN_CNT, DEFAULT_UDP_PORT_CNT, MAX_TCP_CONN_CNT, MAX_UDP_PORT_CNT},
   error::{Error, Result},
   proto::ConflictPolicy,
 };
@@ -135,9 +136,23 @@ pub fn parse_match(matched: &ArgMatches) -> Result<CommandOpt> {
 }
 
 fn parse_common(sub: &ArgMatches, positional_subdir: Option<String>) -> Result<CommonOpt> {
-  let port_cnt = sub.get_one::<usize>("ports").copied().unwrap_or(4);
-  if port_cnt == 0 {
-    return Err(Error::InvalidArg("--ports must be >= 1".to_owned()));
+  let port_cnt = sub
+    .get_one::<usize>("ports")
+    .copied()
+    .unwrap_or(DEFAULT_UDP_PORT_CNT);
+  if !(1..=MAX_UDP_PORT_CNT).contains(&port_cnt) {
+    return Err(Error::InvalidArg(format!(
+      "--ports must be in 1..={MAX_UDP_PORT_CNT}"
+    )));
+  }
+  let tcp_conn_cnt = sub
+    .get_one::<usize>("tcp-conns")
+    .copied()
+    .unwrap_or(DEFAULT_TCP_CONN_CNT);
+  if !(1..=MAX_TCP_CONN_CNT).contains(&tcp_conn_cnt) {
+    return Err(Error::InvalidArg(format!(
+      "--tcp-conns must be in 1..={MAX_TCP_CONN_CNT}"
+    )));
   }
   let worker_cnt = sub.get_one::<usize>("workers").copied().unwrap_or(0);
   let pin_cpu = !sub.get_flag("no-pin");
@@ -179,6 +194,7 @@ fn parse_common(sub: &ArgMatches, positional_subdir: Option<String>) -> Result<C
   )?;
   Ok(CommonOpt {
     port_cnt,
+    tcp_conn_cnt,
     worker_cnt,
     pin_cpu,
     cc_mode,

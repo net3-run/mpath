@@ -13,7 +13,7 @@ use std::{
 
 use aok::{OK, Void, anyhow};
 use bytes::Bytes;
-use ihash::hash64;
+use ihash::{HashSet, HashSetExt, hash64};
 use mpath_core::{Chunk, MpConfig, Role, StreamClass};
 use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta,
@@ -27,6 +27,7 @@ use qio::{
   Runtime,
   buf::{IoBuf, IoBufMut, SetLen},
   time::{sleep, timeout},
+  yield_now,
 };
 
 #[ctor::ctor(unsafe)]
@@ -673,6 +674,77 @@ fn qio_from_punched_udp_roundtrip() -> Void {
 
     let _ = cli.handle().close().await;
     srv.handle().close().await?;
+    OK
+  })
+}
+
+#[test]
+fn qio_ephemeral_pool_single_entry_expansion_and_rebind_fixed() -> Void {
+  Runtime::new()?.block_on(async {
+    let port_cnt = 4usize;
+    let cfg = MpConfig {
+      path_max: port_cnt,
+      ..Default::default()
+    };
+
+    let srv = QioMpListener::plan("127.0.0.1:0".parse()?, port_cnt, cfg.clone())
+      .accept()
+      .await?;
+    let srv_addr_li = srv.local_addr_li();
+    assert_eq!(srv_addr_li.len(), port_cnt);
+    let srv_sa_li: Vec<SocketAddr> = srv_addr_li
+      .iter()
+      .map(|a| a.to_socket_addr())
+      .collect::<Result<_, _>>()?;
+    let mut uniq = HashSet::with_capacity(port_cnt);
+    for sa in &srv_sa_li {
+      assert_ne!(sa.port(), 0);
+      assert!(
+        uniq.insert(sa.port()),
+        "duplicate OS-assigned port: {srv_sa_li:?}"
+      );
+    }
+
+    // Client knows only the single entry address `srv_addr_li[0]` and expands to all 4.
+    let cli_link_li = QioUdpLink::bind_pool("127.0.0.1:0".parse()?, port_cnt)?;
+    let cli = QioMpConn::connect(cli_link_li, vec![srv_addr_li[0]], cfg.clone())?;
+    cli.wait_established(IO_TIMEOUT).await?;
+    srv.wait_established(IO_TIMEOUT).await?;
+
+    let expected = make_payload(128 * 1024, 0xA11C_E001);
+    let stream = cli
+      .handle()
+      .open_stream(StreamClass::Highspeed, true)
+      .await?;
+    for chunk in expected.chunks(32 * 1024) {
+      cli
+        .handle()
+        .send(stream, Bytes::copy_from_slice(chunk), false)
+        .await?;
+    }
+    cli.handle().send(stream, Bytes::new(), true).await?;
+    let got = recv_single_stream(srv.handle(), expected.len()).await?;
+    assert_eq!(got, expected);
+
+    let _ = cli.handle().close().await;
+    srv.handle().close().await?;
+    drop(cli);
+    drop(srv);
+    // Let detached RX/TX driver tasks drop `Rc<Core>` and release OS sockets.
+    for _ in 0..4 {
+      yield_now().await;
+    }
+
+    let srv_rebound = QioMpListener::plan_addr_li(srv_sa_li.clone(), cfg)
+      .accept()
+      .await?;
+    let rebound_sa_li: Vec<SocketAddr> = srv_rebound
+      .local_addr_li()
+      .iter()
+      .map(|a| a.to_socket_addr())
+      .collect::<Result<_, _>>()?;
+    assert_eq!(rebound_sa_li, srv_sa_li);
+    srv_rebound.handle().close().await?;
     OK
   })
 }

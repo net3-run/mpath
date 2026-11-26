@@ -35,9 +35,10 @@ pub use chunk::{
   empty_chunk_li, verify_bytes_root, verify_chunk_digest, verify_file_root,
 };
 pub use engine::{
-  SubscriptionSession, SyncConfig, SyncStats, bind_listener, run_bidi_sync, run_bidi_sync_blocking,
-  run_client_conn, run_pull, run_pull_blocking, run_push, run_push_blocking, serve_conn,
-  serve_sync, serve_sync_blocking,
+  DEFAULT_TCP_CONN_CNT, DEFAULT_UDP_PORT_CNT, MAX_TCP_CONN_CNT, MAX_UDP_PORT_CNT,
+  SubscriptionSession, SyncConfig, SyncStats, bind_listener, bind_listener_addr_li, run_bidi_sync,
+  run_bidi_sync_blocking, run_client_conn, run_pull, run_pull_blocking, run_push,
+  run_push_blocking, serve_conn, serve_sync, serve_sync_blocking,
 };
 pub use error::{EXIT_OK, Error, Result};
 pub use ignore::{
