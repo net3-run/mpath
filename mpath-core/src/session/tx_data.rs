@@ -3,15 +3,15 @@ use std::time::{Duration, Instant};
 use mpath_cc::MSS_BYTE;
 
 use super::{
-  rx_seq::{RTX_CAP, build_ack},
-  tx::{LaneBudget, TxOut},
+  rx_seq::{RTX_CAP, build_ack_into},
+  tx::{LaneBudget, TxOut, TxSink},
   tx_sched::{ReinjectReq, best_path, reinject_path},
 };
 use crate::{
   class::StreamClass,
   path::{INLINE_SKIP_LEN, SentBody, SentPacket},
   session::{MpSession, RtxJob},
-  wire::{DATA_HEAD_LEN, FLAG_FIN, HEADER_LEN, Header, PacketKind, SkipSeq},
+  wire::{AckFrame, DATA_HEAD_LEN, FLAG_FIN, HEADER_LEN, Header, PacketKind, SkipSeq},
 };
 
 /// Datagrams one `poll_transmit` may pump, bounding CPU per call.
@@ -80,9 +80,9 @@ pub(crate) fn collect_pto(session: &mut MpSession, now: Instant) {
 /// escape quota may bypass the congestion window: reinjected bytes replace
 /// losses whose loss events already deflated the window, so the excursion is
 /// net-zero and breaks the blocked-window gridlock.
-pub(crate) fn flush_rtx<F: FnMut(usize, &[u8]) -> usize>(
+pub(crate) fn flush_rtx<S: TxSink>(
   session: &mut MpSession,
-  txo: &mut TxOut<F>,
+  txo: &mut TxOut<S>,
   now: Instant,
   budget: &mut LaneBudget,
 ) {
@@ -167,7 +167,7 @@ pub(crate) fn flush_rtx<F: FnMut(usize, &[u8]) -> usize>(
     let header = Header::new(job.kind, conv, seq, ts).with_slot(slot);
     let size = wire_cap.min(u16::MAX as usize) as u16;
     let emitted = session
-      .emit_encoded(path_id, wire_cap, now, txo, |w| {
+      .emit_encoded(path_id, wire_cap, false, now, txo, |w| {
         header.encode(w)?;
         retained_body.encode_into(w)
       })
@@ -236,9 +236,9 @@ pub(crate) fn flush_rtx<F: FnMut(usize, &[u8]) -> usize>(
 
 /// Fresh data, strict `Control > Highspeed > Smooth` priority with the
 /// anti-starvation floor for `Smooth`.
-pub(crate) fn flush_data<F: FnMut(usize, &[u8]) -> usize>(
+pub(crate) fn flush_data<S: TxSink>(
   session: &mut MpSession,
-  txo: &mut TxOut<F>,
+  txo: &mut TxOut<S>,
   now: Instant,
   budget: &mut LaneBudget,
 ) {
@@ -270,9 +270,9 @@ fn payload_floor(session: &MpSession, path_id: usize) -> usize {
 }
 
 /// Sends one datagram from any stream of `class` with single-pass zero-copy encoding.
-fn send_lane<F: FnMut(usize, &[u8]) -> usize>(
+fn send_lane<S: TxSink>(
   session: &mut MpSession,
-  txo: &mut TxOut<F>,
+  txo: &mut TxOut<S>,
   class: StreamClass,
   now: Instant,
   budget: &mut LaneBudget,
@@ -325,25 +325,23 @@ fn send_lane<F: FnMut(usize, &[u8]) -> usize>(
     .saturating_sub(HEADER_LEN)
     .max(data_body_len);
   let wire_cap = HEADER_LEN + (data_body_len + ACK_RESERVE).min(mtu_body_cap);
-  let opt_ack = if session.path_li[path_id].rcv.ack_due {
-    Some(build_ack(session, path_id, now))
-  } else {
-    None
-  };
+  let mut ack = AckFrame::new(0, 0, 0);
+  let has_ack = session.path_li[path_id].rcv.ack_due;
+  if has_ack {
+    build_ack_into(session, path_id, now, &mut ack);
+  }
   let (seq, slot) = {
     let path = &session.path_li[path_id];
     (path.seq, path.slot)
   };
   let header = Header::new(PacketKind::Data, conv, seq, ts).with_slot(slot);
   let mut encoded_ack = false;
-  let ack_has_holes = opt_ack
-    .as_ref()
-    .is_some_and(|a| a.gap_bitmap != 0 || a.nack_cnt > 0);
+  let ack_has_holes = has_ack && (ack.gap_bitmap != 0 || ack.nack_cnt > 0);
   let emitted = session
-    .emit_encoded(path_id, wire_cap, now, txo, |w| {
+    .emit_encoded(path_id, wire_cap, false, now, txo, |w| {
       header.encode(w)?;
       sent_body.encode_into(w)?;
-      if let Some(ref ack) = opt_ack {
+      if has_ack {
         let saved = w.position();
         if w.u8(PacketKind::Ack.to_u8()).is_ok() && ack.encode(w).is_ok() {
           encoded_ack = true;
@@ -404,6 +402,7 @@ fn send_lane<F: FnMut(usize, &[u8]) -> usize>(
       SentPacket::new(PacketKind::Data, class, size, sent_body, now, ts),
     );
   }
+  session.try_reclaim_stream(stream_id);
   // Opportunistic zero-FEC tail clone over a second active path eliminates tail PTO stalls.
   if let Some(tail_body) = tail_clone
     && !txo.blocked()
@@ -423,9 +422,9 @@ fn send_lane<F: FnMut(usize, &[u8]) -> usize>(
 }
 
 /// Emits one best-effort tail clone onto a second active path to cut tail PTO latency.
-fn emit_tail_clone<F: FnMut(usize, &[u8]) -> usize>(
+fn emit_tail_clone<S: TxSink>(
   session: &mut MpSession,
-  txo: &mut TxOut<F>,
+  txo: &mut TxOut<S>,
   class: StreamClass,
   orig: (usize, SkipSeq),
   tail_body: SentBody,
@@ -467,7 +466,7 @@ fn emit_tail_clone<F: FnMut(usize, &[u8]) -> usize>(
   };
   let alt_hdr = Header::new(PacketKind::Data, conv, alt_seq, ts).with_slot(alt_slot);
   if session
-    .emit_encoded(alt_id, alt_wire_cap, now, txo, |w| {
+    .emit_encoded(alt_id, alt_wire_cap, false, now, txo, |w| {
       alt_hdr.encode(w)?;
       tail_body.encode_into(w)
     })

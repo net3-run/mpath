@@ -1,5 +1,5 @@
 use std::{
-  cell::{Cell, RefCell},
+  cell::Cell,
   io::Error as IoError,
   time::{Duration, Instant},
 };
@@ -98,7 +98,7 @@ impl AsyncLink<SlabPage> for QioLink {
 /// Real `qio` reactor host executing pluggable `mpath-punch-*` strategies.
 pub struct QioPunchHost {
   next_id: Cell<u32>,
-  pool: RefCell<LocalSlabPool>,
+  pool: LocalSlabPool,
 }
 
 impl Default for QioPunchHost {
@@ -112,7 +112,7 @@ impl QioPunchHost {
   pub fn new() -> Self {
     Self {
       next_id: Cell::new(1),
-      pool: RefCell::new(LocalSlabPool::new(0)),
+      pool: LocalSlabPool::new(0),
     }
   }
 
@@ -144,11 +144,11 @@ impl PunchHost for QioPunchHost {
   type Link = QioLink;
 
   fn alloc_buf(&self) -> SlabPage {
-    self.pool.borrow_mut().take()
+    self.pool.take()
   }
 
   fn recycle_buf(&self, buf: SlabPage) {
-    self.pool.borrow_mut().put(buf);
+    self.pool.put(buf);
   }
 
   async fn bind_udp(&self, local: &LinkAddr) -> PunchResult<Self::Link> {

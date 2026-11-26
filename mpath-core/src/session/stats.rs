@@ -90,8 +90,8 @@ impl MpSession {
         .max(high.snapshot().loss_ppm.max(smooth.snapshot().loss_ppm));
     }
     st.srtt = srtt.unwrap_or_default();
-    st.buffered = self.stream_of.values().map(|s| s.buffered).sum();
-    st.send_queue = self.stream_of.values().map(|s| s.tx_queued_byte).sum();
+    st.buffered = self.total_rx_buffered;
+    st.send_queue = self.total_tx_queued_byte;
     st
   }
 
@@ -101,10 +101,7 @@ impl MpSession {
     if !self.rtx_li.is_empty() {
       return false;
     }
-    !self
-      .stream_of
-      .values()
-      .any(|s| s.class == class && (!s.tx.is_empty() || s.frag.is_some()))
+    self.pending_tx_byte_by_class[class as usize] == 0
   }
 
   /// Advertised receive window: configured ceiling minus buffered bytes.
@@ -112,7 +109,7 @@ impl MpSession {
     self
       .cfg
       .recv_wnd_clamped()
-      .saturating_sub(self.stream_of.values().map(|s| s.buffered).sum::<u64>())
+      .saturating_sub(self.total_rx_buffered)
       .max(u64::from(self.cfg.mtu_clamped(self.cfg.mtu_base)))
   }
 

@@ -8,8 +8,8 @@ use crate::{
   class::StreamClass,
   error::Result,
   path::PathState,
-  session::{MpSession, SACK_REFRESH, rx_seq::build_ack},
-  wire::{Frame, HEADER_LEN, PacketKind, PathProbe, SkipSeq},
+  session::{MpSession, SACK_REFRESH, rx_seq::build_ack_into},
+  wire::{AckFrame, Frame, HEADER_LEN, PacketKind, PathProbe, SkipSeq},
 };
 
 /// Probe retry spacing.
@@ -91,48 +91,54 @@ impl LaneBudget {
   }
 }
 
-/// Transmit pump output wrapper: counts datagrams and stops on backpressure.
-pub(crate) struct TxOut<'a, F: FnMut(usize, &[u8]) -> usize> {
-  out: &'a mut F,
+/// Direct-encode packet sink allowing caller-owned pooled buffers without an intermediate copy.
+pub trait TxSink {
+  /// Reserves a writable packet buffer of at least `cap` bytes for `path_id`.
+  /// Returning `None` signals backpressure and halts further emission in this round.
+  fn acquire(&mut self, path_id: usize, cap: usize) -> Option<&mut [u8]>;
+
+  /// Commits `len` encoded bytes on `path_id`. Returning `false` signals backpressure.
+  fn commit(&mut self, path_id: usize, len: usize) -> bool;
+
+  /// Aborts a reserved buffer if encoding fails before commit.
+  fn abort(&mut self, _path_id: usize) {}
+}
+
+/// Transmit pump output wrapper: tracks emitted datagram count and backpressure state.
+pub(crate) struct TxOut<'a, S: TxSink> {
+  pub(crate) sink: &'a mut S,
   pub cnt: usize,
   blocked: bool,
 }
 
-impl<'a, F: FnMut(usize, &[u8]) -> usize> TxOut<'a, F> {
-  pub fn new(out: &'a mut F) -> Self {
+impl<'a, S: TxSink> TxOut<'a, S> {
+  pub fn new(sink: &'a mut S) -> Self {
     Self {
-      out,
+      sink,
       cnt: 0,
       blocked: false,
     }
   }
 
-  pub fn emit(&mut self, path_id: usize, buf: &[u8]) -> bool {
-    if self.blocked {
-      return false;
-    }
-    if (self.out)(path_id, buf) == 0 {
-      self.blocked = true;
-      false
-    } else {
-      self.cnt += 1;
-      true
-    }
-  }
-
+  #[inline]
   pub const fn blocked(&self) -> bool {
     self.blocked
   }
+
+  #[inline]
+  pub fn mark_blocked(&mut self) {
+    self.blocked = true;
+  }
 }
 
-/// Emits every schedulable datagram through `out`; strict lane priority
+/// Emits every schedulable datagram through `sink`; strict lane priority
 /// `Control > Highspeed > Smooth`, cross-path reinjection first.
-pub(crate) fn poll_transmit<F: FnMut(usize, &[u8]) -> usize>(
+pub(crate) fn poll_transmit<S: TxSink>(
   session: &mut MpSession,
   now: Instant,
-  out: &mut F,
+  sink: &mut S,
 ) -> usize {
-  let mut txo = TxOut::new(out);
+  let mut txo = TxOut::new(sink);
   if session.is_closed() {
     flush_close(session, &mut txo, now);
     return txo.cnt;
@@ -156,11 +162,7 @@ pub(crate) fn poll_transmit<F: FnMut(usize, &[u8]) -> usize>(
 }
 
 /// Pops control packets queued by the receive path.
-fn flush_pending_ctl<F: FnMut(usize, &[u8]) -> usize>(
-  session: &mut MpSession,
-  txo: &mut TxOut<F>,
-  now: Instant,
-) {
+fn flush_pending_ctl<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Instant) {
   while !txo.blocked() {
     let Some((path_id, kind, frame_li)) = session.pending_ctl.pop_front() else {
       return;
@@ -174,15 +176,12 @@ fn flush_pending_ctl<F: FnMut(usize, &[u8]) -> usize>(
 
 /// Flushes queued `SkipSeq` retirements in reliable batches (up to 64 per datagram)
 /// using a stack buffer with zero heap allocation.
-fn flush_pending_skip<F: FnMut(usize, &[u8]) -> usize>(
-  session: &mut MpSession,
-  txo: &mut TxOut<F>,
-  now: Instant,
-) {
+fn flush_pending_skip<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Instant) {
   const SKIP_BATCH_MAX: usize = 64;
+  let mut ack = AckFrame::new(0, 0, 0);
   while !txo.blocked() && !session.pending_skip.is_empty() {
     let (path_id, _) = best_ack_path(session, 0, now);
-    let ack = build_ack(session, path_id, now);
+    build_ack_into(session, path_id, now, &mut ack);
     let has_holes = ack.gap_bitmap != 0 || ack.nack_cnt > 0;
     let mut batch = [SkipSeq { slot: 0, seq: 0 }; SKIP_BATCH_MAX];
     let mut cnt = 0usize;
@@ -204,11 +203,7 @@ fn flush_pending_skip<F: FnMut(usize, &[u8]) -> usize>(
 }
 
 /// One `Close` per active path, then the session stays quiet.
-fn flush_close<F: FnMut(usize, &[u8]) -> usize>(
-  session: &mut MpSession,
-  txo: &mut TxOut<F>,
-  now: Instant,
-) {
+fn flush_close<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Instant) {
   if !session.close_pending() {
     return;
   }
@@ -226,11 +221,8 @@ fn flush_close<F: FnMut(usize, &[u8]) -> usize>(
 }
 
 /// Decimated ACKs + low-latency cross-path SNACKs when gaps are detected.
-fn flush_ack_li<F: FnMut(usize, &[u8]) -> usize>(
-  session: &mut MpSession,
-  txo: &mut TxOut<F>,
-  now: Instant,
-) {
+fn flush_ack_li<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Instant) {
+  let mut ack = AckFrame::new(0, 0, 0);
   for path_id in 0..session.path_li.len() {
     if txo.blocked() {
       return;
@@ -250,7 +242,7 @@ fn flush_ack_li<F: FnMut(usize, &[u8]) -> usize>(
     if !ack_ready_now(session, path_id) && !delay_due && !hole_refresh {
       continue;
     }
-    let ack = build_ack(session, path_id, now);
+    build_ack_into(session, path_id, now, &mut ack);
     let has_holes = ack.gap_bitmap != 0 || ack.nack_cnt > 0;
     let multi_hole = ack.gap_bitmap.count_ones() >= 2 || ack.nack_cnt >= 2;
     let high_loss = p.lane[0].snapshot().loss_ppm > 50_000;
@@ -280,11 +272,7 @@ fn flush_ack_li<F: FnMut(usize, &[u8]) -> usize>(
 
 /// Reactivates `Probe` paths with lightweight token-0 probes so initial
 /// handshake packet loss never permanently disables a secondary UDP socket.
-fn flush_activate<F: FnMut(usize, &[u8]) -> usize>(
-  session: &mut MpSession,
-  txo: &mut TxOut<F>,
-  now: Instant,
-) {
+fn flush_activate<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Instant) {
   if !session.is_active() {
     return;
   }
@@ -317,11 +305,7 @@ fn flush_activate<F: FnMut(usize, &[u8]) -> usize>(
 }
 
 /// MTU probes on active paths, budget-bounded.
-fn flush_probe<F: FnMut(usize, &[u8]) -> usize>(
-  session: &mut MpSession,
-  txo: &mut TxOut<F>,
-  now: Instant,
-) {
+fn flush_probe<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Instant) {
   if !session.is_active() || session.cfg.mtu_max <= session.cfg.mtu_base {
     return;
   }
@@ -374,9 +358,9 @@ fn flush_probe<F: FnMut(usize, &[u8]) -> usize>(
 }
 
 /// Keepalive ping after a silent period.
-fn flush_keepalive<F: FnMut(usize, &[u8]) -> usize>(
+fn flush_keepalive<S: TxSink>(
   session: &mut MpSession,
-  txo: &mut TxOut<F>,
+  txo: &mut TxOut<S>,
   now: Instant,
   budget: &mut LaneBudget,
 ) {

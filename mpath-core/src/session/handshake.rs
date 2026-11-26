@@ -1,7 +1,4 @@
-use std::{
-  mem,
-  time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use mpath_cc::CongestionMode;
@@ -11,7 +8,10 @@ use crate::{
   class::StreamClass,
   error::Result,
   path::{SentBody, SentPacket},
-  session::{MpSession, Role, SessionState, tx::TxOut},
+  session::{
+    MpSession, Role, SessionState,
+    tx::{TxOut, TxSink},
+  },
   wire::{
     AckFrame, CAP_MTU_PROBE, CAP_MULTI_PATH, CloseReason, Frame, HEADER_LEN, Header, Hello,
     HelloAck, PacketKind, SkipSeq,
@@ -76,11 +76,7 @@ impl MpSession {
   }
 
   /// Queues one `Hello` on every path still without a handshake packet.
-  pub(crate) fn ensure_hello<F: FnMut(usize, &[u8]) -> usize>(
-    &mut self,
-    now: Instant,
-    txo: &mut TxOut<F>,
-  ) {
+  pub(crate) fn ensure_hello<S: TxSink>(&mut self, now: Instant, txo: &mut TxOut<S>) {
     if self.state != SessionState::Handshaking || self.role != Role::Client {
       return;
     }
@@ -94,11 +90,7 @@ impl MpSession {
   }
 
   /// Retransmits the oldest handshake packet per path when due.
-  pub(crate) fn retransmit_hello<F: FnMut(usize, &[u8]) -> usize>(
-    &mut self,
-    now: Instant,
-    txo: &mut TxOut<F>,
-  ) {
+  pub(crate) fn retransmit_hello<S: TxSink>(&mut self, now: Instant, txo: &mut TxOut<S>) {
     if self.state != SessionState::Handshaking {
       return;
     }
@@ -131,7 +123,7 @@ impl MpSession {
       };
       let header = Header::new(PacketKind::Hello, 0, seq, ts).with_slot(slot);
       if self
-        .emit_encoded(path_id, wire_cap, now, txo, |w| {
+        .emit_encoded(path_id, wire_cap, false, now, txo, |w| {
           header.encode(w)?;
           sent.body.encode_into(w)
         })
@@ -219,47 +211,58 @@ impl MpSession {
     Ok(established)
   }
 
-  /// Encodes directly into `self.scratch` and emits through `txo` in one pass.
-  pub(crate) fn emit_encoded<F, E>(
+  /// Encodes directly into a `TxSink`-acquired buffer and commits in one pass.
+  pub(crate) fn emit_encoded<S, E>(
     &mut self,
     path_id: usize,
     wire_cap: usize,
+    copy_raw: bool,
     now: Instant,
-    txo: &mut TxOut<F>,
+    txo: &mut TxOut<S>,
     encode: E,
-  ) -> Option<usize>
+  ) -> Option<(usize, Option<Bytes>)>
   where
-    F: FnMut(usize, &[u8]) -> usize,
+    S: TxSink,
     E: FnOnce(&mut Writer<'_>) -> Result<()>,
   {
-    if path_id >= self.path_li.len() {
+    if txo.blocked() || path_id >= self.path_li.len() {
       return None;
     }
-    let mut scratch = mem::take(&mut self.scratch);
-    if scratch.len() < wire_cap {
-      scratch.resize(wire_cap, 0);
+    let Some(dst) = txo.sink.acquire(path_id, wire_cap) else {
+      txo.mark_blocked();
+      return None;
+    };
+    if dst.len() < wire_cap {
+      txo.sink.abort(path_id);
+      return None;
     }
-    let mut w = Writer::new(&mut scratch[..wire_cap]);
+    let mut w = Writer::new(&mut dst[..wire_cap]);
     let res = encode(&mut w);
     let len = w.position();
-    self.scratch = scratch;
-    if res.is_ok() && txo.emit(path_id, &self.scratch[..len]) {
+    if res.is_err() {
+      txo.sink.abort(path_id);
+      return None;
+    }
+    let raw = copy_raw.then(|| Bytes::copy_from_slice(&dst[HEADER_LEN..len]));
+    if txo.sink.commit(path_id, len) {
+      txo.cnt += 1;
       self.last_xmit = now;
-      Some(len)
+      Some((len, raw))
     } else {
+      txo.mark_blocked();
       None
     }
   }
 
-  /// Encodes and emits an `Ack` + optional `SkipSeq` batch directly into `self.scratch`
+  /// Encodes and emits an `Ack` + optional `SkipSeq` batch directly through `txo`
   /// without boxing `AckFrame` or allocating temporary frame vectors.
-  pub(crate) fn send_ack_packet<F: FnMut(usize, &[u8]) -> usize>(
+  pub(crate) fn send_ack_packet<S: TxSink>(
     &mut self,
     path_id: usize,
     ack: &AckFrame,
     skip_li: &[SkipSeq],
     now: Instant,
-    txo: &mut TxOut<F>,
+    txo: &mut TxOut<S>,
   ) -> bool {
     let eliciting = !skip_li.is_empty();
     let ts = self.ts_us(now);
@@ -273,21 +276,23 @@ impl MpSession {
       (seq, path.slot, wire_cap)
     };
     let header = Header::new(PacketKind::Ack, conv, seq, ts).with_slot(slot);
-    let Some(total_len) = self.emit_encoded(path_id, wire_cap, now, txo, |w| {
-      header.encode(w)?;
-      w.u8(PacketKind::Ack.to_u8())?;
-      ack.encode(w)?;
-      for &skip in skip_li {
-        w.u8(10)?;
-        skip.encode(w)?;
-      }
-      Ok(())
-    }) else {
+    let Some((total_len, raw_opt)) =
+      self.emit_encoded(path_id, wire_cap, eliciting, now, txo, |w| {
+        header.encode(w)?;
+        w.u8(PacketKind::Ack.to_u8())?;
+        ack.encode(w)?;
+        for &skip in skip_li {
+          w.u8(10)?;
+          skip.encode(w)?;
+        }
+        Ok(())
+      })
+    else {
       return false;
     };
     if eliciting {
       let body_len = total_len.saturating_sub(HEADER_LEN);
-      let raw = Bytes::copy_from_slice(&self.scratch[HEADER_LEN..total_len]);
+      let raw = raw_opt.unwrap_or_default();
       let size = body_len.min(u16::MAX as usize) as u16;
       if let Some(path) = self.path_li.get_mut(path_id) {
         let _ = path.next_seq();
@@ -309,13 +314,13 @@ impl MpSession {
 
   /// Sends a control-only packet now, registering ack-eliciting frames in
   /// the flight table. `txo == None` queues instead (receive context).
-  pub(crate) fn send_control_packet<F: FnMut(usize, &[u8]) -> usize>(
+  pub(crate) fn send_control_packet<S: TxSink>(
     &mut self,
     path_id: usize,
     kind: PacketKind,
     frame_li: &[Frame],
     now: Instant,
-    txo: Option<&mut TxOut<F>>,
+    txo: Option<&mut TxOut<S>>,
   ) -> bool {
     let Some(txo) = txo else {
       self.queue_ctl(path_id, kind, frame_li.to_vec());
@@ -342,25 +347,27 @@ impl MpSession {
     let header = Header::new(kind, conv, seq, ts).with_slot(slot);
     let handshake = matches!(kind, PacketKind::Hello | PacketKind::HelloAck);
     let wire_cap = HEADER_LEN + usize::from(mtu);
-    let Some(total_len) = self.emit_encoded(path_id, wire_cap, now, txo, |w| {
-      header.encode(w)?;
-      for frame in frame_li {
-        let saved = w.position();
-        if let Err(err) = frame.encode(w) {
-          if saved <= HEADER_LEN {
-            return Err(err);
+    let Some((total_len, raw_opt)) =
+      self.emit_encoded(path_id, wire_cap, eliciting, now, txo, |w| {
+        header.encode(w)?;
+        for frame in frame_li {
+          let saved = w.position();
+          if let Err(err) = frame.encode(w) {
+            if saved <= HEADER_LEN {
+              return Err(err);
+            }
+            w.rewind(saved);
+            break;
           }
-          w.rewind(saved);
-          break;
         }
-      }
-      Ok(())
-    }) else {
+        Ok(())
+      })
+    else {
       return false;
     };
     if eliciting {
       let body_len = total_len.saturating_sub(HEADER_LEN);
-      let raw = Bytes::copy_from_slice(&self.scratch[HEADER_LEN..total_len]);
+      let raw = raw_opt.unwrap_or_default();
       let size = body_len.min(u16::MAX as usize) as u16;
       if handshake {
         self.handshake_flight_live = true;

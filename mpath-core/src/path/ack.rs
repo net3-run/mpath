@@ -119,16 +119,41 @@ impl LinkPath {
     let prev_highest = self.highest_acked_seq;
     self.flight.drain_below(una, |seq, sent| {
       let rtt_eligible = prev_highest.is_none_or(|prev| seq_ahead(seq, prev));
-      note(seq, &sent);
-      batch.feed(&sent, seq, rtt_eligible);
+      note(seq, sent);
+      batch.feed(sent, seq, rtt_eligible);
     });
-    for range in sack_li {
-      for off in 0..u64::from(range.len) {
-        let seq = range.start.wrapping_add(off as u32);
-        if let Some(sent) = self.flight.remove(seq) {
-          let rtt_eligible = prev_highest.is_none_or(|prev| seq_ahead(seq, prev));
-          note(seq, &sent);
-          batch.feed(&sent, seq, rtt_eligible);
+    if !self.flight.is_empty() {
+      let ring_bounds = self.flight.ring_bounds_if_no_overflow();
+      for range in sack_li {
+        if self.flight.is_empty() {
+          break;
+        }
+        let len = u32::from(range.len);
+        if len == 0 {
+          continue;
+        }
+        let r_end = range.start.wrapping_add(len);
+        let (start, clamped_len) = if let Some((head, tail)) = ring_bounds {
+          if !seq_ahead(r_end, head) || !seq_ahead(tail, range.start) {
+            continue;
+          }
+          let s = if seq_ahead(range.start, head) {
+            range.start
+          } else {
+            head
+          };
+          let e = if seq_ahead(tail, r_end) { r_end } else { tail };
+          (s, e.wrapping_sub(s))
+        } else {
+          (range.start, len)
+        };
+        for off in 0..clamped_len {
+          let seq = start.wrapping_add(off);
+          if let Some(sent) = self.flight.remove(seq) {
+            let rtt_eligible = prev_highest.is_none_or(|prev| seq_ahead(seq, prev));
+            note(seq, &sent);
+            batch.feed(&sent, seq, rtt_eligible);
+          }
         }
       }
     }
@@ -180,12 +205,77 @@ impl LinkPath {
     if highest == una {
       return;
     }
-    let mut check = una;
-    // Require `REORDER_PKT` packets ahead of `check` before declaring loss (`highest` is exclusive).
-    while check != highest
-      && seq_ahead(highest, check.wrapping_add(REORDER_PKT))
-      && batch.lost.len() < cap
-    {
+    let max_span = highest.wrapping_sub(una);
+    if max_span <= REORDER_PKT || self.flight.is_empty() {
+      return;
+    }
+    let limit = una.wrapping_add(max_span - REORDER_PKT);
+    let mut cursor = una;
+    let mut prev_start = una;
+    let mut sorted = true;
+    for range in &sack_li[..prefix_len] {
+      if range.len == 0 {
+        continue;
+      }
+      let r_start = range.start;
+      let r_end = r_start.wrapping_add(u32::from(range.len));
+      if !seq_ahead(r_end, una) {
+        continue;
+      }
+      if seq_ahead(prev_start, r_start) {
+        sorted = false;
+        break;
+      }
+      prev_start = r_start;
+      if seq_ahead(r_start, cursor) {
+        let gap_end = if seq_ahead(r_start, limit) {
+          limit
+        } else {
+          r_start
+        };
+        self.scan_loss_gap(cursor, gap_end, cap, now, batch);
+        if batch.lost.len() >= cap || !seq_ahead(limit, r_start) {
+          return;
+        }
+      }
+      if seq_ahead(r_end, cursor) {
+        cursor = r_end;
+      }
+      if !seq_ahead(limit, cursor) {
+        return;
+      }
+    }
+    if sorted {
+      self.scan_loss_gap(cursor, limit, cap, now, batch);
+    } else {
+      self.scan_loss_gap(una, limit, cap, now, batch);
+    }
+  }
+
+  /// Scans an unsacked gap `[check, end)` clamped to live ring bounds for eligible lost packets.
+  fn scan_loss_gap(
+    &mut self,
+    mut check: u32,
+    mut end: u32,
+    cap: usize,
+    now: Instant,
+    batch: &mut AckBatch,
+  ) {
+    const OVERFLOW_SCAN_MAX: u32 = 8192;
+    if self.flight.is_empty() || !seq_ahead(end, check) {
+      return;
+    }
+    if let Some((head, tail)) = self.flight.ring_bounds_if_no_overflow() {
+      if seq_ahead(head, check) {
+        check = head;
+      }
+      if seq_ahead(end, tail) {
+        end = tail;
+      }
+    } else if end.wrapping_sub(check) > OVERFLOW_SCAN_MAX {
+      end = check.wrapping_add(OVERFLOW_SCAN_MAX);
+    }
+    while seq_ahead(end, check) && batch.lost.len() < cap {
       if self
         .flight
         .get(check)

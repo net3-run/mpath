@@ -200,17 +200,21 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
   }
 }
 
-/// Builds the receiver ack/SNACK for `path_id`, including SACK ranges and the 64-bit gap bitmap.
-pub(crate) fn build_ack(session: &MpSession, path_id: usize, now: Instant) -> AckFrame {
+/// Builds the receiver ack/SNACK for `path_id` into an existing `AckFrame` scratch slot.
+pub(crate) fn build_ack_into(
+  session: &MpSession,
+  path_id: usize,
+  now: Instant,
+  ack: &mut AckFrame,
+) {
   let path = &session.path_li[path_id];
   let delay_us = path
     .rcv
     .ack_from
     .map_or(0, |at| now.saturating_duration_since(at).as_micros() as u32);
-  let mut ack = AckFrame::new(path.rcv.bm.una(), path.rcv.echo_ts, delay_us);
+  ack.reset(path.rcv.bm.una(), path.rcv.echo_ts, delay_us);
   ack.target_slot = path.rcv.peer_slot.unwrap_or(SLOT_SELF);
-  path.rcv.bm.fill_ack(&mut ack, REORDER_PKT, HOLE_MAX);
+  path.rcv.bm.fill_ack(ack, REORDER_PKT, HOLE_MAX);
   ack.recv_rate_bps = session.recv_rate_bps();
   ack.wnd_bytes = session.advertised_wnd();
-  ack
 }

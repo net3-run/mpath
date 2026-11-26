@@ -63,45 +63,43 @@ pub(crate) fn on_datagram(
   }
 }
 
-/// Validates and tallies trailing piggybacked `(Ack | SkipSeq)` frames before state mutation.
-fn scan_trailing(tail: &[u8]) -> Result<(usize, bool, Option<AckFrame>)> {
+/// Validates and tallies trailing piggybacked `(Ack | SkipSeq)` frames into a reusable `AckFrame`.
+/// Returns `(cnt, has_skip, single_ack)`. When `single_ack` is true, `ack` already holds the decoded frame.
+fn validate_trailing(tail: &[u8], ack: &mut AckFrame) -> Result<(usize, bool, bool)> {
   let mut r = Reader::new(tail);
   let mut cnt = 0usize;
   let mut has_skip = false;
-  let mut cached_ack: Option<AckFrame> = None;
+  let mut single_ack = false;
   while !r.is_empty() {
     let tag = r.u8()?;
     if tag == PacketKind::Ack.to_u8() {
-      let ack = AckFrame::decode(&mut r)?;
-      if cnt == 0 && r.is_empty() {
-        cached_ack = Some(ack);
-      } else {
-        cached_ack = None;
-      }
+      ack.decode_into(&mut r)?;
+      single_ack = cnt == 0 && r.is_empty();
     } else if tag == TAG_SKIP_SEQ {
       let _ = SkipSeq::decode(&mut r)?;
       has_skip = true;
-      cached_ack = None;
+      single_ack = false;
     } else {
       return Err(Error::Frame);
     }
     cnt += 1;
   }
-  Ok((cnt, has_skip, cached_ack))
+  Ok((cnt, has_skip, single_ack))
 }
 
 fn dispatch_trailing(
   session: &mut MpSession,
   path_id: usize,
   tail: &[u8],
+  ack: &mut AckFrame,
   now: Instant,
 ) -> Result<()> {
   let mut r = Reader::new(tail);
   while !r.is_empty() {
     let tag = r.u8()?;
     if tag == PacketKind::Ack.to_u8() {
-      let ack = AckFrame::decode(&mut r)?;
-      on_ack(session, path_id, &ack, now);
+      ack.decode_into(&mut r)?;
+      on_ack(session, path_id, ack, now);
     } else if tag == TAG_SKIP_SEQ {
       let skip = SkipSeq::decode(&mut r)?;
       on_skip_seq(session, path_id, skip);
@@ -171,17 +169,19 @@ fn on_data_pkt(
   };
   let tail_off = reader.position();
   let tail = &data[tail_off..];
-  let (tail_cnt, _has_skip, cached_ack) = if tail.is_empty() {
-    (0, false, None)
-  } else {
-    scan_trailing(tail)?
-  };
+  if tail.is_empty() {
+    apply_rx_seq(session, path_id, &header, false, true, now);
+    on_data(session, path_id, frame, now);
+    return Ok(1);
+  }
+  let mut ack = AckFrame::new(0, 0, 0);
+  let (tail_cnt, _has_skip, single_ack) = validate_trailing(tail, &mut ack)?;
   apply_rx_seq(session, path_id, &header, false, true, now);
   on_data(session, path_id, frame, now);
-  if let Some(ack) = cached_ack {
+  if single_ack {
     on_ack(session, path_id, &ack, now);
   } else if tail_cnt > 0 {
-    dispatch_trailing(session, path_id, tail, now)?;
+    dispatch_trailing(session, path_id, tail, &mut ack, now)?;
   }
   Ok(1 + tail_cnt)
 }
@@ -198,20 +198,23 @@ fn on_ack_pkt(
   if reader.u8()? != PacketKind::Ack.to_u8() {
     return Err(Error::Frame);
   }
-  let ack = AckFrame::decode(reader)?;
+  let mut ack = AckFrame::new(0, 0, 0);
+  ack.decode_into(reader)?;
   let tail_off = reader.position();
   let tail = &data[tail_off..];
-  let (tail_cnt, has_skip_seq, cached_second_ack) = if tail.is_empty() {
-    (0, false, None)
-  } else {
-    scan_trailing(tail)?
-  };
+  if tail.is_empty() {
+    apply_rx_seq(session, path_id, &header, true, false, now);
+    on_ack(session, path_id, &ack, now);
+    return Ok(1);
+  }
+  let mut ack2 = AckFrame::new(0, 0, 0);
+  let (tail_cnt, has_skip_seq, single_ack) = validate_trailing(tail, &mut ack2)?;
   apply_rx_seq(session, path_id, &header, !has_skip_seq, has_skip_seq, now);
   on_ack(session, path_id, &ack, now);
-  if let Some(ack2) = cached_second_ack {
+  if single_ack {
     on_ack(session, path_id, &ack2, now);
   } else if tail_cnt > 0 {
-    dispatch_trailing(session, path_id, tail, now)?;
+    dispatch_trailing(session, path_id, tail, &mut ack2, now)?;
   }
   Ok(1 + tail_cnt)
 }
@@ -297,48 +300,38 @@ fn dispatch(session: &mut MpSession, path_id: usize, frame: Frame, now: Instant)
 fn on_data(session: &mut MpSession, path_id: usize, data: DataFrame, now: Instant) {
   let len = data.payload.len();
   let is_fin = data.fin();
+  if session.is_rx_stream_closed(data.stream_id) {
+    if let Some(path) = session.path_li.get_mut(path_id) {
+      path.rcv.rx_byte = path.rcv.rx_byte.saturating_add(len as u64);
+    }
+    return;
+  }
   let recv_wnd = session.cfg.recv_wnd_clamped();
-  session.ensure_stream(data.stream_id, !data.unordered_ok());
-  let (first, rest) = {
-    let Some(stream) = session.stream_mut(data.stream_id) else {
-      return;
-    };
-    if stream.buffered + len as u64 > recv_wnd {
-      // Beyond the advertised window: drop the bytes but flush ACKs promptly.
-      if let Some(path) = session.path_li.get_mut(path_id) {
-        path.rcv.ack_immediate = true;
-      }
-      return;
-    }
-    stream.on_data(
-      data.msg_seq,
-      data.frag_offset,
-      data.msg_len,
+  let Some(delivered_bytes) = session.on_rx_data(
+    super::stream::RxFrag {
+      stream_id: data.stream_id,
+      ordered: !data.unordered_ok(),
+      msg_seq: data.msg_seq,
+      frag_offset: data.frag_offset,
+      msg_len: data.msg_len,
       is_fin,
-      data.payload,
-    );
-    let first = stream.poll_chunk();
-    let mut rest: Option<Vec<_>> = None;
-    if first.is_some() {
-      while let Some(c) = stream.poll_chunk() {
-        rest.get_or_insert_with(Vec::new).push(c);
-      }
+      data: data.payload,
+    },
+    recv_wnd,
+  ) else {
+    // Beyond the advertised window: drop the bytes but flush ACKs promptly.
+    if let Some(path) = session.path_li.get_mut(path_id) {
+      path.rcv.ack_immediate = true;
     }
-    (first, rest)
+    return;
   };
   if let Some(path) = session.path_li.get_mut(path_id) {
     path.rcv.rx_byte = path.rcv.rx_byte.saturating_add(len as u64);
   }
-  if let Some(chunk) = first {
-    session.push_rate_byte(chunk.data.len(), now);
-    session.push_chunk(chunk);
+  if delivered_bytes > 0 {
+    session.push_rate_byte(delivered_bytes, now);
   }
-  if let Some(chunk_li) = rest {
-    for chunk in chunk_li {
-      session.push_rate_byte(chunk.data.len(), now);
-      session.push_chunk(chunk);
-    }
-  }
+  session.try_reclaim_stream(data.stream_id);
   if is_fin && let Some(path) = session.path_li.get_mut(path_id) {
     path.rcv.ack_immediate = true;
   }

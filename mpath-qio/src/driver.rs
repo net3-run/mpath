@@ -7,15 +7,17 @@ use std::{
   mem,
   pin::{Pin, pin},
   rc::Rc,
+  result::Result as StdResult,
   task::{Context, Poll},
   time::{Duration, Instant},
 };
 
 use bytes::{Bytes, BytesMut};
+use ihash::HashMap;
 #[cfg(unix)]
 use libc::EBADF;
 use mpath_core::{
-  Chunk, Error, MpSession, Result, Role, SessionState, SessionStats,
+  Chunk, Error, MpSession, Role, SessionState, SessionStats, TxSink,
   wire::{CloseReason, PacketKind},
 };
 use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkKind};
@@ -42,7 +44,7 @@ const BURST_ROUND_MAX: u16 = 4;
 /// Pages preallocated per reactor `LocalSlabPool`.
 pub(super) const SLAB_PREALLOC: usize = 64;
 /// Contiguous arena chunk capacity for zero-copy inbound `PacketKind::Data` slicing.
-pub(super) const RX_ARENA_CAP: usize = 32 * 1024;
+pub(super) const RX_ARENA_CAP: usize = 256 * 1024;
 /// Max non-blocking UDP datagrams drained per RX completion wakeup.
 const RX_DRAIN_MAX: usize = 31;
 /// Batch size for non-blocking `recvmmsg` / `sendmmsg` calls.
@@ -58,9 +60,44 @@ const GSO_SEG_MIN: usize = 64;
 const DISCONNECT_DRAIN_MAX: Duration = Duration::from_secs(1);
 /// Minimum interval between unchanged state snapshots published to callers.
 const PUB_INTERVAL: Duration = Duration::from_millis(20);
-/// Interval and idle page retention budget for periodic slab pool shrinking.
+/// Interval for advising the OS to reclaim idle arena physical pages.
 const SHRINK_INTERVAL: Duration = Duration::from_secs(5);
-const SHRINK_KEEP: usize = 256;
+
+struct SlabTxSink<'a> {
+  pool: &'a LocalSlabPool,
+  bucket_li: &'a mut Vec<VecDeque<SlabPage>>,
+  staged: Option<SlabPage>,
+  did_tx: bool,
+}
+
+impl TxSink for SlabTxSink<'_> {
+  #[inline]
+  fn acquire(&mut self, _path_id: usize, cap: usize) -> Option<&mut [u8]> {
+    let mut page = self.pool.take_for(cap)?;
+    page.prepare_len(cap);
+    self.staged = Some(page);
+    self.staged.as_mut().map(SlabPage::as_mut_slice)
+  }
+
+  #[inline]
+  fn commit(&mut self, path_id: usize, len: usize) -> bool {
+    let Some(mut page) = self.staged.take() else {
+      return false;
+    };
+    page.truncate(len);
+    if self.bucket_li.len() <= path_id {
+      self.bucket_li.resize_with(path_id + 1, VecDeque::new);
+    }
+    self.bucket_li[path_id].push_back(page);
+    self.did_tx = true;
+    true
+  }
+
+  #[inline]
+  fn abort(&mut self, _path_id: usize) {
+    self.staged = None;
+  }
+}
 
 /// True only when a socket error means the link/fd is permanently dead;
 /// transient ICMP errors (`ECONNREFUSED`, `EMSGSIZE`, `EHOSTUNREACH`,
@@ -165,12 +202,13 @@ impl<F: Future> Future for OrStop<'_, F> {
 pub(crate) struct Core<L: AsyncLink<SlabPage>> {
   pub session: RefCell<MpSession>,
   pub inbox: RefCell<Vec<InPkt>>,
-  pub pool: RefCell<LocalSlabPool>,
+  pub pool: LocalSlabPool,
   pub tx_bucket_li: RefCell<Vec<VecDeque<SlabPage>>>,
   pub pending_send: RefCell<VecDeque<(u32, Bytes, bool)>>,
   pub rx_arena: RefCell<BytesMut>,
   pub stop: AbortSource,
   pub disconnected_deadline: Cell<Option<Instant>>,
+  pub base: Instant,
   pub last_pub: Cell<Instant>,
   pub last_pub_state: Cell<u8>,
   pub last_shrink: Cell<Instant>,
@@ -178,6 +216,8 @@ pub(crate) struct Core<L: AsyncLink<SlabPage>> {
   pub link_li: Vec<L>,
   /// Path id -> `(link_idx, remote)`; mirrored for the transmit pump.
   pub bind_li: RefCell<Vec<(usize, LinkAddr)>>,
+  /// Reverse O(1) lookup `(link_idx, remote) -> path_id`.
+  pub path_map: RefCell<HashMap<(usize, LinkAddr), usize>>,
   /// Held `Chunk` when `chunk_tx` is temporarily full; retried next round.
   pub pending_chunk: RefCell<Option<Chunk>>,
   pub chunk_tx: super::shard::ChunkTx,
@@ -188,11 +228,7 @@ pub(crate) struct Core<L: AsyncLink<SlabPage>> {
 
 impl<L: AsyncLink<SlabPage>> Core<L> {
   fn find_path(&self, link_idx: usize, remote: LinkAddr) -> Option<usize> {
-    self
-      .bind_li
-      .borrow()
-      .iter()
-      .position(|(idx, r)| *idx == link_idx && *r == remote)
+    self.path_map.borrow().get(&(link_idx, remote)).copied()
   }
 
   fn register_path(&self, link_idx: usize, remote: LinkAddr, now: Instant) -> Option<usize> {
@@ -210,6 +246,10 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
     if path_id == bind_li.len() {
       bind_li.push((link_idx, remote));
     }
+    self
+      .path_map
+      .borrow_mut()
+      .insert((link_idx, remote), path_id);
     Some(path_id)
   }
 
@@ -251,9 +291,9 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
     }
   }
 
-  fn enqueue_send(&self, stream: u32, data: Bytes, fin: bool) -> Result<()> {
+  fn enqueue_send(&self, stream: u32, data: Bytes, fin: bool) -> StdResult<(), (Error, Bytes)> {
     let mut session = self.session.borrow_mut();
-    session.queue_send(stream, data)?;
+    session.queue_send_or_return(stream, data)?;
     if fin {
       let _ = session.finish_stream(stream);
     }
@@ -264,11 +304,8 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
   fn apply_cmd_li(&self, now: Instant) {
     let mut pending = mem::take(&mut *self.pending_send.borrow_mut());
     while let Some((stream, data, fin)) = pending.pop_front() {
-      if matches!(
-        self.enqueue_send(stream, data.clone(), fin),
-        Err(Error::WindowFull)
-      ) {
-        pending.push_front((stream, data, fin));
+      if let Err((Error::WindowFull, returned)) = self.enqueue_send(stream, data, fin) {
+        pending.push_front((stream, returned, fin));
         *self.pending_send.borrow_mut() = pending;
         return;
       }
@@ -279,14 +316,11 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
     loop {
       match self.cmd_rx.try_recv() {
         Ok(ShardCmd::Send { stream, data, fin }) => {
-          if matches!(
-            self.enqueue_send(stream, data.clone(), fin),
-            Err(Error::WindowFull)
-          ) {
+          if let Err((Error::WindowFull, returned)) = self.enqueue_send(stream, data, fin) {
             self
               .pending_send
               .borrow_mut()
-              .push_back((stream, data, fin));
+              .push_back((stream, returned, fin));
             return;
           }
         }
@@ -323,8 +357,8 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
 
   /// Feeds inbound datagrams into the session and returns slab pages to the pool.
   fn drain_inbox(&self, now: Instant) {
-    let inbox = mem::take(&mut *self.inbox.borrow_mut());
-    for pkt in inbox {
+    let mut inbox = mem::take(&mut *self.inbox.borrow_mut());
+    for pkt in inbox.drain(..) {
       if let Some(path_id) = self.route(pkt.link_idx, pkt.src, now) {
         let slice = pkt.page.as_slice();
         if slice.len() >= 2 && slice[1] == PacketKind::Data.to_u8() {
@@ -344,7 +378,11 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
           let _ = self.session.borrow_mut().on_datagram(path_id, slice, now);
         }
       }
-      self.pool.borrow_mut().put(pkt.page);
+      self.pool.put(pkt.page);
+    }
+    let mut cur = self.inbox.borrow_mut();
+    if cur.is_empty() {
+      *cur = inbox;
     }
   }
 
@@ -414,10 +452,9 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
       Some(Ok(_))
     );
     if ok {
-      let mut pool = self.pool.borrow_mut();
       for _ in 0..run {
         if let Some(page) = queue.pop_front() {
-          pool.put(page);
+          self.pool.put(page);
         }
       }
     }
@@ -437,10 +474,9 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
     match link.try_send_mmsg(&remote, &pkt_arr[..batch_cnt]) {
       Some(Ok(sent)) if sent > 0 => {
         let take = sent.min(batch_cnt);
-        let mut pool = self.pool.borrow_mut();
         for _ in 0..take {
           if let Some(page) = queue.pop_front() {
-            pool.put(page);
+            self.pool.put(page);
           }
         }
         true
@@ -463,7 +499,7 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
         break;
       };
       if let Some(res) = link.try_send_to(&remote, page.as_slice()) {
-        self.pool.borrow_mut().put(page);
+        self.pool.put(page);
         if let Err(ref err) = res
           && is_fatal_tx_err(err)
         {
@@ -471,7 +507,7 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
         }
       } else {
         let (res, returned) = link.send_to(&remote, page).await;
-        self.pool.borrow_mut().put(returned);
+        self.pool.put(returned);
         if let Err(ref err) = res
           && is_fatal_tx_err(err)
         {
@@ -479,12 +515,7 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
         }
       }
     }
-    if !queue.is_empty() {
-      let mut pool = self.pool.borrow_mut();
-      while let Some(page) = queue.pop_front() {
-        pool.put(page);
-      }
-    }
+    queue.clear();
   }
 
   /// One driver round; returns `(alive, emitted_any)`.
@@ -502,25 +533,21 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
     {
       self.session.borrow_mut().close(CloseReason::Normal, now);
     }
-    // Collect datagrams first into per-path queues: the emit closure cannot await.
+    // Encode datagrams directly into pooled slab pages via `TxSink`.
     let mut bucket_li = mem::take(&mut *self.tx_bucket_li.borrow_mut());
     for q in &mut bucket_li {
       q.clear();
     }
-    let mut did_tx = false;
-    self
-      .session
-      .borrow_mut()
-      .poll_transmit(now, &mut |path_id, buf| {
-        let mut page = self.pool.borrow_mut().take();
-        page.copy_from(buf);
-        if bucket_li.len() <= path_id {
-          bucket_li.resize_with(path_id + 1, VecDeque::new);
-        }
-        bucket_li[path_id].push_back(page);
-        did_tx = true;
-        buf.len()
-      });
+    let did_tx = {
+      let mut sink = SlabTxSink {
+        pool: &self.pool,
+        bucket_li: &mut bucket_li,
+        staged: None,
+        did_tx: false,
+      };
+      self.session.borrow_mut().poll_transmit_into(now, &mut sink);
+      sink.did_tx
+    };
     if did_tx {
       for want_reliable in [false, true] {
         for (path_id, queue) in bucket_li.iter_mut().enumerate() {
@@ -536,10 +563,7 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
               self.flush_path_queue(link, remote, queue).await;
             }
           } else if !want_reliable {
-            let mut pool = self.pool.borrow_mut();
-            while let Some(page) = queue.pop_front() {
-              pool.put(page);
-            }
+            queue.clear();
           }
         }
       }
@@ -562,7 +586,8 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
     }
     if now.saturating_duration_since(self.last_shrink.get()) >= SHRINK_INTERVAL {
       self.last_shrink.set(now);
-      self.pool.borrow_mut().shrink_to(SHRINK_KEEP);
+      let now_ns = now.saturating_duration_since(self.base).as_nanos() as u64;
+      let _ = self.pool.trim_idle_rss(now_ns);
     }
     let (alive, closed_ready) = {
       let session = self.session.borrow();
@@ -590,7 +615,7 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       let mut rx_batch_page: Vec<SlabPage> = Vec::with_capacity(RX_MMSG_BATCH);
       let mut out_arr = [(0usize, LinkAddr::unspec(LinkKind::UdpV4)); RX_MMSG_BATCH];
       loop {
-        let page = { core.pool.borrow_mut().take() };
+        let page = core.pool.take();
         let Some((res, mut page)) = ({
           let wait = core.stop.aborted();
           let mut fut = pin!(link.recv_from(page));
@@ -605,7 +630,7 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         let (len, src) = match res {
           Ok(res) => res,
           Err(err) => {
-            core.pool.borrow_mut().put(page);
+            core.pool.put(page);
             if core.stop.is_aborted() || is_fatal_rx_err(&err) {
               break;
             }
@@ -635,13 +660,10 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         if use_mmsg {
           while drained < RX_DRAIN_MAX {
             let need = (RX_DRAIN_MAX - drained).min(RX_MMSG_BATCH);
-            if rx_batch_page.len() < need {
-              let mut pool = core.pool.borrow_mut();
-              while rx_batch_page.len() < need {
-                let mut batch_page = pool.take();
-                batch_page.prepare_for_rx();
-                rx_batch_page.push(batch_page);
-              }
+            while rx_batch_page.len() < need {
+              let mut batch_page = core.pool.take();
+              batch_page.prepare_for_rx();
+              rx_batch_page.push(batch_page);
             }
             let mmsg_res = {
               let mut it = rx_batch_page.iter_mut();
@@ -675,10 +697,7 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
               }
               None => {
                 use_mmsg = false;
-                let mut pool = core.pool.borrow_mut();
-                for rem in rx_batch_page.drain(..) {
-                  pool.put(rem);
-                }
+                rx_batch_page.clear();
                 break;
               }
               Some(Err(_)) => {
@@ -689,10 +708,10 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         }
         if !use_mmsg {
           while drained < RX_DRAIN_MAX {
-            let mut extra_page = core.pool.borrow_mut().take();
+            let mut extra_page = core.pool.take();
             extra_page.prepare_for_rx();
             let Some(Ok((n, extra_src))) = link.try_recv_from(extra_page.as_mut_slice()) else {
-              core.pool.borrow_mut().put(extra_page);
+              core.pool.put(extra_page);
               break;
             };
             extra_page.truncate(n);
@@ -715,11 +734,12 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
   }
   spawn_local(async move {
     let mut burst_round = 0u16;
+    let mut now = Instant::now();
     loop {
       // Drain pre-drive cross-core wakeups before inbox/command handling so wakeups
       // arriving during async `send_to` stay armed for the next wait.
       while sig_rx.try_recv().is_ok() {}
-      let (alive, did_tx) = core.drive(Instant::now()).await;
+      let (alive, did_tx) = core.drive(now).await;
       if !alive {
         core.stop.abort();
         for reply in core.close_waiter_li.borrow_mut().drain(..) {
@@ -733,9 +753,12 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
           burst_round = 0;
           yield_now().await;
         }
+        now = Instant::now();
         continue;
       }
-      let now = Instant::now();
+      if did_tx {
+        now = Instant::now();
+      }
       let horizon = now + TICK_MAX;
       let deadline = core
         .session
@@ -746,27 +769,32 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         if did_tx {
           burst_round = 0;
           yield_now().await;
+          now = Instant::now();
           continue;
         }
         now + SPIN_FLOOR
       } else {
         deadline
       };
-      let before = Instant::now();
+      let before = now;
       let _ = timeout_at(
         effective,
         select2(core.local_notify.notified(), sig_rx.recv()),
       )
       .await;
-      if Instant::now().saturating_duration_since(before) < Duration::from_micros(50) {
+      let after = Instant::now();
+      if after.saturating_duration_since(before) < Duration::from_micros(50) {
         burst_round += 1;
         if burst_round >= BURST_ROUND_MAX {
           burst_round = 0;
           yield_now().await;
+          now = Instant::now();
+          continue;
         }
       } else {
         burst_round = 0;
       }
+      now = after;
     }
   })
   .detach();

@@ -29,20 +29,20 @@
 
 ### 已完成 (`done/`)
 
-| 编号  | 标题                                                          | 状态             | 文档                                                                  |
-| ----- | ------------------------------------------------------------- | ---------------- | --------------------------------------------------------------------- |
-| `001` | `compio`/`crossfire` 全量迁移至 `qio` 与零拷贝运行时          | Done (`3e1868a`) | [001](./done/001_qio_migration_and_zero_copy_runtime.md)              |
-| `002` | 操作系统随机固定端口池与 UDP/TCP 解耦并发                     | Done (`12a7a93`) | [002](./done/002_random_fixed_port_and_udp_tcp_concurrency.md)        |
-| `003` | 全工作区 `clippy.toml` 零原子/零锁门禁与奥卡姆剃刀 Crate 合并 | Done             | [003](./done/003_clippy_zero_atomic_and_occam_crate_consolidation.md) |
+| 编号  | 标题                                                                   | 状态             | 文档                                                                    |
+| ----- | ---------------------------------------------------------------------- | ---------------- | ----------------------------------------------------------------------- |
+| `001` | `compio`/`crossfire` 全量迁移至 `qio` 与零拷贝运行时                   | Done (`3e1868a`) | [001](./done/001_qio_migration_and_zero_copy_runtime.md)                |
+| `002` | 操作系统随机固定端口池与 UDP/TCP 解耦并发                              | Done (`12a7a93`) | [002](./done/002_random_fixed_port_and_udp_tcp_concurrency.md)          |
+| `003` | 全工作区 `clippy.toml` 零原子/零锁门禁与奥卡姆剃刀 Crate 合并          | Done             | [003](./done/003_clippy_zero_atomic_and_occam_crate_consolidation.md)   |
+| `004` | `mpath-core`/`mpath-qio` 热路径 $O(1)$ 数据结构与零拷贝 `qio_buf` 重构 | Done             | [004](./done/004_mpath_core_hotpath_o1_structures_and_zero_copy_qio.md) |
 
 ### 待办 (`todo/`)
 
-| 编号  | 标题                                                                   | 依赖         | 优先级 | 文档                                                                    |
-| ----- | ---------------------------------------------------------------------- | ------------ | ------ | ----------------------------------------------------------------------- |
-| `004` | `mpath-core`/`mpath-qio` 热路径 $O(1)$ 数据结构与零拷贝 `qio_buf` 重构 | `003`        | P0     | [004](./todo/004_mpath_core_hotpath_o1_structures_and_zero_copy_qio.md) |
-| `005` | `qio` 亚毫秒 Pacing、`UDP_GRO`/`recvmmsg` 批处理与无阻塞 TX 调度       | `003`, `004` | P0     | [005](./todo/005_qio_subms_pacing_gro_and_tx_nonblocking.md)            |
-| `006` | `msync` SOTA VectorCDC/`ihash` 引擎、`mtime`/RBSR 修复与精简协议帧     | `003`, `004` | P0     | [006](./todo/006_msync_sota_cdc_ihash_and_delta_protocol.md)            |
-| `007` | Aspera/Raysync 风格自适应拥塞控制（无喷泉码）与 ECF/BLEST 多路径调度   | `004`, `005` | P1     | [007](./todo/007_aspera_raysync_adaptive_cc_and_mp_scheduler.md)        |
-| `008` | 移植 EasyTier 打洞策略与 `~/.config/action` 全服务器两两实测矩阵       | `003`        | P1     | [008](./todo/008_easytier_nat_punch_and_all_pairs_server_matrix.md)     |
-| `009` | 广域网高保真仿真对齐与 CPU/零堆分配 Profiling 体系                     | `004`..`007` | P1     | [009](./todo/009_wan_sim_calibration_and_cpu_alloc_profiling.md)        |
-| `010` | SSH 测试前后置清理固化与广域网基准（仅对标 `rsync`）                   | `005`..`009` | P1     | [010](./todo/010_wan_bench_vs_rsync_and_ssh_cleanup_hardening.md)       |
+| 编号  | 标题                                                                 | 依赖         | 优先级 | 文档                                                                |
+| ----- | -------------------------------------------------------------------- | ------------ | ------ | ------------------------------------------------------------------- |
+| `005` | `qio` 亚毫秒 Pacing、`UDP_GRO`/`recvmmsg` 批处理与无阻塞 TX 调度     | `003`, `004` | P0     | [005](./todo/005_qio_subms_pacing_gro_and_tx_nonblocking.md)        |
+| `006` | `msync` SOTA VectorCDC/`ihash` 引擎、`mtime`/RBSR 修复与精简协议帧   | `003`, `004` | P0     | [006](./todo/006_msync_sota_cdc_ihash_and_delta_protocol.md)        |
+| `007` | Aspera/Raysync 风格自适应拥塞控制（无喷泉码）与 ECF/BLEST 多路径调度 | `004`, `005` | P1     | [007](./todo/007_aspera_raysync_adaptive_cc_and_mp_scheduler.md)    |
+| `008` | 移植 EasyTier 打洞策略与 `~/.config/action` 全服务器两两实测矩阵     | `003`        | P1     | [008](./todo/008_easytier_nat_punch_and_all_pairs_server_matrix.md) |
+| `009` | 广域网高保真仿真对齐与 CPU/零堆分配 Profiling 体系                   | `004`..`007` | P1     | [009](./todo/009_wan_sim_calibration_and_cpu_alloc_profiling.md)    |
+| `010` | SSH 测试前后置清理固化与广域网基准（仅对标 `rsync`）                 | `005`..`009` | P1     | [010](./todo/010_wan_bench_vs_rsync_and_ssh_cleanup_hardening.md)   |

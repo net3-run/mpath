@@ -507,16 +507,16 @@ fn qio_cross_thread_shard_handle() -> Void {
 /// (d) Zero-leak `LocalSlabPool` checkout/recycle and `IoBuf`/`IoBufMut` traits.
 #[test]
 fn slab_pool_zero_leak_roundtrip() -> Void {
-  let mut pool = LocalSlabPool::new(4);
-  assert_eq!(pool.free_len(), 4);
-  assert_eq!(pool.alloc_cnt(), 4);
+  let pool = LocalSlabPool::new(4);
+  assert_eq!(pool.live_block_cnt(), 0);
+  let base_mapped = pool.mapped_byte_cnt();
+  assert!(base_mapped >= SLAB_CAP * 64);
 
   let mut checked = Vec::with_capacity(5);
   for _ in 0..5 {
     checked.push(pool.take());
   }
-  assert_eq!(pool.free_len(), 0);
-  assert_eq!(pool.alloc_cnt(), 5);
+  assert_eq!(pool.live_block_cnt(), 5);
 
   // Verify `IoBufMut` + `SetLen` + `IoBuf` contract on a pooled `SlabPage`.
   {
@@ -538,10 +538,9 @@ fn slab_pool_zero_leak_roundtrip() -> Void {
   for page in checked {
     pool.put(page);
   }
-  assert_eq!(pool.free_len(), 5);
-  assert_eq!(pool.alloc_cnt(), 5);
+  assert_eq!(pool.live_block_cnt(), 0);
 
-  // Recycled pages reuse existing allocations with zero new allocations.
+  // Recycled pages reuse existing arena mappings with zero new arena maps.
   let sample = b"mp-slab-io-buf";
   for _ in 0..64 {
     let mut p = pool.take();
@@ -550,8 +549,9 @@ fn slab_pool_zero_leak_roundtrip() -> Void {
     assert_eq!(p.len(), sample.len());
     pool.put(p);
   }
-  assert_eq!(pool.free_len(), 5);
-  assert_eq!(pool.alloc_cnt(), 5);
+  assert_eq!(pool.live_block_cnt(), 0);
+  assert_eq!(pool.mapped_byte_cnt(), base_mapped);
+  let _ = pool.trim_idle_rss(10_000_000_000);
   OK
 }
 

@@ -27,7 +27,7 @@ pub enum LinkKind {
   TcpV6 = 8,
   /// Dual-stack TCP carrier.
   TcpDual = 9,
-  /// Third-party transport identified by `raw`.
+  /// Third-party transport address.
   Custom = 255,
 }
 
@@ -197,7 +197,7 @@ impl From<LinkId> for u32 {
 }
 
 /// Fixed wire size of [`LinkAddr`].
-pub const ADDR_WIRE_LEN: usize = 1 + 2 + 16 + 4 + 1 + 64;
+pub const ADDR_WIRE_LEN: usize = 1 + 2 + 16 + 4;
 
 /// IPv4 is always stored v4-mapped (`::ffff:a.b.c.d`) so one field serves
 /// both families.
@@ -208,8 +208,7 @@ const IPV4_MAP16: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0,
 
 /// Opaque datagram endpoint.
 ///
-/// For `UdpV4`/`UdpV6` it round-trips through [`SocketAddr`]; for
-/// `LinkKind::Custom` it is an opaque tag carried in `raw`.
+/// For `UdpV4`/`UdpV6` it round-trips through [`SocketAddr`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LinkAddr {
   pub kind: LinkKind,
@@ -217,9 +216,6 @@ pub struct LinkAddr {
   /// Native IPv6 or IPv4-mapped IPv6 (`::ffff:a.b.c.d`).
   pub ip: [u8; 16],
   pub scope_id: u32,
-  /// Meaningful prefix of `raw`, always <= 64.
-  pub raw_len: u8,
-  pub raw: [u8; 64],
 }
 
 impl LinkAddr {
@@ -231,8 +227,6 @@ impl LinkAddr {
       port_hint: 0,
       ip: [0; 16],
       scope_id: 0,
-      raw_len: 0,
-      raw: [0; 64],
     }
   }
 
@@ -297,9 +291,7 @@ impl Encode for LinkAddr {
     w.u8(self.kind.to_u8())?;
     w.u16_be(self.port_hint)?;
     w.buf(&self.ip)?;
-    w.u32_be(self.scope_id)?;
-    w.u8(self.raw_len)?;
-    w.buf(&self.raw)
+    w.u32_be(self.scope_id)
   }
 }
 
@@ -311,8 +303,6 @@ impl<'de> Decode<'de> for LinkAddr {
       port_hint: r.u16_be()?,
       ip: r.array()?,
       scope_id: r.u32_be()?,
-      raw_len: r.u8()?,
-      raw: r.array()?,
     })
   }
 }

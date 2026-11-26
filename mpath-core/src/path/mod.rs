@@ -34,7 +34,7 @@ pub(crate) const INLINE_SKIP_LEN: usize = 6;
 const _: () = {
   assert!(size_of::<SentBody>() <= 64);
   assert!(size_of::<SentPacket>() <= 104);
-  assert!(size_of::<RecvBitmap>() <= 304);
+  assert!(size_of::<RecvBitmap>() <= 560);
   assert!(size_of::<FlightRing>() <= 112);
 };
 

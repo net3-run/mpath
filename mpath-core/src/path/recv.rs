@@ -1,20 +1,34 @@
+use std::collections::VecDeque;
+
 use crate::wire::{AckFrame, SACK_MAX, SackRange, seq_ahead};
 
-/// 2048-bit sliding bitmap window (`32 * 64` bits) above `una`.
-const WORDS: usize = 32;
+/// 4096-bit sliding bitmap window (`64 * 64` bits) above `una`.
+const WORDS: usize = 64;
 const CAP: u32 = (WORDS as u32) * 64;
 const OVERFLOW_RANGE_CAP: usize = 512;
 
 /// Unified O(1) receive scoreboard combining cumulative `una`, out-of-order
 /// SACK bits, and retired `SkipSeq` holes into one zero-allocation structure.
-#[derive(Default)]
 pub struct RecvBitmap {
   una: u32,
   highest_end: u32,
   words: [u64; WORDS],
   ooo_cnt: u32,
   hole_epoch: u32,
-  overflow: Vec<(u32, u32)>,
+  overflow: VecDeque<(u32, u32)>,
+}
+
+impl Default for RecvBitmap {
+  fn default() -> Self {
+    Self {
+      una: 0,
+      highest_end: 0,
+      words: [0u64; WORDS],
+      ooo_cnt: 0,
+      hole_epoch: 0,
+      overflow: VecDeque::new(),
+    }
+  }
 }
 
 impl RecvBitmap {
@@ -88,7 +102,7 @@ impl RecvBitmap {
         return;
       }
       let mut pulled_una = false;
-      while let Some(&(s, e)) = self.overflow.first() {
+      while let Some(&(s, e)) = self.overflow.front() {
         let sr = s.wrapping_sub(self.una);
         if sr >= CAP {
           break;
@@ -105,7 +119,7 @@ impl RecvBitmap {
           }
         }
         if s.wrapping_add(take) == e {
-          self.overflow.remove(0);
+          self.overflow.pop_front();
         } else {
           self.overflow[0].0 = s.wrapping_add(take);
           break;
@@ -193,7 +207,7 @@ impl RecvBitmap {
       } else {
         self
           .overflow
-          .first()
+          .front()
           .is_some_and(|&(s, _)| s == self.una.wrapping_add(CAP))
       };
       if !prev_set && !next_set {

@@ -1,41 +1,42 @@
 use std::mem::MaybeUninit;
 
 use mpath_link::OwnedBuf;
-use qio::buf::{IoBuf, IoBufMut, SetLen};
+use qio::buf::{BufPool, IoBuf, IoBufMut, PoolCfg, PooledBuf, SetLen, SizeClass};
 
 /// Default preallocated capacity per slab page (covers 1500B MTU + headers + alignment).
-pub const SLAB_CAP: usize = 2048;
-/// Maximum idle pages retained per single-threaded `LocalSlabPool`.
-const POOL_CAP_MAX: usize = 1024;
-/// Ceiling above which oversized pages are dropped rather than retained in the pool.
-const RETAIN_CAP_MAX: usize = SLAB_CAP * 2;
+pub const SLAB_CAP: usize = SizeClass::K2.block_size();
+/// Maximum pre-warmed pages touched at pool creation.
+const POOL_PREALLOC_MAX: usize = 256;
 
 /// Reusable datagram page owned cleanly across `qio` completion submissions.
 #[derive(Debug)]
+#[repr(transparent)]
 pub struct SlabPage {
-  buf: Vec<u8>,
+  buf: PooledBuf,
 }
 
 impl SlabPage {
-  /// Allocates a new zero-length page backed by `SLAB_CAP` bytes.
-  #[must_use]
-  pub fn new() -> Self {
-    Self {
-      buf: Vec::with_capacity(SLAB_CAP),
-    }
-  }
-
-  /// Resets the initialized length to zero without releasing capacity.
+  /// Resets the initialized length to zero without releasing the arena block.
   #[inline]
   pub fn clear(&mut self) {
     self.buf.clear();
   }
 
-  /// Replaces the initialized contents with `src`, reusing the backing allocation.
+  /// Replaces the initialized contents with `src`, reusing the backing block.
   #[inline]
   pub fn copy_from(&mut self, src: &[u8]) {
-    self.buf.clear();
-    self.buf.extend_from_slice(src);
+    let n = src.len();
+    let cap = self.buf.cap();
+    assert!(
+      n <= cap,
+      "SlabPage copy_from ({n}) exceeds capacity ({cap})"
+    );
+    let uninit = IoBufMut::as_uninit(&mut self.buf);
+    for (dst, &byte) in uninit[..n].iter_mut().zip(src) {
+      dst.write(byte);
+    }
+    // SAFETY: all `n` bytes in `0..n` were initialized above before updating `len`.
+    unsafe { self.buf.set_len(n) };
   }
 
   /// Clamps initialized bytes to `len` when `len < self.len()`.
@@ -48,20 +49,39 @@ impl SlabPage {
   #[must_use]
   #[inline]
   pub fn as_slice(&self) -> &[u8] {
-    &self.buf
+    self.buf.as_slice()
   }
 
   /// Mutable view over the initialized bytes in this page.
   #[must_use]
   #[inline]
   pub fn as_mut_slice(&mut self) -> &mut [u8] {
-    &mut self.buf
+    self.buf.as_mut_slice()
   }
 
-  /// Ensures `SLAB_CAP` writable bytes for direct non-blocking `recvfrom`/`recvmmsg`.
+  /// Exposes `min(len, cap)` writable bytes in this block.
+  /// On Linux (`MAP_ANON` / `MADV_DONTNEED`) OS-mapped arena pages are guaranteed valid;
+  /// on other targets or under Miri, the exposed tail is zero-initialized.
+  #[inline]
+  pub fn prepare_len(&mut self, len: usize) {
+    let clamped = len.min(self.buf.cap());
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    {
+      let old = self.buf.len();
+      if clamped > old {
+        IoBufMut::as_uninit(&mut self.buf)[old..clamped].fill(MaybeUninit::new(0));
+      }
+    }
+    // SAFETY: On Linux non-Miri builds, `qio::buf::BufPool` backs arenas with
+    // `MAP_ANON` / `MADV_DONTNEED` whose bytes are always OS-initialized; on other
+    // targets and Miri, any extended tail was zero-filled above.
+    unsafe { self.buf.set_len(clamped) };
+  }
+
+  /// Ensures `capacity()` writable bytes for direct non-blocking `recvfrom`/`recvmmsg`.
   #[inline]
   pub fn prepare_for_rx(&mut self) {
-    self.buf.resize(SLAB_CAP, 0);
+    self.prepare_len(self.buf.cap());
   }
 
   /// Current initialized byte count.
@@ -78,25 +98,19 @@ impl SlabPage {
     self.buf.is_empty()
   }
 
-  /// Allocated capacity of the underlying buffer.
+  /// Allocated capacity of the underlying block.
   #[must_use]
   #[inline]
   pub fn capacity(&self) -> usize {
-    self.buf.capacity()
+    self.buf.cap()
   }
 }
 
-impl Default for SlabPage {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
-// SAFETY: `buf` owns a heap allocation whose data address stays stable while
-// the page is alive, `as_init` exposes exactly the initialized prefix, and the
-// raw triple is the one `Vec<u8>` itself produces.
+// SAFETY: `buf` owns an arena block whose mapping address stays stable while the
+// buffer or its raw token is alive; `as_init`, `into_raw`, and `from_raw` defer directly
+// to `qio::buf::PooledBuf`.
 unsafe impl IoBuf for SlabPage {
-  type Raw = <Vec<u8> as IoBuf>::Raw;
+  type Raw = <PooledBuf as IoBuf>::Raw;
 
   #[inline]
   fn as_init(&self) -> &[u8] {
@@ -111,27 +125,22 @@ unsafe impl IoBuf for SlabPage {
   #[inline]
   unsafe fn from_raw(raw: Self::Raw) -> Self {
     Self {
-      // SAFETY: the caller passes one un-restored token produced by the
-      // decomposition above, so the vector is rebuilt over the same allocation.
-      buf: unsafe { <Vec<u8> as IoBuf>::from_raw(raw) },
+      // SAFETY: the caller passes one un-restored token produced by `into_raw` / `into_raw_mut`.
+      buf: unsafe { <PooledBuf as IoBuf>::from_raw(raw) },
     }
   }
 }
 
-// SAFETY: `set_len` only forwards to `Vec<u8>`, whose contract requires the same
-// conditions the caller already guarantees for this page.
+// SAFETY: forwards `set_len` to `PooledBuf`, which upholds the same invariant.
 unsafe impl SetLen for SlabPage {
   #[inline]
   unsafe fn set_len(&mut self, len: usize) {
-    // SAFETY: the vector owns `capacity()` bytes and the caller guarantees that
-    // every byte below `len` is initialized.
-    unsafe { self.buf.set_len(len) };
+    // SAFETY: `PooledBuf` owns `cap()` bytes and the caller guarantees initialization below `len`.
+    unsafe { SetLen::set_len(&mut self.buf, len) };
   }
 }
 
-// SAFETY: `as_uninit` exposes exactly the `0..capacity` region of the vector,
-// `buf_cap` reports the same capacity, and `into_raw_mut` moves the whole
-// owning vector into the token while the data address stays stable.
+// SAFETY: forwards `as_uninit`, `buf_cap`, and `into_raw_mut` directly to `PooledBuf`.
 unsafe impl IoBufMut for SlabPage {
   #[inline]
   fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
@@ -140,7 +149,7 @@ unsafe impl IoBufMut for SlabPage {
 
   #[inline]
   fn buf_cap(&self) -> usize {
-    self.buf.capacity()
+    self.buf.buf_cap()
   }
 
   #[inline]
@@ -180,7 +189,7 @@ impl OwnedBuf for SlabPage {
     SlabPage::capacity(self)
   }
 
-  /// The backing vector already holds `capacity()` bytes, so no growth is needed.
+  /// The backing block already holds `capacity()` bytes, so no growth is needed.
   #[inline]
   fn ensure_cap(&mut self, cap: usize) -> bool {
     self.capacity() >= cap
@@ -188,74 +197,92 @@ impl OwnedBuf for SlabPage {
 
   #[inline]
   fn prepend(&mut self, prefix: &[u8]) {
-    OwnedBuf::prepend(&mut self.buf, prefix);
+    let old_len = self.len();
+    let p_len = prefix.len();
+    let new_len = old_len
+      .checked_add(p_len)
+      .expect("SlabPage prepend length overflow");
+    assert!(
+      new_len <= self.capacity(),
+      "SlabPage prepend ({new_len}) exceeds capacity ({})",
+      self.capacity()
+    );
+    let uninit = IoBufMut::as_uninit(&mut self.buf);
+    uninit.copy_within(0..old_len, p_len);
+    for (dst, &byte) in uninit[..p_len].iter_mut().zip(prefix) {
+      dst.write(byte);
+    }
+    // SAFETY: `0..p_len` was just written and `p_len..new_len` holds the shifted
+    // initialized prefix, so `0..new_len` is completely initialized.
+    unsafe { self.buf.set_len(new_len) };
   }
 }
 
-/// Thread-local slab page pool avoiding steady-state heap allocations in the reactor.
+/// Thread-local slab page pool backed by `qio::buf::BufPool` (`SizeClass::K2`).
 pub struct LocalSlabPool {
-  free_li: Vec<SlabPage>,
-  alloc_cnt: usize,
+  pool: BufPool,
 }
 
 impl LocalSlabPool {
-  /// Builds a pool pre-seeded with `prealloc` pages (clamped to `POOL_CAP_MAX`).
+  /// Builds an arena-backed pool pre-warming enough `K2` arenas for `prealloc` pages.
   #[must_use]
   pub fn new(prealloc: usize) -> Self {
-    let seed = prealloc.min(POOL_CAP_MAX);
-    let mut free_li = Vec::with_capacity(seed);
-    for _ in 0..seed {
-      free_li.push(SlabPage::new());
-    }
-    Self {
-      free_li,
-      alloc_cnt: seed,
-    }
-  }
-
-  /// Checks out a clean page, allocating one only when the free list is empty.
-  #[inline]
-  pub fn take(&mut self) -> SlabPage {
-    match self.free_li.pop() {
-      Some(mut page) => {
-        page.clear();
-        page
+    let pool = BufPool::with_cfg(PoolCfg::new().with_min_keep_arena(1).with_idle_tick_min(2));
+    if prealloc > 0 {
+      let warm_cnt = prealloc.min(POOL_PREALLOC_MAX);
+      let mut warm = Vec::with_capacity(warm_cnt);
+      for _ in 0..warm_cnt {
+        warm.push(pool.alloc(SizeClass::K2));
       }
-      None => {
-        self.alloc_cnt = self.alloc_cnt.saturating_add(1);
-        SlabPage::new()
-      }
+      drop(warm);
     }
+    Self { pool }
   }
 
-  /// Returns `page` to the pool unless the pool is full or the page grew too large.
-  #[inline]
-  pub fn put(&mut self, mut page: SlabPage) {
-    page.clear();
-    if self.free_li.len() < POOL_CAP_MAX && page.capacity() <= RETAIN_CAP_MAX {
-      self.free_li.push(page);
-    }
-  }
-
-  /// Releases excess idle pages above `keep` to bound peak RSS after traffic bursts.
-  pub fn shrink_to(&mut self, keep: usize) {
-    if self.free_li.len() > keep {
-      self.free_li.truncate(keep);
-      self.free_li.shrink_to(keep);
-    }
-  }
-
-  /// Number of idle pages currently available in the free list.
+  /// Checks out a zero-length `SLAB_CAP` (2 KiB) page from the arena bitmap.
   #[must_use]
   #[inline]
-  pub fn free_len(&self) -> usize {
-    self.free_li.len()
+  pub fn take(&self) -> SlabPage {
+    SlabPage {
+      buf: self.pool.alloc(SizeClass::K2),
+    }
   }
 
-  /// Total pages allocated by this pool over its lifetime.
+  /// Checks out the smallest arena page covering `cap` bytes.
   #[must_use]
   #[inline]
-  pub const fn alloc_cnt(&self) -> usize {
-    self.alloc_cnt
+  pub fn take_for(&self, cap: usize) -> Option<SlabPage> {
+    if cap <= SLAB_CAP {
+      Some(self.take())
+    } else {
+      SizeClass::for_size(cap).map(|class| SlabPage {
+        buf: self.pool.alloc(class),
+      })
+    }
+  }
+
+  /// Returns `page` to its arena immediately on drop.
+  #[inline]
+  pub fn put(&self, page: SlabPage) {
+    drop(page);
+  }
+
+  /// Advises the OS to reclaim idle physical pages above `min_keep_arena`.
+  pub fn trim_idle_rss(&self, now_ns: u64) -> usize {
+    self.pool.trim_idle_rss(now_ns)
+  }
+
+  /// Count of checked-out `SizeClass::K2` blocks currently alive.
+  #[must_use]
+  #[inline]
+  pub fn live_block_cnt(&self) -> usize {
+    self.pool.live_block_cnt(SizeClass::K2)
+  }
+
+  /// Total virtual bytes currently mapped by the underlying arena pool.
+  #[must_use]
+  #[inline]
+  pub fn mapped_byte_cnt(&self) -> usize {
+    self.pool.mapped_byte_cnt()
   }
 }

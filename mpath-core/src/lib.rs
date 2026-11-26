@@ -32,4 +32,4 @@ pub use stream::Chunk;
 
 mod session;
 
-pub use session::{MpSession, Role, SessionState};
+pub use session::{MpSession, Role, SessionState, TxSink};

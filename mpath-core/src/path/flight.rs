@@ -9,9 +9,6 @@ use crate::wire::{PacketKind, seq_ahead};
 const INIT_CAP: usize = 64;
 /// Ceiling on the flat ring window before spillover routes to `overflow`.
 const MAX_RING_CAP: usize = 4096;
-/// Drain threshold above which an emptied ring shrinks back to `SHRINK_TARGET_CAP`.
-const SHRINK_TRIGGER_CAP: usize = 512;
-const SHRINK_TARGET_CAP: usize = 256;
 
 /// O(1) circular in-flight tracker keyed by monotonic per-path `pkt_seq`.
 ///
@@ -98,13 +95,20 @@ impl FlightRing {
     self.slot_li = next;
   }
 
+  /// Returns `(head_seq, tail_seq)` when all active entries live in the flat ring.
+  #[must_use]
+  #[inline]
+  pub fn ring_bounds_if_no_overflow(&self) -> Option<(u32, u32)> {
+    if self.ring_len > 0 && self.overflow.is_empty() {
+      Some((self.head_seq, self.tail_seq))
+    } else {
+      None
+    }
+  }
+
   fn advance_head(&mut self) {
     if self.ring_len == 0 {
       self.tail_seq = self.head_seq;
-      if self.slot_li.len() >= SHRINK_TRIGGER_CAP {
-        self.slot_li = Vec::with_capacity(SHRINK_TARGET_CAP);
-        self.slot_li.resize_with(SHRINK_TARGET_CAP, || None);
-      }
       return;
     }
     let mask = self.slot_li.len() - 1;
@@ -211,7 +215,7 @@ impl FlightRing {
   }
 
   /// Drains all in-flight packets strictly below cumulative `una` (including `overflow`).
-  pub fn drain_below(&mut self, una: u32, mut on_acked: impl FnMut(u32, SentPacket)) {
+  pub fn drain_below(&mut self, una: u32, mut on_acked: impl FnMut(u32, &SentPacket)) {
     while self.ring_len > 0 && seq_ahead(una, self.head_seq) {
       let seq = self.head_seq;
       let mask = self.slot_li.len() - 1;
@@ -219,32 +223,30 @@ impl FlightRing {
       if let Some((stored, pkt)) = self.slot_li[(seq as usize) & mask].take() {
         self.ring_len -= 1;
         self.dec_meta(&pkt);
-        on_acked(stored, pkt);
+        on_acked(stored, &pkt);
       }
     }
     self.advance_head();
 
-    while !self.overflow.is_empty() {
-      let mut batch = [0u32; 32];
-      let mut cnt = 0usize;
-      for &seq in self.overflow.keys() {
+    if !self.overflow.is_empty() {
+      let mut data_dec = 0usize;
+      let mut hs_dec = 0usize;
+      self.overflow.retain(|&seq, pkt| {
         if seq_ahead(una, seq) {
-          batch[cnt] = seq;
-          cnt += 1;
-          if cnt == batch.len() {
-            break;
+          if pkt.kind == PacketKind::Data {
+            data_dec += 1;
           }
-        }
-      }
-      if cnt == 0 {
-        break;
-      }
-      for &seq in &batch[..cnt] {
-        if let Some(pkt) = self.overflow.remove(&seq) {
-          self.dec_meta(&pkt);
+          if pkt.is_handshake() {
+            hs_dec += 1;
+          }
           on_acked(seq, pkt);
+          false
+        } else {
+          true
         }
-      }
+      });
+      self.data_cnt = self.data_cnt.saturating_sub(data_dec);
+      self.handshake_cnt = self.handshake_cnt.saturating_sub(hs_dec);
     }
   }
 

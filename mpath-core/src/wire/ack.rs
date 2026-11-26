@@ -63,6 +63,20 @@ impl AckFrame {
     }
   }
 
+  /// Resets metadata and active counts in place without zeroing unused SACK/NACK tail storage.
+  #[inline]
+  pub fn reset(&mut self, una: u32, ts_echo_us: u32, ack_delay_us: u32) {
+    self.una = una;
+    self.sack_cnt = 0;
+    self.nack_cnt = 0;
+    self.ts_echo_us = ts_echo_us;
+    self.ack_delay_us = ack_delay_us;
+    self.recv_rate_bps = 0;
+    self.wnd_bytes = 0;
+    self.target_slot = SLOT_SELF;
+    self.gap_bitmap = 0;
+  }
+
   /// Appends one SACK range; silently drops overflow.
   pub fn push_sack(&mut self, start: u32, len: u16) {
     if self.sack_cnt < SACK_MAX as u8 {
@@ -131,9 +145,10 @@ impl AckFrame {
     Ok(())
   }
 
-  pub fn decode(r: &mut Reader<'_>) -> Result<Self> {
+  /// Decodes an ACK frame into an existing scratch instance without re-zeroing array storage.
+  pub fn decode_into(&mut self, r: &mut Reader<'_>) -> Result<()> {
     let una = r.u32_be()?;
-    let mut frame = Self::new(una, 0, 0);
+    self.reset(una, 0, 0);
     let sack_cnt = usize::from(r.u8()?);
     if sack_cnt > SACK_MAX {
       return Err(Error::Frame);
@@ -141,21 +156,27 @@ impl AckFrame {
     for _ in 0..sack_cnt {
       let start = r.u32_be()?;
       let len = r.u16_be()?;
-      frame.push_sack(start, len);
+      self.push_sack(start, len);
     }
     let nack_cnt = usize::from(r.u8()?);
     if nack_cnt > NACK_MAX {
       return Err(Error::Frame);
     }
     for _ in 0..nack_cnt {
-      frame.push_nack(r.u32_be()?);
+      self.push_nack(r.u32_be()?);
     }
-    frame.ts_echo_us = r.u32_be()?;
-    frame.ack_delay_us = r.u32_be()?;
-    frame.recv_rate_bps = r.u64_be()?;
-    frame.wnd_bytes = r.u64_be()?;
-    frame.target_slot = r.u8()?;
-    frame.gap_bitmap = r.u64_be()?;
+    self.ts_echo_us = r.u32_be()?;
+    self.ack_delay_us = r.u32_be()?;
+    self.recv_rate_bps = r.u64_be()?;
+    self.wnd_bytes = r.u64_be()?;
+    self.target_slot = r.u8()?;
+    self.gap_bitmap = r.u64_be()?;
+    Ok(())
+  }
+
+  pub fn decode(r: &mut Reader<'_>) -> Result<Self> {
+    let mut frame = Self::new(0, 0, 0);
+    frame.decode_into(r)?;
     Ok(frame)
   }
 }

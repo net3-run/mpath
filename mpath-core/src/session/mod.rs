@@ -5,7 +5,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use mpath_cc::CongestionMode;
 use mpath_link::LinkAddr;
 
@@ -15,7 +15,7 @@ use crate::{
   error::Result,
   path::{LinkPath, PathState, SentBody},
   stream::{Chunk, Stream},
-  wire::{CloseReason, Frame, PacketKind, SkipSeq},
+  wire::{CloseReason, Frame, PacketKind, SkipSeq, seq_ahead},
 };
 
 mod handshake;
@@ -26,6 +26,28 @@ mod stream;
 mod tx;
 mod tx_data;
 mod tx_sched;
+
+pub use tx::TxSink;
+
+struct ScratchSink<'a, F: FnMut(usize, &[u8]) -> usize> {
+  buf: &'a mut Vec<u8>,
+  out: &'a mut F,
+}
+
+impl<F: FnMut(usize, &[u8]) -> usize> TxSink for ScratchSink<'_, F> {
+  #[inline]
+  fn acquire(&mut self, _path_id: usize, cap: usize) -> Option<&mut [u8]> {
+    if self.buf.len() < cap {
+      self.buf.resize(cap, 0);
+    }
+    Some(&mut self.buf[..cap])
+  }
+
+  #[inline]
+  fn commit(&mut self, path_id: usize, len: usize) -> bool {
+    (self.out)(path_id, &self.buf[..len]) != 0
+  }
+}
 
 /// Endpoint role; determines stream-id parity and handshake order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +83,18 @@ pub struct MpSession {
   path_li: Vec<LinkPath>,
   known_peer_li: Vec<LinkAddr>,
   stream_of: HashMap<u32, Stream>,
+  /// Active stream queues partitioned by `StreamClass as usize` for O(1) scheduling.
+  ready_tx_stream: [VecDeque<u32>; 3],
+  /// Sum of `Stream::pending_byte()` per `StreamClass` in O(1).
+  pending_tx_byte_by_class: [u64; 3],
+  /// Sum of `Stream::tx_queued_byte` across all streams in O(1).
+  total_tx_queued_byte: u64,
+  /// Sum of `Stream::buffered` across all streams in O(1).
+  total_rx_buffered: u64,
+  /// Contiguous retired peer-initiated receive stream cursor (advances by 2).
+  closed_rx_una: u32,
+  /// Out-of-order retired peer-initiated receive stream IDs above `closed_rx_una`.
+  closed_rx_ooo: HashSet<u32>,
   next_stream: u32,
   local_port_li: Vec<u16>,
   /// Reinject queue of `(class, body)` waiting for a healthy path.
@@ -151,6 +185,15 @@ impl MpSession {
       path_li: Vec::new(),
       known_peer_li: Vec::new(),
       stream_of: HashMap::new(),
+      ready_tx_stream: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+      pending_tx_byte_by_class: [0; 3],
+      total_tx_queued_byte: 0,
+      total_rx_buffered: 0,
+      closed_rx_una: match role {
+        Role::Server => 1,
+        Role::Client => 2,
+      },
+      closed_rx_ooo: HashSet::new(),
       next_stream,
       local_port_li,
       rtx_li: VecDeque::new(),
@@ -279,14 +322,6 @@ impl MpSession {
 
   pub(crate) fn note_recv(&mut self, now: Instant) {
     self.last_recv = now;
-  }
-
-  pub(crate) fn stream_mut(&mut self, id: u32) -> Option<&mut Stream> {
-    self.stream_of.get_mut(&id)
-  }
-
-  pub(crate) fn push_chunk(&mut self, chunk: Chunk) {
-    self.ready.push_back(chunk);
   }
 
   pub(crate) fn set_peer_wnd(&mut self, wnd: u64) {
@@ -461,6 +496,12 @@ impl MpSession {
     rx::on_datagram(self, path_id, &data, Some(&data), now)
   }
 
+  /// Emits every schedulable datagram directly into caller-owned buffers via [`TxSink`];
+  /// returns the datagram count committed.
+  pub fn poll_transmit_into(&mut self, now: Instant, sink: &mut impl TxSink) -> usize {
+    tx::poll_transmit(self, now, sink)
+  }
+
   /// Emits every schedulable datagram through `out(path_id, bytes)`; returns
   /// the datagram count handed out.
   pub fn poll_transmit(
@@ -468,7 +509,14 @@ impl MpSession {
     now: Instant,
     out: &mut impl FnMut(usize, &[u8]) -> usize,
   ) -> usize {
-    tx::poll_transmit(self, now, out)
+    let mut scratch = mem::take(&mut self.scratch);
+    let mut sink = ScratchSink {
+      buf: &mut scratch,
+      out,
+    };
+    let n = tx::poll_transmit(self, now, &mut sink);
+    self.scratch = scratch;
+    n
   }
 
   /// Next deadline worth waking for, or `None` when fully idle.
@@ -512,10 +560,7 @@ impl MpSession {
   pub fn has_tx_backlog(&self) -> bool {
     !self.rtx_li.is_empty()
       || !self.pending_skip.is_empty()
-      || self
-        .stream_of
-        .values()
-        .any(|s| !s.tx.is_empty() || s.frag.is_some() || (s.fin_requested && !s.fin_sent))
+      || self.ready_tx_stream.iter().any(|q| !q.is_empty())
       || self.path_li.iter().any(|p| p.flight.has_data())
   }
 

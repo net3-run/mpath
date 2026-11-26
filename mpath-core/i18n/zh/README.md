@@ -4,7 +4,9 @@
 
 支持每路径独立包号空间、64 位跨路径选择性负确认 `SNACK`、三阶段 `ACK_FREQUENCY` 降频确认、零运算尾包跨路径克隆、多端口对角调度与 `Probe` 指数退避探测重启。
 
-零异步运行时依赖：`FlightRing` 定长环以 O(1) 维护在途包，滑动位图 `RecvBitmap` 记录乱序到达，事务式包回滚在解析失败时不留残状态，接收侧经 `on_datagram_bytes` 从 `Bytes` 直接切片负载。
+零异步运行时依赖：`FlightRing` 定长环以 O(1) 维护在途包，4096 位滑动位图 `RecvBitmap` 与 `VecDeque` 溢出队列记录乱序到达，已完成流自动回收并拦截迟到重复帧；事务式包回滚在解析失败时不留残状态，接收侧经 `on_datagram_bytes` 从 `Bytes` 直接切片负载，发送侧经 `TxSink` / `poll_transmit_into` 原地写入调用方缓冲池。
+
+> 性能实测（2026-11-26 Criterion 微基准）：`wire/data_header_encode_decode` 60.6 ns（19.97 GiB/s），`reassemble/reassemble_1mib_block_ooo`（1 MiB 四路交错乱序重组）127.3 µs（7.67 GiB/s），`session_4path_loss/tx_rx_4path_5pct_loss_sack`（4 路径 5% 丢包 SACK 恢复）889.2 µs（1.36 GiB/s）；`alloc.rs` 验证稳定态收发与 ACK/SACK **0 次堆分配**。
 
 ## 使用与接口
 

@@ -7,6 +7,7 @@ use std::{
 };
 
 use bytes::BytesMut;
+use ihash::{HashMap, HashMapExt};
 use mpath_core::{Error, MpConfig, MpSession, Result, Role, SessionStats};
 use mpath_link::{AsyncLink, LinkAddr};
 use mpath_punch::PunchedPath;
@@ -180,21 +181,27 @@ fn spawn_built<L: AsyncLink<SlabPage> + 'static>(
   let (cmd_tx, cmd_rx, chunk_tx, chunk_rx, sig_tx, sig_rx) = shard_pair_full();
   let view = Rc::new(ConnView::new());
   let now = Instant::now();
+  let mut path_map = HashMap::with_capacity(bind_li.len());
+  for (path_id, &pair) in bind_li.iter().enumerate() {
+    path_map.insert(pair, path_id);
+  }
   let core = Rc::new(Core {
     session: RefCell::new(session),
     inbox: RefCell::new(Vec::new()),
-    pool: RefCell::new(LocalSlabPool::new(SLAB_PREALLOC)),
+    pool: LocalSlabPool::new(SLAB_PREALLOC),
     tx_bucket_li: RefCell::new(Vec::new()),
     pending_send: RefCell::new(VecDeque::new()),
     rx_arena: RefCell::new(BytesMut::with_capacity(RX_ARENA_CAP)),
     stop: AbortSource::new(),
     disconnected_deadline: Cell::new(None),
+    base: now,
     last_pub: Cell::new(now),
     last_pub_state: Cell::new(0),
     last_shrink: Cell::new(now),
     close_waiter_li: RefCell::new(Vec::new()),
     link_li,
     bind_li: RefCell::new(bind_li),
+    path_map: RefCell::new(path_map),
     pending_chunk: RefCell::new(None),
     chunk_tx,
     cmd_rx,
