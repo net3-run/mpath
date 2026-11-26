@@ -294,3 +294,32 @@ fn both_easy_sym_stride_punch_succeeds() -> Void {
   assert_eq!(res_b?.len(), 1);
   OK
 }
+
+#[test]
+fn sym_defaults_match_easytier_socket_arrays() -> Void {
+  let sym = SymPuncher::sym_to_cone();
+  assert_eq!(sym.sym_pool_cnt, mpath_punch::SYM_SOCKET_CNT);
+  assert_eq!(sym.sym_pool_cnt, 84);
+  assert!(sym.spray_cnt >= 600 && sym.spray_cnt <= 800);
+  assert_eq!(sym.easy_pool_cnt, mpath_punch::BOTH_EASY_SYM_SOCKET_CNT);
+  assert_eq!(sym.easy_pool_cnt, 25);
+  OK
+}
+
+#[test]
+fn port_spray_is_full_cycle_without_repetition() -> Void {
+  let mut spray = mpath_punch::PortSpray::new(0x1234_5678);
+  let mut seen = vec![false; 65536];
+  let ring_len = 65536 - 1024;
+  for _ in 0..ring_len {
+    let port = spray.next_port();
+    assert!(port >= 1024);
+    let slot = usize::from(port);
+    assert!(
+      !seen[slot],
+      "port {port} repeated before the ring was exhausted"
+    );
+    seen[slot] = true;
+  }
+  OK
+}

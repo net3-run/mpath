@@ -1,6 +1,6 @@
 //! Symmetric NAT UDP traversal strategy covering both `SymToCone`
-//! (socket-array vs random-port birthday spray) and `BothEasySym`
-//! (monotonic stride port prediction).
+//! (84-socket array vs an O(1) non-repeating port spray) and `BothEasySym`
+//! (25 sockets aiming at one predicted port without advancing the NAT counter).
 
 use std::time::Duration;
 
@@ -20,7 +20,57 @@ pub const MSG_SYM_SYN: u16 = 0x0300;
 /// Responder symmetric punch sync frame (`0x0301`).
 pub const MSG_SYM_ACK: u16 = 0x0301;
 
+/// EasyTier-style socket array used when the symmetric side must listen on many
+/// simultaneous NAT mappings while the cone side sprays candidate ports.
+pub const SYM_SOCKET_CNT: usize = 84;
+/// EasyTier-style socket array used by `BothEasySym`; every socket aims at one
+/// predicted peer port so no socket advances its own NAT allocation counter.
+pub const BOTH_EASY_SYM_SOCKET_CNT: usize = 25;
+/// Ports sprayed per `SymToCone` round, matching EasyTier's `600..=800` batch.
+pub const SPRAY_PORT_CNT: usize = 700;
+/// Offset from a peer's live STUN mapping to the predicted `BothEasySym` port.
+pub const DST_PORT_OFFSET: u16 = 20;
+/// Directed prediction window around a peer's STUN mapping for `SymToCone`.
+const EASY_SYM_PORT_WINDOW: i32 = 50;
+
 const MAX_SYNC_ADDR: usize = 16;
+
+/// O(1)-per-port full-cycle LCG emitting a non-repeating permutation of the
+/// usable UDP external-port ring `1024..=65535`.
+///
+/// `MUL ≡ 1 (mod 4)` and `ADD` is odd, so the 16-bit state has the full `2^16`
+/// period for every seed (Hull-Dobell). States below `1024` are skipped, which
+/// yields every high port exactly once before the sequence repeats.
+#[derive(Clone, Copy, Debug)]
+pub struct PortSpray {
+  state: u32,
+}
+
+impl PortSpray {
+  /// Multiplicative constant `40445`, congruent to `1` modulo `4`.
+  const MUL: u32 = 0x9E3D;
+  /// Odd additive constant `12345`.
+  const ADD: u32 = 0x3039;
+
+  #[must_use]
+  pub const fn new(seed: u64) -> Self {
+    Self {
+      state: (seed as u32) & 0xFFFF,
+    }
+  }
+
+  /// Next port in the full-period permutation; never repeats before the ring
+  /// is exhausted and never returns a privileged port.
+  pub fn next_port(&mut self) -> u16 {
+    loop {
+      self.state = self.state.wrapping_mul(Self::MUL).wrapping_add(Self::ADD) & 0xFFFF;
+      let port = self.state as u16;
+      if port >= 1024 {
+        return port;
+      }
+    }
+  }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SymSync {
@@ -67,9 +117,9 @@ impl SymPuncher {
   pub const fn sym_to_cone() -> Self {
     Self {
       method: PunchMethod::SymToCone,
-      sym_pool_cnt: 48,
-      spray_cnt: 512,
-      easy_pool_cnt: 1,
+      sym_pool_cnt: SYM_SOCKET_CNT,
+      spray_cnt: SPRAY_PORT_CNT,
+      easy_pool_cnt: BOTH_EASY_SYM_SOCKET_CNT,
       stride_window: 32,
       burst_interval: Duration::from_millis(15),
     }
@@ -153,7 +203,9 @@ impl SymPuncher {
     }
 
     if local_sym && remote_sym {
-      // Predict consecutive ports shifted by `remote_sync.stride` from one anchor.
+      // EasyTier `BothEasySym`: every socket in the 25-socket array aims at one
+      // predicted peer port. Reusing one destination keeps each socket's NAT
+      // mapping fixed instead of advancing the allocator counter.
       let step = i32::from(if remote_sync.stride != 0 {
         remote_sync.stride
       } else if ctx.remote.stride != 0 {
@@ -161,41 +213,28 @@ impl SymPuncher {
       } else {
         1
       });
-      let mut dst_li = Vec::new();
+      let mut dst_li = Vec::with_capacity(1);
       if let Some(&base) = base_li.first() {
-        let mut push_port = |port_i32: i32| {
-          if (1024..=i32::from(u16::MAX)).contains(&port_i32) {
-            let mut candidate = base;
-            candidate.port_hint = port_i32 as u16;
-            push_unique_addr(&mut dst_li, candidate);
-          }
-        };
         let base_port = i32::from(base.port_hint);
-        // 1. Exact next-stride prediction for 1-RTT lockstep match on symmetric NAT.
-        push_port(base_port + step);
-        // 2. Direct anchor fallback for open/unmapped test hosts.
-        push_port(base_port);
-        // 3. Exact stride multiples k = 2..=stride_window.
-        for k in 2..=i32::from(self.stride_window) {
-          push_port(base_port + k * step);
+        let mut target = base_port + step.signum() * i32::from(DST_PORT_OFFSET);
+        if !(1024..=i32::from(u16::MAX)).contains(&target) {
+          target = base_port;
         }
-        // 4. Jitter neighbors around each stride step.
-        for k in 1..=i32::from(self.stride_window) {
-          for jitter in [-1i32, 1i32] {
-            push_port(base_port + k * step + jitter);
-          }
-        }
+        let mut candidate = base;
+        candidate.port_hint = u16::try_from(target).unwrap_or(base.port_hint);
+        dst_li.push(candidate);
       }
       return (dst_li, 1);
     }
 
     if !local_sym && remote_sym {
       // Cone side sprays destination ports on the symmetric peer's public IP:
-      // cover recent-STUN neighborhood +/- 160 first, then uniformly sampled ports.
+      // cover the recent-STUN neighbourhood first, then walk an O(1) full-cycle
+      // LCG permutation so a spray round never repeats a port.
       let mut dst_li = base_li.clone();
       if let Some(&template) = base_li.first() {
         let base = i32::from(template.port_hint);
-        for delta in 1..=160i32 {
+        for delta in 1..=EASY_SYM_PORT_WINDOW {
           for signed in [base + delta, base - delta] {
             if (1024..=i32::from(u16::MAX)).contains(&signed) {
               let mut p = template;
@@ -204,13 +243,16 @@ impl SymPuncher {
             }
           }
         }
+        let mut spray = PortSpray::new(
+          ctx.session_token ^ ctx.local.nonce ^ ctx.remote.nonce ^ u64::from(template.port_hint),
+        );
         for _ in 0..self.spray_cnt {
           let mut p = template;
-          p.port_hint = fastrand::u16(1024..=u16::MAX);
+          p.port_hint = spray.next_port();
           push_unique_addr(&mut dst_li, p);
         }
       }
-      return (dst_li, 64);
+      return (dst_li, self.spray_cnt.max(1));
     }
 
     // Sym side sends directly from its multi-socket array to the cone's fixed port.

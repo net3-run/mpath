@@ -844,3 +844,23 @@ fn qio_dynamic_hot_add_punched_path() -> Void {
     OK
   })
 }
+
+/// (h) `QioUdpLink::with_mtu` advertises a conservative overlay MTU and the
+/// link reports batch/ECN/GSO capabilities for the bound socket.
+#[test]
+fn qio_udp_link_mtu_and_caps() -> Void {
+  Runtime::new()?.block_on(async {
+    let link = QioUdpLink::bind("127.0.0.1:0".parse()?)?.with_mtu(1200);
+    assert_eq!(link.meta().mtu, 1200);
+    if cfg!(unix) {
+      assert!(link.meta().caps.contains(LinkCaps::BATCH_SEND));
+      assert!(link.meta().caps.contains(LinkCaps::BATCH_RECV));
+    }
+    assert!(!link.meta().caps.contains(LinkCaps::IPV6));
+
+    // A zero MTU keeps the previously advertised hint.
+    let link = link.with_mtu(0);
+    assert_eq!(link.meta().mtu, 1200);
+    OK
+  })
+}

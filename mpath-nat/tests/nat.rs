@@ -153,6 +153,60 @@ fn nat_classifier_identifies_all_variants() -> Void {
     NatType::Symmetric
   );
 
+  // Port allocation that wraps `65535 -> 1024` must still read as `EasyInc`.
+  let wrap_inc = NatClassifier::classify(&NatProbeInput {
+    local_addr: Some(priv_sock),
+    mapped_primary: Some("198.51.100.2:65534".parse()?),
+    mapped_other: Some("198.51.100.2:65535".parse()?),
+    port_sample_li: vec![65534, 65535, 1024, 1025],
+    ..Default::default()
+  });
+  assert_eq!(wrap_inc.nat, NatType::SymmetricEasyInc);
+  assert_eq!(wrap_inc.stride, 1);
+
+  // The inverse wrap `1024 -> 65535` must read as `EasyDec`.
+  let wrap_dec = NatClassifier::classify(&NatProbeInput {
+    local_addr: Some(priv_sock),
+    mapped_primary: Some("198.51.100.2:1026".parse()?),
+    mapped_other: Some("198.51.100.2:1025".parse()?),
+    port_sample_li: vec![1026, 1025, 1024, 65535],
+    ..Default::default()
+  });
+  assert_eq!(wrap_dec.nat, NatType::SymmetricEasyDec);
+  assert_eq!(wrap_dec.stride, -1);
+
+  // Multiple independent STUN endpoints classify symmetric NATs without
+  // relying on RFC 5780 `OTHER-ADDRESS`.
+  let multi_stun = NatClassifier::classify(&NatProbeInput {
+    local_addr: Some(priv_sock),
+    mapped_primary: Some("198.51.100.2:41000".parse()?),
+    mapped_stun_li: vec!["198.51.100.2:41002".parse()?, "198.51.100.2:41004".parse()?],
+    ..Default::default()
+  });
+  assert_eq!(multi_stun.nat, NatType::SymmetricEasyInc);
+  assert_eq!(multi_stun.stride, 2);
+
+  let multi_stun_dec = NatClassifier::classify(&NatProbeInput {
+    local_addr: Some(priv_sock),
+    mapped_primary: Some("198.51.100.2:41010".parse()?),
+    mapped_stun_li: vec!["198.51.100.2:41008".parse()?],
+    ..Default::default()
+  });
+  assert_eq!(multi_stun_dec.nat, NatType::SymmetricEasyDec);
+  assert_eq!(multi_stun_dec.stride, -2);
+
+  // A wide multi-STUN port spread is a hard symmetric NAT, not an easy stride.
+  assert_eq!(
+    NatClassifier::classify(&NatProbeInput {
+      local_addr: Some(priv_sock),
+      mapped_primary: Some("198.51.100.2:41000".parse()?),
+      mapped_stun_li: vec!["198.51.100.2:45000".parse()?, "198.51.100.2:52000".parse()?,],
+      ..Default::default()
+    })
+    .nat,
+    NatType::Symmetric
+  );
+
   let mut buf = [0u8; 8];
   let len = {
     let mut w = Writer::new(&mut buf);

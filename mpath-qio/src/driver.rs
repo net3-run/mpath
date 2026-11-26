@@ -63,6 +63,17 @@ const PUB_INTERVAL: Duration = Duration::from_millis(20);
 /// Interval for advising the OS to reclaim idle arena physical pages.
 const SHRINK_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Outcome of one non-blocking transmit drain pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TxProgress {
+  /// Every queued page was accepted by the carrier.
+  Drained,
+  /// The carrier cannot make progress without waiting.
+  Blocked,
+  /// The carrier reported an unrecoverable send error.
+  Fatal,
+}
+
 struct SlabTxSink<'a> {
   pool: &'a LocalSlabPool,
   bucket_li: &'a mut Vec<VecDeque<SlabPage>>,
@@ -204,6 +215,9 @@ pub(crate) struct Core<L: AsyncLink<SlabPage>> {
   pub inbox: RefCell<Vec<InPkt>>,
   pub pool: LocalSlabPool,
   pub tx_bucket_li: RefCell<Vec<VecDeque<SlabPage>>>,
+  /// Paths with a detached TX flush task in flight; their queued pages stay
+  /// untouched until that task drains them, preserving per-path ordering.
+  pub tx_busy: RefCell<Vec<bool>>,
   pub pending_send: RefCell<VecDeque<(u32, Bytes, bool)>>,
   pub rx_arena: RefCell<BytesMut>,
   pub stop: AbortSource,
@@ -226,7 +240,7 @@ pub(crate) struct Core<L: AsyncLink<SlabPage>> {
   pub view: Rc<ConnView>,
 }
 
-impl<L: AsyncLink<SlabPage>> Core<L> {
+impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
   fn find_path(&self, link_idx: usize, remote: LinkAddr) -> Option<usize> {
     self.path_map.borrow().get(&(link_idx, remote)).copied()
   }
@@ -487,41 +501,161 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
     }
   }
 
-  /// Drains `queue` over `(link, remote)` using GSO batches, `sendmmsg`, synchronous
-  /// non-blocking `sendto`, and finally async `send_to`, recycling every page.
-  async fn flush_path_queue(&self, link: &L, remote: LinkAddr, queue: &mut VecDeque<SlabPage>) {
-    while !queue.is_empty() {
-      if self.try_flush_gso(link, remote, queue) {
+  /// Drains whatever `(link, remote)` accepts without awaiting, using GSO
+  /// batches, `sendmmsg`, and synchronous non-blocking `sendto` in that order.
+  fn flush_path_queue_now(
+    &self,
+    link: &L,
+    remote: LinkAddr,
+    queue: &mut VecDeque<SlabPage>,
+  ) -> TxProgress {
+    loop {
+      if queue.is_empty() {
+        return TxProgress::Drained;
+      }
+      if self.try_flush_gso(link, remote, queue) || self.try_flush_mmsg(link, remote, queue) {
         continue;
       }
-      if self.try_flush_mmsg(link, remote, queue) {
-        continue;
+      let Some(page) = queue.front() else {
+        return TxProgress::Drained;
+      };
+      let Some(res) = link.try_send_to(&remote, page.as_slice()) else {
+        return TxProgress::Blocked;
+      };
+      if let Some(page) = queue.pop_front() {
+        self.pool.put(page);
+      }
+      if let Err(ref err) = res
+        && is_fatal_tx_err(err)
+      {
+        return TxProgress::Fatal;
+      }
+    }
+  }
+
+  /// Drains `queue` over `(link, remote)` without blocking while possible and
+  /// only awaits `send_to` for the head page that the kernel could not take,
+  /// recycling every page.
+  async fn flush_path_queue(&self, link: &L, remote: LinkAddr, queue: &mut VecDeque<SlabPage>) {
+    loop {
+      match self.flush_path_queue_now(link, remote, queue) {
+        TxProgress::Drained => return,
+        TxProgress::Fatal => {
+          queue.clear();
+          return;
+        }
+        TxProgress::Blocked => {}
       }
       let Some(page) = queue.pop_front() else {
-        break;
+        return;
       };
-      if let Some(res) = link.try_send_to(&remote, page.as_slice()) {
-        self.pool.put(page);
-        if let Err(ref err) = res
-          && is_fatal_tx_err(err)
+      let (res, returned) = link.send_to(&remote, page).await;
+      self.pool.put(returned);
+      if let Err(ref err) = res
+        && is_fatal_tx_err(err)
+      {
+        queue.clear();
+        return;
+      }
+    }
+  }
+
+  /// Starts one detached flush task per blocked path so a slow TCP stream or a
+  /// full UDP queue never freezes the shared driver round.
+  fn dispatch_tx(&self, core: &Rc<Self>) {
+    let path_cnt = self
+      .bind_li
+      .borrow()
+      .len()
+      .min(self.tx_bucket_li.borrow().len());
+    {
+      let mut busy = self.tx_busy.borrow_mut();
+      if busy.len() < path_cnt {
+        busy.resize(path_cnt, false);
+      }
+    }
+    for want_reliable in [false, true] {
+      for path_id in 0..path_cnt {
+        if self.tx_bucket_li.borrow()[path_id].is_empty()
+          || self.tx_busy.borrow().get(path_id).copied().unwrap_or(false)
         {
-          break;
+          continue;
         }
-      } else {
-        let (res, returned) = link.send_to(&remote, page).await;
-        self.pool.put(returned);
-        if let Err(ref err) = res
-          && is_fatal_tx_err(err)
-        {
-          break;
+        let target = self
+          .bind_li
+          .borrow()
+          .get(path_id)
+          .copied()
+          .and_then(|(link_idx, remote)| {
+            self
+              .link_li
+              .borrow()
+              .get(link_idx)
+              .cloned()
+              .map(|link| (link, remote))
+          });
+        let Some((link, remote)) = target else {
+          self.tx_bucket_li.borrow_mut()[path_id].clear();
+          continue;
+        };
+        let is_reliable = link.meta().caps.contains(LinkCaps::RELIABLE_STREAM);
+        if is_reliable != want_reliable {
+          continue;
+        }
+        let progress = {
+          let mut bucket_li = self.tx_bucket_li.borrow_mut();
+          self.flush_path_queue_now(link.as_ref(), remote, &mut bucket_li[path_id])
+        };
+        match progress {
+          TxProgress::Drained => {}
+          TxProgress::Fatal => self.tx_bucket_li.borrow_mut()[path_id].clear(),
+          TxProgress::Blocked => Self::spawn_tx_flush(core, path_id, link, remote),
         }
       }
     }
-    queue.clear();
+  }
+
+  /// Moves queued pages of `path_id` into a detached TX task; pages emitted
+  /// while it runs are appended to the same bucket and picked up in order.
+  fn spawn_tx_flush(core: &Rc<Self>, path_id: usize, link: Rc<L>, remote: LinkAddr) {
+    {
+      let mut busy = core.tx_busy.borrow_mut();
+      if busy.len() <= path_id {
+        busy.resize(path_id + 1, false);
+      }
+      if busy[path_id] {
+        return;
+      }
+      busy[path_id] = true;
+    }
+    let core = Rc::clone(core);
+    spawn_local(async move {
+      loop {
+        let mut queue = {
+          let mut bucket_li = core.tx_bucket_li.borrow_mut();
+          bucket_li
+            .get_mut(path_id)
+            .map(mem::take)
+            .unwrap_or_default()
+        };
+        if queue.is_empty() {
+          break;
+        }
+        core
+          .flush_path_queue(link.as_ref(), remote, &mut queue)
+          .await;
+        if !queue.is_empty() {
+          queue.clear();
+        }
+      }
+      core.tx_busy.borrow_mut()[path_id] = false;
+      core.local_notify.notify_one();
+    })
+    .detach();
   }
 
   /// One driver round; returns `(alive, emitted_any)`.
-  async fn drive(&self, now: Instant) -> (bool, bool) {
+  async fn drive(&self, core: &Rc<Self>, now: Instant) -> (bool, bool) {
     // Process incoming ACKs/window updates first to free send window before pumping commands.
     self.drain_inbox(now);
     self.apply_cmd_li(now);
@@ -536,14 +670,11 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
       self.session.borrow_mut().close(CloseReason::Normal, now);
     }
     // Encode datagrams directly into pooled slab pages via `TxSink`.
-    let mut bucket_li = mem::take(&mut *self.tx_bucket_li.borrow_mut());
-    for q in &mut bucket_li {
-      q.clear();
-    }
+    let mut fresh_li: Vec<VecDeque<SlabPage>> = Vec::new();
     let did_tx = {
       let mut sink = SlabTxSink {
         pool: &self.pool,
-        bucket_li: &mut bucket_li,
+        bucket_li: &mut fresh_li,
         staged: None,
         did_tx: false,
       };
@@ -551,37 +682,21 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
       sink.did_tx
     };
     if did_tx {
-      for want_reliable in [false, true] {
-        for (path_id, queue) in bucket_li.iter_mut().enumerate() {
-          if queue.is_empty() {
-            continue;
-          }
-          let target =
-            self
-              .bind_li
-              .borrow()
-              .get(path_id)
-              .copied()
-              .and_then(|(link_idx, remote)| {
-                self
-                  .link_li
-                  .borrow()
-                  .get(link_idx)
-                  .cloned()
-                  .map(|link| (link, remote))
-              });
-          if let Some((link, remote)) = target {
-            let is_rel = link.meta().caps.contains(LinkCaps::RELIABLE_STREAM);
-            if is_rel == want_reliable {
-              self.flush_path_queue(link.as_ref(), remote, queue).await;
-            }
-          } else if !want_reliable {
-            queue.clear();
-          }
+      // Append behind any pages a detached TX task has not collected yet, so
+      // per-path wire order survives a path that is currently backpressured.
+      let mut bucket_li = self.tx_bucket_li.borrow_mut();
+      if bucket_li.len() < fresh_li.len() {
+        bucket_li.resize_with(fresh_li.len(), VecDeque::new);
+      }
+      for (path_id, mut queue) in fresh_li.into_iter().enumerate() {
+        if !queue.is_empty() {
+          bucket_li[path_id].append(&mut queue);
         }
       }
     }
-    *self.tx_bucket_li.borrow_mut() = bucket_li;
+    if did_tx {
+      self.dispatch_tx(core);
+    }
     {
       let session = self.session.borrow();
       let state_tag = match session.state() {
@@ -602,9 +717,13 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
       let now_ns = now.saturating_duration_since(self.base).as_nanos() as u64;
       let _ = self.pool.trim_idle_rss(now_ns);
     }
+    // Never report a clean close while a detached TX task still owns pages that
+    // the peer has not acknowledged yet.
+    let tx_idle = self.tx_busy.borrow().iter().all(|busy| !*busy)
+      && self.tx_bucket_li.borrow().iter().all(VecDeque::is_empty);
     let (alive, closed_ready) = {
       let session = self.session.borrow();
-      let ready = session.is_closed() && !session.close_pending();
+      let ready = tx_idle && session.is_closed() && !session.close_pending();
       (!ready, ready)
     };
     if closed_ready {
@@ -796,7 +915,7 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       // Drain pre-drive cross-core wakeups before inbox/command handling so wakeups
       // arriving during async `send_to` stay armed for the next wait.
       while sig_rx.try_recv().is_ok() {}
-      let (alive, did_tx) = core.drive(now).await;
+      let (alive, did_tx) = core.drive(&core, now).await;
       if !alive {
         core.stop.abort();
         for reply in core.close_waiter_li.borrow_mut().drain(..) {
