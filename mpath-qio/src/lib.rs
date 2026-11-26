@@ -1,9 +1,9 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-//! Completion-style async driver over `compio` reusing the sans-I/O
+//! Completion-style async driver over `qio` reusing the sans-I/O
 //! [`mpath_core::MpSession`] core: one reactor thread owns
 //! `Rc<RefCell<MpSession>>`, N RX tasks feed an inbox, and cross-core users
-//! talk through a bounded [`MpShardHandle`] (`crossfire`).
+//! talk through a bounded [`MpShardHandle`] (`qio::chan`).
 
 mod conn;
 mod driver;
@@ -12,8 +12,8 @@ mod shard;
 mod slab;
 mod udp;
 
-pub use conn::{CompioMpConn, CompioMpListener};
-pub use punch::{CompioLink, CompioPunchHost};
+pub use conn::{QioMpConn, QioMpListener};
+pub use punch::{QioLink, QioPunchHost};
 pub use shard::MpShardHandle;
 pub use slab::{LocalSlabPool, SLAB_CAP, SlabPage};
-pub use udp::{CompioUdpLink, RCVBUF_TARGET, SNDBUF_TARGET};
+pub use udp::{QioUdpLink, RCVBUF_TARGET, SNDBUF_TARGET};

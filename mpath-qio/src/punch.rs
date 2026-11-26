@@ -4,24 +4,24 @@ use std::{
   time::{Duration, Instant},
 };
 
-use compio::time::{sleep, timeout};
 use mpath_core::Error as CoreError;
 use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkId, LinkMeta, Result as LinkResult};
-use mpath_link_tcp::{CompioTcpLink, Error as TcpError};
+use mpath_link_tcp::{Error as TcpError, TcpLink};
 use mpath_punch::{Error as PunchError, PunchHost, Result as PunchResult};
+use qio::time::{sleep, timeout};
 
 use super::{
   slab::{LocalSlabPool, SlabPage},
-  udp::CompioUdpLink,
+  udp::QioUdpLink,
 };
 
-/// Static zero-vtable carrier enum uniting compio UDP and TCP links in one `CompioMpConn`.
-pub enum CompioLink {
-  Udp(CompioUdpLink),
-  Tcp(CompioTcpLink),
+/// Static zero-vtable carrier enum uniting `qio` UDP and TCP links in one `QioMpConn`.
+pub enum QioLink {
+  Udp(QioUdpLink),
+  Tcp(TcpLink),
 }
 
-impl AsyncLink<SlabPage> for CompioLink {
+impl AsyncLink<SlabPage> for QioLink {
   fn meta(&self) -> &LinkMeta {
     match self {
       Self::Udp(link) => link.meta(),
@@ -95,19 +95,19 @@ impl AsyncLink<SlabPage> for CompioLink {
   }
 }
 
-/// Real `compio` reactor host executing pluggable `mpath-punch-*` strategies.
-pub struct CompioPunchHost {
+/// Real `qio` reactor host executing pluggable `mpath-punch-*` strategies.
+pub struct QioPunchHost {
   next_id: Cell<u32>,
   pool: RefCell<LocalSlabPool>,
 }
 
-impl Default for CompioPunchHost {
+impl Default for QioPunchHost {
   fn default() -> Self {
     Self::new()
   }
 }
 
-impl CompioPunchHost {
+impl QioPunchHost {
   #[must_use]
   pub fn new() -> Self {
     Self {
@@ -139,9 +139,9 @@ fn map_tcp_err(err: TcpError) -> PunchError {
   }
 }
 
-impl PunchHost for CompioPunchHost {
+impl PunchHost for QioPunchHost {
   type Buf = SlabPage;
-  type Link = CompioLink;
+  type Link = QioLink;
 
   fn alloc_buf(&self) -> SlabPage {
     self.pool.borrow_mut().take()
@@ -153,14 +153,14 @@ impl PunchHost for CompioPunchHost {
 
   async fn bind_udp(&self, local: &LinkAddr) -> PunchResult<Self::Link> {
     let sa = local.to_socket_addr()?;
-    let link = CompioUdpLink::bind_with_id(sa, self.alloc_id()).map_err(map_core_err)?;
-    Ok(CompioLink::Udp(link))
+    let link = QioUdpLink::bind_with_id(sa, self.alloc_id()).map_err(map_core_err)?;
+    Ok(QioLink::Udp(link))
   }
 
   async fn bind_udp_pool(&self, local: &LinkAddr, cnt: usize) -> PunchResult<Vec<Self::Link>> {
     let sa = local.to_socket_addr()?;
-    let pool = CompioUdpLink::bind_pool(sa, cnt).map_err(map_core_err)?;
-    Ok(pool.into_iter().map(CompioLink::Udp).collect())
+    let pool = QioUdpLink::bind_pool(sa, cnt).map_err(map_core_err)?;
+    Ok(pool.into_iter().map(QioLink::Udp).collect())
   }
 
   async fn tcp_sim_open(
@@ -172,11 +172,11 @@ impl PunchHost for CompioPunchHost {
     let local_sa = local.to_socket_addr()?;
     let remote_sa = remote.to_socket_addr()?;
     let id = self.alloc_id();
-    let res = timeout(dur, CompioTcpLink::connect_reuse(local_sa, remote_sa, id))
+    let res = timeout(dur, TcpLink::connect_reuse(local_sa, remote_sa, id))
       .await
       .map_err(|_| PunchError::Timeout)?;
     let link = res.map_err(map_tcp_err)?;
-    Ok(CompioLink::Tcp(link))
+    Ok(QioLink::Tcp(link))
   }
 
   async fn sleep(&self, dur: Duration) {
