@@ -1,8 +1,8 @@
 [package]
 name = "mpath-link-tcp"
 homepage.workspace = true
-description = "Framing completion-based TCP carrier implementing mpath-link AsyncLink over compio."
-keywords = ["tcp", "compio", "multipath", "networking", "framing"]
+description = "Framing completion-based TCP carrier implementing mpath-link AsyncLink over qio."
+keywords = ["tcp", "qio", "multipath", "networking", "framing"]
 categories = ["network-programming"]
 version.workspace = true
 edition.workspace = true
@@ -17,8 +17,8 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-compio = { version = "0.19.2", features = ["net", "time", "runtime", "bytes", "io"] }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
+qio = { workspace = true, features = ["tcp"] }
 thiserror = "2"
 
 [dev-dependencies]

@@ -1,22 +1,23 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 //! Length-prefixed TCP carrier implementing [`mpath_link::AsyncLink`] over
-//! `compio::net::TcpStream` with `LinkCaps::RELIABLE_STREAM`.
+//! `qio::tcp::TcpStream` with `LinkCaps::RELIABLE_STREAM`.
 
 use std::{
+  cell::RefCell,
   io::{Error as IoError, ErrorKind},
   net::SocketAddr,
   result::Result as StdResult,
 };
 
-use compio::{
-  buf::{BufResult, IntoInner, IoBuf, IoBufMut, SetLen},
-  io::{AsyncReadExt, AsyncWriteExt},
-  net::{TcpListener, TcpSocket, TcpStream},
-};
 use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkMeta, OwnedBuf,
   Result as LinkResult,
+};
+use qio::{
+  buf::{IoBuf, IoBufMut, IoBufMutExt, IoPair, ReadRentExt, WriteRentExt},
+  net::{Domain, SockOpt, current_net_core},
+  tcp::{OwnedReadHalf, OwnedWriteHalf, TcpListener as QioTcpListener, TcpSock, TcpStream},
 };
 use thiserror::Error as ThisError;
 
@@ -31,20 +32,30 @@ pub enum Error {
   Link(#[from] LinkError),
 }
 
+impl From<qio::IoError> for Error {
+  fn from(err: qio::IoError) -> Self {
+    Self::Io(IoError::from(err))
+  }
+}
+
 pub type Result<T> = StdResult<T, Error>;
 
 /// Framed `[u16_be len | payload]` TCP carrier declaring [`LinkCaps::RELIABLE_STREAM`].
-pub struct CompioTcpLink {
-  rd: TcpStream,
-  wr: TcpStream,
+pub struct TcpLink {
+  rd: OwnedReadHalf,
+  wr: OwnedWriteHalf,
   remote: LinkAddr,
   meta: LinkMeta,
+  /// Reused length prefix of the send direction, so steady-state sends allocate nothing.
+  hdr_tx: RefCell<Option<Box<[u8; 2]>>>,
+  /// Reused length prefix of the receive direction, so steady-state receives allocate nothing.
+  hdr_rx: RefCell<Option<Box<[u8; 2]>>>,
 }
 
-impl CompioTcpLink {
-  /// Wraps a connected `compio::net::TcpStream` with explicit [`LinkId`].
+impl TcpLink {
+  /// Wraps a connected `qio::tcp::TcpStream` with explicit [`LinkId`].
   pub fn from_stream(stream: TcpStream, id: LinkId) -> Result<Self> {
-    let _ = stream.set_nodelay(true);
+    stream.set_nodelay(true)?;
     let local_sa = stream.local_addr()?;
     let remote_sa = stream.peer_addr()?;
     let local = LinkAddr::from_tcp_addr(local_sa);
@@ -63,33 +74,30 @@ impl CompioTcpLink {
       wr,
       remote,
       meta,
+      hdr_tx: RefCell::new(None),
+      hdr_rx: RefCell::new(None),
     })
   }
 
   /// Connects cleanly to `remote`.
   pub async fn connect(remote: SocketAddr, id: LinkId) -> Result<Self> {
-    let stream = TcpStream::connect(remote).await?;
+    let opt = SockOpt::new().with_nodelay(true);
+    let stream = TcpSock::with_opt(current_net_core(), Domain::from_addr(remote), opt)
+      .connect(remote)
+      .await?;
     Self::from_stream(stream, id)
   }
 
   /// Connects using `SO_REUSEADDR`/`SO_REUSEPORT` bound to `local` for TCP simultaneous open.
   pub async fn connect_reuse(local: SocketAddr, remote: SocketAddr, id: LinkId) -> Result<Self> {
-    let sock = if remote.is_ipv6() {
-      TcpSocket::new_v6().await?
-    } else {
-      TcpSocket::new_v4().await?
-    };
-    sock.set_reuseaddr(true)?;
-    #[cfg(all(
-      unix,
-      not(target_os = "solaris"),
-      not(target_os = "illumos"),
-      not(target_os = "cygwin"),
-    ))]
-    sock.set_reuseport(true)?;
-    let _ = sock.set_nodelay(true);
-    sock.bind(local).await?;
-    let stream = sock.connect(remote).await?;
+    let opt = SockOpt::new()
+      .with_reuse_addr(true)
+      .with_reuse_port(true)
+      .with_nodelay(true);
+    let stream = TcpSock::with_opt(current_net_core(), Domain::from_addr(local), opt)
+      .bind(local)?
+      .connect(remote)
+      .await?;
     Self::from_stream(stream, id)
   }
 
@@ -106,9 +114,9 @@ impl CompioTcpLink {
   }
 }
 
-impl<B> AsyncLink<B> for CompioTcpLink
+impl<B> AsyncLink<B> for TcpLink
 where
-  B: OwnedBuf + IoBuf + IoBufMut + SetLen,
+  B: OwnedBuf + IoBuf + IoBufMut,
 {
   fn meta(&self) -> &LinkMeta {
     &self.meta
@@ -128,31 +136,47 @@ where
     if len == 0 {
       return (Ok(0), buf);
     }
-    let hdr = frame_len.to_be_bytes();
-    let BufResult(res, (_, (buf,))) = (&self.wr).write_vectored_all((hdr, (buf,))).await;
+    let mut hdr = self
+      .hdr_tx
+      .borrow_mut()
+      .take()
+      .unwrap_or_else(|| Box::new([0u8; 2]));
+    *hdr = frame_len.to_be_bytes();
+    let mut wr = &self.wr;
+    let (res, pair) = wr.write_vec_all(IoPair(hdr, buf)).await;
+    let (hdr, buf) = pair.into_inner();
+    *self.hdr_tx.borrow_mut() = Some(hdr);
     match res {
       Ok(()) => (Ok(len), buf),
-      Err(err) => (Err(LinkError::Io(err)), buf),
+      Err(err) => (Err(LinkError::Io(IoError::from(err))), buf),
     }
   }
 
   async fn recv_from(&self, mut buf: B) -> (LinkResult<(usize, LinkAddr)>, B) {
-    let hdr = [0u8; 2];
-    let BufResult(res, hdr) = (&self.rd).read_exact(hdr).await;
+    let mut rd = &self.rd;
+    let hdr = self
+      .hdr_rx
+      .borrow_mut()
+      .take()
+      .unwrap_or_else(|| Box::new([0u8; 2]));
+    let (res, hdr) = rd.read_exact(hdr).await;
     if let Err(err) = res {
-      let mapped = if err.kind() == ErrorKind::UnexpectedEof {
-        LinkError::Closed
-      } else {
-        LinkError::Io(err)
-      };
-      return (Err(mapped), buf);
+      *self.hdr_rx.borrow_mut() = Some(hdr);
+      return (Err(closed_or_io(err)), buf);
     }
-    let frame_len = usize::from(u16::from_be_bytes(hdr));
+    let frame_len = usize::from(u16::from_be_bytes(*hdr));
+    *self.hdr_rx.borrow_mut() = Some(hdr);
     OwnedBuf::clear(&mut buf);
     if frame_len == 0 {
-      return (Ok((0, self.remote)), buf);
+      return (
+        Err(LinkError::Io(IoError::new(
+          ErrorKind::InvalidData,
+          "zero-length TCP frame",
+        ))),
+        buf,
+      );
     }
-    if buf.capacity() < frame_len && IoBufMut::reserve(&mut buf, frame_len).is_err() {
+    if !buf.ensure_cap(frame_len) {
       return (
         Err(LinkError::MsgTooLarge {
           max: buf.capacity(),
@@ -161,30 +185,35 @@ where
         buf,
       );
     }
-    let slice = buf.slice(0..frame_len);
-    let BufResult(res, slice) = (&self.rd).read_exact(slice).await;
+    let slice = buf.slice_mut(0..frame_len);
+    let (res, slice) = rd.read_exact(slice).await;
     let buf = slice.into_inner();
     if let Err(err) = res {
-      let mapped = if err.kind() == ErrorKind::UnexpectedEof {
-        LinkError::Closed
-      } else {
-        LinkError::Io(err)
-      };
-      return (Err(mapped), buf);
+      return (Err(closed_or_io(err)), buf);
     }
     (Ok((frame_len, self.remote)), buf)
   }
 }
 
-/// Asynchronous TCP listener producing framed [`CompioTcpLink`] connections.
-pub struct CompioTcpListener {
-  listener: TcpListener,
+/// Maps an end-of-stream failure to [`LinkError::Closed`] and any other failure to I/O.
+fn closed_or_io(err: qio::IoError) -> LinkError {
+  let err = IoError::from(err);
+  if err.kind() == ErrorKind::UnexpectedEof {
+    LinkError::Closed
+  } else {
+    LinkError::Io(err)
+  }
+}
+
+/// Asynchronous TCP listener producing framed [`TcpLink`] connections.
+pub struct TcpListener {
+  listener: QioTcpListener,
   local: LinkAddr,
 }
 
-impl CompioTcpListener {
+impl TcpListener {
   pub async fn bind(addr: SocketAddr) -> Result<Self> {
-    let listener = TcpListener::bind(addr).await?;
+    let listener = QioTcpListener::bind(current_net_core(), addr)?;
     let local = LinkAddr::from_tcp_addr(listener.local_addr()?);
     Ok(Self { listener, local })
   }
@@ -194,8 +223,9 @@ impl CompioTcpListener {
     &self.local
   }
 
-  pub async fn accept(&self, id: LinkId) -> Result<CompioTcpLink> {
-    let (stream, _) = self.listener.accept().await?;
-    CompioTcpLink::from_stream(stream, id)
+  pub async fn accept(&self, id: LinkId) -> Result<TcpLink> {
+    let (stream, _peer) = self.listener.accept().await?;
+    stream.set_nodelay(true)?;
+    TcpLink::from_stream(stream, id)
   }
 }
