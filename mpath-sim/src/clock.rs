@@ -1,14 +1,22 @@
 use std::{
+  cmp::Reverse,
+  collections::BinaryHeap,
   task::Waker,
   time::{Duration, Instant},
 };
 
+use ihash::{HashMap, HashMapExt};
+
 /// Virtual monotonic microsecond clock decoupling simulations from wall-clock sleeps.
+///
+/// Deadlines live in a min-heap and wakers sharing one deadline are coalesced,
+/// so re-polling a pending future before the clock advances stays O(1) amortized.
 #[derive(Debug)]
 pub struct SimClock {
   base: Instant,
   now_us: u64,
-  wake_li: Vec<(u64, Waker)>,
+  due: BinaryHeap<Reverse<u64>>,
+  wake_of: HashMap<u64, Vec<Waker>>,
 }
 
 impl SimClock {
@@ -17,7 +25,8 @@ impl SimClock {
     Self {
       base,
       now_us: 0,
-      wake_li: Vec::new(),
+      due: BinaryHeap::new(),
+      wake_of: HashMap::new(),
     }
   }
 
@@ -41,33 +50,34 @@ impl SimClock {
       waker.wake_by_ref();
       return;
     }
-    if self
-      .wake_li
-      .iter()
-      .any(|(ts, existing)| *ts == at_us && existing.will_wake(waker))
-    {
+    let wake_li = self.wake_of.entry(at_us).or_default();
+    if wake_li.iter().any(|w| w.will_wake(waker)) {
       return;
     }
-    self.wake_li.push((at_us, waker.clone()));
+    if wake_li.is_empty() {
+      self.due.push(Reverse(at_us));
+    }
+    wake_li.push(waker.clone());
   }
 
   #[must_use]
   pub fn next_wake_us(&self) -> Option<u64> {
-    self.wake_li.iter().map(|(ts, _)| *ts).min()
+    self.due.peek().map(|Reverse(at_us)| *at_us)
   }
 
   pub fn advance_to(&mut self, target_us: u64) {
     if target_us > self.now_us {
       self.now_us = target_us;
     }
-    let now = self.now_us;
-    let mut i = 0;
-    while i < self.wake_li.len() {
-      if self.wake_li[i].0 <= now {
-        let (_, waker) = self.wake_li.swap_remove(i);
-        waker.wake();
-      } else {
-        i += 1;
+    while let Some(&Reverse(at_us)) = self.due.peek() {
+      if at_us > self.now_us {
+        break;
+      }
+      self.due.pop();
+      if let Some(wake_li) = self.wake_of.remove(&at_us) {
+        for waker in wake_li {
+          waker.wake();
+        }
       }
     }
   }

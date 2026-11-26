@@ -4,6 +4,7 @@ use std::{
   collections::{BinaryHeap, VecDeque},
   future::{Future, poll_fn},
   io::{Error as IoError, ErrorKind},
+  mem,
   net::{IpAddr, Ipv4Addr, SocketAddr},
   pin::pin,
   ptr,
@@ -91,7 +92,7 @@ struct InflightPkt {
   dst_ext_port: u16,
   src_ext_sa: SocketAddr,
   src_ext_link: LinkAddr,
-  payload: Vec<u8>,
+  payload: Bytes,
 }
 
 impl Ord for InflightPkt {
@@ -114,7 +115,7 @@ struct SimSocket {
   local_port: u16,
   is_tcp: bool,
   closed: bool,
-  inbox: VecDeque<(LinkAddr, Vec<u8>)>,
+  inbox: VecDeque<(LinkAddr, Bytes)>,
   rx_waker: Option<Waker>,
   shaper: Option<ChannelShaper>,
 }
@@ -236,6 +237,22 @@ impl SimWorld {
 
   /// Binds a simulated UDP or TCP socket on `node_id` (port `0` assigns sequentially).
   pub fn bind_socket(&self, node_id: usize, is_tcp: bool, req_port: u16) -> Result<SimLink> {
+    self.bind_socket_with_mtu(
+      node_id,
+      is_tcp,
+      req_port,
+      if is_tcp { MTU_TCP } else { MTU_UDP },
+    )
+  }
+
+  /// Binds a socket advertising a custom path MTU (e.g. a 1280-byte overlay).
+  pub fn bind_socket_with_mtu(
+    &self,
+    node_id: usize,
+    is_tcp: bool,
+    req_port: u16,
+    mtu: u16,
+  ) -> Result<SimLink> {
     let mut inner = self.inner.borrow_mut();
     if node_id >= inner.node_li.len() {
       return Err(Error::BadNode(node_id));
@@ -299,7 +316,7 @@ impl SimWorld {
         id: link_id,
         kind,
         caps,
-        mtu: if is_tcp { MTU_TCP } else { MTU_UDP },
+        mtu,
         gso_max_seg: 1,
         local,
       },
@@ -310,16 +327,16 @@ impl SimWorld {
   /// Queries/creates the external STUN-reflected address of a bound UDP socket.
   #[must_use]
   pub fn stun_reflect(&self, link: &SimLink) -> LinkAddr {
-    let mut inner = self.inner.borrow_mut();
+    let mut guard = self.inner.borrow_mut();
+    let inner = &mut *guard;
     let sock = &inner.sock_li[link.sock_id];
     let node_id = sock.node_id;
     let local_port = sock.local_port;
     let is_tcp = sock.is_tcp;
-    let mut rng = inner.rng.clone();
-    let ext = inner.node_li[node_id]
-      .nat
-      .on_outbound(local_port, is_tcp, STUN_ADDR_V4, &mut rng);
-    inner.rng = rng;
+    let ext =
+      inner.node_li[node_id]
+        .nat
+        .on_outbound(local_port, is_tcp, STUN_ADDR_V4, &mut inner.rng);
     v4_link_addr(
       link.meta.kind,
       match ext.ip() {
@@ -418,6 +435,10 @@ impl SimWorld {
       dst.drop_nat += src.drop_nat;
       dst.drop_blocked += src.drop_blocked;
       dst.drop_blackout += src.drop_blackout;
+      dst.drop_mtu += src.drop_mtu;
+      dst.drop_codel += src.drop_codel;
+      dst.mark_ecn += src.mark_ecn;
+      dst.tcp_rto += src.tcp_rto;
       dst.reorder_pkt += src.reorder_pkt;
     }
 
@@ -447,14 +468,31 @@ impl SimWorld {
     self.inner.borrow().clock.elapsed()
   }
 
+  /// Advances virtual time without requiring a scheduled event (test helper).
+  pub fn advance_by(&self, dur: Duration) {
+    self.inner.borrow_mut().clock.advance_by(dur);
+  }
+
   pub fn send_packet(&self, sock_id: usize, dst: &LinkAddr, payload: &[u8]) -> LinkResult<usize> {
+    self.send_packet_bytes(sock_id, dst, Bytes::copy_from_slice(payload))
+  }
+
+  /// Sends an owned payload without copying it into the in-flight heap.
+  pub fn send_packet_bytes(
+    &self,
+    sock_id: usize,
+    dst: &LinkAddr,
+    payload: Bytes,
+  ) -> LinkResult<usize> {
+    let byte_len = payload.len();
     let dst_sa = dst.to_socket_addr().map_err(|_| LinkError::Addr)?;
     let dst_ip = match dst_sa.ip() {
       IpAddr::V4(ip) => ip,
       IpAddr::V6(_) => return Err(LinkError::Addr),
     };
 
-    let mut inner = self.inner.borrow_mut();
+    let mut guard = self.inner.borrow_mut();
+    let inner = &mut *guard;
     let now_us = inner.clock.now_us();
     let sock = &inner.sock_li[sock_id];
     if sock.closed {
@@ -464,17 +502,16 @@ impl SimWorld {
     let src_port = sock.local_port;
     let is_tcp = sock.is_tcp;
 
-    let mut rng = inner.rng.clone();
     let ext_src = inner.node_li[src_node]
       .nat
-      .on_outbound(src_port, is_tcp, dst_sa, &mut rng);
+      .on_outbound(src_port, is_tcp, dst_sa, &mut inner.rng);
 
     let delivery = if inner.sock_li[sock_id].shaper.is_some() {
       inner.sock_li[sock_id]
         .shaper
         .as_mut()
         .expect("checked")
-        .schedule_packet(now_us, payload.len(), !is_tcp, &mut rng)
+        .schedule_packet(now_us, byte_len, !is_tcp, &mut inner.rng)
     } else {
       let node = &mut inner.node_li[src_node];
       if node.per_flow_policer {
@@ -483,30 +520,29 @@ impl SimWorld {
           .flow_shaper
           .entry((src_port, dst_sa))
           .or_insert_with(|| ChannelShaper::new(base_profile))
-          .meter_policer(now_us, payload.len(), !is_tcp);
+          .meter_policer(now_us, byte_len, !is_tcp);
         if policer_ok {
           node
             .shared_shaper
-            .schedule_transit(now_us, payload.len(), !is_tcp, false, &mut rng)
+            .schedule_transit(now_us, byte_len, !is_tcp, false, &mut inner.rng)
         } else {
           node.shared_shaper.stat.tx_pkt += 1;
           node.shared_shaper.stat.tx_byte = node
             .shared_shaper
             .stat
             .tx_byte
-            .saturating_add(payload.len() as u64);
+            .saturating_add(byte_len as u64);
           None
         }
       } else {
         node
           .shared_shaper
-          .schedule_packet(now_us, payload.len(), !is_tcp, &mut rng)
+          .schedule_packet(now_us, byte_len, !is_tcp, &mut inner.rng)
       }
     };
-    inner.rng = rng;
 
     let Some(deliver_us) = delivery else {
-      return Ok(payload.len());
+      return Ok(byte_len);
     };
 
     let Some(&dst_node) = inner.node_by_ip.get(&dst_ip) else {
@@ -514,7 +550,7 @@ impl SimWorld {
     };
 
     if let Some(pcap) = inner.pcap.as_mut() {
-      let _ = pcap.write_udp(Duration::from_micros(now_us), ext_src, dst_sa, payload);
+      let _ = pcap.write_udp(Duration::from_micros(now_us), ext_src, dst_sa, &payload);
     }
 
     let seq_id = inner.seq_id;
@@ -541,14 +577,14 @@ impl SimWorld {
       dst_ext_port: dst_sa.port(),
       src_ext_sa: ext_src,
       src_ext_link: ext_src_link,
-      payload: payload.to_vec(),
+      payload,
     }));
-    Ok(payload.len())
+    Ok(byte_len)
   }
 
   /// Polls and delivers one ready datagram into `link`'s socket inbox without awaiting.
   #[must_use]
-  pub fn try_recv(&self, link: &SimLink) -> Option<(LinkAddr, Vec<u8>)> {
+  pub fn try_recv(&self, link: &SimLink) -> Option<(LinkAddr, Bytes)> {
     let mut inner = self.inner.borrow_mut();
     let item = inner.sock_li[link.sock_id].inbox.pop_front()?;
     let node_id = inner.sock_li[link.sock_id].node_id;
@@ -645,9 +681,10 @@ impl AsyncLink<SimPage> for SimLink {
     &self.meta
   }
 
-  async fn send_to(&self, dst: &LinkAddr, buf: SimPage) -> (LinkResult<usize>, SimPage) {
+  async fn send_to(&self, dst: &LinkAddr, mut buf: SimPage) -> (LinkResult<usize>, SimPage) {
     let target = self.fixed_remote.as_ref().unwrap_or(dst);
-    let res = self.world.send_packet(self.sock_id, target, &buf.0);
+    let payload = Bytes::from(mem::take(&mut buf.0));
+    let res = self.world.send_packet_bytes(self.sock_id, target, payload);
     (res, buf)
   }
 
@@ -894,12 +931,12 @@ impl PunchHost for SimPunchHost {
 
     // Register SYN egress through local NAT, then wait for matching peer SYN.
     {
-      let mut inner = self.world.inner.borrow_mut();
-      let mut rng = inner.rng.clone();
-      let ext_src = inner.node_li[self.node_id]
-        .nat
-        .on_outbound(local_port, true, remote_sa, &mut rng);
-      inner.rng = rng;
+      let mut guard = self.world.inner.borrow_mut();
+      let inner = &mut *guard;
+      let ext_src =
+        inner.node_li[self.node_id]
+          .nat
+          .on_outbound(local_port, true, remote_sa, &mut inner.rng);
 
       let dst_ip = match remote_sa.ip() {
         IpAddr::V4(ip) => ip,
@@ -1107,14 +1144,14 @@ pub fn drive_sessions(
   for (link_idx, link) in cli_link_li.iter().enumerate() {
     while let Some((src, data)) = world.try_recv(link) {
       if let Some(path_id) = route_or_add_path(cli, link_idx, link.meta.caps, src, now) {
-        let _ = cli.on_datagram_bytes(path_id, Bytes::from(data), now);
+        let _ = cli.on_datagram_bytes(path_id, data, now);
       }
     }
   }
   for (link_idx, link) in srv_link_li.iter().enumerate() {
     while let Some((src, data)) = world.try_recv(link) {
       if let Some(path_id) = route_or_add_path(srv, link_idx, link.meta.caps, src, now) {
-        let _ = srv.on_datagram_bytes(path_id, Bytes::from(data), now);
+        let _ = srv.on_datagram_bytes(path_id, data, now);
       }
     }
   }
