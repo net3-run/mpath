@@ -1,25 +1,25 @@
 use std::{
   env, fs,
   io::{Read, Write},
-  net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream},
+  net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream},
   path::PathBuf,
   process, str,
   time::{SystemTime, UNIX_EPOCH},
 };
 
 use aok::{OK, Void};
-use compio::{
-  BufResult,
-  io::{AsyncRead, AsyncWriteExt},
-  net::{TcpListener, TcpStream},
-  runtime::{self, Runtime},
-};
 use hmac::{Hmac, Mac};
 use mpath_codec::{Decode, Encode as MpathCodecEncode, Reader, Writer};
 use mpath_ctl::{ControlChannel, ControlMsg, EndpointKind, PeerEndpoint};
 use mpath_ssh::{
   CipherKind, Error, HostKeyPolicy, RemoteSpec, SshAuthConfig, SshClient, SshControlChannel,
   SshTarget, StdioControlChannel, parse_remote_spec, verify_known_host,
+};
+use qio::{
+  Runtime,
+  buf::{AsyncReadRent, WriteRentExt},
+  net::NetCore,
+  tcp::{TcpListener, TcpStream},
 };
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -192,7 +192,12 @@ impl MockCipher {
     }
   }
 
-  async fn read_pkt(&mut self, rd: &mut TcpStream, stash: &mut Vec<u8>, seq: u32) -> Vec<u8> {
+  async fn read_pkt(
+    &mut self,
+    rd: &mut qio::tcp::OwnedReadHalf,
+    stash: &mut Vec<u8>,
+    seq: u32,
+  ) -> Vec<u8> {
     use aes_gcm::{
       Aes256Gcm,
       aead::{AeadInPlace, KeyInit},
@@ -204,7 +209,7 @@ impl MockCipher {
     use poly1305::{Key as PolyKey, Poly1305};
 
     while stash.len() < 4 {
-      let BufResult(r, b) = rd.read(Vec::with_capacity(4096)).await;
+      let (r, b) = rd.read(Vec::with_capacity(4096)).await;
       let n = r.expect("read");
       assert!(n > 0);
       stash.extend_from_slice(&b[..n]);
@@ -222,7 +227,7 @@ impl MockCipher {
     let body_len = u32::from_be_bytes(len_arr) as usize;
     let total = 4 + body_len + self.kind.tag_len();
     while stash.len() < total {
-      let BufResult(r, b) = rd.read(Vec::with_capacity(4096)).await;
+      let (r, b) = rd.read(Vec::with_capacity(4096)).await;
       let n = r.expect("read body");
       assert!(n > 0);
       stash.extend_from_slice(&b[..n]);
@@ -294,7 +299,7 @@ async fn run_mock_ssh_server(
 ) -> Void {
   let (mut rd, mut wr) = stream.into_split();
   let v_s = "SSH-2.0-mock_server_1.0";
-  let BufResult(res, _) = wr.write_all(format!("{v_s}\r\n").into_bytes()).await;
+  let (res, _) = wr.write_all(format!("{v_s}\r\n").into_bytes()).await;
   res?;
 
   let mut stash = Vec::new();
@@ -304,7 +309,7 @@ async fn run_mock_ssh_server(
       let s = str::from_utf8(&line)?;
       break s.trim_end_matches(&['\r', '\n'][..]).to_string();
     }
-    let BufResult(r, b) = rd.read(Vec::with_capacity(1024)).await;
+    let (r, b) = rd.read(Vec::with_capacity(1024)).await;
     let n = r?;
     stash.extend_from_slice(&b[..n]);
   };
@@ -329,7 +334,7 @@ async fn run_mock_ssh_server(
   i_s.bool(false);
   i_s.u32(0);
 
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(tx_seq, &i_s.0)).await;
+  let (res, _) = wr.write_all(out_cipher.seal(tx_seq, &i_s.0)).await;
   res?;
   tx_seq += 1;
 
@@ -367,11 +372,11 @@ async fn run_mock_ssh_server(
   reply.bytes(&k_s);
   reply.bytes(&q_s);
   reply.bytes(&sig_blob);
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(tx_seq, &reply.0)).await;
+  let (res, _) = wr.write_all(out_cipher.seal(tx_seq, &reply.0)).await;
   res?;
   tx_seq += 1;
 
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(tx_seq, &[21])).await;
+  let (res, _) = wr.write_all(out_cipher.seal(tx_seq, &[21])).await;
   res?;
   tx_seq = 0;
 
@@ -400,7 +405,7 @@ async fn run_mock_ssh_server(
   assert_eq!(sreq[0], 5);
   let mut acc = MockSshBuf::with_msg(6);
   acc.str("ssh-userauth");
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(tx_seq, &acc.0)).await;
+  let (res, _) = wr.write_all(out_cipher.seal(tx_seq, &acc.0)).await;
   res?;
   tx_seq += 1;
 
@@ -421,14 +426,14 @@ async fn run_mock_ssh_server(
   let mut ok_pkt = MockSshBuf::with_msg(60);
   ok_pkt.str(alg);
   ok_pkt.bytes(blob);
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(tx_seq, &ok_pkt.0)).await;
+  let (res, _) = wr.write_all(out_cipher.seal(tx_seq, &ok_pkt.0)).await;
   res?;
   tx_seq += 1;
 
   let pk2 = in_cipher.read_pkt(&mut rd, &mut stash, rx_seq).await;
   rx_seq += 1;
   assert_eq!(pk2[0], 50);
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(tx_seq, &[52])).await;
+  let (res, _) = wr.write_all(out_cipher.seal(tx_seq, &[52])).await;
   res?;
   tx_seq += 1;
 
@@ -444,7 +449,7 @@ async fn run_mock_ssh_server(
   conf.u32(77);
   conf.u32(256 * 1024);
   conf.u32(32 * 1024);
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(tx_seq, &conf.0)).await;
+  let (res, _) = wr.write_all(out_cipher.seal(tx_seq, &conf.0)).await;
   res?;
   tx_seq += 1;
 
@@ -454,7 +459,7 @@ async fn run_mock_ssh_server(
   assert_eq!(exec[0], 98);
   let mut succ = MockSshBuf::with_msg(99);
   succ.u32(cli_chan);
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(tx_seq, &succ.0)).await;
+  let (res, _) = wr.write_all(out_cipher.seal(tx_seq, &succ.0)).await;
   res?;
   tx_seq += 1;
 
@@ -463,7 +468,7 @@ async fn run_mock_ssh_server(
     err_data.u32(cli_chan);
     err_data.u32(1);
     err_data.bytes(b"sh: msync: not found\n");
-    let BufResult(res, _) = wr.write_all(out_cipher.seal(tx_seq, &err_data.0)).await;
+    let (res, _) = wr.write_all(out_cipher.seal(tx_seq, &err_data.0)).await;
     res?;
     tx_seq += 1;
 
@@ -472,13 +477,13 @@ async fn run_mock_ssh_server(
     exit_req.str("exit-status");
     exit_req.bool(false);
     exit_req.u32(127);
-    let BufResult(res, _) = wr.write_all(out_cipher.seal(tx_seq, &exit_req.0)).await;
+    let (res, _) = wr.write_all(out_cipher.seal(tx_seq, &exit_req.0)).await;
     res?;
     tx_seq += 1;
 
     let mut eof = MockSshBuf::with_msg(96);
     eof.u32(cli_chan);
-    let BufResult(res, _) = wr.write_all(out_cipher.seal(tx_seq, &eof.0)).await;
+    let (res, _) = wr.write_all(out_cipher.seal(tx_seq, &eof.0)).await;
     res?;
     let _ = tx_seq;
     return OK;
@@ -488,7 +493,7 @@ async fn run_mock_ssh_server(
   let mut pre = MockSshBuf::with_msg(94);
   pre.u32(cli_chan);
   pre.bytes(mpath_ssh::CTL_PRELUDE);
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(tx_seq, &pre.0)).await;
+  let (res, _) = wr.write_all(out_cipher.seal(tx_seq, &pre.0)).await;
   res?;
   tx_seq += 1;
 
@@ -518,7 +523,7 @@ async fn run_mock_ssh_server(
   let mut srv_data = MockSshBuf::with_msg(94);
   srv_data.u32(cli_chan);
   srv_data.bytes(&framed);
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(tx_seq, &srv_data.0)).await;
+  let (res, _) = wr.write_all(out_cipher.seal(tx_seq, &srv_data.0)).await;
   res?;
   let _ = rx_seq;
   OK
@@ -663,17 +668,18 @@ fn mock_ssh_kex_both_ciphers_ctl_and_exit_127() -> Void {
     let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[11u8; 32]));
     let client_key = PrivateKey::from(Ed25519Keypair::from_seed(&[22u8; 32]));
     let client_pem = client_key.to_openssh(LineEnding::LF)?.to_string();
+    let core = NetCore::new(qio::current_driver());
 
     for (cipher_kind, missing_cmd) in [
       (CipherKind::ChaCha20Poly1305, false),
       (CipherKind::Aes256Gcm, false),
       (CipherKind::ChaCha20Poly1305, true),
     ] {
-      let listener = TcpListener::bind("127.0.0.1:0").await?;
+      let listener = TcpListener::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))?;
       let addr = listener.local_addr()?;
       let hk = host_key.clone();
       let cp = client_key.public_key().clone();
-      let srv_task = runtime::spawn(async move {
+      let srv_task = rt.spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");
         let _ = run_mock_ssh_server(stream, cipher_kind, hk, cp, missing_cmd).await;
       });
@@ -744,17 +750,18 @@ fn strict_kex_rejects_pre_newkeys_ignore_and_validates_alias_hostname() -> Void 
   let rt = Runtime::new()?;
   rt.block_on(async {
     // 1. Pre-NEWKEYS SSH_MSG_IGNORE injection must fail strict KEX (Terrapin mitigation).
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let core = NetCore::new(qio::current_driver());
+    let listener = TcpListener::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))?;
     let addr = listener.local_addr()?;
-    let srv_task = runtime::spawn(async move {
+    let srv_task = rt.spawn(async move {
       let (stream, _) = listener.accept().await.expect("accept");
       let (mut rd, mut wr) = stream.into_split();
-      let BufResult(res, _) = wr
+      let (res, _) = wr
         .write_all(b"SSH-2.0-mock_terrapin_1.0\r\n".to_vec())
         .await;
       res.expect("banner");
       let mut out = MockCipher::none();
-      let BufResult(res, _) = wr.write_all(out.seal(0, &[2, 0, 0, 0, 0])).await;
+      let (res, _) = wr.write_all(out.seal(0, &[2, 0, 0, 0, 0])).await;
       res.expect("ignore");
       let _ = rd.read(Vec::with_capacity(256)).await;
     });
@@ -788,7 +795,7 @@ fn strict_kex_rejects_pre_newkeys_ignore_and_validates_alias_hostname() -> Void 
       HostKeyPolicy::AcceptNew,
     )?;
 
-    let listener2 = TcpListener::bind("127.0.0.1:0").await?;
+    let listener2 = TcpListener::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))?;
     let addr2 = listener2.local_addr()?;
     verify_known_host(
       "127.0.0.1",
@@ -800,7 +807,7 @@ fn strict_kex_rejects_pre_newkeys_ignore_and_validates_alias_hostname() -> Void 
     let client_key = PrivateKey::from(Ed25519Keypair::from_seed(&[33u8; 32]));
     let hk2 = right_host.clone();
     let cp2 = client_key.public_key().clone();
-    let srv_task2 = runtime::spawn(async move {
+    let srv_task2 = rt.spawn(async move {
       let (stream, _) = listener2.accept().await.expect("accept");
       let _ = run_mock_ssh_server(stream, CipherKind::ChaCha20Poly1305, hk2, cp2, false).await;
     });

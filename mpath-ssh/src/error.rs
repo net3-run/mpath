@@ -6,7 +6,7 @@ use ssh_encoding::Error as SshEncodingError;
 use ssh_key::Error as KeyError;
 use thiserror::Error as ThisError;
 
-/// Failure returned by the pure-Rust `compio` SSHv2 client and control channel.
+/// Failure returned by the pure-Rust `qio` SSHv2 client and control channel.
 #[derive(ThisError, Debug)]
 pub enum Error {
   #[error("io error: {0}")]
@@ -42,6 +42,35 @@ pub enum Error {
 }
 
 pub type Result<T> = StdResult<T, Error>;
+
+impl Error {
+  /// Wraps a `qio` transport failure that carries no higher-level vocabulary.
+  ///
+  /// The `qio` contract layer reports failures through its allocation-free
+  /// `IoError`, which converts into [`std::io::Error`] while preserving the raw
+  /// system code. Every read, write and socket operation funnels through here.
+  pub(crate) fn from_io(err: impl Into<IoError>) -> Self {
+    Self::Io(err.into())
+  }
+}
+
+impl From<qio::tcp::TcpError> for Error {
+  fn from(err: qio::tcp::TcpError) -> Self {
+    Self::Io(err.into())
+  }
+}
+
+impl From<qio::uds::UdsError> for Error {
+  fn from(err: qio::uds::UdsError) -> Self {
+    Self::Io(err.into())
+  }
+}
+
+impl From<qio::dns::DnsError> for Error {
+  fn from(err: qio::dns::DnsError) -> Self {
+    Self::Io(err.into())
+  }
+}
 
 pub(crate) fn to_ctl_err(err: Error) -> CtlError {
   match err {

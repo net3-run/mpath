@@ -2,20 +2,24 @@ use std::{
   cell::RefCell,
   collections::VecDeque,
   future::poll_fn,
-  net::IpAddr,
+  net::{IpAddr, SocketAddr, ToSocketAddrs},
   rc::Rc,
   sync::atomic::{AtomicU32, Ordering},
   task::{Poll, Waker},
 };
 
-use compio::net::TcpStream;
+use qio::{
+  dns::{self, DnsCfg, Resolver, interleave_addr_li, race_connect, race_resolve},
+  net::NetCore,
+  tcp::TcpStream,
+};
 
 use crate::{
   Error, Result,
   auth::{SshAuthConfig, authenticate},
   config::SshTarget,
   kex::perform_kex,
-  transport::{LocalLock, SshRx, SshTransport, SshTx},
+  transport::{SshRx, SshRxLock, SshTransport, SshTxLock},
   wire::{SshBuf, SshReader},
 };
 
@@ -44,21 +48,90 @@ const MAX_STDERR_LEN: usize = 16 * 1024;
 
 static NEXT_CHAN_ID: AtomicU32 = AtomicU32::new(0);
 
-/// Authenticated `compio` SSHv2 client capable of opening exec channels.
+/// Opens a TCP stream to `host:port`, resolving names through the qio DNS layer.
+///
+/// A literal IP takes the direct path. A name is first resolved by the
+/// thread-free happy-eyeballs resolver and raced across the returned addresses;
+/// when that layer fails, the system resolver runs on the blocking pool so
+/// `/etc/hosts` and platform name resolution keep working.
+async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream> {
+  let core = NetCore::new(
+    qio::try_current_driver()
+      .ok_or_else(|| Error::Protocol("SshClient::connect requires a qio Runtime".into()))?,
+  );
+  if let Ok(ip) = host.parse::<IpAddr>() {
+    return TcpStream::connect(core, SocketAddr::new(ip, port))
+      .await
+      .map_err(Error::from_io);
+  }
+  match connect_resolved(&core, host, port).await {
+    Ok(stream) => Ok(stream),
+    Err(_) => connect_system(&core, host, port).await,
+  }
+}
+
+/// Resolves `host` with the qio resolver and races the interleaved addresses.
+async fn connect_resolved(core: &NetCore, host: &str, port: u16) -> Result<TcpStream> {
+  let mut cfg = DnsCfg::new();
+  dns::load_system_cfg(&mut cfg);
+  let resolver = Resolver::new(core.clone(), cfg);
+  let (v6_li, v4_li) = race_resolve(&resolver, host).await?;
+  let addr_li = interleave_addr_li(&v6_li, &v4_li, port);
+  if addr_li.is_empty() {
+    return Err(Error::Config(format!(
+      "ssh hostname '{host}' resolved to no address"
+    )));
+  }
+  let dial_core = core.clone();
+  race_connect(addr_li, dns::CONNECT_DELAY, move |addr| {
+    let core = dial_core.clone();
+    async move { TcpStream::connect(core, addr).await }
+  })
+  .await
+  .map_err(Error::from)
+}
+
+/// Resolves `host` with the blocking system resolver and dials each address.
+async fn connect_system(core: &NetCore, host: &str, port: u16) -> Result<TcpStream> {
+  let query_host = host.to_string();
+  let addr_li = qio::spawn_blocking(move || {
+    (query_host.as_str(), port)
+      .to_socket_addrs()
+      .map(|it| it.collect::<Vec<_>>())
+  })
+  .await
+  .map_err(Error::from_io)?
+  .map_err(Error::from_io)?;
+  let mut last_err = None;
+  for addr in addr_li {
+    match TcpStream::connect(core.clone(), addr).await {
+      Ok(stream) => return Ok(stream),
+      Err(err) => last_err = Some(err),
+    }
+  }
+  match last_err {
+    Some(err) => Err(Error::from_io(err)),
+    None => Err(Error::Config(format!(
+      "ssh hostname '{host}' resolved to no address"
+    ))),
+  }
+}
+
+/// Authenticated `qio` SSHv2 client capable of opening exec channels.
 pub struct SshClient {
-  rx: LocalLock<SshRx>,
-  tx: LocalLock<SshTx>,
+  rx: SshRxLock,
+  tx: SshTxLock,
   remote_ip: IpAddr,
 }
 
 impl SshClient {
-  /// Connects over `compio::net::TcpStream`, completes KEX/host-key check, and authenticates.
+  /// Connects over `qio::tcp::TcpStream`, completes KEX/host-key check, and authenticates.
   pub async fn connect(target: &SshTarget, auth: &SshAuthConfig) -> Result<Self> {
-    let stream = TcpStream::connect((target.hostname.as_str(), target.port)).await?;
+    let stream = connect_tcp(&target.hostname, target.port).await?;
     Self::connect_stream(stream, target, auth).await
   }
 
-  /// Handshakes over an already-connected `compio::net::TcpStream`.
+  /// Handshakes over an already-connected `qio::tcp::TcpStream`.
   pub async fn connect_stream(
     stream: TcpStream,
     target: &SshTarget,
@@ -219,8 +292,8 @@ impl Drop for WakeWritersOnDrop {
 
 /// Receive half of an open SSH `"exec"` session channel.
 pub(crate) struct SshExecReader {
-  rx: LocalLock<SshRx>,
-  tx: LocalLock<SshTx>,
+  rx: SshRxLock,
+  tx: SshTxLock,
   remote_ip: IpAddr,
   local_id: u32,
   remote_id: u32,
@@ -230,8 +303,8 @@ pub(crate) struct SshExecReader {
 
 /// Transmit half of an open SSH `"exec"` session channel.
 pub(crate) struct SshExecWriter {
-  rx: LocalLock<SshRx>,
-  tx: LocalLock<SshTx>,
+  rx: SshRxLock,
+  tx: SshTxLock,
   local_id: u32,
   remote_id: u32,
   remote_max_pkt: u32,
@@ -321,7 +394,7 @@ impl SshExecWriter {
         if remote_win > 0 {
           break;
         }
-        if let Some(mut rx_guard) = self.rx.try_lock() {
+        if let Ok(mut rx_guard) = self.rx.try_lock() {
           let pkt = recv_non_conn_packet_locked(&mut rx_guard, &self.tx).await?;
           drop(rx_guard);
           let _ = dispatch_channel_pkt(&pkt, self.local_id, self.remote_id, &self.tx, &self.state)
@@ -448,7 +521,7 @@ async fn dispatch_channel_pkt(
   pkt: &[u8],
   local_id: u32,
   remote_id: u32,
-  tx: &LocalLock<SshTx>,
+  tx: &SshTxLock,
   state: &Rc<RefCell<ChanState>>,
 ) -> Result<Option<Vec<u8>>> {
   match pkt.first().copied() {
@@ -528,7 +601,7 @@ async fn dispatch_channel_pkt(
   Ok(None)
 }
 
-async fn recv_non_conn_packet(rx: &LocalLock<SshRx>, tx: &LocalLock<SshTx>) -> Result<Vec<u8>> {
+async fn recv_non_conn_packet(rx: &SshRxLock, tx: &SshTxLock) -> Result<Vec<u8>> {
   loop {
     let pkt = {
       let mut rx_guard = rx.lock().await;
@@ -540,10 +613,7 @@ async fn recv_non_conn_packet(rx: &LocalLock<SshRx>, tx: &LocalLock<SshTx>) -> R
   }
 }
 
-async fn recv_non_conn_packet_locked(
-  rx_guard: &mut SshRx,
-  tx: &LocalLock<SshTx>,
-) -> Result<Vec<u8>> {
+async fn recv_non_conn_packet_locked(rx_guard: &mut SshRx, tx: &SshTxLock) -> Result<Vec<u8>> {
   loop {
     let pkt = rx_guard.recv_packet().await?;
     if let Some(pkt) = handle_global_ssh_pkt(pkt, tx).await? {
@@ -552,7 +622,7 @@ async fn recv_non_conn_packet_locked(
   }
 }
 
-async fn handle_global_ssh_pkt(pkt: Vec<u8>, tx: &LocalLock<SshTx>) -> Result<Option<Vec<u8>>> {
+async fn handle_global_ssh_pkt(pkt: Vec<u8>, tx: &SshTxLock) -> Result<Option<Vec<u8>>> {
   if pkt.is_empty() {
     return Err(Error::Protocol("empty ssh payload".into()));
   }

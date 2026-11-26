@@ -1,8 +1,8 @@
 [package]
 name = "mpath-ssh"
 homepage.workspace = true
-description = "Pure-Rust compio async SSHv2 client and control-plane channel for mpath."
-keywords = ["ssh", "compio", "async", "control-plane", "networking"]
+description = "Pure-Rust qio async SSHv2 client and control-plane channel for mpath."
+keywords = ["ssh", "qio", "async", "control-plane", "networking"]
 categories = ["network-programming"]
 version.workspace = true
 edition.workspace = true
@@ -19,13 +19,12 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 aes-gcm = "0.10.3"
 chacha20 = "0.9.1"
-compio = { version = "0.19.2", features = ["net", "io", "time", "runtime"] }
-crossfire = "3.1.23"
 getrandom = "0.4.3"
 hmac = "0.12.1"
 mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
 mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
 poly1305 = "0.8.0"
+qio = { workspace = true, features = ["tcp", "uds", "dns", "chan", "sync"] }
 sha1 = "0.10"
 sha2 = "0.10.8"
 signature = "2"

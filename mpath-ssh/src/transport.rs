@@ -1,18 +1,9 @@
-use std::{
-  cell::RefCell,
-  collections::VecDeque,
-  future::poll_fn,
-  net::IpAddr,
-  ops::{Deref, DerefMut},
-  rc::Rc,
-  str,
-  task::{Poll, Waker},
-};
+use std::{net::IpAddr, rc::Rc, str};
 
-use compio::{
-  BufResult,
-  io::{AsyncRead, AsyncWriteExt},
-  net::TcpStream,
+use qio::{
+  buf::{AsyncReadRent, WriteRentExt},
+  sync::Mutex,
+  tcp::{OwnedReadHalf, OwnedWriteHalf},
 };
 
 use crate::{Error, Result, cipher::CipherState};
@@ -22,102 +13,9 @@ pub(crate) const CLIENT_VERSION: &str = "SSH-2.0-mpath_0.1";
 const MAX_BANNER_LINES: usize = 64;
 const MAX_LINE_LEN: usize = 255;
 
-/// Single-threaded cooperative async mutex for splitting read/write halves cleanly on `compio`.
-pub(crate) struct LocalLock<T> {
-  inner: Rc<RefCell<LockInner<T>>>,
-}
-
-struct LockInner<T> {
-  val: Option<T>,
-  waiter_li: VecDeque<Waker>,
-}
-
-impl<T> Clone for LocalLock<T> {
-  fn clone(&self) -> Self {
-    Self {
-      inner: Rc::clone(&self.inner),
-    }
-  }
-}
-
-impl<T> LocalLock<T> {
-  pub(crate) fn new(val: T) -> Self {
-    Self {
-      inner: Rc::new(RefCell::new(LockInner {
-        val: Some(val),
-        waiter_li: VecDeque::new(),
-      })),
-    }
-  }
-
-  pub(crate) fn is_locked(&self) -> bool {
-    self.inner.borrow().val.is_none()
-  }
-
-  pub(crate) fn try_lock(&self) -> Option<LocalGuard<T>> {
-    let val = self.inner.borrow_mut().val.take()?;
-    Some(LocalGuard {
-      inner: Rc::clone(&self.inner),
-      val: Some(val),
-    })
-  }
-
-  pub(crate) async fn lock(&self) -> LocalGuard<T> {
-    let val = poll_fn(|cx| {
-      let mut inner = self.inner.borrow_mut();
-      if let Some(val) = inner.val.take() {
-        return Poll::Ready(val);
-      }
-      let w = cx.waker();
-      if !inner.waiter_li.iter().any(|old| old.will_wake(w)) {
-        inner.waiter_li.push_back(w.clone());
-      }
-      Poll::Pending
-    })
-    .await;
-    LocalGuard {
-      inner: Rc::clone(&self.inner),
-      val: Some(val),
-    }
-  }
-}
-
-pub(crate) struct LocalGuard<T> {
-  inner: Rc<RefCell<LockInner<T>>>,
-  val: Option<T>,
-}
-
-impl<T> Deref for LocalGuard<T> {
-  type Target = T;
-  fn deref(&self) -> &Self::Target {
-    self.val.as_ref().unwrap_or_else(|| unreachable!())
-  }
-}
-
-impl<T> DerefMut for LocalGuard<T> {
-  fn deref_mut(&mut self) -> &mut Self::Target {
-    self.val.as_mut().unwrap_or_else(|| unreachable!())
-  }
-}
-
-impl<T> Drop for LocalGuard<T> {
-  fn drop(&mut self) {
-    if let Some(val) = self.val.take() {
-      let waiter_li: Vec<Waker> = {
-        let mut inner = self.inner.borrow_mut();
-        inner.val = Some(val);
-        inner.waiter_li.drain(..).collect()
-      };
-      for w in waiter_li {
-        w.wake();
-      }
-    }
-  }
-}
-
-/// Receive half owning TCP stream, byte stash, decryption cipher, and rx sequence counter.
+/// Receive half owning the TCP read stream, byte stash, decryption cipher, and rx sequence counter.
 pub(crate) struct SshRx {
-  rd: TcpStream,
+  rd: OwnedReadHalf,
   stash: Vec<u8>,
   stash_off: usize,
   rx_buf: Option<Vec<u8>>,
@@ -126,7 +24,7 @@ pub(crate) struct SshRx {
 }
 
 impl SshRx {
-  pub(crate) fn new(rd: TcpStream) -> Self {
+  pub(crate) fn new(rd: OwnedReadHalf) -> Self {
     Self {
       rd,
       stash: Vec::with_capacity(8192),
@@ -150,12 +48,12 @@ impl SshRx {
       .take()
       .unwrap_or_else(|| Vec::with_capacity(4096));
     chunk.clear();
-    let BufResult(res, chunk) = self.rd.read(chunk).await;
+    let (res, chunk) = self.rd.read(chunk).await;
     let n = match res {
       Ok(n) => n,
       Err(err) => {
         self.rx_buf = Some(chunk);
-        return Err(err.into());
+        return Err(Error::from_io(err));
       }
     };
     if n == 0 {
@@ -239,15 +137,15 @@ impl SshRx {
   }
 }
 
-/// Transmit half owning TCP write stream, encryption cipher, and tx sequence counter.
+/// Transmit half owning the TCP write stream, encryption cipher, and tx sequence counter.
 pub(crate) struct SshTx {
-  wr: TcpStream,
+  wr: OwnedWriteHalf,
   pub(crate) cipher: CipherState,
   pub(crate) seq: u32,
 }
 
 impl SshTx {
-  pub(crate) fn new(wr: TcpStream) -> Self {
+  pub(crate) fn new(wr: OwnedWriteHalf) -> Self {
     Self {
       wr,
       cipher: CipherState::None,
@@ -255,10 +153,10 @@ impl SshTx {
     }
   }
 
-  /// Writes an owned buffer without an extra copy into the compio write path.
+  /// Writes an owned buffer without an extra copy into the qio write path.
   pub(crate) async fn write_raw_owned(&mut self, data: Vec<u8>) -> Result<()> {
-    let BufResult(res, _) = self.wr.write_all(data).await;
-    res?;
+    let (res, _) = self.wr.write_all(data).await;
+    res.map_err(Error::from_io)?;
     Ok(())
   }
 
@@ -276,6 +174,26 @@ impl SshTx {
   }
 }
 
+/// Shared receive-half lock cloned by the client and every open channel.
+pub(crate) type SshRxLock = Rc<Mutex<SshRx>>;
+
+/// Shared transmit-half lock cloned by the client and every open channel.
+pub(crate) type SshTxLock = Rc<Mutex<SshTx>>;
+
+impl SshRx {
+  /// Wraps the receive half in the single-core async lock shared by channel clones.
+  pub(crate) fn into_lock(self) -> SshRxLock {
+    Rc::new(Mutex::new(self))
+  }
+}
+
+impl SshTx {
+  /// Wraps the transmit half in the single-core async lock shared by channel clones.
+  pub(crate) fn into_lock(self) -> SshTxLock {
+    Rc::new(Mutex::new(self))
+  }
+}
+
 /// Connected SSHv2 transport session prior to splitting into channel halves.
 pub(crate) struct SshTransport {
   pub(crate) rx: SshRx,
@@ -285,9 +203,9 @@ pub(crate) struct SshTransport {
 }
 
 impl SshTransport {
-  pub(crate) fn new(stream: TcpStream) -> Result<Self> {
+  pub(crate) fn new(stream: qio::tcp::TcpStream) -> Result<Self> {
     let _ = stream.set_nodelay(true);
-    let remote_ip = stream.peer_addr()?.ip();
+    let remote_ip = stream.peer_addr().map_err(Error::from_io)?.ip();
     let (rd, wr) = stream.into_split();
     Ok(Self {
       rx: SshRx::new(rd),
@@ -336,10 +254,10 @@ impl SshTransport {
     }
   }
 
-  pub(crate) fn split(self) -> (LocalLock<SshRx>, LocalLock<SshTx>, IpAddr, Vec<u8>) {
+  pub(crate) fn split(self) -> (SshRxLock, SshTxLock, IpAddr, Vec<u8>) {
     (
-      LocalLock::new(self.rx),
-      LocalLock::new(self.tx),
+      self.rx.into_lock(),
+      self.tx.into_lock(),
       self.remote_ip,
       self.session_id,
     )
