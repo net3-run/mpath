@@ -1,10 +1,10 @@
 use std::{collections::VecDeque, mem, path::PathBuf};
 
 use bytes::Bytes;
-use compio::fs::OpenOptions;
 use ihash::{HashSet, HashSetExt};
 use log::trace;
-use mpath_compio::MpShardHandle;
+use mpath_qio::MpShardHandle;
+use qio::fs::OpenOpt;
 
 use crate::{
   Error, Result,
@@ -42,7 +42,7 @@ impl TransferCtx {
   ) -> Result<()> {
     let rel = willow_to_rel_path(&entry.lengthy.entry.path);
     let fs_path = rel_to_fs_path(&self.root, &rel)?;
-    let file = OpenOptions::new().read(true).open(&fs_path).await?;
+    let file = OpenOpt::new().read(true).open(&fs_path).await?;
     let max_inflight = 16usize;
     let mut inflight: HashSet<u64> = HashSet::with_capacity(max_inflight);
     let mut completed = 0usize;

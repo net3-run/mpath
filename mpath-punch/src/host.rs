@@ -39,7 +39,7 @@ impl<C: ControlChannel> PunchSignal for CtlPunchSignal<'_, C> {
 }
 
 /// Runtime-agnostic I/O & clock host executed by punch strategies on both
-/// `compio` and deterministic simulation.
+/// `qio` and deterministic simulation.
 pub trait PunchHost {
   type Buf: OwnedBuf;
   type Link: AsyncLink<Self::Buf>;

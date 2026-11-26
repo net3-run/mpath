@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
-use compio::time::sleep;
 use ihash::{HashMap, HashMapExt};
+use qio::time::sleep;
 
 use crate::{
   Error, Result,

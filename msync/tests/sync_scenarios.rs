@@ -7,11 +7,11 @@ use std::{
 };
 
 use aok::{OK, Void, anyhow};
-use compio::runtime::{Runtime, spawn};
 use msync::{
   SeedPolicy, StandaloneSecretAuth, SyncConfig, SyncStats, bind_listener, payload_root, run_pull,
   run_push, serve_conn,
 };
+use qio::{Runtime, spawn_local};
 
 #[ctor::ctor(unsafe)]
 fn _log_init() {
@@ -90,7 +90,7 @@ async fn run_one_pull(srv_dir: &Path, cli_dir: &Path) -> aok::Result<(SyncStats,
 
   let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
   let peer_addrs = srv_conn.local_addr_li();
-  let srv_task = spawn(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+  let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
 
   let cli_stats = run_pull(peer_addrs, cli_cfg, cli_auth).await?;
   let srv_stats = srv_task
@@ -100,7 +100,7 @@ async fn run_one_pull(srv_dir: &Path, cli_dir: &Path) -> aok::Result<(SyncStats,
 }
 
 /// Scenario 1: Single incompressible `.tar.xz`-like random payload (~4 MiB) skips
-/// compression (`Type::Raw`) with exact BLAKE3 match over 4-port CompioUdpLink.
+/// compression (`Type::Raw`) with exact BLAKE3 match over 4-port QioUdpLink.
 #[test]
 fn scenario_1_incompressible_tar_xz_raw_passthrough() -> Void {
   Runtime::new()?.block_on(async {
@@ -134,7 +134,7 @@ fn scenario_1_incompressible_tar_xz_raw_passthrough() -> Void {
 }
 
 /// Scenario 2: Single compressible `.tar`-like payload (~4 MiB) triggers
-/// `autozstd` compression and delivers byte-exact over 4-port CompioUdpLink.
+/// `autozstd` compression and delivers byte-exact over 4-port QioUdpLink.
 #[test]
 fn scenario_2_compressible_tar_autozstd() -> Void {
   Runtime::new()?.block_on(async {
@@ -312,7 +312,7 @@ fn push_smoke_roundtrip() -> Void {
 
     let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
     let peer_addrs = srv_conn.local_addr_li();
-    let srv_task = spawn(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+    let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
 
     let cli_stats = run_push(peer_addrs, cli_cfg, cli_auth).await?;
     let srv_stats = srv_task

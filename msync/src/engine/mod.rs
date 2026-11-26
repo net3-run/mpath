@@ -12,9 +12,9 @@ use std::{
 use autozstd::Level;
 pub use client::run_client_conn;
 use mpath_cc::CongestionMode;
-use mpath_compio::{CompioMpConn, CompioMpListener, CompioUdpLink, SlabPage};
 use mpath_core::MpConfig;
 use mpath_link::{AsyncLink, LinkAddr};
+use mpath_qio::{QioMpConn, QioMpListener, QioUdpLink, SlabPage};
 pub use session::SubscriptionSession;
 
 use crate::{
@@ -115,7 +115,7 @@ pub struct SyncStats {
 }
 
 /// Counts active UDP data ports having positive TX delivered or RX accepted payload.
-pub(crate) fn active_port_cnt<L: AsyncLink<SlabPage> + 'static>(conn: &CompioMpConn<L>) -> usize {
+pub(crate) fn active_port_cnt<L: AsyncLink<SlabPage> + 'static>(conn: &QioMpConn<L>) -> usize {
   let delivered_li = conn.path_delivered_li();
   let rx_li = conn.path_rx_byte_li();
   delivered_li
@@ -130,16 +130,16 @@ pub(crate) fn active_port_cnt<L: AsyncLink<SlabPage> + 'static>(conn: &CompioMpC
 pub async fn bind_listener(
   listen_addr: SocketAddr,
   cfg: &SyncConfig,
-) -> Result<CompioMpConn<CompioUdpLink>> {
-  let conn = CompioMpListener::plan(listen_addr, cfg.port_cnt.max(1), cfg.mp.clone())
+) -> Result<QioMpConn<QioUdpLink>> {
+  let conn = QioMpListener::plan(listen_addr, cfg.port_cnt.max(1), cfg.mp.clone())
     .accept()
     .await?;
   Ok(conn)
 }
 
-/// Serves one sync session on a pre-bound or accepted `CompioMpConn`.
+/// Serves one sync session on a pre-bound or accepted `QioMpConn`.
 pub async fn serve_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'static>(
-  conn: CompioMpConn<L>,
+  conn: QioMpConn<L>,
   cfg: SyncConfig,
   auth: A,
 ) -> Result<SyncStats> {
@@ -200,12 +200,12 @@ async fn run_client_mode<A: SyncAuth + 'static>(
   } else {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
   };
-  let link_li = CompioUdpLink::bind_pool(bind_addr, cfg.port_cnt.max(1))?;
-  let conn = CompioMpConn::connect(link_li, peer_addr_li, cfg.mp.clone())?;
+  let link_li = QioUdpLink::bind_pool(bind_addr, cfg.port_cnt.max(1))?;
+  let conn = QioMpConn::connect(link_li, peer_addr_li, cfg.mp.clone())?;
   client::run_client_conn(conn, cfg, auth).await
 }
 
-/// Runs [`serve_sync`] inside a Core-0-pinned `compio` I/O runtime.
+/// Runs [`serve_sync`] inside a Core-0-pinned `qio` I/O runtime.
 pub fn serve_sync_blocking<A: SyncAuth + 'static>(
   listen_addr: SocketAddr,
   cfg: SyncConfig,
@@ -215,7 +215,7 @@ pub fn serve_sync_blocking<A: SyncAuth + 'static>(
   rt.block_on(serve_sync(listen_addr, cfg, auth))
 }
 
-/// Runs [`run_push`] inside a Core-0-pinned `compio` I/O runtime.
+/// Runs [`run_push`] inside a Core-0-pinned `qio` I/O runtime.
 pub fn run_push_blocking<A: SyncAuth + 'static>(
   peer_addr_li: Vec<LinkAddr>,
   cfg: SyncConfig,
@@ -225,7 +225,7 @@ pub fn run_push_blocking<A: SyncAuth + 'static>(
   rt.block_on(run_push(peer_addr_li, cfg, auth))
 }
 
-/// Runs [`run_pull`] inside a Core-0-pinned `compio` I/O runtime.
+/// Runs [`run_pull`] inside a Core-0-pinned `qio` I/O runtime.
 pub fn run_pull_blocking<A: SyncAuth + 'static>(
   peer_addr_li: Vec<LinkAddr>,
   cfg: SyncConfig,
@@ -235,7 +235,7 @@ pub fn run_pull_blocking<A: SyncAuth + 'static>(
   rt.block_on(run_pull(peer_addr_li, cfg, auth))
 }
 
-/// Runs [`run_bidi_sync`] inside a Core-0-pinned `compio` I/O runtime.
+/// Runs [`run_bidi_sync`] inside a Core-0-pinned `qio` I/O runtime.
 pub fn run_bidi_sync_blocking<A: SyncAuth + 'static>(
   peer_addr_li: Vec<LinkAddr>,
   cfg: SyncConfig,

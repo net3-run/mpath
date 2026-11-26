@@ -13,7 +13,6 @@ use std::{
 use aok::{OK, Void, anyhow};
 use autozstd::{Choice, Error as AzError, Type, decode};
 use bytes::Bytes;
-use compio::runtime::{Runtime, spawn};
 use getrandom::fill as rand_fill;
 use log_init::init as init_log;
 use msync::{
@@ -23,6 +22,7 @@ use msync::{
   SyncStats, Timestamp, bind_listener, empty_chunk_li, encode_wire_frame, payload_root, run_push,
   serve_conn,
 };
+use qio::{Runtime, spawn_local};
 
 #[ctor::ctor(unsafe)]
 fn _log_init() {
@@ -112,7 +112,7 @@ async fn run_push_pair(srv_dir: &Path, cli_dir: &Path) -> aok::Result<(SyncStats
   let cli_auth = StandaloneSecretAuth::with_node_seed(b"hotpath-secret", b"cli-node");
   let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
   let peer_addr_li = srv_conn.local_addr_li();
-  let srv_task = spawn(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+  let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
   let cli_stats = run_push(peer_addr_li, cli_cfg, cli_auth).await?;
   let srv_stats = srv_task
     .await
@@ -517,7 +517,7 @@ fn push_compressible_file_keeps_zstd_under_wan_pace() -> Void {
     let cli_auth = StandaloneSecretAuth::with_node_seed(b"hotpath-secret", b"cli-node");
     let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
     let peer_addr_li = srv_conn.local_addr_li();
-    let srv_task = spawn(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+    let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
     let cli_stats = run_push(peer_addr_li, cli_cfg, cli_auth).await?;
     let _srv_stats = srv_task
       .await

@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ihash::HashSet;
-use mpath_compio::MpShardHandle;
 use mpath_core::StreamClass;
+use mpath_qio::MpShardHandle;
 
 use crate::{
   Error, Result,

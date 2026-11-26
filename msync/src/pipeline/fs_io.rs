@@ -4,13 +4,12 @@ use std::{
 };
 
 use bytes::Bytes;
-use compio::{
-  buf::BufResult,
-  fs::{File, OpenOptions, create_dir_all, read as fs_read, remove_file, rename},
-  io::{AsyncReadAtExt, AsyncWriteAtExt},
-  runtime::{ResumeUnwind, spawn},
-};
 use ihash::HashSet;
+use qio::{
+  buf::{ByteBuf, IoBufMutExt},
+  fs::{File, OpenOpt, create_dir_all, read as fs_read, remove_file, rename},
+  spawn_local,
+};
 
 use crate::{
   Error, Result,
@@ -22,7 +21,7 @@ use crate::{
 const IO_BATCH_WAVE: usize = 64;
 const COPY_SPAN_MAX: usize = 2 * 1024 * 1024;
 
-/// Reads an entire file asynchronously on the `compio` reactor.
+/// Reads an entire file asynchronously on the `qio` reactor.
 pub async fn async_read_file(path: &FsPath) -> Result<Vec<u8>> {
   Ok(fs_read(path).await?)
 }
@@ -36,12 +35,17 @@ pub async fn async_read_optional(path: &FsPath) -> Result<Option<Vec<u8>>> {
   }
 }
 
-/// Reads an exact byte slice `[offset..offset + len]` from an open file via `compio::fs`.
+/// Reads an exact byte slice `[offset..offset + len]` from an open file via `qio::fs`.
 pub async fn async_read_slice_file(file: &File, offset: u64, len: usize) -> Result<Vec<u8>> {
   if len == 0 {
     return Ok(Vec::new());
   }
-  let BufResult(res, buf) = file.read_exact_at(Vec::with_capacity(len), offset).await;
+  // `read_exact_at` fills the whole capacity, which may exceed `len`, so hand
+  // it a view sized to exactly `len` bytes.
+  let buf = Vec::with_capacity(len);
+  let slice = buf.slice_mut(0..len);
+  let (res, slice) = file.read_exact_at(slice, offset).await;
+  let buf = slice.into_inner();
   res?;
   Ok(buf)
 }
@@ -56,15 +60,15 @@ pub async fn async_read_file_batch(path_li: Vec<PathBuf>) -> Result<Vec<Vec<u8>>
   loop {
     let mut handle_li = Vec::with_capacity(IO_BATCH_WAVE);
     for path in iter.by_ref().take(IO_BATCH_WAVE) {
-      handle_li.push(spawn(
-        async move { Ok::<Vec<u8>, Error>(fs_read(&path).await?) },
-      ));
+      handle_li.push(spawn_local(async move {
+        Ok::<Vec<u8>, Error>(fs_read(&path).await?)
+      }));
     }
     if handle_li.is_empty() {
       break;
     }
     for handle in handle_li {
-      let data = handle.await.resume_unwind().ok_or(Error::ChannelClosed)??;
+      let data = handle.await.map_err(|_| Error::ChannelClosed)??;
       out.push(data);
     }
   }
@@ -72,14 +76,14 @@ pub async fn async_read_file_batch(path_li: Vec<PathBuf>) -> Result<Vec<Vec<u8>>
 }
 
 async fn write_part_and_rename(part: &FsPath, target: &FsPath, data: Bytes) -> Result<()> {
-  let mut file = OpenOptions::new()
+  let mut file = OpenOpt::new()
     .create(true)
     .write(true)
     .truncate(true)
     .open(part)
     .await?;
   if !data.is_empty() {
-    let BufResult(res, _) = file.write_all_at(data, 0).await;
+    let (res, _) = file.write_all_at(ByteBuf::from(data), 0).await;
     res?;
   }
   file.close().await?;
@@ -131,7 +135,7 @@ pub async fn async_write_atomic_batch(
   loop {
     let mut handle_li = Vec::with_capacity(IO_BATCH_WAVE);
     for (part, target, data) in iter.by_ref().take(IO_BATCH_WAVE) {
-      handle_li.push(spawn(async move {
+      handle_li.push(spawn_local(async move {
         write_part_and_rename(&part, &target, data).await
       }));
     }
@@ -139,7 +143,7 @@ pub async fn async_write_atomic_batch(
       break;
     }
     for handle in handle_li {
-      handle.await.resume_unwind().ok_or(Error::ChannelClosed)??;
+      handle.await.map_err(|_| Error::ChannelClosed)??;
     }
   }
   Ok(())
@@ -158,14 +162,14 @@ pub async fn async_save_state_file(path: &FsPath, data: Vec<u8>, nonce: u64) -> 
     .parent()
     .unwrap_or(path)
     .join(format!("{file_name}.part.{nonce:016x}"));
-  let mut file = OpenOptions::new()
+  let mut file = OpenOpt::new()
     .create(true)
     .write(true)
     .truncate(true)
     .open(&part)
     .await?;
   if !data.is_empty() {
-    let BufResult(res, _) = file.write_all_at(data, 0).await;
+    let (res, _) = file.write_all_at(data, 0).await;
     res?;
   }
   file.close().await?;
@@ -174,7 +178,7 @@ pub async fn async_save_state_file(path: &FsPath, data: Vec<u8>, nonce: u64) -> 
 }
 
 /// Opens a staging `.msync.part.<nonce>` file and populates all `CopyLocal`
-/// segments from `src_path` asynchronously via `compio::fs`.
+/// segments from `src_path` asynchronously via `qio::fs`.
 pub async fn async_prepare_part_with_reuse(
   src_path: Option<&FsPath>,
   part_path: &FsPath,
@@ -184,7 +188,7 @@ pub async fn async_prepare_part_with_reuse(
   if let Some(parent) = part_path.parent() {
     create_dir_all(parent).await?;
   }
-  let mut part_file = OpenOptions::new()
+  let mut part_file = OpenOpt::new()
     .create(true)
     .write(true)
     .truncate(true)
@@ -215,17 +219,20 @@ pub async fn async_prepare_part_with_reuse(
       }
     }
     if !span_li.is_empty() {
-      let src_file = OpenOptions::new().read(true).open(src).await?;
+      let src_file = OpenOpt::new().read(true).open(src).await?;
       for (dst_off, src_off, total_span) in span_li {
         let mut copied = 0usize;
         while copied < total_span {
           let take = (total_span - copied).min(COPY_SPAN_MAX);
           let off_u64 = u64::try_from(copied).unwrap_or(0);
-          let BufResult(res, buf) = src_file
-            .read_exact_at(Vec::with_capacity(take), src_off + off_u64)
-            .await;
+          // Size the read view to `take` so a larger allocation capacity never
+          // makes `read_exact_at` pull extra bytes from the source.
+          let buf = Vec::with_capacity(take);
+          let slice = buf.slice_mut(0..take);
+          let (res, slice) = src_file.read_exact_at(slice, src_off + off_u64).await;
+          let buf = slice.into_inner();
           res?;
-          let BufResult(wres, _) = part_file.write_all_at(buf, dst_off + off_u64).await;
+          let (wres, _) = part_file.write_all_at(buf, dst_off + off_u64).await;
           wres?;
           copied += take;
         }
@@ -241,7 +248,7 @@ pub async fn async_write_chunk(file: &mut File, offset: u64, data: Bytes) -> Res
   if data.is_empty() {
     return Ok(());
   }
-  let BufResult(res, _) = file.write_all_at(data, offset).await;
+  let (res, _) = file.write_all_at(ByteBuf::from(data), offset).await;
   res?;
   Ok(())
 }

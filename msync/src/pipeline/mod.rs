@@ -2,15 +2,9 @@ mod fs_io;
 mod pool;
 mod worker;
 
-use std::{
-  collections::HashSet as StdHashSet,
-  path::PathBuf,
-  sync::{Arc, Once},
-};
+use std::{path::PathBuf, sync::Arc};
 
 use bytes::Bytes;
-use compio::runtime::{Runtime, RuntimeBuilder};
-use core_affinity::get_core_ids;
 pub(crate) use fs_io::{
   async_prepare_part_with_reuse, async_read_file, async_read_file_batch, async_read_optional,
   async_read_slice_file, async_remove_optional, async_rename_part, async_save_state_file,
@@ -19,6 +13,10 @@ pub(crate) use fs_io::{
 };
 use ihash::HashSet;
 pub use pool::ComputePool;
+use qio::{
+  PlatPlatform, Runtime, RuntimeBuilder,
+  topo::{Platform, Topology},
+};
 
 use crate::{
   Result,
@@ -31,24 +29,18 @@ use crate::{
 };
 
 pub(crate) const JOB_QUEUE_CAP: usize = 256;
-static BACKOFF_ONCE: Once = Once::new();
 
-/// Tunes `crossfire` lock-free channel backoff parameters once per process.
-pub fn init_backoff() {
-  BACKOFF_ONCE.call_once(crossfire::detect_backoff_cfg);
-}
-
-/// Builds a `compio` I/O reactor pinned to CPU core 0 when `pin_cpu` is enabled.
+/// Builds a `qio` I/O reactor pinned to CPU core 0 when `pin_cpu` is enabled.
+///
+/// Topology probing or the pinned build may fail on restricted hosts, so both
+/// fall back to an unpinned runtime instead of aborting the process.
 pub fn build_io_runtime(pin_cpu: bool) -> Result<Runtime> {
-  init_backoff();
   if pin_cpu
-    && let Some(core_li) = get_core_ids()
-    && let Some(core0) = core_li.first()
+    && let Ok(topo) = PlatPlatform::probe_topo()
+    && let Some(core0) = topo.allowed_cpu_li().first()
+    && let Ok(rt) = RuntimeBuilder::new().pin_cpu(core0.id).build()
   {
-    // `compio::runtime::RuntimeBuilder::thread_affinity` requires `std::collections::HashSet`.
-    let mut cpu_set = StdHashSet::new();
-    cpu_set.insert(core0.id);
-    return Ok(RuntimeBuilder::new().thread_affinity(cpu_set).build()?);
+    return Ok(rt);
   }
   Ok(Runtime::new()?)
 }
@@ -61,7 +53,7 @@ pub struct LocalIndexedEntry {
   pub mtime_ns: u64,
 }
 
-/// Compute work dispatched from the Core 0 `compio` reactor to pinned worker threads.
+/// Compute work dispatched from the Core 0 `qio` reactor to pinned worker threads.
 pub enum ComputeTask {
   ScanTree {
     job_id: u64,

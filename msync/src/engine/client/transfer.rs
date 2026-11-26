@@ -7,9 +7,9 @@ use std::{
 use bytes::Bytes;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use log::debug;
-use mpath_compio::{CompioMpConn, SlabPage};
 use mpath_core::StreamClass;
 use mpath_link::AsyncLink;
+use mpath_qio::{QioMpConn, SlabPage};
 
 use crate::{
   Error, Result,
@@ -31,7 +31,7 @@ use crate::{
 
 pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
   ctx: &mut TransferCtx,
-  conn: &CompioMpConn<L>,
+  conn: &QioMpConn<L>,
   ctrl_tx: u32,
   cfg: &SyncConfig,
   local_subspace: SubspaceId,
@@ -268,7 +268,7 @@ pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
 
 pub(crate) async fn execute_push<L: AsyncLink<SlabPage> + 'static>(
   ctx: &mut TransferCtx,
-  conn: &CompioMpConn<L>,
+  conn: &QioMpConn<L>,
   ctrl_tx: u32,
   high_tx: u32,
   cfg: &SyncConfig,

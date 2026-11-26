@@ -2,8 +2,8 @@ use std::num::NonZeroU8;
 
 use ihash::HashMap;
 use log::debug;
-use mpath_compio::MpShardHandle;
 use mpath_core::StreamClass;
+use mpath_qio::MpShardHandle;
 
 use crate::{
   Result,

@@ -1,7 +1,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 //! High-speed incremental multipath directory sync engine and rsync-like CLI
-//! built over `compio` and `mpath`.
+//! built over `qio` and `mpath`.
 
 mod auth;
 mod bootstrap;
@@ -49,7 +49,7 @@ pub use model::{
   PayloadDigest, PrivateInterest, ReconciliationIndex, ReconciliationRange, SubspaceId, Summary,
   Timestamp, derive_key, payload_root, verify_tree,
 };
-pub use pipeline::{ComputeOutput, ComputePool, ComputeTask, build_io_runtime, init_backoff};
+pub use pipeline::{ComputeOutput, ComputePool, ComputeTask, build_io_runtime};
 pub use proto::{
   ChunkSelection, ConflictPolicy, PROTO_VERSION, StreamFrameMux, SyncEntryMeta, SyncFrame,
   SyncMode, SyncPathRule, SyncRuleKind, TombstoneMeta, encode_manifest_list, encode_wire_frame,

@@ -148,4 +148,10 @@ impl Error {
   }
 }
 
+impl From<qio::IoError> for Error {
+  fn from(err: qio::IoError) -> Self {
+    Self::Io(io::Error::from(err))
+  }
+}
+
 pub type Result<T> = result::Result<T, Error>;

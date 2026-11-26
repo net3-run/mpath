@@ -5,14 +5,14 @@ use std::{
   time::Duration,
 };
 
-use compio::{
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use mpath_core::SessionStats;
+use mpath_link::AsyncLink;
+use mpath_qio::{MpShardHandle, QioMpConn, SlabPage};
+use qio::{
   fs::{File, metadata as fs_metadata},
   time::timeout,
 };
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
-use mpath_compio::{CompioMpConn, MpShardHandle, SlabPage};
-use mpath_core::SessionStats;
-use mpath_link::AsyncLink;
 
 use crate::{
   Error, Result,
@@ -81,7 +81,7 @@ impl TransferCtx {
 
   /// Propagates warmed transport throughput into the `ComputePool` compressor,
   /// keeping cold-start control frames from dragging `autozstd` down to Level 19.
-  pub fn sync_net_speed<L: AsyncLink<SlabPage> + 'static>(&self, conn: &CompioMpConn<L>) {
+  pub fn sync_net_speed<L: AsyncLink<SlabPage> + 'static>(&self, conn: &QioMpConn<L>) {
     self.sync_net_speed_stat(&conn.stats());
   }
 

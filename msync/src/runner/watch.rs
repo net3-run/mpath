@@ -1,10 +1,10 @@
 use std::{
   fs,
   path::{Path as FsPath, PathBuf},
+  thread,
   time::{Duration, UNIX_EPOCH},
 };
 
-use compio::time::sleep;
 use mpath_link::LinkAddr;
 
 use super::build_auth;
@@ -15,7 +15,6 @@ use crate::{
   ignore::{IgnoreConfig, IgnoreFilter},
   json::format_stat_json,
   model::Path as WillowPath,
-  pipeline::build_io_runtime,
 };
 
 const WATCH_POLL_MS: u64 = 200;
@@ -33,9 +32,7 @@ pub(super) fn watch_push_loop(
   let mut prev = take_snapshot(root, subdir.as_ref(), single_file.as_deref(), common)?;
   let step = Duration::from_millis(cfg.watch_debounce_ms.max(WATCH_POLL_MS));
   loop {
-    let sleep_rt = build_io_runtime(cfg.pin_cpu)?;
-    sleep_rt.block_on(sleep(step));
-    drop(sleep_rt);
+    thread::sleep(step);
 
     let next = take_snapshot(root, subdir.as_ref(), single_file.as_deref(), common)?;
     if next != prev {
@@ -57,9 +54,7 @@ pub(super) fn watch_bidi_loop(
   let mut prev = take_snapshot(root, subdir.as_ref(), None, common)?;
   let step = Duration::from_millis(cfg.watch_debounce_ms.max(WATCH_POLL_MS));
   loop {
-    let sleep_rt = build_io_runtime(cfg.pin_cpu)?;
-    sleep_rt.block_on(sleep(step));
-    drop(sleep_rt);
+    thread::sleep(step);
 
     let next = take_snapshot(root, subdir.as_ref(), None, common)?;
     if next != prev {

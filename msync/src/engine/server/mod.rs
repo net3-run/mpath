@@ -7,7 +7,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use compio::time::timeout;
+use bytes::Bytes;
 use handler::{
   ChunkNeedReq, ServerPeer, flush_small_need, handle_chunk_need, handle_fetch_meta_req,
   handle_rbsr_req,
@@ -16,9 +16,10 @@ use handshake::server_handshake;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use log::debug;
 use manifest::{ManifestPeer, apply_manifest_entry_li, apply_tombstone};
-use mpath_compio::{CompioMpConn, SlabPage};
 use mpath_core::StreamClass;
 use mpath_link::AsyncLink;
+use mpath_qio::{QioMpConn, SlabPage};
+use qio::time::timeout;
 
 use crate::{
   Error, Result,
@@ -35,10 +36,13 @@ use crate::{
   space::{SyncScope, willow_to_rel_path},
 };
 
+/// Upper bound on pack frames held while waiting for their manifest.
+const MAX_DEFERRED_PACK_CNT: usize = 64;
+
 /// Runs one authenticated server-side sync session over an established or
-/// listening `CompioMpConn`.
+/// listening `QioMpConn`.
 pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'static>(
-  conn: CompioMpConn<L>,
+  conn: QioMpConn<L>,
   cfg: SyncConfig,
   auth: A,
 ) -> Result<SyncStats> {
@@ -98,6 +102,8 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
   let mut done_received = false;
   let mut dirty = false;
   let mut decompress_inflight: HashSet<u64> = HashSet::new();
+  // Pack frames may overtake their manifest on unordered multipath streams.
+  let mut deferred_pack_li: Vec<(u8, Bytes)> = Vec::new();
   let peer = ServerPeer {
     handle,
     ctrl_tx,
@@ -239,19 +245,10 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
             return Err(Error::Permission("write denied".to_owned()));
           }
           dirty = true;
-          let applied_li = ctx
-            .apply_pack_batch_frame(
-              comp_type,
-              payload,
-              session.peer_subspace,
-              Some((&auth, &session)),
-              &pending_small_push_set,
-              true,
-            )
-            .await?;
-          for p in applied_li {
-            pending_small_push_set.remove(&p);
-          }
+          // The manifest travels on the ordered control stream while pack data
+          // uses unordered high/smooth streams, so the pack can arrive here
+          // first. Defer it until the deferred pass below sees the manifest.
+          deferred_pack_li.push((comp_type, payload));
         }
         SyncFrame::DataFrame {
           path,
@@ -334,6 +331,38 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
         .await?;
     }
 
+    if !deferred_pack_li.is_empty() {
+      let mut retry_li = Vec::with_capacity(deferred_pack_li.len());
+      for (comp_type, payload) in mem::take(&mut deferred_pack_li) {
+        // Applying consumes the payload, so keep the handle for a later pass
+        // when the matching manifest has not arrived yet.
+        let retry_payload = payload.clone();
+        match ctx
+          .apply_pack_batch_frame(
+            comp_type,
+            payload,
+            session.peer_subspace,
+            Some((&auth, &session)),
+            &pending_small_push_set,
+            true,
+          )
+          .await
+        {
+          Ok(applied_li) => {
+            for path in applied_li {
+              pending_small_push_set.remove(&path);
+            }
+          }
+          Err(Error::Permission(_)) => retry_li.push((comp_type, retry_payload)),
+          Err(err) => return Err(err),
+        }
+      }
+      if retry_li.len() > MAX_DEFERRED_PACK_CNT {
+        return Err(Error::Protocol);
+      }
+      deferred_pack_li = retry_li;
+    }
+
     if !small_need_li.is_empty() {
       flush_small_need(
         &mut ctx,
@@ -346,7 +375,11 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
       .await?;
     }
 
-    if done_received && ctx.active_dl_map.is_empty() && pending_small_push_set.is_empty() {
+    if done_received
+      && ctx.active_dl_map.is_empty()
+      && pending_small_push_set.is_empty()
+      && deferred_pack_li.is_empty()
+    {
       for entry in ctx.catalog.iter_prefix(&scope.area.path_prefix) {
         if entry.tombstone {
           dirty = true;

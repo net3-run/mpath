@@ -10,8 +10,8 @@ use std::{
 use bytes::Bytes;
 pub(crate) use handler::insert_metadata_placeholder;
 use ihash::{HashMap, HashSet};
-use mpath_compio::{CompioMpConn, CompioUdpLink};
 use mpath_core::StreamClass;
+use mpath_qio::{QioMpConn, QioUdpLink};
 
 use crate::{
   Error, Result,
@@ -33,7 +33,7 @@ use crate::{
 
 /// Long-lived Willow25 metadata-first subscription & seeding session.
 pub struct SubscriptionSession<A: SyncAuth + 'static> {
-  pub(crate) conn: CompioMpConn<CompioUdpLink>,
+  pub(crate) conn: QioMpConn<QioUdpLink>,
   pub(crate) ctx: TransferCtx,
   pub(crate) cfg: SyncConfig,
   pub(crate) auth: A,

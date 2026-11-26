@@ -6,9 +6,9 @@ use std::time::Instant;
 use getrandom::fill as rand_fill;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use log::debug;
-use mpath_compio::{CompioMpConn, SlabPage};
 use mpath_core::StreamClass;
 use mpath_link::AsyncLink;
+use mpath_qio::{QioMpConn, SlabPage};
 use plan::plan_sync;
 pub(crate) use transfer::{decompress_manifest, map_remote_error};
 use transfer::{execute_pull, execute_push};
@@ -27,7 +27,7 @@ use crate::{
 
 /// Runs a one-shot client sync (`Push`, `Pull`, or `Bidi`) over `conn`.
 pub async fn run_client_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'static>(
-  conn: CompioMpConn<L>,
+  conn: QioMpConn<L>,
   cfg: SyncConfig,
   auth: A,
 ) -> Result<SyncStats> {

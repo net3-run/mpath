@@ -1,5 +1,5 @@
 //! Demonstrates a standalone loopback pull session using `StandaloneSecretAuth`,
-//! `bind_listener`, `serve_conn`, and `run_pull` on a single-threaded `compio` runtime.
+//! `bind_listener`, `serve_conn`, and `run_pull` on a single-threaded `qio` runtime.
 
 use std::{
   env::temp_dir,
@@ -10,8 +10,8 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use compio::runtime::{Runtime, spawn};
 use msync::{SeedPolicy, StandaloneSecretAuth, SyncConfig, bind_listener, run_pull, serve_conn};
+use qio::{Runtime, spawn_local};
 
 fn make_temp_dir(tag: &str) -> aok::Result<PathBuf> {
   let nanos = SystemTime::now()
@@ -42,7 +42,7 @@ fn main() -> aok::Result<()> {
     let listener = bind_listener(listen, &srv_cfg).await?;
     let peer_addr_li = listener.local_addr_li();
 
-    let srv_task = spawn(async move { serve_conn(listener, srv_cfg, srv_auth).await });
+    let srv_task = spawn_local(async move { serve_conn(listener, srv_cfg, srv_auth).await });
     let cli_stats = run_pull(peer_addr_li, cli_cfg, cli_auth).await?;
     let _srv_stats = srv_task
       .await

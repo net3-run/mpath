@@ -8,13 +8,16 @@ use std::{
 };
 
 use autozstd::Level;
-use core_affinity::{CoreId, get_core_ids, set_for_current};
-use crossfire::{AsyncRx, MAsyncTx, MRx, MTx, mpmc, mpsc};
 use ihash::HashSet;
+use qio::{
+  PlatPlatform,
+  chan::{AsyncRx, MAsyncTx, MRx, MTx, mpmc, mpsc},
+  topo::{CpuInfo, Platform, Topology},
+};
 
 use crate::{
   Error, Result,
-  pipeline::{ComputeOutput, ComputeTask, JOB_QUEUE_CAP, init_backoff, worker::execute_task},
+  pipeline::{ComputeOutput, ComputeTask, JOB_QUEUE_CAP, worker::execute_task},
   slab::Compressor,
 };
 
@@ -52,11 +55,11 @@ impl Drop for FlightGuard<'_> {
   }
 }
 
-/// CPU-pinned compute pool connected to Core 0 via bounded lock-free `crossfire`
-/// channels (`mpmc::bounded_async_blocking` + `mpsc::bounded_blocking_async`).
+/// CPU-pinned compute pool connected to Core 0 via bounded lock-free `qio`
+/// channels (`mpmc::bounded_async_block` + `mpsc::bounded_block_async`).
 pub struct ComputePool {
-  job_tx: Option<MAsyncTx<mpmc::Array<ComputeTask>>>,
-  done_rx: Option<AsyncRx<mpsc::Array<ComputeOutput>>>,
+  job_tx: Option<MAsyncTx<mpmc::Ring<ComputeTask>>>,
+  done_rx: Option<AsyncRx<mpsc::Ring<ComputeOutput>>>,
   pending: VecDeque<ComputeOutput>,
   net_speed_bps: Arc<AtomicU64>,
   in_flight_job_cnt: Arc<AtomicUsize>,
@@ -79,26 +82,27 @@ impl ComputePool {
     fixed_level: Option<Level>,
     compress_disabled: bool,
   ) -> Result<Self> {
-    init_backoff();
-    let core_li: Vec<CoreId> = if pin_cpu {
-      get_core_ids().unwrap_or_default()
+    let cpu_li: Vec<CpuInfo> = if pin_cpu {
+      PlatPlatform::probe_topo()
+        .map(|topo| topo.allowed_cpu_li().to_vec())
+        .unwrap_or_default()
     } else {
       Vec::new()
     };
     let count = if worker_cnt == 0 {
-      core_li.len().saturating_sub(1).max(1)
+      cpu_li.len().saturating_sub(1).max(1)
     } else {
       worker_cnt.max(1)
     };
 
     let (job_tx, job_rx): (
-      MAsyncTx<mpmc::Array<ComputeTask>>,
-      MRx<mpmc::Array<ComputeTask>>,
-    ) = mpmc::bounded_async_blocking(JOB_QUEUE_CAP);
+      MAsyncTx<mpmc::Ring<ComputeTask>>,
+      MRx<mpmc::Ring<ComputeTask>>,
+    ) = mpmc::bounded_async_block(JOB_QUEUE_CAP);
     let (done_tx, done_rx): (
-      MTx<mpsc::Array<ComputeOutput>>,
-      AsyncRx<mpsc::Array<ComputeOutput>>,
-    ) = mpsc::bounded_blocking_async(JOB_QUEUE_CAP);
+      MTx<mpsc::Ring<ComputeOutput>>,
+      AsyncRx<mpsc::Ring<ComputeOutput>>,
+    ) = mpsc::bounded_block_async(JOB_QUEUE_CAP);
     let net_speed_bps = Arc::new(AtomicU64::new(DEFAULT_NET_SPEED_BPS));
     let in_flight_job_cnt = Arc::new(AtomicUsize::new(0));
 
@@ -118,16 +122,16 @@ impl ComputePool {
       let tx = done_tx.clone();
       let speed = Arc::clone(&net_speed_bps);
       let in_flight = Arc::clone(&in_flight_job_cnt);
-      let pin_core = if pin_cpu && core_li.len() > 1 {
-        Some(core_li[1 + (idx % (core_li.len() - 1))])
+      let pin_core = if pin_cpu && cpu_li.len() > 1 {
+        Some(cpu_li[1 + (idx % (cpu_li.len() - 1))])
       } else {
         None
       };
       let handle = thread::Builder::new()
         .name(format!("msync-w{idx}"))
         .spawn(move || {
-          if let Some(core) = pin_core {
-            let _ = set_for_current(core);
+          if let Some(cpu) = &pin_core {
+            let _ = qio::topo::pin_current(cpu);
           }
           let mut compressor = Compressor::with_policy(fixed_level, compress_disabled);
           while let Ok(task) = rx.recv() {

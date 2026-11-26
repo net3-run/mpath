@@ -1,6 +1,6 @@
 use getrandom::fill as rand_fill;
 use log::debug;
-use mpath_compio::MpShardHandle;
+use mpath_qio::MpShardHandle;
 
 use crate::{
   Error, Result,

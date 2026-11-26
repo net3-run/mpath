@@ -9,23 +9,16 @@ use std::{
 
 use autozstd::Level;
 use blake3::Hash as Blake3Hash;
-use compio::{
-  buf::BufResult,
-  io::{AsyncReadExt, AsyncWriteExt},
-  net::{TcpListener, TcpStream},
-  time::timeout,
-};
 use ihash::hash64;
 use mpath_cc::CongestionMode;
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, decode_vec_bounded,
   encode_slice,
 };
-use mpath_compio::{CompioLink, CompioMpConn, CompioPunchHost, CompioUdpLink, SlabPage};
 use mpath_core::Role;
 use mpath_ctl::{ControlChannel, ControlMsg, decode_payload, encode_payload_vec};
 use mpath_link::{LinkAddr, LinkId};
-use mpath_link_tcp::CompioTcpLink;
+use mpath_link_tcp::TcpLink;
 use mpath_nat::NatType;
 use mpath_punch::{
   Candidate, CtlPunchSignal, GlareRole, PunchContext, PunchCoordinator, PunchHost, PunchMethod,
@@ -34,6 +27,13 @@ use mpath_punch::{
 use mpath_punch_cone::ConePuncher;
 use mpath_punch_sym::SymPuncher;
 use mpath_punch_tcp::TcpPuncher;
+use mpath_qio::{QioLink, QioMpConn, QioPunchHost, QioUdpLink, SlabPage};
+use qio::{
+  buf::{ReadRentExt, WriteRentExt},
+  net::current_net_core,
+  tcp::{TcpListener, TcpStream},
+  time::timeout,
+};
 
 use crate::{
   Error, Result,
@@ -262,22 +262,22 @@ fn punch_session_token(secret: &[u8; 32]) -> u64 {
 }
 
 struct BootstrapPunchHost {
-  inner: CompioPunchHost,
-  prebound: RefCell<VecDeque<CompioLink>>,
+  inner: QioPunchHost,
+  prebound: RefCell<VecDeque<QioLink>>,
 }
 
 impl BootstrapPunchHost {
-  fn new(prebound_udp_li: Vec<CompioUdpLink>) -> Self {
+  fn new(prebound_udp_li: Vec<QioUdpLink>) -> Self {
     Self {
-      inner: CompioPunchHost::new(),
-      prebound: RefCell::new(prebound_udp_li.into_iter().map(CompioLink::Udp).collect()),
+      inner: QioPunchHost::new(),
+      prebound: RefCell::new(prebound_udp_li.into_iter().map(QioLink::Udp).collect()),
     }
   }
 }
 
 impl PunchHost for BootstrapPunchHost {
   type Buf = SlabPage;
-  type Link = CompioLink;
+  type Link = QioLink;
 
   fn alloc_buf(&self) -> SlabPage {
     self.inner.alloc_buf()
@@ -337,7 +337,7 @@ async fn run_punch_method(
   method: PunchMethod,
   port_cnt: usize,
   ctx: &PunchContext<'_, BootstrapPunchHost, CtlPunchSignal<'_, impl ControlChannel>>,
-) -> Result<Vec<PunchedPath<CompioLink>>> {
+) -> Result<Vec<PunchedPath<QioLink>>> {
   let out = match method {
     PunchMethod::Direct | PunchMethod::Cone => {
       let puncher = ConePuncher {
@@ -540,7 +540,7 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
   }
 
   let port_cnt = usize::from(req.port_cnt).max(1);
-  let mut path_li: Option<Vec<PunchedPath<CompioLink>>> = None;
+  let mut path_li: Option<Vec<PunchedPath<QioLink>>> = None;
 
   if !req.tcp_only {
     let bind_sa: SocketAddr = match peer_ip {
@@ -548,7 +548,7 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
       Some(IpAddr::V6(_)) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
       _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
     };
-    let udp_li = CompioUdpLink::bind_pool(bind_sa, port_cnt)?;
+    let udp_li = QioUdpLink::bind_pool(bind_sa, port_cnt)?;
     let local_ip_hint = peer_ip.and_then(discover_local_ip);
     let mut local_cand_li = Vec::with_capacity(udp_li.len());
     for link in &udp_li {
@@ -636,16 +636,19 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
       for _ in 0..tcp_cnt {
         let id = LinkId(id_counter.get());
         id_counter.set(id.0 + 1);
-        let stream = timeout(cfg.io_timeout, TcpStream::connect(remote_sa))
-          .await
-          .map_err(|_| Error::Timeout)??;
-        let BufResult(res, _) = timeout(cfg.io_timeout, (&stream).write_all(expected_tok))
+        let mut stream = timeout(
+          cfg.io_timeout,
+          TcpStream::connect(current_net_core(), remote_sa),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+        let (res, _) = timeout(cfg.io_timeout, stream.write_all(expected_tok.to_vec()))
           .await
           .map_err(|_| Error::Timeout)?;
         res?;
-        let link = CompioTcpLink::from_stream(stream, id)?;
+        let link = TcpLink::from_stream(stream, id)?;
         out.push(PunchedPath {
-          link: CompioLink::Tcp(link),
+          link: QioLink::Tcp(link),
           remote: remote_addr,
           rtt: Duration::from_millis(1),
         });
@@ -656,7 +659,7 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
 
   apply_setup_req(&mut cfg, &req)?;
 
-  let conn = CompioMpConn::from_punched(Role::Client, final_path_li, cfg.mp.clone())?;
+  let conn = QioMpConn::from_punched(Role::Client, final_path_li, cfg.mp.clone())?;
   let auth = StandaloneSecretAuth::from_raw_secret(req.secret, b"msync-client");
   run_client_conn(conn, cfg, auth).await
 }
@@ -708,7 +711,7 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
     _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
   };
 
-  let udp_li = CompioUdpLink::bind_pool(bind_sa, base_cfg.port_cnt)?;
+  let udp_li = QioUdpLink::bind_pool(bind_sa, base_cfg.port_cnt)?;
   let udp_port_li: Vec<u16> = udp_li
     .iter()
     .filter_map(|l| {
@@ -719,7 +722,7 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
         .filter(|&p| p != 0)
     })
     .collect();
-  let tcp_listener = TcpListener::bind(bind_sa).await?;
+  let tcp_listener = TcpListener::bind(current_net_core(), bind_sa)?;
   let tcp_port = tcp_listener.local_addr()?.port();
 
   let ack = SyncSetupAck {
@@ -737,7 +740,7 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
     ))
     .await?;
 
-  let mut path_li: Option<Vec<PunchedPath<CompioLink>>> = None;
+  let mut path_li: Option<Vec<PunchedPath<QioLink>>> = None;
 
   if !req.tcp_only {
     let mut local_cand_li = Vec::new();
@@ -794,24 +797,24 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
         if rem.is_zero() {
           return Err(Error::Timeout);
         }
-        let (stream, peer_sa) = timeout(rem, tcp_listener.accept())
+        let (mut stream, peer_sa) = timeout(rem, tcp_listener.accept())
           .await
           .map_err(|_| Error::Timeout)??;
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
           return Err(Error::Timeout);
         }
-        let BufResult(res, got_tok) = match timeout(rem, (&stream).read_exact([0u8; 32])).await {
+        let (res, got_tok) = match timeout(rem, stream.read_exact(Box::new([0u8; 32]))).await {
           Ok(r) => r,
           Err(_) => continue,
         };
-        if res.is_err() || Blake3Hash::from(got_tok) != Blake3Hash::from(expected_tok) {
+        if res.is_err() || Blake3Hash::from(*got_tok) != Blake3Hash::from(expected_tok) {
           continue;
         }
         let id = LinkId(u32::try_from(out.len() + 1).unwrap_or(u32::MAX));
-        let link = CompioTcpLink::from_stream(stream, id)?;
+        let link = TcpLink::from_stream(stream, id)?;
         out.push(PunchedPath {
-          link: CompioLink::Tcp(link),
+          link: QioLink::Tcp(link),
           remote: LinkAddr::from_tcp_addr(peer_sa),
           rtt: Duration::from_millis(1),
         });
@@ -823,7 +826,7 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
     }
   };
 
-  let conn = CompioMpConn::from_punched(Role::Server, final_path_li, base_cfg.mp.clone())?;
+  let conn = QioMpConn::from_punched(Role::Server, final_path_li, base_cfg.mp.clone())?;
   let auth = StandaloneSecretAuth::from_raw_secret(req.secret, b"msync-server");
   serve_conn(conn, base_cfg, auth).await
 }

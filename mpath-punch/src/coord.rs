@@ -367,7 +367,7 @@ pub async fn recv_ctl_decode<H: PunchHost, S: PunchSignal, Rx: for<'de> Decode<'
 }
 
 /// Pluggable symmetric hole-punching strategy invoked identically on real
-/// `compio` sockets and deterministic simulation hosts.
+/// `qio` sockets and deterministic simulation hosts.
 pub trait PunchStrategy<H: PunchHost> {
   fn method(&self) -> PunchMethod;
   fn signal_range(&self) -> (u16, u16);

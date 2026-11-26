@@ -3,9 +3,9 @@
 //! Runtime-agnostic 4-byte `ChannelData` multiplexed relay carrier and
 //! bounded drop-oldest forwarding queue.
 //!
-//! Wraps any [`mpath_link::AsyncLink<B>`] without depending on `compio` or
+//! Wraps any [`mpath_link::AsyncLink<B>`] without depending on `qio` or
 //! `tokio`, enabling identical relay execution in both production reactors
-//! (`mpath-compio`) and discrete simulation (`mpath-sim-net`).
+//! (`mpath-qio`) and discrete simulation (`mpath-sim-net`).
 
 mod channel_data;
 mod error;

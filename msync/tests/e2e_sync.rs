@@ -22,13 +22,6 @@ use aes_gcm::{
   aead::{AeadInPlace, KeyInit},
 };
 use aok::{OK, Void, anyhow};
-use compio::{
-  BufResult,
-  io::{AsyncRead, AsyncWriteExt},
-  net::{TcpListener, TcpStream},
-  runtime::{Runtime, spawn},
-};
-use crossfire::{AsyncRx, MAsyncTx, mpsc};
 use mpath_cc::CongestionMode;
 use mpath_codec::{Decode, Encode, Reader, Writer};
 use mpath_ctl::{ControlChannel, ControlMsg, Error as CtlError, PeerEndpoint};
@@ -42,6 +35,14 @@ use msync::{
     run_bidi_cmd, run_pull_cmd, run_push_cmd, run_serve_notify,
     ssh::{SshSyncJob, run_ssh_sync_with_target},
   },
+};
+use qio::{
+  Runtime,
+  buf::{AsyncReadRent, WriteRentExt},
+  chan::{AsyncRx, MAsyncTx, mpsc},
+  net::current_net_core,
+  spawn_local,
+  tcp::{TcpListener, TcpStream},
 };
 use sha2::{Digest, Sha256};
 use signature::Signer;
@@ -664,7 +665,7 @@ fn dry_run_and_exclude_end_to_end() -> Void {
 }
 
 fn open_client_pipe_ctl(reader: StdTcpStream, writer: StdTcpStream) -> aok::Result<BridgedCtl> {
-  let (in_tx, in_rx) = mpsc::bounded_blocking_async::<StdResult<ControlMsg, CtlError>>(64);
+  let (in_tx, in_rx) = mpsc::bounded_block_async::<StdResult<ControlMsg, CtlError>>(64);
   thread::spawn(move || {
     let mut rd = reader;
     let mut pre = [0u8; 7];
@@ -711,7 +712,7 @@ fn open_client_pipe_ctl(reader: StdTcpStream, writer: StdTcpStream) -> aok::Resu
     }
   });
 
-  let (out_tx, out_rx) = mpsc::bounded_async_blocking::<Option<ControlMsg>>(64);
+  let (out_tx, out_rx) = mpsc::bounded_async_block::<Option<ControlMsg>>(64);
   thread::spawn(move || {
     let mut wr = writer;
     let mut scratch = vec![0u8; 4096];
@@ -916,10 +917,14 @@ impl MockGcmCipher {
     pkt
   }
 
-  async fn read_pkt<R: AsyncRead>(&mut self, rd: &mut R, stash: &mut Vec<u8>) -> Option<Vec<u8>> {
+  async fn read_pkt<R: AsyncReadRent>(
+    &mut self,
+    rd: &mut R,
+    stash: &mut Vec<u8>,
+  ) -> Option<Vec<u8>> {
     let tag_len = if self.enabled { 16 } else { 0 };
     while stash.len() < 4 {
-      let BufResult(r, b) = rd.read(Vec::with_capacity(4096)).await;
+      let (r, b) = rd.read(Vec::with_capacity(4096)).await;
       let n = r.ok()?;
       if n == 0 {
         return None;
@@ -929,7 +934,7 @@ impl MockGcmCipher {
     let body_len = u32::from_be_bytes(stash[..4].try_into().expect("len")) as usize;
     let total = 4 + body_len + tag_len;
     while stash.len() < total {
-      let BufResult(r, b) = rd.read(Vec::with_capacity(4096)).await;
+      let (r, b) = rd.read(Vec::with_capacity(4096)).await;
       let n = r.ok()?;
       if n == 0 {
         return None;
@@ -975,8 +980,8 @@ fn derive_kex_bytes(k_mpint: &[u8], h: &[u8; 32], letter: u8, sid: &[u8], len: u
 
 struct BridgedCtl {
   remote: PeerEndpoint,
-  rx: AsyncRx<mpsc::Array<StdResult<ControlMsg, CtlError>>>,
-  tx: MAsyncTx<mpsc::Array<Option<ControlMsg>>>,
+  rx: AsyncRx<mpsc::Ring<StdResult<ControlMsg, CtlError>>>,
+  tx: MAsyncTx<mpsc::Ring<Option<ControlMsg>>>,
 }
 
 impl ControlChannel for BridgedCtl {
@@ -1010,7 +1015,7 @@ async fn run_mock_ssh_msync_session(
 ) -> Void {
   let (mut rd, mut wr) = stream.into_split();
   let v_s = "SSH-2.0-mock_msync_ssh_1.0";
-  let BufResult(res, _) = wr.write_all(format!("{v_s}\r\n").into_bytes()).await;
+  let (res, _) = wr.write_all(format!("{v_s}\r\n").into_bytes()).await;
   res?;
 
   let mut stash = Vec::new();
@@ -1020,7 +1025,7 @@ async fn run_mock_ssh_msync_session(
       let s = str::from_utf8(&line)?;
       break s.trim_end_matches(&['\r', '\n'][..]).to_string();
     }
-    let BufResult(r, b) = rd.read(Vec::with_capacity(1024)).await;
+    let (r, b) = rd.read(Vec::with_capacity(1024)).await;
     let n = r?;
     stash.extend_from_slice(&b[..n]);
   };
@@ -1043,7 +1048,7 @@ async fn run_mock_ssh_msync_session(
   i_s.bool(false);
   i_s.u32(0);
 
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(&i_s.0)).await;
+  let (res, _) = wr.write_all(out_cipher.seal(&i_s.0)).await;
   res?;
 
   let i_c = in_cipher.read_pkt(&mut rd, &mut stash).await.expect("i_c");
@@ -1075,9 +1080,9 @@ async fn run_mock_ssh_msync_session(
   reply.bytes(&k_s);
   reply.bytes(&q_s);
   reply.bytes(&sig_blob);
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(&reply.0)).await;
+  let (res, _) = wr.write_all(out_cipher.seal(&reply.0)).await;
   res?;
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(&[21])).await;
+  let (res, _) = wr.write_all(out_cipher.seal(&[21])).await;
   res?;
   let _nk = in_cipher.read_pkt(&mut rd, &mut stash).await.expect("nk");
 
@@ -1099,7 +1104,7 @@ async fn run_mock_ssh_msync_session(
   let _sreq = in_cipher.read_pkt(&mut rd, &mut stash).await.expect("sreq");
   let mut acc = MockSshBuf::with_msg(6);
   acc.str("ssh-userauth");
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(&acc.0)).await;
+  let (res, _) = wr.write_all(out_cipher.seal(&acc.0)).await;
   res?;
 
   let pk1 = in_cipher.read_pkt(&mut rd, &mut stash).await.expect("pk1");
@@ -1113,11 +1118,11 @@ async fn run_mock_ssh_msync_session(
   let mut ok_pkt = MockSshBuf::with_msg(60);
   ok_pkt.str(&alg);
   ok_pkt.bytes(&blob);
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(&ok_pkt.0)).await;
+  let (res, _) = wr.write_all(out_cipher.seal(&ok_pkt.0)).await;
   res?;
 
   let _pk2 = in_cipher.read_pkt(&mut rd, &mut stash).await.expect("pk2");
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(&[52])).await;
+  let (res, _) = wr.write_all(out_cipher.seal(&[52])).await;
   res?;
 
   let open = in_cipher.read_pkt(&mut rd, &mut stash).await.expect("open");
@@ -1129,7 +1134,7 @@ async fn run_mock_ssh_msync_session(
   conf.u32(77);
   conf.u32(1024 * 1024);
   conf.u32(32 * 1024);
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(&conf.0)).await;
+  let (res, _) = wr.write_all(out_cipher.seal(&conf.0)).await;
   res?;
 
   let exec = in_cipher.read_pkt(&mut rd, &mut stash).await.expect("exec");
@@ -1141,7 +1146,7 @@ async fn run_mock_ssh_msync_session(
 
   let mut succ = MockSshBuf::with_msg(99);
   succ.u32(cli_chan);
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(&succ.0)).await;
+  let (res, _) = wr.write_all(out_cipher.seal(&succ.0)).await;
   res?;
 
   if exec_cmd.contains("missing-msync-bin") {
@@ -1149,7 +1154,7 @@ async fn run_mock_ssh_msync_session(
     err_data.u32(cli_chan);
     err_data.u32(1);
     err_data.bytes(b"sh: missing-msync-bin: command not found\n");
-    let BufResult(res, _) = wr.write_all(out_cipher.seal(&err_data.0)).await;
+    let (res, _) = wr.write_all(out_cipher.seal(&err_data.0)).await;
     res?;
 
     let mut exit_req = MockSshBuf::with_msg(98);
@@ -1157,12 +1162,12 @@ async fn run_mock_ssh_msync_session(
     exit_req.str("exit-status");
     exit_req.bool(false);
     exit_req.u32(127);
-    let BufResult(res, _) = wr.write_all(out_cipher.seal(&exit_req.0)).await;
+    let (res, _) = wr.write_all(out_cipher.seal(&exit_req.0)).await;
     res?;
 
     let mut eof = MockSshBuf::with_msg(96);
     eof.u32(cli_chan);
-    let BufResult(res, _) = wr.write_all(out_cipher.seal(&eof.0)).await;
+    let (res, _) = wr.write_all(out_cipher.seal(&eof.0)).await;
     res?;
     return OK;
   }
@@ -1170,13 +1175,13 @@ async fn run_mock_ssh_msync_session(
   let mut pre = MockSshBuf::with_msg(94);
   pre.u32(cli_chan);
   pre.bytes(mpath_ssh::CTL_PRELUDE);
-  let BufResult(res, _) = wr.write_all(out_cipher.seal(&pre.0)).await;
+  let (res, _) = wr.write_all(out_cipher.seal(&pre.0)).await;
   res?;
 
   let (in_tx, in_rx) = mpsc::bounded_async::<StdResult<ControlMsg, CtlError>>(64);
   let (out_tx, out_rx) = mpsc::bounded_async::<Option<ControlMsg>>(64);
 
-  let rx_task = spawn(async move {
+  let rx_task = spawn_local(async move {
     let mut stream_buf = Vec::new();
     while let Some(pkt) = in_cipher.read_pkt(&mut rd, &mut stash).await {
       match pkt.first().copied() {
@@ -1203,7 +1208,7 @@ async fn run_mock_ssh_msync_session(
     let _ = in_tx.try_send(Err(CtlError::Closed));
   });
 
-  let tx_task = spawn(async move {
+  let tx_task = spawn_local(async move {
     let mut scratch = vec![0u8; 4096];
     while let Ok(Some(msg)) = out_rx.recv().await {
       let mut w = Writer::new(&mut scratch);
@@ -1217,7 +1222,7 @@ async fn run_mock_ssh_msync_session(
       let mut pkt = MockSshBuf::with_msg(94);
       pkt.u32(cli_chan);
       pkt.bytes(&framed);
-      let BufResult(res, _) = wr.write_all(out_cipher.seal(&pkt.0)).await;
+      let (res, _) = wr.write_all(out_cipher.seal(&pkt.0)).await;
       if res.is_err() {
         break;
       }
@@ -1273,7 +1278,7 @@ fn ssh_control_plane_e2e_sync_and_missing_bin_hint() -> Void {
     let r_dir = remote_dir.path().to_path_buf();
     let srv_thread = thread::spawn(move || -> Void {
       Runtime::new()?.block_on(async move {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let listener = TcpListener::bind(current_net_core(), "127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let _ = port_tx.send(port);
         let (stream, _) = listener.accept().await?;

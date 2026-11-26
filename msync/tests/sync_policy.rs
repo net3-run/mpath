@@ -8,8 +8,6 @@ use std::{
 };
 
 use aok::{OK, Void, anyhow};
-use compio::runtime::{Runtime, spawn};
-use crossfire::oneshot::oneshot;
 use mpath_core::StreamClass;
 use msync::{
   ConflictPolicy, Error, Path as WillowPath, SeedPolicy, StandaloneSecretAuth, SubscriptionSession,
@@ -17,6 +15,7 @@ use msync::{
   payload_root, run_bidi_sync, run_bidi_sync_blocking, run_pull, run_push, save_ignore_rule_li,
   serve_conn,
 };
+use qio::{Runtime, chan::oneshot, spawn_local};
 
 #[ctor::ctor(unsafe)]
 fn _log_init() {
@@ -91,7 +90,7 @@ fn ignore_rules_no_gitignore_and_subdir_scoping() -> Void {
 
       let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
       let peer_addrs = srv_conn.local_addr_li();
-      let srv_task = spawn(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+      let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
       let _ = run_pull(peer_addrs, cli_cfg, cli_auth).await?;
       let _ = srv_task
         .await
@@ -117,7 +116,7 @@ fn ignore_rules_no_gitignore_and_subdir_scoping() -> Void {
 
       let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
       let peer_addrs = srv_conn.local_addr_li();
-      let srv_task = spawn(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+      let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
       let _ = run_pull(peer_addrs, cli_cfg, cli_auth).await?;
       let _ = srv_task
         .await
@@ -140,7 +139,7 @@ fn ignore_rules_no_gitignore_and_subdir_scoping() -> Void {
 
       let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
       let peer_addrs = srv_conn.local_addr_li();
-      let srv_task = spawn(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+      let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
       let _ = run_pull(peer_addrs, cli_cfg, cli_auth).await?;
       let _ = srv_task
         .await
@@ -184,7 +183,7 @@ fn bidi_conflict_keep_both_and_auth_enforcement() -> Void {
 
     let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
     let peer_addrs = srv_conn.local_addr_li();
-    let srv_task = spawn(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+    let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
 
     let cli_stats = run_bidi_sync(peer_addrs, cli_cfg, cli_auth).await?;
     let srv_stats = srv_task
@@ -233,7 +232,7 @@ fn bidi_conflict_keep_both_and_auth_enforcement() -> Void {
 
     let srv_conn2 = bind_listener(loopback_addr(), &srv_cfg2).await?;
     let peer_addrs2 = srv_conn2.local_addr_li();
-    let srv_task2 = spawn(async move { serve_conn(srv_conn2, srv_cfg2, ro_srv_auth).await });
+    let srv_task2 = spawn_local(async move { serve_conn(srv_conn2, srv_cfg2, ro_srv_auth).await });
     let push_res = run_push(peer_addrs2, cli_cfg2, ro_cli_auth).await;
     let srv_res = srv_task2
       .await
@@ -253,7 +252,7 @@ fn bidi_conflict_keep_both_and_auth_enforcement() -> Void {
     cli_cfg3.pin_cpu = false;
     let srv_conn3 = bind_listener(loopback_addr(), &srv_cfg3).await?;
     let peer_addrs3 = srv_conn3.local_addr_li();
-    let srv_task3 = spawn(async move { serve_conn(srv_conn3, srv_cfg3, bad_srv_auth).await });
+    let srv_task3 = spawn_local(async move { serve_conn(srv_conn3, srv_cfg3, bad_srv_auth).await });
     let bad_res = run_pull(peer_addrs3, cli_cfg3, bad_cli_auth).await;
     assert!(matches!(bad_res, Err(Error::Auth)));
     let _ = srv_task3.await;
@@ -290,7 +289,7 @@ fn metadata_first_prefix_fetch_forget_seed_policy_and_watch() -> Void {
 
       let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
       let peer_addrs = srv_conn.local_addr_li();
-      let srv_task = spawn(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+      let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
       let pull_res = run_pull(peer_addrs, cli_cfg, cli_auth).await;
       assert!(matches!(pull_res, Err(Error::SeedDenied)));
       let _ = srv_task.await;
@@ -314,7 +313,7 @@ fn metadata_first_prefix_fetch_forget_seed_policy_and_watch() -> Void {
 
     let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
     let peer_addrs = srv_conn.local_addr_li();
-    let srv_task = spawn(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+    let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
 
     let mut session = SubscriptionSession::connect(peer_addrs, cli_cfg, cli_auth).await?;
     let catalog_li = session.browse_catalog(None);
@@ -383,7 +382,7 @@ fn metadata_first_prefix_fetch_forget_seed_policy_and_watch() -> Void {
   })
 }
 
-/// Verifies Core-0-pinned `RuntimeBuilder::thread_affinity` + `ComputePool`
+/// Verifies Core-0-pinned `RuntimeBuilder::pin_cpu` + `ComputePool`
 /// pinned workers via the blocking sync wrappers (`run_bidi_sync_blocking`).
 #[test]
 fn pinned_blocking_runtime_smoke() -> Void {
@@ -398,12 +397,12 @@ fn pinned_blocking_runtime_smoke() -> Void {
   srv_cfg.pin_cpu = true;
   let srv_auth = StandaloneSecretAuth::with_node_seed(b"pin-sec", b"srv");
 
-  let (addr_tx, addr_rx) = oneshot();
+  let (addr_tx, addr_rx) = oneshot::channel();
   let srv_thread = thread::spawn(move || -> aok::Result<()> {
     let rt = build_io_runtime(true)?;
     rt.block_on(async move {
       let conn = bind_listener(loopback_addr(), &srv_cfg).await?;
-      addr_tx.send(conn.local_addr_li());
+      let _ = addr_tx.send(conn.local_addr_li());
       let _ = serve_conn(conn, srv_cfg, srv_auth).await?;
       OK
     })

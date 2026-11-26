@@ -10,9 +10,8 @@ use std::{
 use aok::{OK, Void, anyhow};
 use autozstd::{Choice, Level, Type};
 use bytes::Bytes;
-use compio::runtime::{Runtime, spawn};
-use mpath_compio::{CompioMpConn, CompioUdpLink};
 use mpath_core::{MpConfig, StreamClass};
+use mpath_qio::{QioMpConn, QioUdpLink};
 use msync::{
   Compressor, ComputeOutput, ComputePool, ComputeTask, ConflictPolicy, Entry, Error, LengthyEntry,
   PROTO_VERSION, Path as WillowPath, SeedPolicy, StandaloneSecretAuth, StreamFrameMux, SyncAuth,
@@ -20,6 +19,7 @@ use msync::{
   build_delta_plan, chunk_bytes, empty_chunk_li, encode_manifest_list, encode_wire_frame,
   payload_root, run_bidi_sync, run_pull, run_push, serve_conn,
 };
+use qio::{Runtime, spawn_local};
 
 #[ctor::ctor(unsafe)]
 fn _log_init() {
@@ -86,7 +86,7 @@ async fn run_pair(
   let cli_auth = StandaloneSecretAuth::with_node_seed(b"audit-secret", b"cli-node");
   let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
   let peer_addrs = srv_conn.local_addr_li();
-  let srv_task = spawn(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+  let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
   let cli_stats = if pull_only {
     run_pull(peer_addrs, cli_cfg, cli_auth).await?
   } else {
@@ -192,7 +192,7 @@ fn delete_flag_controls_baseline_deletion() -> Void {
 
       let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
       let peer_addrs = srv_conn.local_addr_li();
-      let srv_task = spawn(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+      let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
       let _ = run_push(peer_addrs, cli_cfg, cli_auth).await?;
       let _ = srv_task
         .await
@@ -264,11 +264,11 @@ fn duplicate_and_ooo_data_frames_avoid_digest_mismatch() -> Void {
     let srv_auth = StandaloneSecretAuth::with_node_seed(b"ooo-secret", b"srv");
     let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
     let peer_addrs = srv_conn.local_addr_li();
-    let srv_task = spawn(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+    let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
 
     let cli_auth = StandaloneSecretAuth::with_node_seed(b"ooo-secret", b"cli");
-    let link_li = CompioUdpLink::bind_pool(loopback_addr(), 4)?;
-    let conn = CompioMpConn::connect(link_li, peer_addrs, MpConfig::default())?;
+    let link_li = QioUdpLink::bind_pool(loopback_addr(), 4)?;
+    let conn = QioMpConn::connect(link_li, peer_addrs, MpConfig::default())?;
     conn.wait_established(Duration::from_secs(10)).await?;
     let handle = conn.handle();
     let ctrl_tx = handle.open_stream(StreamClass::Control, true).await?;
@@ -550,17 +550,17 @@ fn reserved_names_case_insensitive_and_symlink_escape_rejected() -> Void {
 fn dir_confinement_rejects_escape_over_ctl_and_resolve() -> Void {
   use std::net::{IpAddr, Ipv4Addr};
 
-  use crossfire::{AsyncRx, MAsyncTx, mpsc};
   use mpath_cc::CongestionMode;
   use mpath_ctl::{ControlChannel, ControlMsg, Error as CtlError, PeerEndpoint};
   use msync::{
     SyncSetupReq, bootstrap_client_over_ctl, bootstrap_server_over_ctl, resolve_server_root,
   };
+  use qio::chan::{AsyncRx, MAsyncTx, mpsc};
 
   struct MemCtl {
     ep: PeerEndpoint,
-    tx: MAsyncTx<mpsc::Array<ControlMsg>>,
-    rx: AsyncRx<mpsc::Array<ControlMsg>>,
+    tx: MAsyncTx<mpsc::Ring<ControlMsg>>,
+    rx: AsyncRx<mpsc::Ring<ControlMsg>>,
   }
 
   impl ControlChannel for MemCtl {
@@ -671,7 +671,7 @@ fn dir_confinement_rejects_escape_over_ctl_and_resolve() -> Void {
       peer_visible_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
     };
 
-    let srv_task = spawn(async move { bootstrap_server_over_ctl(&srv_ctl, srv_cfg).await });
+    let srv_task = spawn_local(async move { bootstrap_server_over_ctl(&srv_ctl, srv_cfg).await });
     let cli_res = bootstrap_client_over_ctl(
       &cli_ctl,
       Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),

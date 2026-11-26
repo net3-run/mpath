@@ -12,11 +12,11 @@ use std::{
 };
 
 use bytes::Bytes;
-use compio::{fs::File, time::sleep};
 pub use ctx::TransferCtx;
 use getrandom::fill as rand_fill;
 use ihash::HashSet;
 use mpath_core::StreamClass;
+use qio::{fs::File, time::sleep};
 
 use crate::{
   Result,
@@ -171,7 +171,7 @@ pub async fn load_local_state(root: &FsPath) -> Result<(ChunkCache, BaselineMap)
   Ok((cache, baseline))
 }
 
-/// Saves `ChunkCache` and `BaselineMap` atomically via `compio::fs`.
+/// Saves `ChunkCache` and `BaselineMap` atomically via `qio::fs`.
 pub async fn save_local_state(
   root: &FsPath,
   cache: &ChunkCache,

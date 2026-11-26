@@ -5,9 +5,9 @@ use std::{
 
 use getrandom::fill as rand_fill;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
-use mpath_compio::{CompioMpConn, CompioUdpLink};
 use mpath_core::StreamClass;
 use mpath_link::LinkAddr;
+use mpath_qio::{QioMpConn, QioUdpLink};
 
 use crate::{
   Error, Result,
@@ -38,8 +38,8 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
     } else {
       SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
     };
-    let link_li = CompioUdpLink::bind_pool(bind_addr, cfg.port_cnt.max(1))?;
-    let conn = CompioMpConn::connect(link_li, peer_addr_li, cfg.mp.clone())?;
+    let link_li = QioUdpLink::bind_pool(bind_addr, cfg.port_cnt.max(1))?;
+    let conn = QioMpConn::connect(link_li, peer_addr_li, cfg.mp.clone())?;
     let started = Instant::now();
     let pool = ComputePool::with_policy(
       cfg.pin_cpu,
