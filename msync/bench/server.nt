@@ -14,7 +14,7 @@ host:
   local:
     ssh:
     ip: 127.0.0.1
-    arch: aarch64-apple-darwin
+    arch: x86_64-unknown-linux-gnu
     target:
     bin: target/release/msync
     inbound_udp: 0

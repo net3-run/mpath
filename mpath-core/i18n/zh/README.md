@@ -65,6 +65,6 @@ fn main() -> aok::Result<()> {
 
 基于 [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link) 与 POSIX `poll` 的单线程驱动封装，支持在途原地热切单流优先级或全局拥塞家族。
 
-### `CompioMpConn`
+### `QioMpConn`
 
-完成式异步零拷贝驱动实现已拆分至 [mpath-compio](https://atomgit.com/net3/mpath/tree/main/mpath-compio)，通过 [compio](https://crates.io/crates/compio) 异步完成环路、[crossfire](https://crates.io/crates/crossfire) 有界通道、定长 `SlabPage` 对象池与 Linux `UDP_SEGMENT` GSO 批量发包对接绑核工作线程。
+异步零拷贝驱动实现已拆分至 [mpath-qio](https://atomgit.com/net3/mpath/tree/main/mpath-qio)，通过 [qio](https://atomgit.com/net3/qio) 单核心异步运行时、`qio::chan` 有界通道、定长 `SlabPage` 对象池与批收发 / `UDP_SEGMENT` GSO 批量发包对接绑核工作线程。
