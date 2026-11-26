@@ -27,6 +27,12 @@ pub trait OwnedBuf: Sized + 'static {
 
   fn capacity(&self) -> usize;
 
+  /// Ensures capacity for at least `cap` bytes, growing in place if supported.
+  #[inline]
+  fn ensure_cap(&mut self, cap: usize) -> bool {
+    self.capacity() >= cap
+  }
+
   /// Shifts `start..end` to offset `0` in-place and truncates to `end - start`.
   #[inline]
   fn copy_within_front(&mut self, start: usize, end: usize) {
@@ -72,6 +78,14 @@ impl OwnedBuf for Vec<u8> {
   }
 
   #[inline]
+  fn ensure_cap(&mut self, cap: usize) -> bool {
+    if Vec::capacity(self) < cap {
+      self.reserve(cap - Vec::len(self));
+    }
+    true
+  }
+
+  #[inline]
   fn prepend(&mut self, prefix: &[u8]) {
     let old_len = self.len();
     let p_len = prefix.len();
@@ -83,7 +97,7 @@ impl OwnedBuf for Vec<u8> {
 
 /// Zero-copy ownership-passing async carrier link (UDP, framed TCP, relay, or simulator).
 ///
-/// The RPITIT futures carry no `Send` bound so thread-per-core `compio` reactors
+/// The RPITIT futures carry no `Send` bound so thread-per-core `qio` reactors
 /// avoid cross-thread synchronization on the hot path.
 pub trait AsyncLink<B: OwnedBuf> {
   fn meta(&self) -> &LinkMeta;
