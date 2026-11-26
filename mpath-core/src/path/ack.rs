@@ -12,6 +12,9 @@ use crate::{
 pub(crate) const LOST_MAX: usize = 32;
 /// Reordering threshold (in packets) before SACK holes declare loss.
 pub(crate) const REORDER_PKT: u32 = 3;
+/// Quiet span after which one observed reorder event is forgotten, so a healed
+/// path returns to the fast monotonic-loss rule instead of staying conservative.
+const REORDER_MEMORY: Duration = Duration::from_secs(2);
 
 /// Per-lane confirmation totals of one ack batch, keeping the congestion
 /// lanes independently accounted.
@@ -28,6 +31,8 @@ pub struct AckBatch {
   pub smooth_at: Option<Instant>,
   /// Peer-window bytes freed by confirmed or loss-taken data packets.
   pub wnd_credit: u64,
+  /// Largest confirmed datagram size, feeding PMTUD blackhole recovery.
+  pub max_size: u16,
   /// Packets the ack proves lost: holes below the highest sacked seq.
   pub lost: Vec<(u32, SentPacket)>,
   /// Original seqs to retire on the receiver (cross-path repairs acked).
@@ -50,6 +55,7 @@ impl AckBatch {
     self.cnt += 1;
     if sent.kind == PacketKind::Data {
       self.wnd_credit += u64::from(sent.size);
+      self.max_size = self.max_size.max(sent.size);
     }
     if let Some(skip) = sent.retire_skip {
       self.retired.push(skip);
@@ -89,6 +95,7 @@ impl LinkPath {
   ) -> Option<AckBatch> {
     let mut batch = AckBatch::default();
     let mut reordered_cnt = self.reordered_cnt;
+    let mut reorder_at = self.reorder_at;
     let mut highest_acked = self.highest_acked_seq;
     let mut latest_at = self.latest_acked_at;
     let mut note = |seq: u32, sent: &SentPacket| {
@@ -101,6 +108,7 @@ impl LinkPath {
         if let Some(prev) = highest_acked {
           if seq_ahead(prev, seq) {
             reordered_cnt = reordered_cnt.saturating_add(1);
+            reorder_at = Some(now);
           } else {
             highest_acked = Some(seq);
           }
@@ -157,13 +165,24 @@ impl LinkPath {
         }
       }
     }
+    if reordered_cnt > 0
+      && reorder_at.is_some_and(|at| now.saturating_duration_since(at) >= REORDER_MEMORY)
+    {
+      reordered_cnt = reordered_cnt.saturating_sub(1);
+      reorder_at = (reordered_cnt > 0).then_some(now);
+    }
     self.reordered_cnt = reordered_cnt;
+    self.reorder_at = reorder_at;
     self.highest_acked_seq = highest_acked;
     self.latest_acked_at = latest_at;
     if batch.cnt == 0 {
       None
     } else {
       self.delivered += u64::from(batch.high_byte + batch.smooth_byte);
+      if batch.max_size > 0 {
+        // Any delivered data datagram proves the path is not blackholed.
+        self.pmtud.on_progress(now);
+      }
       self.mark_local_loss_li(una, sack_li, rtx_avail, now, &mut batch);
       Some(batch)
     }
@@ -279,7 +298,7 @@ impl LinkPath {
       if self
         .flight
         .get(check)
-        .is_some_and(|s| self.is_loss_eligible(s, now))
+        .is_some_and(|s| self.is_loss_eligible(check, s, now))
         && let Some(sent) = self.flight.remove(check)
       {
         let repeat_loss = sent.reinject > 0 && !sent.is_tail_clone();
@@ -301,7 +320,8 @@ impl LinkPath {
     }
   }
 
-  /// Loss event for one seq if eligible under the reuse RACK guard.
+  /// Loss event for one seq an explicit SNACK/NACK reported, subject to the
+  /// lighter peer-driven RACK gate.
   pub fn loss_take_if_eligible(
     &mut self,
     seq: u32,
@@ -311,7 +331,7 @@ impl LinkPath {
     if !self
       .flight
       .get(seq)
-      .is_some_and(|s| self.is_loss_eligible(s, now))
+      .is_some_and(|s| self.is_nack_eligible(s, now))
     {
       return None;
     }

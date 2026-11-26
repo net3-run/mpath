@@ -158,6 +158,8 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
         try_cnt: sent.reinject.saturating_add(1),
         home: acked_path_id,
         orig_seq: seq,
+        fresh_seq: false,
+        retire_orig: true,
       });
     }
   }
@@ -196,6 +198,8 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
       try_cnt: sent.reinject.saturating_add(1),
       home: acked_path_id,
       orig_seq: seq,
+      fresh_seq: false,
+      retire_orig: true,
     });
   }
 }

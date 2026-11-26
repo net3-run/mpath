@@ -4,6 +4,8 @@
 
 支持每路径独立包号空间、64 位跨路径选择性负确认 `SNACK`、三阶段 `ACK_FREQUENCY` 降频确认、零运算尾包跨路径克隆、多端口对角调度与 `Probe` 指数退避探测重启。
 
+异构路径按最早完成优先（ECF）调度；有序流再叠加 BLEST 队头阻塞判断，慢路径落后于最快健康路径一个 RTT 窗口以上时，只有排在它后面的字节仍在接收端重排预算内才继续发送，避免 1200 字节隧道或高 RTT 公网线路卡住整条有序流。
+
 零异步运行时依赖：`FlightRing` 定长环以 O(1) 维护在途包，4096 位滑动位图 `RecvBitmap` 与 `VecDeque` 溢出队列记录乱序到达，已完成流自动回收并拦截迟到重复帧；事务式包回滚在解析失败时不留残状态，接收侧经 `on_datagram_bytes` 从 `Bytes` 直接切片负载，发送侧经 `TxSink` / `poll_transmit_into` 原地写入调用方缓冲池。
 
 > 性能实测（2026-11-26 Criterion 微基准）：`wire/data_header_encode_decode` 60.6 ns（19.97 GiB/s），`reassemble/reassemble_1mib_block_ooo`（1 MiB 四路交错乱序重组）127.3 µs（7.67 GiB/s），`session_4path_loss/tx_rx_4path_5pct_loss_sack`（4 路径 5% 丢包 SACK 恢复）889.2 µs（1.36 GiB/s）；`alloc.rs` 验证稳定态收发与 ACK/SACK **0 次堆分配**。
@@ -61,7 +63,9 @@ fn main() -> aok::Result<()> {
 
 ### `MpSession`
 
-纯状态机协议核心：负责连接握手、独立路径包号空间、跨路径 `SNACK` 负确认重注入与双路延迟隔离、三阶段自适应确认频率、高损路径尾包克隆、双拥塞通道配额及 RFC 8899 无序号 MTU 探测。
+纯状态机协议核心：负责连接握手、独立路径包号空间、跨路径 `SNACK` 负确认重注入与双路延迟隔离、三阶段自适应确认频率、高损路径尾包克隆、双拥塞通道配额及无序号 MTU 探测。
+
+`add_path_with_meta(link, remote, caps, mtu_hint, now)` 接受路径的报文尺寸提示：`mtu_hint` 非 0 时初始预算取 `min(mtu_base, hint)`，1280 字节的 Tailscale / WireGuard 覆盖网因此不会以 1452 字节满包开局而被黑洞；随后 PMTUD 仍在 `1200..=1452` 上二分上探，链路支持时照样爬到 1452。连续满包丢失且 2 秒内没有任何数据交付才判定为 MTU 黑洞，路径先降到 1200 继续传输，再定期上探；已在途的大包在重注入时零拷贝拆成两段，不会卡死重传队列。`add_path_with_caps` 保持原有行为。
 
 ### `MpConn`
 

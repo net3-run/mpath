@@ -15,9 +15,9 @@ use ihash::HashMap;
 use mpath_codec::Reader;
 use mpath_core::{
   MpConfig, MpSession, Role, SessionState, StreamClass,
-  wire::{CloseReason, Frame, Header, decode_frames},
+  wire::{CloseReason, Frame, Header, PacketKind, decode_frames},
 };
-use mpath_link::{LinkAddr, LinkKind};
+use mpath_link::{LinkAddr, LinkCaps, LinkKind};
 
 /// Bottleneck bandwidth of the simulated pipe, bytes per second.
 const BW_BPS: u64 = 2_000_000;
@@ -77,6 +77,10 @@ struct Wan {
   dir: [Dir; 2],
   /// Random loss per receiving path, ppm.
   path_loss: [u32; 2],
+  /// One-way propagation per receiving path.
+  path_prop: [Duration; 2],
+  /// Datagram-size blackhole per receiving path; `0` disables the cap.
+  mtu_cap: [u16; 2],
   event_li: VecDeque<WireEvent>,
   prng: u64,
   dropped: u64,
@@ -89,6 +93,8 @@ impl Wan {
       now: t0,
       dir: [Dir { next_free: t0 }, Dir { next_free: t0 }],
       path_loss: [loss_ppm, loss_ppm],
+      path_prop: [PROP, PROP],
+      mtu_cap: [0, 0],
       event_li: VecDeque::new(),
       prng: 0x853c_49e6_748f_ea9b,
       dropped: 0,
@@ -105,10 +111,13 @@ impl Wan {
 
   /// Serializes one datagram through the bottleneck toward the peer.
   fn send(&mut self, from: Side, to_path: usize, src_port: u16, data: Vec<u8>) {
+    let path = to_path.min(1);
     let roll = u32::try_from(self.next_rand() % 1_000_000).unwrap_or(0);
     let jitter = Duration::from_nanos(self.next_rand() % JITTER.as_nanos() as u64 / 2);
     let dir = &mut self.dir[from.idx()];
-    if roll < self.path_loss[to_path.min(1)] {
+    if roll < self.path_loss[path]
+      || (self.mtu_cap[path] > 0 && data.len() > usize::from(self.mtu_cap[path]))
+    {
       self.dropped += 1;
       return;
     }
@@ -117,13 +126,19 @@ impl Wan {
       (u128::try_from(data.len()).unwrap_or(0) * 1_000_000_000u128 / u128::from(BW_BPS)) as u64,
     );
     dir.next_free = start + serial;
-    self.event_li.push_back(WireEvent {
-      deliver_at: dir.next_free + PROP + jitter,
+    let event = WireEvent {
+      deliver_at: dir.next_free + self.path_prop[path] + jitter,
       to: from.peer(),
       to_path,
       src_port,
       data,
-    });
+    };
+    // Per-path propagation (and jitter) breaks insertion order, so keep the
+    // queue sorted on `deliver_at`; `pump` only drains the front.
+    let pos = self
+      .event_li
+      .partition_point(|e| e.deliver_at <= event.deliver_at);
+    self.event_li.insert(pos, event);
   }
 
   /// Moves due events into the destination inbox.
@@ -153,15 +168,26 @@ fn fake_addr(port: u16) -> LinkAddr {
 type Inbox = [Vec<(usize, u16, Vec<u8>)>; 2];
 
 /// Harness binding two sessions across the virtual WAN.
-struct Sim {
+pub(super) struct Sim {
   wan: Rc<RefCell<Wan>>,
   endpoint: [Endpoint; 2],
   inbox: Inbox,
-  t0: Instant,
+  pub(super) t0: Instant,
+  /// Data datagrams the client emitted per path.
+  data_pkt_of: [u64; 2],
 }
 
 impl Sim {
-  fn new(cfg: MpConfig) -> Self {
+  pub(super) fn new(cfg: MpConfig) -> Self {
+    Self::build(cfg, 0)
+  }
+
+  /// Client paths start with `mtu_hint` instead of the configured base budget.
+  pub(super) fn new_with_hint(cfg: MpConfig, mtu_hint: u16) -> Self {
+    Self::build(cfg, mtu_hint)
+  }
+
+  fn build(cfg: MpConfig, mtu_hint: u16) -> Self {
     let t0 = Instant::now();
     let wan = Rc::new(RefCell::new(Wan::new(t0, LOSS_PPM)));
     let mut client =
@@ -171,7 +197,13 @@ impl Sim {
     // Client path i -> server port i; the server registers the mirror.
     for (idx, port) in SERVER_PORT.iter().enumerate() {
       client
-        .add_path(u16::try_from(idx).expect("idx"), fake_addr(*port), t0)
+        .add_path_with_meta(
+          u16::try_from(idx).expect("idx"),
+          fake_addr(*port),
+          LinkCaps::NONE,
+          mtu_hint,
+          t0,
+        )
         .expect("client path");
     }
     for (idx, port) in CLIENT_PORT.iter().enumerate() {
@@ -193,6 +225,7 @@ impl Sim {
       ],
       inbox: [Vec::new(), Vec::new()],
       t0,
+      data_pkt_of: [0, 0],
     }
   }
 
@@ -217,8 +250,12 @@ impl Sim {
         let _ = session.on_datagram(path, &data, now);
       }
       let wan = Rc::clone(&self.wan);
+      let mut data_pkt = [0u64; 2];
       session.poll_transmit(now, &mut |path_id, buf| {
         let port = port_li.get(path_id).copied().unwrap_or(0);
+        if buf[1] == PacketKind::Data.to_u8() {
+          data_pkt[path_id.min(1)] += 1;
+        }
         if env::var("SIM_TRACE").is_ok() {
           eprintln!(
             "TRACE t={} side={side_idx} path={path_id} kind={:#04x} len={}",
@@ -230,26 +267,53 @@ impl Sim {
         wan.borrow_mut().send(side, path_id, port, buf.to_vec());
         buf.len()
       });
+      if side_idx == 0 {
+        for (idx, cnt) in data_pkt.into_iter().enumerate() {
+          self.data_pkt_of[idx] += cnt;
+        }
+      }
     }
   }
 
-  fn client(&mut self) -> &mut MpSession {
+  /// Data datagrams the client has emitted on `path`.
+  pub(super) fn data_pkt(&self, path: usize) -> u64 {
+    self.data_pkt_of.get(path).copied().unwrap_or(0)
+  }
+
+  /// Overrides one-way propagation delays per path.
+  pub(super) fn set_path_prop(&mut self, prop: [Duration; 2]) {
+    self.wan.borrow_mut().path_prop = prop;
+  }
+
+  /// Overrides random loss per path, in ppm.
+  pub(super) fn set_path_loss(&mut self, loss: [u32; 2]) {
+    self.wan.borrow_mut().path_loss = loss;
+  }
+
+  /// Sets the largest datagram `path` carries; larger ones are blackholed.
+  pub(super) fn set_path_mtu_cap(&mut self, path: usize, cap: u16) {
+    if let Some(slot) = self.wan.borrow_mut().mtu_cap.get_mut(path) {
+      *slot = cap;
+    }
+  }
+
+  pub(super) fn client(&mut self) -> &mut MpSession {
     &mut self.endpoint[0].session
   }
 
-  fn server(&mut self) -> &mut MpSession {
+  pub(super) fn server(&mut self) -> &mut MpSession {
     &mut self.endpoint[1].session
   }
 
   /// Drains all delivered chunks on the server side into `sink`.
-  fn drain_server(&mut self, sink: &mut Sink) {
+  pub(super) fn drain_server(&mut self, sink: &mut Sink) {
     while let Some(chunk) = self.server().poll_chunk() {
       sink.push(chunk);
     }
   }
 
   /// Drives until `done` holds or the virtual budget expires.
-  fn run_until(&mut self, mut done: impl FnMut(&mut Self) -> bool) -> Instant {
+  pub(super) fn run_until(&mut self, mut done: impl FnMut(&mut Self) -> bool) -> Instant {
     let mut steps = 0u64;
     loop {
       let now = self.t0 + Duration::from_millis(steps * STEP_MS);
@@ -264,15 +328,15 @@ impl Sim {
 
 /// Per-stream receive bookkeeping of the tests.
 #[derive(Default)]
-struct Sink {
-  data_of: HashMap<u32, Vec<u8>>,
-  fin_of: HashMap<u32, bool>,
+pub(super) struct Sink {
+  pub(super) data_of: HashMap<u32, Vec<u8>>,
+  pub(super) fin_of: HashMap<u32, bool>,
   /// Delivered block numbers per stream, in delivery order.
-  block_order: HashMap<u32, Vec<u64>>,
+  pub(super) block_order: HashMap<u32, Vec<u64>>,
 }
 
 impl Sink {
-  fn push(&mut self, chunk: mpath_core::Chunk) {
+  pub(super) fn push(&mut self, chunk: mpath_core::Chunk) {
     let entry = self.data_of.entry(chunk.stream).or_default();
     let at = entry.len();
     entry.extend_from_slice(&chunk.data);
@@ -292,17 +356,17 @@ impl Sink {
     }
   }
 
-  fn byte(&self, stream: u32) -> u64 {
+  pub(super) fn byte(&self, stream: u32) -> u64 {
     self.data_of.get(&stream).map_or(0, Vec::len) as u64
   }
 
-  fn fin(&self, stream: u32) -> bool {
+  pub(super) fn fin(&self, stream: u32) -> bool {
     self.fin_of.get(&stream).copied().unwrap_or(false)
   }
 }
 
 /// Builds the expected byte pattern for a stream of numbered blocks.
-fn expect_stream(base_block: u32, block_len: usize, block_cnt: u32) -> Vec<u8> {
+pub(super) fn expect_stream(base_block: u32, block_len: usize, block_cnt: u32) -> Vec<u8> {
   let mut out = Vec::with_capacity(block_len * block_cnt as usize);
   for i in 0..block_cnt {
     out.extend_from_slice(&fill_block(base_block.wrapping_add(i), block_len));
@@ -311,7 +375,7 @@ fn expect_stream(base_block: u32, block_len: usize, block_cnt: u32) -> Vec<u8> {
 }
 
 /// Fills a block with a deterministic pattern headed by its block number.
-fn fill_block(block_no: u32, len: usize) -> Bytes {
+pub(super) fn fill_block(block_no: u32, len: usize) -> Bytes {
   let mut buf = Vec::with_capacity(len);
   buf.extend_from_slice(&block_no.to_le_bytes());
   let mut i = buf.len();
@@ -326,7 +390,7 @@ fn fill_block(block_no: u32, len: usize) -> Bytes {
   Bytes::from(buf)
 }
 
-fn small_cfg() -> MpConfig {
+pub(super) fn small_cfg() -> MpConfig {
   MpConfig {
     mtu_base: 1300,
     mtu_max: 1400,
