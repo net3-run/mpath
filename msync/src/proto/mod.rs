@@ -14,6 +14,6 @@ pub(crate) use wire::decode_manifest_list;
 pub use wire::{encode_manifest_list, encode_wire_frame};
 
 /// Wire protocol version.
-pub const PROTO_VERSION: u16 = 1;
+pub const PROTO_VERSION: u16 = 2;
 /// Hard cap on a single wire frame (32 MiB).
 pub(crate) const MAX_FRAME_LEN: usize = 32 * 1024 * 1024;

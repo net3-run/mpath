@@ -26,7 +26,7 @@ use crate::{
   pipeline::{
     ComputeOutput, ComputePool, ComputeTask, JOB_QUEUE_CAP, LocalIndexedEntry,
     apply_baseline_delete, async_prepare_part_with_reuse, async_remove_optional, async_rename_part,
-    async_sync_part, is_valid_sync_rel,
+    async_sync_part, is_valid_sync_rel, set_file_mtime,
   },
   proto::{StreamFrameMux, SyncEntryMeta, SyncFrame, encode_manifest_list, encode_wire_frame},
   space::{BaselineMap, make_part_path, rel_to_fs_path_cached, willow_to_rel_path},
@@ -361,42 +361,25 @@ impl TransferCtx {
     Ok(out)
   }
 
-  /// Verifies a finalized file's full BLAKE3 root on the pinned `ComputePool`.
-  pub async fn verify_staged_file(
-    &mut self,
-    path: &FsPath,
-    expected_root: PayloadDigest,
-  ) -> Result<()> {
-    let job_id = self.pool.next_id();
-    self
-      .pool
-      .submit(ComputeTask::VerifyFileRoot {
-        job_id,
-        path: path.to_path_buf(),
-        expected_root,
-      })
-      .await?;
-    let ComputeOutput::VerifyFileRoot { result, .. } = self.pool.recv_job(job_id).await? else {
-      return Err(Error::Protocol);
-    };
-    result
-  }
-
-  /// Flushes, verifies BLAKE3 root on `part_path`, removes staging on failure,
-  /// and atomically promotes to `target_path`.
-  pub(crate) async fn finalize_verified_part(
+  /// Flushes the staging file, atomically promotes it to `target_path`, and
+  /// writes back the peer's mtime.
+  ///
+  /// No whole-file re-read happens here: every received chunk was already
+  /// verified against its manifest digest on a compute worker, and locally
+  /// reused chunks matched those digests before being copied.
+  pub(crate) async fn finalize_part(
     &mut self,
     part_file: File,
     part_path: &FsPath,
     target_path: &FsPath,
-    expected_root: PayloadDigest,
+    mtime_ns: u64,
   ) -> Result<()> {
     async_sync_part(part_file).await?;
-    if let Err(err) = self.verify_staged_file(part_path, expected_root).await {
+    if let Err(err) = async_rename_part(part_path, target_path).await {
       let _ = async_remove_optional(part_path).await;
       return Err(err);
     }
-    async_rename_part(part_path, target_path).await
+    set_file_mtime(target_path, mtime_ns)
   }
 
   /// Prepares a staging file for a large-file download using `DeltaPlan`,
@@ -434,11 +417,11 @@ impl TransferCtx {
     }
     if missing_idx_set.is_empty() {
       self
-        .finalize_verified_part(
+        .finalize_part(
           part_file,
           &part_path,
           &target_path,
-          remote.lengthy.entry.payload_digest,
+          remote.lengthy.entry.timestamp.as_u64(),
         )
         .await?;
       return Ok(None);

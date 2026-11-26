@@ -24,7 +24,7 @@ use crate::{
   },
   ignore::IgnoreFilter,
   model::{LengthyEntry, Path as WillowPath, SubspaceId},
-  pipeline::{async_remove_optional, async_write_atomic, is_valid_sync_rel},
+  pipeline::{async_remove_optional, async_write_atomic, is_valid_sync_rel, set_file_mtime},
   proto::{ChunkSelection, SyncFrame},
   space::{SyncScope, rel_to_fs_path, willow_to_rel_path},
 };
@@ -101,6 +101,8 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
     let rel = willow_to_rel_path(path);
     if entry.lengthy.entry.payload_len == 0 {
       async_write_atomic(&self.cfg.root, &rel, Bytes::new(), random_nonce()?).await?;
+      let fs_path = rel_to_fs_path(&self.cfg.root, &rel)?;
+      set_file_mtime(&fs_path, entry.lengthy.entry.timestamp.as_u64())?;
       self.ctx.catalog.set_available(path, 0);
       self
         .ctx

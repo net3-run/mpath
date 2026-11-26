@@ -14,7 +14,7 @@ use crate::{
   chunk::{FileChunkIndex, SMALL_FILE_MAX, build_delta_plan, empty_chunk_li},
   engine::common::{TransferCtx, random_nonce},
   model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
-  pipeline::{async_remove_optional, async_write_atomic, is_valid_sync_rel},
+  pipeline::{async_remove_optional, async_write_atomic, is_valid_sync_rel, set_file_mtime},
   proto::{ChunkSelection, SyncEntryMeta, SyncFrame},
   space::{rel_to_fs_path, willow_to_rel_path},
 };
@@ -85,6 +85,8 @@ pub(crate) async fn apply_manifest_entry_li<L: AsyncLink<SlabPage> + 'static, A:
     if remote.lengthy.entry.payload_len == 0 {
       ctx.discard_early_data_for_path(&path);
       async_write_atomic(&ctx.root, &rel, Bytes::new(), random_nonce()?).await?;
+      let fs_path = rel_to_fs_path(&ctx.root, &rel)?;
+      set_file_mtime(&fs_path, remote.lengthy.entry.timestamp.as_u64())?;
       let mut complete = remote.clone();
       complete.lengthy.set_available(0);
       ctx.catalog.put(complete);

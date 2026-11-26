@@ -18,8 +18,8 @@ use log_init::init as init_log;
 use msync::{
   AreaSlice, CatalogEntry, Compressor, Entry, Error, PackBatch, Path as WillowPath, PayloadDigest,
   ReconciliationIndex, ReconciliationRange, StandaloneSecretAuth, StreamFrameMux, SubspaceId,
-  Summary, SyncCatalog, SyncConfig, SyncFrame, SyncStats, Timestamp, bind_listener, empty_chunk_li,
-  encode_wire_frame, payload_root, run_push, serve_conn,
+  Summary, SyncCatalog, SyncConfig, SyncFrame, SyncStats, Timestamp, bind_listener, chunk_bytes,
+  chunk_digest, chunk_file_streaming, empty_chunk_li, encode_wire_frame, run_push, serve_conn,
 };
 use qio::{Runtime, spawn_local};
 
@@ -95,7 +95,7 @@ fn data_frame(req_id: u32, chunk_index: u32, payload: &[u8]) -> SyncFrame {
     chunk_index,
     offset: u64::from(chunk_index) * u64::try_from(payload.len()).expect("payload fits u64"),
     raw_len: u32::try_from(payload.len()).expect("payload fits u32"),
-    chunk_digest: payload_root(payload).to_digest(),
+    chunk_digest: chunk_digest(payload),
     comp_type: u8::from(Type::Raw),
     payload: Bytes::copy_from_slice(payload),
   }
@@ -435,6 +435,32 @@ fn eager_delta_push_incremental_large_file() -> Void {
     );
     OK
   })
+}
+
+/// Sliding-window streaming CDC must produce exactly the same in-place chunk
+/// boundaries and root as the single-buffer path, including across window refills.
+#[test]
+fn streaming_chunker_matches_in_memory_across_sliding_window() -> Void {
+  let dir = TempDir::new("cdc-window")?;
+  // > 2 MiB window forces several refills and tail carry-overs.
+  let data = make_random_payload(5 * 1024 * 1024 + 12_345, 0x00C0_FFEE_0BAD_F00D);
+  let path = dir.path().join("large.bin");
+  fs::write(&path, &data)?;
+
+  let (mem_root, mem_li) = chunk_bytes(&data);
+  let (disk_root, disk_li) = chunk_file_streaming(&path)?;
+  assert_eq!(mem_root, disk_root);
+  assert_eq!(mem_li, disk_li);
+  assert!(disk_li.len() > 8, "expected many CDC chunks");
+  for (idx, chunk) in disk_li.iter().enumerate() {
+    let start = usize::try_from(chunk.offset).expect("fits usize");
+    let end = start + chunk.len as usize;
+    assert_eq!(chunk.digest, chunk_digest(&data[start..end]));
+    if idx > 0 {
+      assert!(chunk.offset > disk_li[idx - 1].offset);
+    }
+  }
+  OK
 }
 
 #[test]

@@ -1,13 +1,13 @@
 use std::{
   fs::File,
-  io::{self, BufReader, Read},
+  io::Read,
   path::{Path as FsPath, PathBuf},
   rc::Rc,
 };
 
-use blake3::{Hasher, hash as blake3_hash};
-use fastcdc::v2020::{FastCDC, StreamCDC};
-use ihash::{HashMap, HashMapExt};
+use blake3::Hasher;
+use fastcdc::v2020::FastCDC;
+use ihash::{HashMap, HashMapExt, hash128};
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, varint,
 };
@@ -27,16 +27,19 @@ pub const CHUNK_MAX_LEN: usize = 256 * 1024;
 /// Small files at or below this threshold are consolidated into `PackBatch`.
 pub const SMALL_FILE_MAX: usize = 32 * 1024;
 
+/// Sliding scan window reused across large-file CDC passes (2 MiB).
+const CDC_WINDOW: usize = 2 * 1024 * 1024;
+
 const CACHE_MAGIC: [u8; 4] = *b"MPSC";
-const CACHE_VERSION: u8 = 1;
+const CACHE_VERSION: u8 = 2;
 const CACHE_FILE_NAME: &str = "chunk_cache.bin";
 
-/// Single content-defined chunk boundary and BLAKE3 digest.
+/// Single content-defined chunk boundary and fast 128-bit block digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChunkMeta {
   pub offset: u64,
   pub len: u32,
-  pub digest: [u8; 32],
+  pub digest: [u8; 16],
 }
 
 impl Encode for ChunkMeta {
@@ -159,7 +162,7 @@ impl ChunkCache {
         + path.len()
         + 48
         + varint::encoded_len(idx.chunk_li.len() as u64)
-        + idx.chunk_li.len() * 44;
+        + idx.chunk_li.len() * 28;
     }
     let mut buf = vec![0u8; cap];
     let mut w = Writer::new(&mut buf);
@@ -200,6 +203,13 @@ impl ChunkCache {
   }
 }
 
+/// Fast 128-bit content digest for one CDC chunk (`ihash`, SIMD-accelerated).
+#[must_use]
+#[inline]
+pub fn chunk_digest(data: &[u8]) -> [u8; 16] {
+  hash128(data).to_be_bytes()
+}
+
 /// Computes the Willow-aligned BLAKE3 root and FastCDC chunks for an in-memory buffer.
 #[must_use]
 pub fn chunk_bytes(data: &[u8]) -> (PayloadDigest, Vec<ChunkMeta>) {
@@ -211,21 +221,57 @@ pub fn chunk_bytes(data: &[u8]) -> (PayloadDigest, Vec<ChunkMeta>) {
   let mut chunk_li = Vec::with_capacity(data.len().div_ceil(CHUNK_AVG_LEN));
   for cut in chunker {
     let slice = &data[cut.offset..cut.offset + cut.length];
-    let digest = *blake3_hash(slice).as_bytes();
     chunk_li.push(ChunkMeta {
       offset: cut.offset as u64,
       len: cut.length as u32,
-      digest,
+      digest: chunk_digest(slice),
     });
   }
   (root, chunk_li)
 }
 
-/// Streams a file from disk computing its BLAKE3 root and FastCDC chunk list,
-/// reusing `small_buf` for files at or below `SMALL_FILE_MAX` (called on compute worker threads).
+/// Appends every complete CDC cut inside `data` to `chunk_li`, returning the
+/// number of consumed bytes to shift out of the sliding window.
+///
+/// `eof == false` deliberately retains the trailing cut at `data.len()` because
+/// FastCDC forces a boundary there; it must be rescanned once more bytes arrive.
+fn scan_window(
+  data: &[u8],
+  base_offset: u64,
+  eof: bool,
+  hasher: &mut Hasher,
+  chunk_li: &mut Vec<ChunkMeta>,
+) -> usize {
+  let mut consumed = 0usize;
+  for cut in FastCDC::new(data, CHUNK_MIN_LEN, CHUNK_AVG_LEN, CHUNK_MAX_LEN) {
+    let end = cut.offset.saturating_add(cut.length);
+    if end > data.len() {
+      break;
+    }
+    if end == data.len() && !eof {
+      break;
+    }
+    let slice = &data[cut.offset..end];
+    hasher.update(slice);
+    chunk_li.push(ChunkMeta {
+      offset: base_offset.saturating_add(cut.offset as u64),
+      len: cut.length as u32,
+      digest: chunk_digest(slice),
+    });
+    consumed = end;
+  }
+  consumed
+}
+
+/// Streams a file from disk computing its BLAKE3 root and FastCDC chunk list.
+///
+/// Large files are scanned through a reusable sliding window (`chunk_buf`) so
+/// each chunk is hashed in place without per-chunk allocation or copying;
+/// files at or below `SMALL_FILE_MAX` are read whole into `small_buf`.
 pub(crate) fn chunk_file_streaming_with_buf(
   path: &FsPath,
   small_buf: &mut Vec<u8>,
+  chunk_buf: &mut Vec<u8>,
 ) -> Result<(PayloadDigest, Vec<ChunkMeta>)> {
   let mut file = File::open(path)?;
   let len = file.metadata()?.len();
@@ -238,19 +284,49 @@ pub(crate) fn chunk_file_streaming_with_buf(
     Read::read_to_end(&mut file, small_buf)?;
     return Ok((payload_root(small_buf), Vec::new()));
   }
+  if chunk_buf.len() < CDC_WINDOW {
+    chunk_buf.resize(CDC_WINDOW, 0);
+  }
   let mut hasher = Hasher::new();
-  let reader = BufReader::with_capacity(CHUNK_MAX_LEN, file);
-  let stream = StreamCDC::new(reader, CHUNK_MIN_LEN, CHUNK_AVG_LEN, CHUNK_MAX_LEN);
   let mut chunk_li = Vec::with_capacity((len as usize).div_ceil(CHUNK_AVG_LEN));
-  for item in stream {
-    let chunk = item.map_err(|err| io::Error::other(err.to_string()))?;
-    hasher.update(&chunk.data);
-    let digest = *blake3_hash(&chunk.data).as_bytes();
-    chunk_li.push(ChunkMeta {
-      offset: chunk.offset,
-      len: chunk.length as u32,
-      digest,
-    });
+  let mut base_offset = 0u64;
+  let mut filled = 0usize;
+  let mut eof = false;
+  while !eof {
+    while filled < CDC_WINDOW {
+      let read_cnt = Read::read(&mut file, &mut chunk_buf[filled..CDC_WINDOW])?;
+      if read_cnt == 0 {
+        eof = true;
+        break;
+      }
+      filled += read_cnt;
+    }
+    if filled == 0 {
+      break;
+    }
+    let consumed = scan_window(
+      &chunk_buf[..filled],
+      base_offset,
+      eof,
+      &mut hasher,
+      &mut chunk_li,
+    );
+    if eof && consumed == 0 {
+      // Defensive fallback: emit the final short tail as one chunk.
+      let slice = &chunk_buf[..filled];
+      hasher.update(slice);
+      chunk_li.push(ChunkMeta {
+        offset: base_offset,
+        len: u32::try_from(filled).unwrap_or(u32::MAX),
+        digest: chunk_digest(slice),
+      });
+      break;
+    }
+    if consumed < filled {
+      chunk_buf.copy_within(consumed..filled, 0);
+    }
+    filled -= consumed;
+    base_offset = base_offset.saturating_add(consumed as u64);
   }
   let root = PayloadDigest::from(*hasher.finalize().as_bytes());
   Ok((root, chunk_li))
@@ -260,7 +336,8 @@ pub(crate) fn chunk_file_streaming_with_buf(
 /// FastCDC chunk list (called on compute worker threads).
 pub fn chunk_file_streaming(path: &FsPath) -> Result<(PayloadDigest, Vec<ChunkMeta>)> {
   let mut small_buf = Vec::new();
-  chunk_file_streaming_with_buf(path, &mut small_buf)
+  let mut chunk_buf = Vec::new();
+  chunk_file_streaming_with_buf(path, &mut small_buf, &mut chunk_buf)
 }
 
 /// Verifies an in-memory buffer against its expected Willow BLAKE3 root.
@@ -268,9 +345,9 @@ pub fn verify_bytes_root(data: &[u8], expect: PayloadDigest) -> Result<()> {
   verify_tree(data, expect)
 }
 
-/// Verifies a single chunk payload against its expected BLAKE3 digest.
-pub fn verify_chunk_digest(data: &[u8], expect: &[u8; 32]) -> Result<()> {
-  if blake3_hash(data).as_bytes() == expect {
+/// Verifies a single chunk payload against its expected fast block digest.
+pub fn verify_chunk_digest(data: &[u8], expect: &[u8; 16]) -> Result<()> {
+  if chunk_digest(data) == *expect {
     Ok(())
   } else {
     Err(Error::DigestMismatch)
@@ -309,7 +386,7 @@ pub enum DeltaStep {
     chunk_index: u32,
     dst_offset: u64,
     len: u32,
-    digest: [u8; 32],
+    digest: [u8; 16],
   },
 }
 
@@ -327,7 +404,7 @@ pub struct DeltaPlan {
 /// local byte reuse across tail appends and mid-file inserts.
 #[must_use]
 pub fn build_delta_plan(remote_chunk_li: &[ChunkMeta], local_chunk_li: &[ChunkMeta]) -> DeltaPlan {
-  let mut local_map: HashMap<[u8; 32], (u64, u32)> = HashMap::with_capacity(local_chunk_li.len());
+  let mut local_map: HashMap<[u8; 16], (u64, u32)> = HashMap::with_capacity(local_chunk_li.len());
   for local in local_chunk_li {
     local_map
       .entry(local.digest)

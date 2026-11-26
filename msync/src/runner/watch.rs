@@ -105,8 +105,7 @@ fn take_snapshot(
       ignore_rule_li: common.exclude_li.clone(),
     },
   )?;
-  filter.preload_gitignore(subdir);
-  let scanned = filter.walk(subdir)?;
+  let scanned = filter.scan(subdir)?;
   Ok(
     scanned
       .into_iter()

@@ -3,40 +3,57 @@ use std::{collections::BTreeMap, num::NonZeroU8, rc::Rc};
 use crate::{
   chunk::{ChunkMeta, empty_chunk_li},
   model::{
-    AreaSlice, Entry, KeyDeriver, LengthyEntry, Path, PayloadDigest, ReconciliationIndex,
-    ReconciliationRange, SubspaceId, Summary,
+    AreaSlice, Entry, EntryFingerprint, KeyDeriver, LengthyEntry, Path, PayloadDigest,
+    ReconciliationIndex, ReconciliationRange, SubspaceId, Summary,
   },
   proto::SyncEntryMeta,
 };
 
 const DOMAIN_TREE_ROOT: &str = "mpath/sync-tree-root/v1";
 
-/// One catalog item combining entry coordinates, tombstone flag, and FastCDC chunks.
+/// One catalog item combining entry coordinates, tombstone flag, FastCDC chunks,
+/// and a precomputed content fingerprint reused by every RBSR summary pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogEntry {
   pub lengthy: LengthyEntry,
   pub tombstone: bool,
   pub chunk_li: Rc<[ChunkMeta]>,
+  pub fingerprint: EntryFingerprint,
 }
 
 impl CatalogEntry {
   /// Builds a live catalog entry.
   #[must_use]
   pub fn live(entry: Entry, available: u64, chunk_li: impl Into<Rc<[ChunkMeta]>>) -> Self {
+    let fingerprint = EntryFingerprint::of(&entry);
     Self {
       lengthy: LengthyEntry::new(entry, available),
       tombstone: false,
       chunk_li: chunk_li.into(),
+      fingerprint,
     }
   }
 
   /// Builds a tombstone catalog entry.
   #[must_use]
   pub fn tombstone_entry(entry: Entry) -> Self {
+    let fingerprint = EntryFingerprint::of(&entry);
     Self {
       lengthy: LengthyEntry::new(entry, 0),
       tombstone: true,
       chunk_li: empty_chunk_li(),
+      fingerprint,
+    }
+  }
+
+  /// One-entry RBSR summary using the cached fingerprint.
+  #[must_use]
+  #[inline]
+  pub const fn summary(&self) -> Summary {
+    Summary {
+      count: 1,
+      size: self.lengthy.entry.payload_len,
+      fingerprint: self.fingerprint,
     }
   }
 
@@ -55,18 +72,22 @@ impl CatalogEntry {
   pub fn from_remote_meta(meta: SyncEntryMeta) -> Self {
     let mut lengthy = meta.lengthy;
     lengthy.dehydrate();
+    let fingerprint = EntryFingerprint::of(&lengthy.entry);
     Self {
       lengthy,
       tombstone: meta.tombstone,
       chunk_li: meta.chunk_li,
+      fingerprint,
     }
   }
 }
 
-/// Metadata-first catalog indexed by canonical path for RBSR `Summary` / `split` reconciliation.
+/// Metadata-first catalog indexed by canonical path, plus a reconciliation-order
+/// index so RBSR range queries stay `O(log N + K)` instead of scanning the tree.
 #[derive(Clone, Debug, Default)]
 pub struct SyncCatalog {
   by_path: BTreeMap<Path, CatalogEntry>,
+  by_order: BTreeMap<ReconciliationIndex, Path>,
 }
 
 impl SyncCatalog {
@@ -75,6 +96,7 @@ impl SyncCatalog {
   pub fn new() -> Self {
     Self {
       by_path: BTreeMap::new(),
+      by_order: BTreeMap::new(),
     }
   }
 
@@ -107,30 +129,45 @@ impl SyncCatalog {
     self.by_path.iter()
   }
 
-  /// Iterates over entries inside `slice` without cloning.
+  /// Iterates over entries inside `slice` via the reconciliation-order index.
   pub fn iter_slice<'a>(&'a self, slice: &'a AreaSlice) -> impl Iterator<Item = &'a CatalogEntry> {
-    self
-      .by_path
-      .values()
+    let iter = match &slice.range.end {
+      Some(end) => self.by_order.range(slice.range.start.clone()..end.clone()),
+      None => self.by_order.range(slice.range.start.clone()..),
+    };
+    iter
+      .filter_map(move |(_, path)| self.by_path.get(path))
       .filter(move |item| slice.includes_entry(&item.lengthy.entry))
   }
 
-  /// Iterates over entries under `prefix` without cloning.
+  /// Iterates over entries under `prefix` via a lexicographic path range.
   pub fn iter_prefix<'a>(&'a self, prefix: &'a Path) -> impl Iterator<Item = &'a CatalogEntry> {
     self
       .by_path
-      .values()
-      .filter(move |item| prefix.is_prefix_of(&item.lengthy.entry.path))
+      .range(prefix.clone()..)
+      .map(|(_, item)| item)
+      .take_while(move |item| prefix.is_prefix_of(&item.lengthy.entry.path))
   }
 
-  /// Inserts or replaces an entry.
+  /// Inserts or replaces an entry, keeping both indexes consistent.
   pub fn put(&mut self, item: CatalogEntry) {
-    self.by_path.insert(item.lengthy.entry.path.clone(), item);
+    let path = item.lengthy.entry.path.clone();
+    let order = ReconciliationIndex::of_entry(&item.lengthy.entry);
+    if let Some(prev) = self.by_path.insert(path.clone(), item) {
+      self
+        .by_order
+        .remove(&ReconciliationIndex::of_entry(&prev.lengthy.entry));
+    }
+    self.by_order.insert(order, path);
   }
 
   /// Removes an entry completely (normal deletions use tombstones).
   pub fn remove(&mut self, path: &Path) -> Option<CatalogEntry> {
-    self.by_path.remove(path)
+    let removed = self.by_path.remove(path)?;
+    self
+      .by_order
+      .remove(&ReconciliationIndex::of_entry(&removed.lengthy.entry));
+    Some(removed)
   }
 
   /// Marks `available` bytes for an existing path (e.g. after download completes).
@@ -169,7 +206,7 @@ impl SyncCatalog {
   pub fn summarise_slice(&self, slice: &AreaSlice) -> Summary {
     let mut sum = Summary::neutral();
     for item in self.iter_slice(slice) {
-      sum.combine_in_place(&Summary::of_entry(&item.lengthy.entry));
+      sum.combine_in_place(&item.summary());
     }
     sum
   }
@@ -177,19 +214,12 @@ impl SyncCatalog {
   /// Splits `slice` into at most `k` disjoint subslices with summaries.
   #[must_use]
   pub fn split_slice(&self, slice: &AreaSlice, k: NonZeroU8) -> Vec<(AreaSlice, Summary)> {
-    let mut matching: Vec<&CatalogEntry> = self.iter_slice(slice).collect();
+    // `iter_slice` already yields reconciliation order from `by_order`.
+    let matching: Vec<&CatalogEntry> = self.iter_slice(slice).collect();
     let n = matching.len();
     if n <= 1 {
       return vec![(slice.clone(), self.summarise_slice(slice))];
     }
-    matching.sort_by(|a, b| {
-      a.lengthy
-        .entry
-        .timestamp
-        .cmp(&b.lengthy.entry.timestamp)
-        .then_with(|| a.lengthy.entry.path.cmp(&b.lengthy.entry.path))
-        .then_with(|| a.lengthy.entry.subspace.cmp(&b.lengthy.entry.subspace))
-    });
 
     let parts = usize::from(k.get()).min(n).max(2);
     let mut out = Vec::with_capacity(parts);
@@ -213,7 +243,7 @@ impl SyncCatalog {
       };
       let mut sum = Summary::neutral();
       for item in &matching[lo..hi] {
-        sum.combine_in_place(&Summary::of_entry(&item.lengthy.entry));
+        sum.combine_in_place(&item.summary());
       }
       out.push((sub, sum));
     }

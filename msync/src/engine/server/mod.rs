@@ -121,13 +121,35 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
   };
 
   // 3. Main server loop.
-  loop {
+  'session: loop {
     ctx.sync_net_speed(&conn);
 
-    let mut frame_li = match ctx.recv_frame_batch(handle, cfg.io_timeout).await {
-      Ok(li) => li,
-      Err(Error::UnexpectedEof) => break,
-      Err(err) => return Err(err),
+    // Prefer already-buffered wire frames; when the wire is idle but compute
+    // jobs are still running, retire one completion and re-poll instead of
+    // draining the whole `decompress_inflight` queue at the batch boundary.
+    let mut frame_li = loop {
+      let li = ctx.try_recv_frame_batch(handle)?;
+      if !li.is_empty() {
+        break li;
+      }
+      if decompress_inflight.is_empty() {
+        match ctx.recv_frame_batch(handle, cfg.io_timeout).await {
+          Ok(li) => break li,
+          Err(Error::UnexpectedEof) => break 'session,
+          Err(err) => return Err(err),
+        }
+      }
+      let keep_cnt = decompress_inflight.len() - 1;
+      let _ = ctx
+        .drain_decompress_jobs(&mut decompress_inflight, keep_cnt)
+        .await?;
+      if done_received
+        && ctx.active_dl_map.is_empty()
+        && pending_small_push_set.is_empty()
+        && deferred_pack_li.is_empty()
+      {
+        break Vec::new();
+      }
     };
 
     let mut small_need_li: Vec<(StreamClass, CatalogEntry)> = Vec::new();
@@ -144,12 +166,6 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
         ),
       );
       idx += 1;
-
-      if !matches!(frame, SyncFrame::DataFrame { .. }) && !decompress_inflight.is_empty() {
-        let _ = ctx
-          .drain_decompress_jobs(&mut decompress_inflight, 0)
-          .await?;
-      }
 
       match frame {
         SyncFrame::Subscribe { area, .. } => {
@@ -333,12 +349,6 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           frame_li.extend(extra);
         }
       }
-    }
-
-    if !decompress_inflight.is_empty() {
-      let _ = ctx
-        .drain_decompress_jobs(&mut decompress_inflight, 0)
-        .await?;
     }
 
     if !deferred_pack_li.is_empty() {

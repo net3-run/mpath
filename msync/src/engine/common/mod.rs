@@ -154,7 +154,7 @@ pub struct ActiveFileDownload {
 pub struct EarlyDataFrame {
   pub chunk_index: u32,
   pub offset: u64,
-  pub chunk_digest: [u8; 32],
+  pub chunk_digest: [u8; 16],
   pub comp_type: u8,
   pub payload: Bytes,
 }

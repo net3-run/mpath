@@ -66,7 +66,7 @@ impl TransferCtx {
     path: &WillowPath,
     chunk_index: u32,
     offset: u64,
-    chunk_digest: [u8; 32],
+    chunk_digest: [u8; 16],
     comp_type: u8,
     payload: Bytes,
   ) -> Result<Option<u64>> {
@@ -161,11 +161,11 @@ impl TransferCtx {
       let total_len = finished.entry.payload_len;
       let digest = finished.entry.payload_digest;
       self
-        .finalize_verified_part(
+        .finalize_part(
           finished.part_file,
           &finished.part_path,
           &finished.target_path,
-          digest,
+          finished.mtime_ns,
         )
         .await?;
       self.catalog.put(CatalogEntry::live(

@@ -6,7 +6,7 @@ use ihash::HashSet;
 use crate::{
   Error, Result,
   catalog::CatalogEntry,
-  chunk::{SMALL_FILE_MAX, chunk_file_streaming_with_buf, verify_chunk_digest, verify_file_root},
+  chunk::{SMALL_FILE_MAX, chunk_file_streaming_with_buf, verify_chunk_digest},
   ignore::{IgnoreConfig, IgnoreFilter, ScannedFile, is_reserved_rel},
   model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
   pipeline::{ComputeOutput, ComputeTask},
@@ -18,6 +18,7 @@ pub(crate) fn execute_task(
   task: ComputeTask,
   compressor: &mut Compressor,
   small_buf: &mut Vec<u8>,
+  chunk_buf: &mut Vec<u8>,
   speed_bps: u64,
   fast_only: bool,
 ) -> ComputeOutput {
@@ -34,7 +35,7 @@ pub(crate) fn execute_task(
     ComputeTask::ChunkFile { job_id, idx, path } => ComputeOutput::ChunkFile {
       job_id,
       idx,
-      result: chunk_file_streaming_with_buf(&path, small_buf),
+      result: chunk_file_streaming_with_buf(&path, small_buf, chunk_buf),
     },
     ComputeTask::CompressChunk {
       job_id,
@@ -129,14 +130,6 @@ pub(crate) fn execute_task(
         result,
       }
     }
-    ComputeTask::VerifyFileRoot {
-      job_id,
-      path,
-      expected_root,
-    } => {
-      let result = verify_file_root(&path, expected_root);
-      ComputeOutput::VerifyFileRoot { job_id, result }
-    }
   }
 }
 
@@ -177,15 +170,15 @@ pub fn apply_baseline_delete(
 }
 
 /// Walks `root` (or `subdir`) and returns discovered files paired with the
-/// preloaded [`IgnoreFilter`] without hashing file contents yet.
+/// [`IgnoreFilter`] without hashing file contents yet. The walk also loads
+/// `.gitignore` matchers in the same pass, so no directory is visited twice.
 fn walk_tree_worker(
   root: &FsPath,
   subdir: Option<&WillowPath>,
   ignore_cfg: IgnoreConfig,
 ) -> Result<(Vec<ScannedFile>, IgnoreFilter)> {
   let mut filter = IgnoreFilter::new(root, ignore_cfg)?;
-  filter.preload_gitignore(subdir);
-  let scanned_li = filter.walk(subdir)?;
+  let scanned_li = filter.scan(subdir)?;
   Ok((scanned_li, filter))
 }
 
