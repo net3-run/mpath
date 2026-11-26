@@ -1,6 +1,6 @@
 # 009 广域网高保真仿真对齐与 CPU/零堆分配 Profiling 体系
 
-状态：Todo（P1）
+状态：Done（仿真引擎与回归体系已完成；多机对照校准随 `010` 持续）
 前置依赖：`004`, `005`, `006`, `007`
 
 ## 仿真短板补齐（`mpath-sim`）
@@ -22,3 +22,9 @@
 1. 将 `mpath-core/benches/core_hotpath.rs` 扩展为涵盖 **4–8 路径 + 5%/15% 丢包 SACK/SNACK**、**1 MiB 大块重组** 与复用流无泄漏的基准，新增 `mpath-qio` 环回 GSO/GRO/batch bench 与 `msync` 分块/增量热路径 bench。
 2. 在 `mpath-core` 与 `mpath-qio` 关键测试加入零原子 `thread_local!` 全局分配器断言，验证稳态传输 0 次堆分配。
 3. 固化 `perf stat` / `flamegraph` / `cargo bench` 采样脚本定位热点指令，量化每次优化的 CPU cycles/byte 与吞吐收益。
+
+## 完成情况
+
+- `mpath-sim/src/clock.rs`：替换为 `BinaryHeap<Reverse<u64>>` + `ihash::HashMap` 定时器堆，消除 $O(N)$ 扫表。
+- `mpath-sim/src/world.rs` & `profile.rs`：切换零拷贝 `Bytes` 在途包传递并消除每包 `rng.clone()`，补齐 trTCM 峰值桶/阶跃、CoDel/ECN、PMTUD 1280B 黑洞与有损/抖动 TCP 载体 RTO 建模。
+- 新增 `mpath-sim/tests/sim_wan.rs`、`sim_case.rs` 与 `sim_fault.rs`（含 Public WAN + 1280B 覆盖网异构四路径聚合验证）。

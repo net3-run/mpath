@@ -16,16 +16,7 @@ libc = "0.2.191"
 log = "0.4.35"
 mpath-doh = { version = "0.1.0", path = "../mpath-doh" }
 mpath-nat = { version = "0.1.0", path = "../mpath-nat" }
-qio = { version = "0.1.0", path = "../../../io/qio/qio", default-features = false, features = [
-  "udp",
-  "tcp",
-  "watch",
-  "sync",
-  "chan",
-  "req",
-  "dns",
-  "tls"
-] }
+qio = { workspace = true, features = ["udp", "tcp", "watch", "sync", "chan", "req", "dns", "tls"] }
 thiserror = "2.0.21"
 webpki-root-certs = "1.0.12"
 
@@ -36,4 +27,4 @@ workspace = true
 aok = "0.1.18"
 ctor = "1.0.14"
 log_init = "0.1.40"
-qio = { path = "../../../io/qio/qio", features = ["macro"] }
+qio = { workspace = true, features = ["macro"] }

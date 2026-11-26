@@ -32,7 +32,7 @@ pub use catalog::{CatalogEntry, SyncCatalog};
 pub use chunk::{
   CHUNK_AVG_LEN, CHUNK_MAX_LEN, CHUNK_MIN_LEN, ChunkCache, ChunkMeta, DeltaPlan, DeltaStep,
   FileChunkIndex, SMALL_FILE_MAX, build_delta_plan, chunk_bytes, chunk_digest,
-  chunk_file_streaming, empty_chunk_li, verify_bytes_root, verify_chunk_digest, verify_file_root,
+  chunk_file_streaming, empty_chunk_li, verify_bytes_root, verify_chunk_digest,
 };
 pub use engine::{
   DEFAULT_TCP_CONN_CNT, DEFAULT_UDP_PORT_CNT, MAX_TCP_CONN_CNT, MAX_UDP_PORT_CNT,

@@ -9,7 +9,7 @@ use std::{
 };
 
 use log::debug;
-use mpath_nat::{NatType, StunReq, StunResp};
+use mpath_nat::{NatClassifier, NatProbeInput, NatType, StunReq, StunResp};
 use qio::{
   buf::{LocalBuf, LocalBufMut},
   net::NetCore,
@@ -287,72 +287,45 @@ pub async fn classify_nat(
     });
   }
 
-  let mut distinct_port_li: Vec<u16> = sample_li.iter().map(|s| s.mapped.port()).collect();
-  distinct_port_li.sort_unstable();
-  distinct_port_li.dedup();
-
   let mut distinct_ip_li: Vec<IpAddr> = sample_li.iter().map(|s| s.mapped.ip()).collect();
   distinct_ip_li.sort_unstable();
   distinct_ip_li.dedup();
-
-  let ip_changed = sample_li.iter().any(|s| s.from.ip() != s.server.ip());
-  let port_changed = sample_li.iter().any(|s| s.from.port() != s.server.port());
   let public_ip = distinct_ip_li.first().copied();
 
-  if distinct_ip_li.len() == 1 && distinct_port_li.len() == 1 {
-    let nat = if ip_changed {
-      if sample_li.iter().any(|s| s.mapped.ip() == local.ip())
-        && sample_li[0].mapped.port() == local.port()
-      {
-        NatType::OpenInternet
-      } else if sample_li[0].mapped.port() == local.port() {
-        NatType::NoPat
-      } else {
-        NatType::FullCone
-      }
-    } else if port_changed {
-      NatType::Restricted
-    } else {
-      NatType::PortRestricted
-    };
-    return Ok(NatProbeResult {
-      nat,
-      public_ip,
-      stride: 0,
-      sample_li,
-    });
-  }
+  let input = NatProbeInput {
+    local_addr: (!local.ip().is_unspecified()).then_some(local),
+    mapped_primary: Some(sample_li[0].mapped),
+    mapped_other: None,
+    mapped_stun_li: sample_li.iter().skip(1).map(|s| s.mapped).collect(),
+    recv_change_ip_port: sample_li.iter().any(|s| s.from.ip() != s.server.ip()),
+    recv_change_port: sample_li.iter().any(|s| s.from.port() != s.server.port()),
+    port_sample_li: Vec::new(),
+  };
+  let mut report = NatClassifier::classify(&input);
 
-  // Mapped port varied across targets -> Symmetric NAT; perform 1 extra ephemeral bind test
-  // on the same STUN server to classify EasyInc / EasyDec + stride (with 65535 wrap tolerance).
-  let min_port = *distinct_port_li.first().unwrap_or(&0);
-  let max_port = *distinct_port_li.last().unwrap_or(&u16::MAX);
-  let mut nat = NatType::Symmetric;
-  let mut stride = 0i16;
-  if distinct_ip_li.len() == 1
-    && max_port.saturating_sub(min_port) <= 32
+  // If multi-STUN endpoints varied on a single public IP, issue one extra ephemeral bind probe
+  // to confirm wrap-around stride (`SymmetricEasyInc` / `SymmetricEasyDec`) cleanly.
+  if report.nat.is_symmetric()
+    && distinct_ip_li.len() == 1
     && let Some(first_srv) = sample_li.first().map(|s| s.server)
     && let Ok(extra) = probe_stun_ephemeral(first_srv, wait_dur).await
   {
-    let ep = extra.mapped.port();
-    let inc_diff = ep.wrapping_sub(max_port);
-    let dec_diff = min_port.wrapping_sub(ep);
-    if (1..100).contains(&inc_diff) {
-      nat = NatType::SymmetricEasyInc;
-      stride = i16::try_from(inc_diff).unwrap_or(1).max(1);
-    } else if (1..100).contains(&dec_diff) {
-      nat = NatType::SymmetricEasyDec;
-      stride = -i16::try_from(dec_diff).unwrap_or(1).max(1);
-    }
+    let mut seq_input = input;
+    seq_input.port_sample_li = vec![sample_li[0].mapped.port(), extra.mapped.port()];
+    report = NatClassifier::classify(&seq_input);
     debug!(
-      "extra symmetric STUN probe: min={min_port} max={max_port} extra={ep} -> {nat:?} ({stride})"
+      "extra symmetric STUN probe: base={} extra={} -> {:?} ({})",
+      sample_li[0].mapped.port(),
+      extra.mapped.port(),
+      report.nat,
+      report.stride
     );
   }
 
   Ok(NatProbeResult {
-    nat,
+    nat: report.nat,
     public_ip,
-    stride,
+    stride: report.stride,
     sample_li,
   })
 }

@@ -1557,6 +1557,7 @@ dependencies = [
 name = "qio"
 version = "0.1.0"
 dependencies = [
+ "qio_bare",
  "qio_buf",
  "qio_chan",
  "qio_dns",
@@ -1577,6 +1578,15 @@ dependencies = [
  "qio_udp",
  "qio_uds",
  "qio_win",
+]
+
+[[package]]
+name = "qio_bare"
+version = "0.1.0"
+dependencies = [
+ "qio_slab",
+ "qio_trait",
+ "thiserror",
 ]
 
 [[package]]

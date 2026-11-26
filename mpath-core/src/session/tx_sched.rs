@@ -137,8 +137,8 @@ pub(crate) fn best_path(
   {
     let chosen_srtt = session.path_li[chosen].sensor.srtt();
     let skewed = !fastest_srtt.is_zero()
-      && u128::from(chosen_srtt.as_micros() as u64) * 1_000_000
-        >= u128::from(fastest_srtt.as_micros() as u64) * (1_000_000 + HOL_SKEW_PPM);
+      && chosen_srtt.as_micros() * 1_000_000
+        >= fastest_srtt.as_micros() * (1_000_000 + HOL_SKEW_PPM);
     let lagging =
       chosen_eta > fast_eta.saturating_mul(2) && chosen_eta.saturating_sub(fast_eta) > HOL_LAG_US;
     if skewed || lagging {

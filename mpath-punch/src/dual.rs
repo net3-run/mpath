@@ -6,7 +6,7 @@ use crate::{
   PunchMethod, PunchProfile, PunchSignal,
   error::{Error, Result},
   push_unique_addr, select_punch_method,
-  sym::{DST_PORT_OFFSET, PortSpray},
+  sym::{PortSpray, predict_easy_sym_port},
 };
 
 /// Control message carrying simultaneous IPv4 and IPv6 [`PunchProfile`] advertisements.
@@ -160,15 +160,14 @@ pub fn build_family_dst_li(
     PunchMethod::BothEasySym => {
       // Many-to-one: every socket of the peer's 25-socket array aims at this
       // single predicted port, so no socket advances its own NAT counter.
-      let step = i32::from(if remote.stride != 0 { remote.stride } else { 1 });
-      if let Some(&base) = dst_li.first() {
-        let base_port = i32::from(base.port_hint);
-        let mut target = base_port + step.signum() * i32::from(DST_PORT_OFFSET);
-        if !(1024..=i32::from(u16::MAX)).contains(&target) {
-          target = base_port;
-        }
-        let mut c = base;
-        c.port_hint = u16::try_from(target).unwrap_or(base.port_hint);
+      let target_base = remote
+        .candidate_li
+        .iter()
+        .find(|c| c.reflexive && c.addr.port_hint != 0)
+        .map(|c| c.addr)
+        .or_else(|| dst_li.first().copied());
+      if let Some(mut c) = target_base {
+        c.port_hint = predict_easy_sym_port(c.port_hint, remote.stride);
         dst_li.clear();
         dst_li.push(c);
       }

@@ -572,3 +572,40 @@ fn push_compressible_file_keeps_zstd_under_wan_pace() -> Void {
     OK
   })
 }
+
+#[test]
+fn rbsr_tombstone_differs_from_empty_file_and_handles_inverted_slice() -> Void {
+  let entry = Entry {
+    subspace: SubspaceId::from_bytes([1u8; 32]),
+    path: WillowPath::parse("zero-or-deleted")?,
+    timestamp: Timestamp::new(100),
+    payload_len: 0,
+    payload_digest: PayloadDigest::ZERO,
+  };
+  let live = CatalogEntry::live(entry.clone(), 0, empty_chunk_li());
+  let tomb = CatalogEntry::tombstone_entry(entry);
+  assert_ne!(live.fingerprint, tomb.fingerprint);
+
+  let mut catalog = SyncCatalog::new();
+  catalog.put(live);
+  let start = ReconciliationIndex {
+    timestamp: Timestamp::new(200),
+    path: WillowPath::parse("z")?,
+    subspace: SubspaceId::from_bytes([2u8; 32]),
+  };
+  let end = ReconciliationIndex {
+    timestamp: Timestamp::new(10),
+    path: WillowPath::parse("a")?,
+    subspace: SubspaceId::from_bytes([1u8; 32]),
+  };
+  let inverted = AreaSlice {
+    subspace: None,
+    path_prefix: WillowPath::root(),
+    range: ReconciliationRange {
+      start,
+      end: Some(end),
+    },
+  };
+  assert_eq!(catalog.iter_slice(&inverted).count(), 0);
+  OK
+}

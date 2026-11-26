@@ -511,6 +511,12 @@ impl EntryFingerprint {
 
   #[must_use]
   pub fn of(entry: &Entry) -> Self {
+    Self::of_catalog(entry, false)
+  }
+
+  /// Derives a content fingerprint distinguishing tombstones from 0-byte live files.
+  #[must_use]
+  pub fn of_catalog(entry: &Entry, tombstone: bool) -> Self {
     let mut scratch = [0u8; varint::MAX_LEN];
     let mut deriver = KeyDeriver::new(DOMAIN_ENTRY_FP);
     let depth_n = varint::encode(entry.path.depth() as u64, &mut scratch).unwrap_or(0);
@@ -521,6 +527,7 @@ impl EntryFingerprint {
       deriver.update(&scratch[..len_n]);
       deriver.update(text.as_bytes());
     }
+    deriver.update(&[u8::from(tombstone)]);
     deriver.update(&entry.payload_len.to_be_bytes());
     deriver.update(entry.payload_digest.as_bytes());
     Self(deriver.finalize())

@@ -222,6 +222,7 @@ pub(crate) struct Core<L: AsyncLink<SlabPage>> {
   pub rx_arena: RefCell<BytesMut>,
   pub stop: AbortSource,
   pub disconnected_deadline: Cell<Option<Instant>>,
+  pub tx_close_deadline: Cell<Option<Instant>>,
   pub base: Instant,
   pub last_pub: Cell<Instant>,
   pub last_pub_state: Cell<u8>,
@@ -247,15 +248,18 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
 
   fn register_path(&self, link_idx: usize, remote: LinkAddr, now: Instant) -> Option<usize> {
     let idx16 = u16::try_from(link_idx).ok()?;
-    let caps = self
+    let (caps, mtu) = self
       .link_li
       .borrow()
       .get(link_idx)
-      .map_or(LinkCaps::NONE, |l| l.meta().caps);
+      .map_or((LinkCaps::NONE, 0), |l| {
+        let meta = l.meta();
+        (meta.caps, meta.mtu)
+      });
     let path_id = self
       .session
       .borrow_mut()
-      .add_path_with_caps(idx16, remote, caps, now)
+      .add_path_with_meta(idx16, remote, caps, mtu, now)
       .ok()?;
     let mut bind_li = self.bind_li.borrow_mut();
     if path_id == bind_li.len() {
@@ -641,9 +645,22 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
         if queue.is_empty() {
           break;
         }
-        core
-          .flush_path_queue(link.as_ref(), remote, &mut queue)
-          .await;
+        let stopped = {
+          let wait = core.stop.aborted();
+          let mut fut = pin!(core.flush_path_queue(link.as_ref(), remote, &mut queue));
+          OrStop {
+            wait,
+            fut: fut.as_mut(),
+          }
+          .await
+          .is_none()
+        };
+        if stopped {
+          for page in queue.drain(..) {
+            core.pool.put(page);
+          }
+          break;
+        }
         if !queue.is_empty() {
           queue.clear();
         }
@@ -655,7 +672,7 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
   }
 
   /// One driver round; returns `(alive, emitted_any)`.
-  async fn drive(&self, core: &Rc<Self>, now: Instant) -> (bool, bool) {
+  fn drive(&self, core: &Rc<Self>, now: Instant) -> (bool, bool) {
     // Process incoming ACKs/window updates first to free send window before pumping commands.
     self.drain_inbox(now);
     self.apply_cmd_li(now);
@@ -717,15 +734,31 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
       let now_ns = now.saturating_duration_since(self.base).as_nanos() as u64;
       let _ = self.pool.trim_idle_rss(now_ns);
     }
-    // Never report a clean close while a detached TX task still owns pages that
-    // the peer has not acknowledged yet.
+    // Wait up to `DISCONNECT_DRAIN_MAX` for detached TX tasks, then abort any dead links
+    // so `close().await` cannot wedge forever on a half-open carrier.
     let tx_idle = self.tx_busy.borrow().iter().all(|busy| !*busy)
       && self.tx_bucket_li.borrow().iter().all(VecDeque::is_empty);
-    let (alive, closed_ready) = {
+    let closed_ready = {
       let session = self.session.borrow();
-      let ready = tx_idle && session.is_closed() && !session.close_pending();
-      (!ready, ready)
+      let session_closed = session.is_closed() && !session.close_pending();
+      if !session_closed {
+        self.tx_close_deadline.set(None);
+        false
+      } else if tx_idle {
+        true
+      } else {
+        let limit = match self.tx_close_deadline.get() {
+          Some(dl) => dl,
+          None => {
+            let dl = now + DISCONNECT_DRAIN_MAX;
+            self.tx_close_deadline.set(Some(dl));
+            dl
+          }
+        };
+        now >= limit
+      }
     };
+    let alive = !closed_ready;
     if closed_ready {
       for reply in self.close_waiter_li.borrow_mut().drain(..) {
         let _ = reply.send(());
@@ -751,12 +784,14 @@ pub(crate) fn add_punched_path<L: AsyncLink<SlabPage> + 'static>(
   }
   let link_idx = core.link_li.borrow().len();
   let idx16 = u16::try_from(link_idx).map_err(|_| Error::NoPath)?;
-  let caps = path.link.meta().caps;
+  let meta = path.link.meta();
+  let caps = meta.caps;
+  let mtu = meta.mtu;
   let now = Instant::now();
   let path_id = {
     let mut session = core.session.borrow_mut();
     session.register_peer_addr(path.remote);
-    session.add_path_with_caps(idx16, path.remote, caps, now)?
+    session.add_path_with_meta(idx16, path.remote, caps, mtu, now)?
   };
   core.link_li.borrow_mut().push(Rc::new(path.link));
   {
@@ -915,7 +950,7 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       // Drain pre-drive cross-core wakeups before inbox/command handling so wakeups
       // arriving during async `send_to` stay armed for the next wait.
       while sig_rx.try_recv().is_ok() {}
-      let (alive, did_tx) = core.drive(&core, now).await;
+      let (alive, did_tx) = core.drive(&core, now);
       if !alive {
         core.stop.abort();
         for reply in core.close_waiter_li.borrow_mut().drain(..) {

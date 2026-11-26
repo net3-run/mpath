@@ -149,9 +149,9 @@ fn split_job(session: &MpSession, job: &RtxJob) -> Option<(RtxJob, RtxJob)> {
     home: job.home,
     orig_seq: job.orig_seq,
     fresh_seq: true,
-    // An embedded skip already retires the original; otherwise the head half
-    // has to carry the retirement for the lost datagram.
-    retire_orig: job.retire_orig && !*has_skip,
+    // Keep any pending original retirement even when this packet also carries
+    // an older inline SkipSeq for a previous home seq.
+    retire_orig: job.retire_orig,
   };
   let tail = RtxJob {
     kind: job.kind,

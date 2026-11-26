@@ -789,7 +789,7 @@ fn qio_dynamic_hot_add_punched_path() -> Void {
     let first_payload = make_payload(64 * 1024, 0x1111_2222_3333_4444);
     let s1 = cli
       .handle()
-      .open_stream(StreamClass::Highspeed, false)
+      .open_stream(StreamClass::Highspeed, true)
       .await?;
     cli
       .handle()
@@ -801,8 +801,9 @@ fn qio_dynamic_hot_add_punched_path() -> Void {
     // Hot-add a second UDP 5-tuple path dynamically while the session is active.
     let mut srv_li2 = QioUdpLink::bind_pool(lo, 1)?;
     let mut cli_li2 = QioUdpLink::bind_pool(lo, 1)?;
-    let srv_link2 = srv_li2.pop().unwrap();
-    let cli_link2 = cli_li2.pop().unwrap();
+    let srv_link2 = srv_li2.pop().unwrap().with_mtu(1200);
+    let cli_link2 = cli_li2.pop().unwrap().with_mtu(1200);
+    assert_eq!(cli_link2.meta().mtu, 1200);
     let srv_addr2 = *srv_link2.local();
     let cli_addr2 = *cli_link2.local();
 
@@ -827,7 +828,7 @@ fn qio_dynamic_hot_add_punched_path() -> Void {
     let second_payload = make_payload(256 * 1024, 0x5555_6666_7777_8888);
     let s2 = cli
       .handle()
-      .open_stream(StreamClass::Highspeed, false)
+      .open_stream(StreamClass::Highspeed, true)
       .await?;
     for chunk in second_payload.chunks(32 * 1024) {
       cli

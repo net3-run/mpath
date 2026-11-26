@@ -20,11 +20,11 @@ use mpath_link::{
 };
 use mpath_nat::NatType;
 use mpath_punch::{
-  Candidate, CtlPunchSignal, DualStackProfile, Error, GlareRole, NoopSignal, PUNCH_PKT_LEN,
-  PunchBackoff, PunchBlacklist, PunchContext, PunchCoordinator, PunchHost, PunchLane, PunchMethod,
-  PunchPacket, PunchProbeKind, PunchProfile, PunchStrategy, PunchedPath, SymPunchLock, UdpProbeCfg,
-  build_family_dst_li, exchange_dual_profile, probe_udp_links, resolve_glare, same_ip_family,
-  select_punch_method,
+  Candidate, CtlPunchSignal, DualFamily, DualStackProfile, Error, GlareRole, NoopSignal,
+  PUNCH_PKT_LEN, PunchBackoff, PunchBlacklist, PunchContext, PunchCoordinator, PunchHost,
+  PunchLane, PunchMethod, PunchPacket, PunchProbeKind, PunchProfile, PunchStrategy, PunchedPath,
+  SymPunchLock, UdpProbeCfg, build_family_dst_li, exchange_dual_profile, probe_udp_links,
+  resolve_glare, same_ip_family, select_punch_method,
 };
 
 #[ctor::ctor(unsafe)]
@@ -591,8 +591,8 @@ fn dual_stack_profile_codec_and_concurrent_split() -> Void {
     }],
   );
 
-  assert_eq!(PunchLane::PublicV4.family(), mpath_punch::DualFamily::V4);
-  assert_eq!(PunchLane::PublicV6.family(), mpath_punch::DualFamily::V6);
+  assert_eq!(PunchLane::PublicV4.family(), DualFamily::V4);
+  assert_eq!(PunchLane::PublicV6.family(), DualFamily::V6);
   assert!(PunchLane::PrivateV4.is_private());
   assert!(!PunchLane::PublicV6.is_private());
 

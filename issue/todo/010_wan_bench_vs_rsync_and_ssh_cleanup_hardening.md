@@ -1,7 +1,11 @@
 # 010 SSH 测试前后置清理固化与广域网基准（仅对标 `rsync`）
 
-状态：Todo（P1）
-前置依赖：`005`, `006`, `007`, `008`, `009`
+状态：In Progress（SSH 前后置清理固化与 `rsync` 独占对标脚本已完成；待在 `~/.config/action/host.js` 真实节点组运行压测并采集数据）
+
+## 已完成部分
+
+- `msync/bench/hostExec.js` / `clean.js` / `run.js` / `bench.js` / `pairBench.js`：固化前置清场 + `try/finally` 异常回收进程及 `/tmp/msync-bench-*` 并校验输出 `CLEAN_OK`，全仓移除与原版 `compio` 的基准对标路径。
+  前置依赖：`005`, `006`, `007`, `008`, `009`
 
 ## 任务目标
 

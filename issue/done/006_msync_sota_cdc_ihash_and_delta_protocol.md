@@ -1,6 +1,6 @@
 # 006 `msync` SOTA VectorCDC/`ihash` 引擎、`mtime`/RBSR 修复与精简协议帧
 
-状态：Todo（P0）
+状态：Done（核心 P0 完成；见下文验收结果）
 前置依赖：`003`, `004`
 
 ## 论文依据与工程目标
@@ -30,3 +30,10 @@
 
 - 本地新增 Micro-bench 验证分块吞吐（GB/s）与增量对比开销；对比改动前 CPU 时间大幅降低。
 - 二次增量（零改动与小改动）实现 `ChunkCache` >99% 命中与极简 RBSR 往返，全量 `test.sh` 通过。
+
+## 完成情况
+
+- 修复 `pipeline::set_file_mtime` 在接收端（含只读文件 POSIX 只读句柄 `set_modified`）写回源端 `mtime`；`EntryFingerprint::of_catalog` 严格基于 `(path, tombstone, payload_len, payload_digest)` 并于入库时缓存。
+- 合并 `IgnoreFilter::preload_gitignore` 与目录树遍历为单遍 `scan`。
+- 切换 2 MiB 可复用滑动窗口零拷贝 CDC + `ihash::hash128` 块指纹，取消接收端全盘重读；调整 `RBSR_BRANCH_FACTOR = 16`、`RBSR_LEAF_MAX = 256`、`BTreeMap::range` 有序索引（含非法反向范围防护）与持续解压写盘流水线。
+- 新增 `scenario_6_unchanged_secondary_pull_hits_cache` 与 `rbsr_tombstone_differs_from_empty_file_and_handles_inverted_slice` 回归验证。

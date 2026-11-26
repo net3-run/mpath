@@ -493,12 +493,24 @@ impl HighspeedState {
     self.pre_lt_phase = HsPhase::Startup;
     // A policer-era window cap must not survive the unlock.
     self.inflight_hi = self.inflight_hi.max(pre_hi);
+    let mul = u64::from(self.lt_probe_mul.clamp(1, LT_PROBE_STEP_MAX));
     if probe {
-      let mul = u64::from(self.lt_probe_mul.clamp(1, LT_PROBE_STEP_MAX));
-      let step = mul_div(base.max(1), mul, 1).min(target.max(base).max(1));
+      let raw_step = mul_div(base.max(1), mul, 1);
+      // Only clamp to `pre_lt_bw` when the flow actually had a higher baseline
+      // before locking; links that started under a policer can probe beyond it.
+      let step = if self.pre_lt_bw > mul_div(base.max(1), 5, 4) {
+        raw_step.min(target.max(base).max(1))
+      } else {
+        raw_step
+      };
       let slot_span = core.srtt.max(BW_SLOT_SPAN_MIN);
       self.bw = self.bw_win.record(step, slot_span, now);
-      self.lt_probe_mul = self.lt_probe_mul.saturating_mul(2).min(LT_PROBE_STEP_MAX);
+      self.lt_probe_mul = if step >= target && self.pre_lt_bw > base {
+        1
+      } else {
+        let next = self.lt_probe_mul.saturating_mul(2);
+        if next > LT_PROBE_STEP_MAX { 1 } else { next }
+      };
       if pre_phase == HsPhase::Startup {
         self.set_phase(core, HsPhase::Startup);
       } else {

@@ -115,8 +115,10 @@ impl<L: AsyncLink<SlabPage> + 'static> QioMpConn<L> {
       session.register_peer_addr(p.remote);
       let link_idx = link_li.len();
       let idx16 = u16::try_from(link_idx).map_err(|_| Error::NoPath)?;
-      let caps = p.link.meta().caps;
-      let path_id = session.add_path_with_caps(idx16, p.remote, caps, now)?;
+      let meta = p.link.meta();
+      let caps = meta.caps;
+      let mtu = meta.mtu;
+      let path_id = session.add_path_with_meta(idx16, p.remote, caps, mtu, now)?;
       if path_id == bind_li.len() {
         bind_li.push((link_idx, p.remote));
       }
@@ -265,6 +267,7 @@ fn spawn_built<L: AsyncLink<SlabPage> + 'static>(
     rx_arena: RefCell::new(BytesMut::with_capacity(RX_ARENA_CAP)),
     stop: AbortSource::new(),
     disconnected_deadline: Cell::new(None),
+    tx_close_deadline: Cell::new(None),
     base: now,
     last_pub: Cell::new(now),
     last_pub_state: Cell::new(0),
@@ -319,8 +322,8 @@ fn build<L: AsyncLink<SlabPage> + 'static>(
         break;
       }
       let idx16 = u16::try_from(link_idx).map_err(|_| Error::NoPath)?;
-      let caps = link_li[link_idx].meta().caps;
-      let path_id = session.add_path_with_caps(idx16, peer_addr, caps, now)?;
+      let meta = link_li[link_idx].meta();
+      let path_id = session.add_path_with_meta(idx16, peer_addr, meta.caps, meta.mtu, now)?;
       if path_id == bind_li.len() {
         bind_li.push((link_idx, peer_addr));
       }

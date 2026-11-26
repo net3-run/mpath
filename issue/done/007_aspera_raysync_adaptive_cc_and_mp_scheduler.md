@@ -1,6 +1,6 @@
 # 007 Aspera/Raysync 风格自适应拥塞控制（无喷泉码）与 ECF/BLEST 多路径调度
 
-状态：Todo（P1）
+状态：Done
 前置依赖：`004`, `005`
 
 ## 论文与协议设计目标
@@ -21,3 +21,8 @@
 ## 验收标准
 
 - 在 `mpath-sim` 涵盖 High-Loss（10%–30% 随机与 GE 突发丢包）、70 Mbps 无队列 policer、500–1500ms Bufferbloat、RTT 偏斜多路径与前后台流共存场景中达成接近理论极限带宽利用率（>92%）且无过度重传放大。
+
+## 完成情况
+
+- `mpath-cc`（`Highspeed`）：完成延迟梯度与随机丢包解耦（排队延迟较低且未上升时不砍窗，pacing 做受控丢包率补偿）、trTCM policer 超时解锁及 `2x -> 4x -> 8x` 阶梯重探、`inflight_lo` 无丢包恢复。
+- `mpath-core`：实现 `path/pmtud.rs` 二分上探、黑洞降档到 `MTU_MIN (1200)` 与大包重分片；新增 `MpSession::add_path_with_meta` 支持 1280-MTU 覆盖网（Tailscale/WireGuard）安全初始预算；加固 RACK 双阈值与 ECF/BLEST RTT 偏斜多路径调度；新增 `pmtud.rs`、`sched.rs`、`mpath-cc` 与 `mpath-sim` 回归测试验证通过。

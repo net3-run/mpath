@@ -8,7 +8,7 @@ use mpath_codec::{
   Decode, Encode, Reader, Result as CodecResult, Writer, decode_vec_bounded, encode_slice,
 };
 use mpath_ctl::NS_PUNCH_SYM;
-use mpath_link::LinkAddr;
+use mpath_link::{AsyncLink, LinkAddr};
 
 use crate::{
   PunchContext, PunchHost, PunchMethod, PunchSignal, PunchStrategy, PunchedPath, Result,
@@ -34,6 +34,18 @@ pub const DST_PORT_OFFSET: u16 = 20;
 const EASY_SYM_PORT_WINDOW: i32 = 50;
 
 const MAX_SYNC_ADDR: usize = 16;
+const EXT_PORT_BASE: i32 = 1024;
+const EXT_PORT_RING_LEN: i32 = 65536 - EXT_PORT_BASE;
+
+/// Predicts the peer's target external UDP port for `BothEasySym` many-to-one
+/// punching (`±DST_PORT_OFFSET`), wrapping cleanly inside `1024..=65535`.
+#[must_use]
+pub(crate) fn predict_easy_sym_port(base_port: u16, stride: i16) -> u16 {
+  let sign = if stride < 0 { -1 } else { 1 };
+  let base_off = i32::from(base_port.saturating_sub(1024));
+  let wrapped = (base_off + sign * i32::from(DST_PORT_OFFSET)).rem_euclid(EXT_PORT_RING_LEN);
+  u16::try_from(EXT_PORT_BASE + wrapped).unwrap_or(base_port)
+}
 
 /// O(1)-per-port full-cycle LCG emitting a non-repeating permutation of the
 /// usable UDP external-port ring `1024..=65535`.
@@ -167,7 +179,33 @@ impl SymPuncher {
       .bind_udp_pool(&ctx.default_udp_bind(), pool_cnt)
       .await?;
 
-    let addr_li = ctx.collect_local_udp_addr_li(&link_li, false, MAX_SYNC_ADDR);
+    let addr_li = if local_sym && remote_sym {
+      // Do not STUN-probe the 25-socket array on symmetric NATs: doing so consumes
+      // NAT mappings before punching starts and shifts every socket past +DST_PORT_OFFSET.
+      let mut out = Vec::new();
+      for cand in &ctx.local.candidate_li {
+        if out.len() >= MAX_SYNC_ADDR {
+          break;
+        }
+        if cand.reflexive && cand.addr.kind.is_udp() && cand.addr.port_hint != 0 {
+          push_unique_addr(&mut out, cand.addr);
+        }
+      }
+      if out.is_empty() {
+        for link in &link_li {
+          if out.len() >= MAX_SYNC_ADDR {
+            break;
+          }
+          let local = link.meta().local;
+          if local.port_hint != 0 {
+            push_unique_addr(&mut out, local);
+          }
+        }
+      }
+      out
+    } else {
+      ctx.collect_local_udp_addr_li(&link_li, local_sym, MAX_SYNC_ADDR)
+    };
     Ok((
       link_li,
       SymSync {
@@ -204,24 +242,23 @@ impl SymPuncher {
 
     if local_sym && remote_sym {
       // EasyTier `BothEasySym`: every socket in the 25-socket array aims at one
-      // predicted peer port. Reusing one destination keeps each socket's NAT
-      // mapping fixed instead of advancing the allocator counter.
-      let step = i32::from(if remote_sync.stride != 0 {
+      // predicted public peer port. Reusing one destination keeps each socket's
+      // NAT mapping fixed instead of advancing the allocator counter.
+      let step = if remote_sync.stride != 0 {
         remote_sync.stride
-      } else if ctx.remote.stride != 0 {
-        ctx.remote.stride
       } else {
-        1
-      });
+        ctx.remote.stride
+      };
+      let target_base = ctx
+        .remote
+        .candidate_li
+        .iter()
+        .find(|c| c.reflexive && c.addr.kind.is_udp() && c.addr.port_hint != 0)
+        .map(|c| c.addr)
+        .or_else(|| base_li.first().copied());
       let mut dst_li = Vec::with_capacity(1);
-      if let Some(&base) = base_li.first() {
-        let base_port = i32::from(base.port_hint);
-        let mut target = base_port + step.signum() * i32::from(DST_PORT_OFFSET);
-        if !(1024..=i32::from(u16::MAX)).contains(&target) {
-          target = base_port;
-        }
-        let mut candidate = base;
-        candidate.port_hint = u16::try_from(target).unwrap_or(base.port_hint);
+      if let Some(mut candidate) = target_base {
+        candidate.port_hint = predict_easy_sym_port(candidate.port_hint, step);
         dst_li.push(candidate);
       }
       return (dst_li, 1);

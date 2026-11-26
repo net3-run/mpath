@@ -1,6 +1,6 @@
 use std::{
   fs::File,
-  io::Read,
+  io::{ErrorKind, Read},
   path::{Path as FsPath, PathBuf},
   rc::Rc,
 };
@@ -294,7 +294,11 @@ pub(crate) fn chunk_file_streaming_with_buf(
   let mut eof = false;
   while !eof {
     while filled < CDC_WINDOW {
-      let read_cnt = Read::read(&mut file, &mut chunk_buf[filled..CDC_WINDOW])?;
+      let read_cnt = match Read::read(&mut file, &mut chunk_buf[filled..CDC_WINDOW]) {
+        Ok(n) => n,
+        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+        Err(err) => return Err(err.into()),
+      };
       if read_cnt == 0 {
         eof = true;
         break;
@@ -348,26 +352,6 @@ pub fn verify_bytes_root(data: &[u8], expect: PayloadDigest) -> Result<()> {
 /// Verifies a single chunk payload against its expected fast block digest.
 pub fn verify_chunk_digest(data: &[u8], expect: &[u8; 16]) -> Result<()> {
   if chunk_digest(data) == *expect {
-    Ok(())
-  } else {
-    Err(Error::DigestMismatch)
-  }
-}
-
-/// Streams a file on a compute worker to verify its full BLAKE3 root.
-pub fn verify_file_root(path: &FsPath, expect: PayloadDigest) -> Result<()> {
-  let mut file = File::open(path)?;
-  let mut hasher = Hasher::new();
-  let mut buf = vec![0u8; CHUNK_AVG_LEN];
-  loop {
-    let n = Read::read(&mut file, &mut buf)?;
-    if n == 0 {
-      break;
-    }
-    hasher.update(&buf[..n]);
-  }
-  let got = PayloadDigest::from(*hasher.finalize().as_bytes());
-  if got == expect {
     Ok(())
   } else {
     Err(Error::DigestMismatch)

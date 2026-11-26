@@ -573,12 +573,13 @@ async fn probe_v4_lane(
     NatType::Unknown
   };
   let mut stride = 0i16;
-  if core.cfg.enable_nat_classify && best_v4.is_some()
+  if core.cfg.enable_nat_classify
+    && best_v4.is_some()
     && let Ok(nat_res) = classify_nat(&top_addr_li, false, core.cfg.raced_cfg.attempt_timeout).await
-    {
-      nat = nat_res.nat;
-      stride = nat_res.stride;
-    }
+  {
+    nat = nat_res.nat;
+    stride = nat_res.stride;
+  }
   (best_v4, confirmed, nat, stride)
 }
 

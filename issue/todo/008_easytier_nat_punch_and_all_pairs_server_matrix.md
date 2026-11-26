@@ -1,8 +1,15 @@
 # 008 移植 EasyTier 打洞策略与 `~/.config/action` 全服务器两两实测矩阵
 
-状态：Todo（P1）
-前置依赖：`003`
-参考代码：`../easytier`（`easytier-core/src/connectivity/`）
+状态：In Progress（代码与四通道公网+覆盖网并发打洞已完成；待运行 `~/.config/action/host.js` 实机矩阵收集数据）
+
+## 已完成部分
+
+- `mpath-nat`：支持 `65535 -> 1024` 回绕感知 `EasySym` 步长推断与无 `OTHER-ADDRESS` 多 STUN 分类（`mpath-pubip/src/stun.rs` 已复用 `NatClassifier`）。
+- `mpath-punch`：`SymToCone` 84 socket 阵列 + O(1) LCG `PortSpray`（600–800 喷射）、`BothEasySym` 25 socket 单一预测目标、TCP 同时打开重试与 4 通道 `DualStackProfile`（`v4`、`v6`、`private_v4`、`private_v6`）。
+- `msync/src/bootstrap.rs`：实现公网 V4/V6 + 覆盖网/Tailscale/LAN 并发四通道打洞与 `QioMpPathAdder` 动态热加路径。
+- `msync/bench/natMatrix.js`：实现读取 `~/.config/action/host.js` 的两两打洞测试与前后置清理脚本。
+  前置依赖：`003`
+  参考代码：`../easytier`（`easytier-core/src/connectivity/`）
 
 ## EasyTier 参考机制拆解（实读 `../easytier` 提取）
 

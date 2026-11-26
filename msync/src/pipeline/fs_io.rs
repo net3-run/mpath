@@ -1,5 +1,8 @@
+#[cfg(unix)]
+use std::fs::File as StdFile;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::{
-  fs::OpenOptions,
   io::ErrorKind,
   path::{Path as FsPath, PathBuf},
   time::{Duration, UNIX_EPOCH},
@@ -332,6 +335,9 @@ pub fn set_file_mtime(path: &FsPath, mtime_ns: u64) -> Result<()> {
   let Some(modified) = UNIX_EPOCH.checked_add(Duration::from_nanos(mtime_ns)) else {
     return Ok(());
   };
+  #[cfg(unix)]
+  let file = StdFile::open(path)?;
+  #[cfg(not(unix))]
   let file = OpenOptions::new().write(true).open(path)?;
   file.set_modified(modified)?;
   Ok(())

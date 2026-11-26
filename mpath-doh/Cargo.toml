@@ -13,15 +13,7 @@ homepage.workspace = true
 fastrand = "2.5.0"
 ihash.workspace = true
 log = "0.4.35"
-qio = { version = "0.1.0", path = "../../../io/qio/qio", default-features = false, features = [
-  "req",
-  "dns",
-  "tls",
-  "udp",
-  "tcp",
-  "sync",
-  "chan"
-] }
+qio = { workspace = true, features = ["req", "dns", "tls", "udp", "tcp", "sync", "chan"] }
 smallvec = "1.16.6"
 thiserror = "2.0.21"
 webpki-root-certs = "1.0.12"
@@ -33,4 +25,4 @@ workspace = true
 aok = "0.1.18"
 ctor = "1.0.14"
 log_init = "0.1.40"
-qio = { path = "../../../io/qio/qio", features = ["mock", "macro"] }
+qio = { workspace = true, features = ["mock", "macro"] }

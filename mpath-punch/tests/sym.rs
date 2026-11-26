@@ -17,7 +17,8 @@ use mpath_link::{
 };
 use mpath_nat::NatType;
 use mpath_punch::{
-  Error, PunchContext, PunchHost, PunchMethod, PunchProfile, PunchSignal, PunchStrategy, SymPuncher,
+  Candidate, Error, PortSpray, PunchContext, PunchHost, PunchMethod, PunchProfile, PunchSignal,
+  PunchStrategy, SymPuncher, build_family_dst_li,
 };
 
 #[ctor::ctor(unsafe)]
@@ -308,7 +309,7 @@ fn sym_defaults_match_easytier_socket_arrays() -> Void {
 
 #[test]
 fn port_spray_is_full_cycle_without_repetition() -> Void {
-  let mut spray = mpath_punch::PortSpray::new(0x1234_5678);
+  let mut spray = PortSpray::new(0x1234_5678);
   let mut seen = vec![false; 65536];
   let ring_len = 65536 - 1024;
   for _ in 0..ring_len {
@@ -321,5 +322,42 @@ fn port_spray_is_full_cycle_without_repetition() -> Void {
     );
     seen[slot] = true;
   }
+  OK
+}
+
+#[test]
+fn both_easy_sym_prediction_wraps_port_ring_for_arbitrary_stride() -> Void {
+  let mut ref_addr = LinkAddr::unspec(LinkKind::UdpV4);
+  ref_addr.ip[12..16].copy_from_slice(&[203, 0, 113, 10]);
+  ref_addr.port_hint = 65530;
+
+  let mut local_addr = LinkAddr::unspec(LinkKind::UdpV4);
+  local_addr.ip[12..16].copy_from_slice(&[192, 168, 1, 20]);
+  local_addr.port_hint = 50000;
+
+  let local = PunchProfile::new(NatType::SymmetricEasyInc, 2, 11, Vec::new());
+  let remote = PunchProfile::new(
+    NatType::SymmetricEasyInc,
+    3,
+    22,
+    vec![
+      Candidate {
+        addr: local_addr,
+        priority: 50,
+        reflexive: false,
+      },
+      Candidate {
+        addr: ref_addr,
+        priority: 120,
+        reflexive: true,
+      },
+    ],
+  );
+  let (dst_li, per_tick) = build_family_dst_li(&local, &remote, 16, 4);
+  assert_eq!(per_tick, 1);
+  assert_eq!(dst_li.len(), 1);
+  // DST_PORT_OFFSET = 20 => (65530 - 1024 + 20) % 64512 = 14 => 1038.
+  assert_eq!(dst_li[0].ip, ref_addr.ip);
+  assert_eq!(dst_li[0].port_hint, 1038);
   OK
 }

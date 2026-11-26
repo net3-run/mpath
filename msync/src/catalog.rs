@@ -25,7 +25,7 @@ impl CatalogEntry {
   /// Builds a live catalog entry.
   #[must_use]
   pub fn live(entry: Entry, available: u64, chunk_li: impl Into<Rc<[ChunkMeta]>>) -> Self {
-    let fingerprint = EntryFingerprint::of(&entry);
+    let fingerprint = EntryFingerprint::of_catalog(&entry, false);
     Self {
       lengthy: LengthyEntry::new(entry, available),
       tombstone: false,
@@ -37,7 +37,7 @@ impl CatalogEntry {
   /// Builds a tombstone catalog entry.
   #[must_use]
   pub fn tombstone_entry(entry: Entry) -> Self {
-    let fingerprint = EntryFingerprint::of(&entry);
+    let fingerprint = EntryFingerprint::of_catalog(&entry, true);
     Self {
       lengthy: LengthyEntry::new(entry, 0),
       tombstone: true,
@@ -72,7 +72,7 @@ impl CatalogEntry {
   pub fn from_remote_meta(meta: SyncEntryMeta) -> Self {
     let mut lengthy = meta.lengthy;
     lengthy.dehydrate();
-    let fingerprint = EntryFingerprint::of(&lengthy.entry);
+    let fingerprint = EntryFingerprint::of_catalog(&lengthy.entry, meta.tombstone);
     Self {
       lengthy,
       tombstone: meta.tombstone,
@@ -132,6 +132,9 @@ impl SyncCatalog {
   /// Iterates over entries inside `slice` via the reconciliation-order index.
   pub fn iter_slice<'a>(&'a self, slice: &'a AreaSlice) -> impl Iterator<Item = &'a CatalogEntry> {
     let iter = match &slice.range.end {
+      Some(end) if slice.range.start >= *end => self
+        .by_order
+        .range(slice.range.start.clone()..slice.range.start.clone()),
       Some(end) => self.by_order.range(slice.range.start.clone()..end.clone()),
       None => self.by_order.range(slice.range.start.clone()..),
     };

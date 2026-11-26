@@ -2,7 +2,7 @@
 
 `mpath-pubip` 为多路径 NAT 穿透提供全异步双栈公网 IPv4 / IPv6 探测、多源 STUN 行为分类、BitTorrent IPv6 Mainline DHT 冷启动以及跨平台系统断线重连监听能力。
 
-程序自动过滤 `tailscale0`、`utun`、`docker` 与 CGNAT / ULA 地址，通过多 ASN 独立群体法定人数共识防止单节点伪造，并由 Core 0 经单向无锁通道向工作核零开销复制快照。
+程序将物理网口全局公网地址（`public_v4_li` / `public_v6_li`）、覆盖网络虚拟地址（`overlay_v4_li` / `overlay_v6_li`，覆盖 Tailscale / WireGuard / ZeroTier 且自动排除 `docker`/`clash`/`198.18.0.0/15`）与局域网私网地址严格隔离；公网发现采用多 ASN 群体法定人数共识防止单节点伪造，并由 Core 0 经单向无锁通道向工作核零开销复制快照。
 
 ## 使用与接口
 

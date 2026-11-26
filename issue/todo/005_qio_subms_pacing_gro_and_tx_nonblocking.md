@@ -1,6 +1,6 @@
 # 005 `qio` 亚毫秒 Pacing、`UDP_GRO`/`recvmmsg` 批处理与无阻塞 TX 调度
 
-状态：Todo（P0）
+状态：In Progress（`mpath-qio` 无阻塞并发 TX、能力位与 `with_mtu` 已合入；`qio` 侧亚毫秒定时与 `UdpRecvBatch` 分段待跟进）
 前置依赖：`003`, `004`
 
 ## 待解决问题

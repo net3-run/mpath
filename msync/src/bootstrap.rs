@@ -1,5 +1,5 @@
 use std::{
-  cell::{Cell, RefCell},
+  cell::RefCell,
   collections::VecDeque,
   env, fs, mem,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket},
@@ -21,7 +21,7 @@ use mpath_link::{LinkAddr, LinkId};
 use mpath_nat::NatType;
 use mpath_pubip::{
   BUILTIN_STUN_V4_LI, BUILTIN_STUN_V6_LI, HedgedCfg, PubIpCfg, PubIpService, PubIpSnapshot,
-  current as current_pubip, is_public_ipv4, is_public_ipv6, reflect_udp_socket,
+  current as current_pubip, is_public_ip, is_public_ipv4, is_public_ipv6, reflect_udp_socket,
   scan_local_iface_li,
 };
 use mpath_punch::{
@@ -56,6 +56,7 @@ pub const MSG_SYNC_SETUP_ACK: u16 = 0x8101;
 pub const MSG_SYNC_TCP_READY: u16 = 0x8102;
 
 const DEFAULT_PUNCH_TIMEOUT: Duration = Duration::from_millis(2500);
+const OVERLAY_INITIAL_MTU: u16 = 1200;
 const CLIENT_GLARE_NONCE: u64 = 2;
 const SERVER_GLARE_NONCE: u64 = 1;
 const MAX_TCP_ACCEPT_ATTEMPT_CNT: usize = 16;
@@ -308,33 +309,104 @@ fn local_port_li(link_li: &[QioUdpLink]) -> Vec<u16> {
     .collect()
 }
 
-fn bind_dual_udp_pool(
+struct BoundUdpPool {
+  pub_v4_li: Vec<QioUdpLink>,
+  pub_v6_li: Vec<QioUdpLink>,
+  priv_v4_li: Vec<QioUdpLink>,
+  priv_v6_li: Vec<QioUdpLink>,
+}
+
+fn push_ip_ports(
+  cand_li: &mut Vec<Candidate>,
+  ip: IpAddr,
+  port_li: &[u16],
+  priority: u32,
+  reflexive: bool,
+) {
+  for &port in port_li {
+    push_cand(
+      cand_li,
+      LinkAddr::from_socket_addr(SocketAddr::new(ip, port)),
+      priority,
+      reflexive,
+    );
+  }
+}
+
+fn inject_hint_into_profile(
+  prof: &mut Option<PunchProfile>,
+  ip: IpAddr,
+  port_li: &[u16],
+  nonce: u64,
+  priority: u32,
+  reflexive: bool,
+) {
+  if port_li.is_empty() {
+    return;
+  }
+  let target =
+    prof.get_or_insert_with(|| PunchProfile::new(NatType::FullCone, 0, nonce, Vec::new()));
+  push_ip_ports(&mut target.candidate_li, ip, port_li, priority, reflexive);
+}
+
+fn bind_pool_best_effort(ip: IpAddr, cnt: usize, mtu_hint: u16) -> Vec<QioUdpLink> {
+  if cnt == 0 {
+    return Vec::new();
+  }
+  let li = QioUdpLink::bind_pool(SocketAddr::new(ip, 0), cnt).unwrap_or_default();
+  if mtu_hint > 0 {
+    li.into_iter().map(|link| link.with_mtu(mtu_hint)).collect()
+  } else {
+    li
+  }
+}
+
+fn bind_multi_lane_udp_pool(
   tcp_only: bool,
   port_cnt: usize,
   loopback_ip: Option<IpAddr>,
-) -> Result<(Vec<QioUdpLink>, Vec<QioUdpLink>)> {
+) -> Result<BoundUdpPool> {
   if tcp_only {
-    return Ok((Vec::new(), Vec::new()));
+    return Ok(BoundUdpPool {
+      pub_v4_li: Vec::new(),
+      pub_v6_li: Vec::new(),
+      priv_v4_li: Vec::new(),
+      priv_v6_li: Vec::new(),
+    });
   }
   if let Some(ip) = loopback_ip.filter(|ip| ip.is_loopback()) {
     let pool = QioUdpLink::bind_pool(SocketAddr::new(ip, 0), port_cnt)?;
     return if ip.is_ipv6() {
-      Ok((Vec::new(), pool))
+      Ok(BoundUdpPool {
+        pub_v4_li: Vec::new(),
+        pub_v6_li: pool,
+        priv_v4_li: Vec::new(),
+        priv_v6_li: Vec::new(),
+      })
     } else {
-      Ok((pool, Vec::new()))
+      Ok(BoundUdpPool {
+        pub_v4_li: pool,
+        pub_v6_li: Vec::new(),
+        priv_v4_li: Vec::new(),
+        priv_v6_li: Vec::new(),
+      })
     };
   }
-  let v4 = QioUdpLink::bind_pool(
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-    port_cnt,
-  )
-  .unwrap_or_default();
-  let v6 = QioUdpLink::bind_pool(
-    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-    port_cnt,
-  )
-  .unwrap_or_default();
-  Ok((v4, v6))
+  let priv_cnt = port_cnt.min(2);
+  Ok(BoundUdpPool {
+    pub_v4_li: bind_pool_best_effort(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port_cnt, 0),
+    pub_v6_li: bind_pool_best_effort(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port_cnt, 0),
+    priv_v4_li: bind_pool_best_effort(
+      IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+      priv_cnt,
+      OVERLAY_INITIAL_MTU,
+    ),
+    priv_v6_li: bind_pool_best_effort(
+      IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+      priv_cnt,
+      OVERLAY_INITIAL_MTU,
+    ),
+  })
 }
 
 async fn reflect_pool_stun(
@@ -406,8 +478,10 @@ async fn fast_pubip_snapshot() -> PubIpSnapshot {
 
 struct PreparedDualPunch {
   local_prof: DualStackProfile,
-  v4_li: Vec<QioUdpLink>,
-  v6_li: Vec<QioUdpLink>,
+  pub_v4_li: Vec<QioUdpLink>,
+  pub_v6_li: Vec<QioUdpLink>,
+  priv_v4_li: Vec<QioUdpLink>,
+  priv_v6_li: Vec<QioUdpLink>,
 }
 
 fn build_loopback_profile(link_li: &[QioUdpLink], nonce: u64) -> Option<PunchProfile> {
@@ -421,21 +495,88 @@ fn build_loopback_profile(link_li: &[QioUdpLink], nonce: u64) -> Option<PunchPro
   Some(PunchProfile::new(NatType::FullCone, 0, nonce, cand_li))
 }
 
+fn build_private_v4_profile(
+  priv_v4_li: &[QioUdpLink],
+  overlay_v4_li: &[Ipv4Addr],
+  lan_v4_li: &[Ipv4Addr],
+  hint_ip: Option<IpAddr>,
+  nonce: u64,
+) -> Option<PunchProfile> {
+  if priv_v4_li.is_empty() {
+    return None;
+  }
+  let port_li = local_port_li(priv_v4_li);
+  if port_li.is_empty() {
+    return None;
+  }
+  let mut cand_li = Vec::new();
+  for &ip in overlay_v4_li {
+    push_ip_ports(&mut cand_li, IpAddr::V4(ip), &port_li, 110, false);
+  }
+  for &ip in lan_v4_li {
+    push_ip_ports(&mut cand_li, IpAddr::V4(ip), &port_li, 90, false);
+  }
+  if let Some(IpAddr::V4(h4)) = hint_ip
+    && !is_public_ipv4(h4)
+    && !h4.is_loopback()
+  {
+    push_ip_ports(&mut cand_li, IpAddr::V4(h4), &port_li, 100, false);
+  }
+  if cand_li.is_empty() {
+    None
+  } else {
+    Some(PunchProfile::new(NatType::FullCone, 0, nonce, cand_li))
+  }
+}
+
+fn build_private_v6_profile(
+  priv_v6_li: &[QioUdpLink],
+  overlay_v6_li: &[Ipv6Addr],
+  hint_ip: Option<IpAddr>,
+  nonce: u64,
+) -> Option<PunchProfile> {
+  if priv_v6_li.is_empty() {
+    return None;
+  }
+  let port_li = local_port_li(priv_v6_li);
+  if port_li.is_empty() {
+    return None;
+  }
+  let mut cand_li = Vec::new();
+  for &ip in overlay_v6_li {
+    push_ip_ports(&mut cand_li, IpAddr::V6(ip), &port_li, 115, false);
+  }
+  if let Some(IpAddr::V6(h6)) = hint_ip
+    && !is_public_ipv6(h6)
+    && !h6.is_loopback()
+  {
+    push_ip_ports(&mut cand_li, IpAddr::V6(h6), &port_li, 100, false);
+  }
+  if cand_li.is_empty() {
+    None
+  } else {
+    Some(PunchProfile::new(NatType::FullCone, 0, nonce, cand_li))
+  }
+}
+
 async fn prepare_dual_stack_punch(
-  v4_li: Vec<QioUdpLink>,
-  v6_li: Vec<QioUdpLink>,
+  pool: BoundUdpPool,
   nonce: u64,
   peer_ip_hint: Option<IpAddr>,
 ) -> PreparedDualPunch {
   if peer_ip_hint.is_some_and(|ip| ip.is_loopback()) {
     let local_prof = DualStackProfile {
-      v4: build_loopback_profile(&v4_li, nonce),
-      v6: build_loopback_profile(&v6_li, nonce),
+      v4: build_loopback_profile(&pool.pub_v4_li, nonce),
+      v6: build_loopback_profile(&pool.pub_v6_li, nonce),
+      private_v4: None,
+      private_v6: None,
     };
     return PreparedDualPunch {
       local_prof,
-      v4_li,
-      v6_li,
+      pub_v4_li: pool.pub_v4_li,
+      pub_v6_li: pool.pub_v6_li,
+      priv_v4_li: pool.priv_v4_li,
+      priv_v6_li: pool.priv_v6_li,
     };
   }
 
@@ -461,9 +602,10 @@ async fn prepare_dual_stack_punch(
     let slot = Rc::clone(&v4_slot);
     let rem = Rc::clone(&remaining);
     let wake = Rc::clone(&notify);
+    let pub_v4_li = pool.pub_v4_li;
     let stun4: Vec<SocketAddr> = BUILTIN_STUN_V4_LI.iter().map(|s| s.addr).take(4).collect();
     spawn_local(async move {
-      let res = reflect_pool_stun(v4_li, stun4, Duration::from_millis(450)).await;
+      let res = reflect_pool_stun(pub_v4_li, stun4, Duration::from_millis(450)).await;
       *slot.borrow_mut() = Some(res);
       *rem.borrow_mut() -= 1;
       wake.notify_one();
@@ -474,9 +616,10 @@ async fn prepare_dual_stack_punch(
     let slot = Rc::clone(&v6_slot);
     let rem = Rc::clone(&remaining);
     let wake = Rc::clone(&notify);
+    let pub_v6_li = pool.pub_v6_li;
     let stun6: Vec<SocketAddr> = BUILTIN_STUN_V6_LI.iter().map(|s| s.addr).take(4).collect();
     spawn_local(async move {
-      let res = reflect_pool_stun(v6_li, stun6, Duration::from_millis(450)).await;
+      let res = reflect_pool_stun(pub_v6_li, stun6, Duration::from_millis(450)).await;
       *slot.borrow_mut() = Some(res);
       *rem.borrow_mut() -= 1;
       wake.notify_one();
@@ -489,13 +632,13 @@ async fn prepare_dual_stack_punch(
   }
 
   let snap = snap_slot.borrow_mut().take().unwrap_or_default();
-  let (v4_li, stun_v4_mapped) = v4_slot.borrow_mut().take().unwrap_or_default();
-  let (v6_li, stun_v6_mapped) = v6_slot.borrow_mut().take().unwrap_or_default();
+  let (pub_v4_li, stun_v4_mapped) = v4_slot.borrow_mut().take().unwrap_or_default();
+  let (pub_v6_li, stun_v6_mapped) = v6_slot.borrow_mut().take().unwrap_or_default();
   let local_net = scan_local_iface_li();
   let hint_ip = peer_ip_hint.and_then(discover_local_ip);
 
-  let v4_port_li = local_port_li(&v4_li);
-  let v4_prof = if v4_li.is_empty() {
+  let v4_port_li = local_port_li(&pub_v4_li);
+  let v4_prof = if pub_v4_li.is_empty() {
     None
   } else {
     let mut cand_li = Vec::new();
@@ -505,34 +648,15 @@ async fn prepare_dual_stack_punch(
     if let Some(pub4) = snap.v4
       && is_public_ipv4(pub4)
     {
-      for &port in &v4_port_li {
-        push_cand(
-          &mut cand_li,
-          LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V4(pub4), port)),
-          110,
-          true,
-        );
-      }
+      push_ip_ports(&mut cand_li, IpAddr::V4(pub4), &v4_port_li, 110, true);
     }
     for &pub4 in &local_net.public_v4_li {
-      for &port in &v4_port_li {
-        push_cand(
-          &mut cand_li,
-          LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V4(pub4), port)),
-          100,
-          false,
-        );
-      }
+      push_ip_ports(&mut cand_li, IpAddr::V4(pub4), &v4_port_li, 100, false);
     }
-    if let Some(IpAddr::V4(h4)) = hint_ip {
-      for &port in &v4_port_li {
-        push_cand(
-          &mut cand_li,
-          LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V4(h4), port)),
-          60,
-          false,
-        );
-      }
+    if let Some(IpAddr::V4(h4)) = hint_ip
+      && is_public_ipv4(h4)
+    {
+      push_ip_ports(&mut cand_li, IpAddr::V4(h4), &v4_port_li, 60, false);
     }
     let nat = if snap.nat_v4 == NatType::Unknown {
       NatType::PortRestricted
@@ -542,8 +666,8 @@ async fn prepare_dual_stack_punch(
     Some(PunchProfile::new(nat, snap.stride_v4, nonce, cand_li))
   };
 
-  let v6_port_li = local_port_li(&v6_li);
-  let v6_prof = if v6_li.is_empty() {
+  let v6_port_li = local_port_li(&pub_v6_li);
+  let v6_prof = if pub_v6_li.is_empty() {
     None
   } else {
     let mut cand_li = Vec::new();
@@ -553,34 +677,15 @@ async fn prepare_dual_stack_punch(
     if let Some(pub6) = snap.v6
       && is_public_ipv6(pub6)
     {
-      for &port in &v6_port_li {
-        push_cand(
-          &mut cand_li,
-          LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V6(pub6), port)),
-          125,
-          true,
-        );
-      }
+      push_ip_ports(&mut cand_li, IpAddr::V6(pub6), &v6_port_li, 125, true);
     }
     for &pub6 in &local_net.public_v6_li {
-      for &port in &v6_port_li {
-        push_cand(
-          &mut cand_li,
-          LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V6(pub6), port)),
-          120,
-          false,
-        );
-      }
+      push_ip_ports(&mut cand_li, IpAddr::V6(pub6), &v6_port_li, 120, false);
     }
-    if let Some(IpAddr::V6(h6)) = hint_ip {
-      for &port in &v6_port_li {
-        push_cand(
-          &mut cand_li,
-          LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V6(h6), port)),
-          60,
-          false,
-        );
-      }
+    if let Some(IpAddr::V6(h6)) = hint_ip
+      && is_public_ipv6(h6)
+    {
+      push_ip_ports(&mut cand_li, IpAddr::V6(h6), &v6_port_li, 60, false);
     }
     let nat = if snap.nat_v6 == NatType::Unknown {
       if !local_net.public_v6_li.is_empty() {
@@ -594,13 +699,27 @@ async fn prepare_dual_stack_punch(
     Some(PunchProfile::new(nat, 0, nonce, cand_li))
   };
 
+  let priv_v4_prof = build_private_v4_profile(
+    &pool.priv_v4_li,
+    &local_net.overlay_v4_li,
+    &local_net.lan_v4_li,
+    hint_ip,
+    nonce,
+  );
+  let priv_v6_prof =
+    build_private_v6_profile(&pool.priv_v6_li, &local_net.overlay_v6_li, hint_ip, nonce);
+
   PreparedDualPunch {
     local_prof: DualStackProfile {
       v4: v4_prof,
       v6: v6_prof,
+      private_v4: priv_v4_prof,
+      private_v6: priv_v6_prof,
     },
-    v4_li,
-    v6_li,
+    pub_v4_li,
+    pub_v6_li,
+    priv_v4_li: pool.priv_v4_li,
+    priv_v6_li: pool.priv_v6_li,
   }
 }
 
@@ -613,20 +732,16 @@ struct DualPunchState {
 struct DualPunchRace {
   state: Rc<RefCell<DualPunchState>>,
   stop: Rc<AbortSource>,
-  attached: Cell<bool>,
 }
 
 impl Drop for DualPunchRace {
   fn drop(&mut self) {
-    if !self.attached.get() {
-      self.stop.abort();
-    }
+    self.stop.abort();
   }
 }
 
 impl DualPunchRace {
   fn attach_conn(&self, conn: &QioMpConn<QioLink>) {
-    self.attached.set(true);
     let adder = conn.path_adder();
     let late = {
       let mut st = self.state.borrow_mut();
@@ -708,35 +823,37 @@ async fn race_dual_stack_udp(
   let notify = Rc::new(Notify::new());
   let stop = Rc::new(AbortSource::new());
 
-  if !prep.v4_li.is_empty()
-    && let (Some(lv4), Some(rv4)) = (prep.local_prof.v4, remote_prof.v4)
-    && !rv4.candidate_li.is_empty()
-  {
-    state.borrow_mut().pending_cnt += 1;
-    spawn_family_punch_lane(
-      prep.v4_li,
-      lv4,
-      rv4,
-      session_token,
-      Rc::clone(&state),
-      Rc::clone(&notify),
-      Rc::clone(&stop),
-    );
-  }
-  if !prep.v6_li.is_empty()
-    && let (Some(lv6), Some(rv6)) = (prep.local_prof.v6, remote_prof.v6)
-    && !rv6.candidate_li.is_empty()
-  {
-    state.borrow_mut().pending_cnt += 1;
-    spawn_family_punch_lane(
-      prep.v6_li,
-      lv6,
-      rv6,
-      session_token,
-      Rc::clone(&state),
-      Rc::clone(&notify),
-      Rc::clone(&stop),
-    );
+  let lane_li = [
+    (prep.pub_v4_li, prep.local_prof.v4, remote_prof.v4),
+    (prep.pub_v6_li, prep.local_prof.v6, remote_prof.v6),
+    (
+      prep.priv_v4_li,
+      prep.local_prof.private_v4,
+      remote_prof.private_v4,
+    ),
+    (
+      prep.priv_v6_li,
+      prep.local_prof.private_v6,
+      remote_prof.private_v6,
+    ),
+  ];
+
+  for (link_li, local_opt, remote_opt) in lane_li {
+    if !link_li.is_empty()
+      && let (Some(local_p), Some(remote_p)) = (local_opt, remote_opt)
+      && !remote_p.candidate_li.is_empty()
+    {
+      state.borrow_mut().pending_cnt += 1;
+      spawn_family_punch_lane(
+        link_li,
+        local_p,
+        remote_p,
+        session_token,
+        Rc::clone(&state),
+        Rc::clone(&notify),
+        Rc::clone(&stop),
+      );
+    }
   }
 
   loop {
@@ -757,14 +874,7 @@ async fn race_dual_stack_udp(
       Some(mem::take(&mut st.ready_li))
     }
   };
-  (
-    initial,
-    DualPunchRace {
-      state,
-      stop,
-      attached: Cell::new(false),
-    },
-  )
+  (initial, DualPunchRace { state, stop })
 }
 
 async fn run_dual_udp_negotiation<C: ControlChannel>(
@@ -782,24 +892,26 @@ async fn run_dual_udp_negotiation<C: ControlChannel>(
   .await
   .map_err(|_| Error::Timeout)??;
 
-  if let Some((rip, port_li)) = client_hint {
-    let target_prof = match rip {
-      IpAddr::V4(_) => remote_prof.v4.get_or_insert_with(|| {
-        PunchProfile::new(NatType::FullCone, 0, SERVER_GLARE_NONCE, Vec::new())
-      }),
-      IpAddr::V6(_) => remote_prof.v6.get_or_insert_with(|| {
-        PunchProfile::new(NatType::FullCone, 0, SERVER_GLARE_NONCE, Vec::new())
-      }),
-    };
-    for &port in port_li {
-      if port != 0 {
-        push_cand(
-          &mut target_prof.candidate_li,
-          LinkAddr::from_socket_addr(SocketAddr::new(rip, port)),
-          90,
-          true,
-        );
-      }
+  if let Some((rip, port_li)) = client_hint
+    && (is_public_ip(rip) || rip.is_loopback())
+  {
+    match rip {
+      IpAddr::V4(_) => inject_hint_into_profile(
+        &mut remote_prof.v4,
+        rip,
+        port_li,
+        SERVER_GLARE_NONCE,
+        90,
+        true,
+      ),
+      IpAddr::V6(_) => inject_hint_into_profile(
+        &mut remote_prof.v6,
+        rip,
+        port_li,
+        SERVER_GLARE_NONCE,
+        90,
+        true,
+      ),
     }
   }
 
@@ -995,8 +1107,8 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
     (None, None)
   } else {
     let hint_ip = peer_ip.or(req.peer_visible_ip);
-    let (v4_li, v6_li) = bind_dual_udp_pool(false, port_cnt, hint_ip)?;
-    let prep = prepare_dual_stack_punch(v4_li, v6_li, CLIENT_GLARE_NONCE, hint_ip).await;
+    let pool = bind_multi_lane_udp_pool(false, port_cnt, hint_ip)?;
+    let prep = prepare_dual_stack_punch(pool, CLIENT_GLARE_NONCE, hint_ip).await;
     run_dual_udp_negotiation(
       ctl,
       prep,
@@ -1115,7 +1227,8 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
   apply_setup_req(&mut cfg, &req)?;
 
   let conn = QioMpConn::from_punched(Role::Client, final_path_li, cfg.mp.clone())?;
-  if let Some(race) = punch_race {
+  let _punch_race_guard = punch_race;
+  if let Some(ref race) = _punch_race_guard {
     race.attach_conn(&conn);
   }
   let auth = StandaloneSecretAuth::from_raw_secret(req.secret, b"msync-client");
@@ -1174,12 +1287,11 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
     _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
   };
 
-  let (udp_v4_li, udp_v6_li) =
-    bind_dual_udp_pool(req.tcp_only, base_cfg.port_cnt, req.peer_visible_ip)?;
+  let pool = bind_multi_lane_udp_pool(req.tcp_only, base_cfg.port_cnt, req.peer_visible_ip)?;
   let udp_port_li: Vec<u16> = match req.peer_visible_ip {
-    Some(IpAddr::V6(_)) if !udp_v6_li.is_empty() => local_port_li(&udp_v6_li),
-    _ if !udp_v4_li.is_empty() => local_port_li(&udp_v4_li),
-    _ => local_port_li(&udp_v6_li),
+    Some(IpAddr::V6(_)) if !pool.pub_v6_li.is_empty() => local_port_li(&pool.pub_v6_li),
+    _ if !pool.pub_v4_li.is_empty() => local_port_li(&pool.pub_v4_li),
+    _ => local_port_li(&pool.pub_v6_li),
   };
   let tcp_listener = TcpListener::bind(current_net_core(), bind_sa)?;
   let tcp_port = tcp_listener.local_addr()?.port();
@@ -1202,39 +1314,28 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
   let (path_li, punch_race) = if req.tcp_only {
     (None, None)
   } else {
-    let mut prep = prepare_dual_stack_punch(
-      udp_v4_li,
-      udp_v6_li,
-      SERVER_GLARE_NONCE,
-      req.peer_visible_ip,
-    )
-    .await;
+    let mut prep = prepare_dual_stack_punch(pool, SERVER_GLARE_NONCE, req.peer_visible_ip).await;
     if let Some(vis_ip) = req.peer_visible_ip {
-      match vis_ip {
-        IpAddr::V4(_) => {
-          if let Some(ref mut p4) = prep.local_prof.v4 {
-            for port in local_port_li(&prep.v4_li) {
-              push_cand(
-                &mut p4.candidate_li,
-                LinkAddr::from_socket_addr(SocketAddr::new(vis_ip, port)),
-                90,
-                true,
-              );
-            }
-          }
-        }
-        IpAddr::V6(_) => {
-          if let Some(ref mut p6) = prep.local_prof.v6 {
-            for port in local_port_li(&prep.v6_li) {
-              push_cand(
-                &mut p6.candidate_li,
-                LinkAddr::from_socket_addr(SocketAddr::new(vis_ip, port)),
-                90,
-                true,
-              );
-            }
-          }
-        }
+      if is_public_ip(vis_ip) || vis_ip.is_loopback() {
+        let port_li = match vis_ip {
+          IpAddr::V4(_) => local_port_li(&prep.pub_v4_li),
+          IpAddr::V6(_) => local_port_li(&prep.pub_v6_li),
+        };
+        let prof = match vis_ip {
+          IpAddr::V4(_) => &mut prep.local_prof.v4,
+          IpAddr::V6(_) => &mut prep.local_prof.v6,
+        };
+        inject_hint_into_profile(prof, vis_ip, &port_li, SERVER_GLARE_NONCE, 90, true);
+      } else {
+        let port_li = match vis_ip {
+          IpAddr::V4(_) => local_port_li(&prep.priv_v4_li),
+          IpAddr::V6(_) => local_port_li(&prep.priv_v6_li),
+        };
+        let prof = match vis_ip {
+          IpAddr::V4(_) => &mut prep.local_prof.private_v4,
+          IpAddr::V6(_) => &mut prep.local_prof.private_v6,
+        };
+        inject_hint_into_profile(prof, vis_ip, &port_li, SERVER_GLARE_NONCE, 100, false);
       }
     }
     run_dual_udp_negotiation(ctl, prep, None, &req.secret, base_cfg.io_timeout).await?
@@ -1360,4 +1461,58 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
   }
   let auth = StandaloneSecretAuth::from_raw_secret(req.secret, b"msync-server");
   serve_conn(conn, base_cfg, auth).await
+}
+
+#[cfg(test)]
+mod tests {
+  use std::net::Ipv4Addr;
+
+  use mpath_link::AsyncLink;
+  use qio::Runtime;
+
+  use super::*;
+
+  #[test]
+  fn private_profiles_and_loopback_fast_path_stay_separate() -> Result<()> {
+    Runtime::new()?.block_on(async {
+      let lo: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+      let lo_pool = bind_multi_lane_udp_pool(false, 1, Some(lo))?;
+      let lo_prep = prepare_dual_stack_punch(lo_pool, 7, Some(lo)).await;
+      assert!(lo_prep.local_prof.v4.is_some());
+      assert!(lo_prep.local_prof.v6.is_none());
+      assert!(lo_prep.local_prof.private_v4.is_none());
+      assert!(lo_prep.local_prof.private_v6.is_none());
+
+      let v4_li = bind_pool_best_effort(IpAddr::V4(Ipv4Addr::LOCALHOST), 1, OVERLAY_INITIAL_MTU);
+      assert_eq!(v4_li[0].meta().mtu, OVERLAY_INITIAL_MTU);
+      let ov4 = Ipv4Addr::new(100, 64, 10, 2);
+      let lan4 = Ipv4Addr::new(192, 168, 1, 50);
+      let pub4_hint = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+      let p4 = build_private_v4_profile(&v4_li, &[ov4], &[lan4], Some(pub4_hint), 9)
+        .ok_or(Error::Protocol)?;
+      assert_eq!(p4.candidate_li.len(), 2);
+      let port = v4_li[0]
+        .local()
+        .to_socket_addr()
+        .map_err(|_| Error::Protocol)?
+        .port();
+      assert_eq!(
+        p4.candidate_li[0].addr,
+        LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V4(ov4), port))
+      );
+      assert_eq!(
+        p4.candidate_li[1].addr,
+        LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V4(lan4), port))
+      );
+
+      let v6_li = bind_pool_best_effort(IpAddr::V6(Ipv6Addr::LOCALHOST), 1, OVERLAY_INITIAL_MTU);
+      if let Some(link6) = v6_li.first() {
+        assert_eq!(link6.meta().mtu, OVERLAY_INITIAL_MTU);
+        let ov6 = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
+        let p6 = build_private_v6_profile(&v6_li, &[ov6], None, 11).ok_or(Error::Protocol)?;
+        assert_eq!(p6.candidate_li.len(), 1);
+      }
+      Ok(())
+    })
+  }
 }

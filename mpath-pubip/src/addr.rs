@@ -88,67 +88,57 @@ pub const fn is_cn_ipv6(ip: Ipv6Addr) -> bool {
   )
 }
 
+fn eq_ignore_ascii_any(name: &str, li: &[&str]) -> bool {
+  li.iter().any(|item| name.eq_ignore_ascii_case(item))
+}
+
+fn starts_with_ignore_ascii_any(name: &str, prefix_li: &[&str]) -> bool {
+  let bytes = name.as_bytes();
+  prefix_li.iter().any(|prefix| {
+    let pb = prefix.as_bytes();
+    bytes.len() >= pb.len() && bytes[..pb.len()].eq_ignore_ascii_case(pb)
+  })
+}
+
+const VIRTUAL_EXACT_LI: &[&str] = &["lo", "lo0", "meta", "mihomo", "clash"];
+const OVERLAY_PREFIX_LI: &[&str] = &[
+  "tailscale",
+  "ts",
+  "utun",
+  "tun",
+  "wg",
+  "zt",
+  "zerotier",
+  "nebula",
+  "easytier",
+];
+const VIRTUAL_ONLY_PREFIX_LI: &[&str] = &[
+  "tap", "docker", "br-", "veth", "virbr", "cni", "flannel", "podman", "kube", "dummy", "ifb",
+  "sit", "ip6tnl", "gre",
+];
+const OVERLAY_DENY_PREFIX_LI: &[&str] = &[
+  "lo", "docker", "br-", "veth", "virbr", "cni", "flannel", "podman", "kube", "clash", "mihomo",
+  "meta", "sing",
+];
+
 /// Returns `true` when `name` identifies a loopback, VPN, overlay, tunnel, or
 /// container virtual network interface rather than a physical WAN/LAN NIC.
 #[must_use]
 pub fn is_virtual_iface(name: &str) -> bool {
-  let lower = name.to_ascii_lowercase();
-  const EXACT_LI: &[&str] = &["lo", "lo0", "meta", "mihomo", "clash"];
-  if EXACT_LI.contains(&lower.as_str()) {
-    return true;
-  }
-  const PREFIX_LI: &[&str] = &[
-    "tailscale",
-    "ts",
-    "utun",
-    "tun",
-    "tap",
-    "wg",
-    "docker",
-    "br-",
-    "veth",
-    "virbr",
-    "cni",
-    "flannel",
-    "zt",
-    "podman",
-    "kube",
-    "dummy",
-    "ifb",
-    "sit",
-    "ip6tnl",
-    "gre",
-  ];
-  PREFIX_LI.iter().any(|p| lower.starts_with(p))
+  eq_ignore_ascii_any(name, VIRTUAL_EXACT_LI)
+    || starts_with_ignore_ascii_any(name, OVERLAY_PREFIX_LI)
+    || starts_with_ignore_ascii_any(name, VIRTUAL_ONLY_PREFIX_LI)
 }
 
 /// Returns `true` when `name` identifies a VPN/overlay tunnel interface
 /// (`tailscale*`, `ts*`, `wg*`, `utun*`, `tun*`, `zt*`, `zerotier*`, `nebula*`,
-/// `easytier*`), matched case-insensitively.
+/// `easytier*`), matched case-insensitively without heap allocation.
 ///
 /// Container, proxy, bridge and loopback names always return `false`.
 #[must_use]
 pub fn is_overlay_iface(name: &str) -> bool {
-  let lower = name.to_ascii_lowercase();
-  const DENY_PREFIX_LI: &[&str] = &[
-    "lo", "docker", "br-", "veth", "virbr", "cni", "flannel", "podman", "kube", "clash", "mihomo",
-    "meta", "sing",
-  ];
-  if DENY_PREFIX_LI.iter().any(|p| lower.starts_with(p)) {
-    return false;
-  }
-  const OVERLAY_PREFIX_LI: &[&str] = &[
-    "tailscale",
-    "ts",
-    "wg",
-    "utun",
-    "tun",
-    "zt",
-    "zerotier",
-    "nebula",
-    "easytier",
-  ];
-  OVERLAY_PREFIX_LI.iter().any(|p| lower.starts_with(p))
+  !starts_with_ignore_ascii_any(name, OVERLAY_DENY_PREFIX_LI)
+    && starts_with_ignore_ascii_any(name, OVERLAY_PREFIX_LI)
 }
 
 /// Returns `true` when `ip` is a plausible overlay tunnel IPv4 address.
