@@ -6,50 +6,31 @@
 
 ```mermaid
 flowchart TD
-  App["上层应用或虚拟网络"] --> Qio["mpath-qio (qio 零拷贝运行时与装配层)"]
+  App["上层应用或虚拟网络"] --> Qio["mpath-qio (qio 零拷贝运行时、UDP/TCP 载体与装配层)"]
   Msync["msync (多路径增量同步引擎与命令行)"] --> Qio
-  Msync --> Ctl["mpath-ctl (ControlBootstrap / ControlChannel / ControlMsg)"]
-  Msync --> Punch["mpath-punch (PunchStrategy / PunchCoordinator / PunchHost)"]
+  Msync --> Ctl["mpath-ctl (控制引导与统一信令)"]
+  Msync --> Punch["mpath-punch (打洞策略与协调器)"]
   Msync --> Ssh["mpath-ssh (原生 qio SSHv2 控制通道)"]
-  Msync --> Tcp["mpath-link-tcp (泛型成帧 TCP 载体)"]
   Qio --> Core["mpath-core (sans-I/O 多路径状态机)"]
   Qio --> Ctl
   Qio --> Punch
-  Qio --> Tcp
-  Qio --> Relay["mpath-link-relay (泛型复用中继载体)"]
+  Qio --> Link["mpath-link (链路地址与 AsyncLink)"]
 
   Ssh --> Ctl
   Ssh --> Codec["mpath-codec"]
   Punch --> Ctl
   Punch --> Nat["mpath-nat (NatType / STUN / UPnP / NAT-PMP)"]
-  Punch --> Link["mpath-link (DatagramLink / AsyncLink / OwnedBuf)"]
-  PunchCone["mpath-punch-cone (0x0200)"] --> Punch
-  PunchSym["mpath-punch-sym (0x0300)"] --> Punch
-  PunchTcp["mpath-punch-tcp (0x0400)"] --> Punch
+  Punch --> Link
 
   Nat --> Link
   Core --> Link
-  Core --> Mix["mpath-cc-mix (多策略静态枚举分发)"]
-  Mix --> High["mpath-cc-highspeed"]
-  Mix --> Smooth["mpath-cc-smooth"]
-  Mix --> Balanced["mpath-cc-balanced"]
-  Mix --> Fixed["mpath-cc-fixed"]
-  High --> Cc["mpath-cc (CcAlgorithm / CoreState)"]
-  Smooth --> Cc
-  Balanced --> Cc
-  Fixed --> Cc
+  Core --> Cc["mpath-cc (Congestion 与多策略静态枚举)"]
 
-  Udp["mpath-link-udp"] --> Link
-  Tcp --> Link
-  Relay --> Link
-
-  SimNet["mpath-sim-net (publish=false)"] --> Core
-  SimNet --> Punch
-  SimNet --> Relay
-  SimCase["mpath-sim-case (publish=false)"] --> SimNet
-  SimCase --> PunchCone
-  SimCase --> PunchSym
-  SimCase --> PunchTcp
+  Sim["mpath-sim (publish=false 离散网络仿真与复用中继)"] --> Core
+  Sim --> Punch
+  Sim --> Nat
+  Sim --> Link
+  Sim --> Ctl
 ```
 
 ## 控制层协调与打洞流程
@@ -71,7 +52,7 @@ sequenceDiagram
 
   A->>Ctl: 建联控制通道 (SSH stdio / Yggdrasil / Mycelium / Veilid / 中继)
   Ctl-->>B: 建立双向可靠控制通道
-  Note over A,B: 保底路径就绪，可通过 mpath-link-relay 零等待建会话
+  Note over A,B: 保底路径就绪，可通过 RelayLink 零等待建会话
 
   par 阶段一：画像交换与角色裁决 (0x0100)
     A->>B: PunchProfile (NatType, 候选地址, local_nonce)
@@ -86,7 +67,7 @@ sequenceDiagram
     A<-->B: 同句柄并发探测与 PunchPacket 校验
     Note over A,B: 零 fd 切换移交 Vec<PunchedPath> 至 mpath-core 多路径聚合
   else 对称墙阻断或路径超时退避
-    Note over A,B: 进入退避与黑名单保护，保留 mpath-link-relay 兜底通路
+    Note over A,B: 进入退避与黑名单保护，保留 RelayLink 兜底通路
   end
 ```
 
@@ -94,62 +75,43 @@ sequenceDiagram
 
 - 完成式所有权传递：`AsyncLink<B: OwnedBuf>` 通过 `send_to(dst, buf)` 与 `recv_from(buf)` 原路归还缓冲所有权，配合 `SlabPage` 与 `LocalSlabPool` 实现稳态零堆分配，在 Linux 自动启用 `UDP_SEGMENT` 批发，在 Windows 与 macOS 无缝运行。
 - 控制面与数据面解耦：`ControlBootstrap` 与 `ControlChannel` 仅负责初始信令建联与无耦合消息分发，适配 Yggdrasil、Mycelium、Veilid、中继或直连引导。
-- 对称可插拔打洞：`PunchStrategy<B, H>` 统一封装主动端 `initiate` 与被动端 `respond`，同一套 `mpath-punch-cone`、`mpath-punch-sym` 与 `mpath-punch-tcp` 代码可直接在真实 `QioPunchHost` 与离散仿真 `SimPunchHost` 上执行，打洞成功后零 `fd` 切换直接移交 `mpath-core`。
+- 对称可插拔打洞：`PunchStrategy<B, H>` 统一封装主动端 `initiate` 与被动端 `respond`，Cone、Sym 与 TCP 打洞策略均合入 `mpath-punch`，同一套代码可直接在真实 `QioPunchHost` 与离散仿真 `SimPunchHost` 上执行，打洞成功后零 `fd` 切换移交 `mpath-core`。
 - 按流双通道拥塞调度：`StreamClass` 为高吞吐与点播流分配 `Highspeed`，为后台同步流分配 `Smooth`，同一连接内独立记账并支持无损热切换；声明 `RELIABLE_STREAM` 的 TCP 子路径跳过包级重传与二次拥塞控制，避免拥塞雪崩。
 
 ## 网络仿真选型与内置框架
 
 Rust 常见网络仿真方案对比如下：
 
-| 方案                             | 运行机制                                          | 适用层级                      | 与 `qio` 及传输状态机契合度                                                  |
-| :------------------------------- | :------------------------------------------------ | :---------------------------- | :--------------------------------------------------------------------------- |
-| `bach`                           | 确定性虚拟时钟与可组合队列                        | UDP / QUIC 协议栈             | 思路最接近，但不原生适配 `AsyncLink<OwnedBuf>` 与多路径 NAT 矩阵             |
-| `turmoil`                        | 拦截 `tokio::net` 注入延迟与丢包                  | Tokio 分布式服务              | 绑定 `tokio`，不适用于 sans-I/O 与 `qio`                                     |
-| `madsim`                         | 替换 Tokio 运行时并劫持时钟与随机源               | Tokio 集群确定性测试          | 强绑定 `tokio`，引入重度运行时耦合                                           |
-| `Linkem`                         | Linux `netns` 与内核 `netem` 虚拟网卡             | Linux 真实二进制黑盒压测      | 依赖 Linux root 权限，无法在 macOS 本地毫秒级复现                            |
-| [mpath-sim-net](./mpath-sim-net) | 确定性离散事件时钟、`LinkProfile` 与 9 态虚拟 NAT | 协议内核、打洞机与 `qio` 驱动 | 零外部运行时依赖，支持 10s 内毫秒级复现广域网丢包、ISP 令牌桶限速与 NAT 打洞 |
+| 方案                     | 运行机制                                          | 适用层级                      | 与 `qio` 及传输状态机契合度                                                  |
+| :----------------------- | :------------------------------------------------ | :---------------------------- | :--------------------------------------------------------------------------- |
+| `bach`                   | 确定性虚拟时钟与可组合队列                        | UDP / QUIC 协议栈             | 思路最接近，但不原生适配 `AsyncLink<OwnedBuf>` 与多路径 NAT 矩阵             |
+| `turmoil`                | 拦截 `tokio::net` 注入延迟与丢包                  | Tokio 分布式服务              | 绑定 `tokio`，不适用于 sans-I/O 与 `qio`                                     |
+| `madsim`                 | 替换 Tokio 运行时并劫持时钟与随机源               | Tokio 集群确定性测试          | 强绑定 `tokio`，引入重度运行时耦合                                           |
+| `Linkem`                 | Linux `netns` 与内核 `netem` 虚拟网卡             | Linux 真实二进制黑盒压测      | 依赖 Linux root 权限，无法在 macOS 本地毫秒级复现                            |
+| [mpath-sim](./mpath-sim) | 确定性离散事件时钟、`LinkProfile` 与 9 态虚拟 NAT | 协议内核、打洞机与 `qio` 驱动 | 零外部运行时依赖，支持 10s 内毫秒级复现广域网丢包、ISP 令牌桶限速与 NAT 打洞 |
 
-仿真 crate 在 `Cargo.toml` 中设置 `publish = false`，问题优先在 [mpath-sim-case](./mpath-sim-case) 中离线复现与修复，再做多机公网实测。
+仿真包在 `Cargo.toml` 中设置 `publish = false`，问题优先在 [mpath-sim](./mpath-sim) 中离线复现与修复，再做多机公网实测。
 
-## Crate 清单
+## 模块清单
 
-### 1. 基础抽象与接口层
+工作区收敛为 11 个高内聚包，全量启用零 `Arc` / `Mutex` / 原子变量与全 `ihash` 静态门禁：
 
-- [mpath-codec](./mpath-codec)：无外部重型依赖的二进制编解码器，定义 `Reader`、`Writer`、`Encode` 与 `Decode`。
-- [mpath-link](./mpath-link)：无运行时耦合的链路地址与能力位模型，定义同步 `DatagramLink` 与零拷贝异步 `AsyncLink<B: OwnedBuf>`。
+### 基础接口与协议层
+
+- [mpath-codec](./mpath-codec)：二进制编解码器，定义 `Reader`、`Writer`、`Encode` 与 `Decode`。
+- [mpath-link](./mpath-link)：无运行时耦合的链路地址与能力位模型，定义零拷贝异步 `AsyncLink<B: OwnedBuf>`。
 - [mpath-ctl](./mpath-ctl)：解耦的控制面建联与信令通道抽象，定义 `ControlBootstrap`、`ControlChannel`、`PeerEndpoint` 与分域 `ControlMsg`。
 - [mpath-nat](./mpath-nat)：9 态 `NatType` 模型、RFC 5389 STUN 编解码、`NatClassifier` 与 UPnP IGD / NAT-PMP 租约状态机。
 
-### 2. 可插拔拥塞控制策略层
+### 拥塞控制、内核、打洞与运行时层
 
-- [mpath-cc](./mpath-cc)：纯拥塞控制接口层，定义 `CcAlgorithm` trait 与共享 `CoreState`（RTT、PTO、pacing 与丢包窗口统计）。
-- [mpath-cc-highspeed](./mpath-cc-highspeed)：高速策略实现，面向高带宽、高随机丢包链路的大块与点播流。
-- [mpath-cc-smooth](./mpath-cc-smooth)：温和退让策略实现，依据排队延迟梯度退让，用于后台低干扰传输。
-- [mpath-cc-balanced](./mpath-cc-balanced)：均衡模式策略实现，提供 TCP 友好的 CUBIC 行为。
-- [mpath-cc-fixed](./mpath-cc-fixed)：恒定速率策略实现，按配置固定 pacing 与窗口运行。
-- [mpath-cc-mix](./mpath-cc-mix)：静态枚举策略聚合器，通过 `Congestion` 实现零虚表开销的无损热切换。
-
-### 3. 协议内核、打洞协调与运行时层
-
+- [mpath-cc](./mpath-cc)：多策略静态枚举拥塞控制引擎（`Congestion` 提升共享 `CoreState`，涵盖 `Highspeed`、`Smooth`、`Balanced`、`Fixed` 策略及热切换）。
 - [mpath-core](./mpath-core)：纯 sans-I/O 多路径 ARQ 状态机，提供独立包号空间、`FlightRing` 定长环形在途追踪、滑动位图 `RecvBitmap`、跨路径 64-bit `SNACK`、`ACK_FREQUENCY` 降频、`SkipSeq` 退休、`RELIABLE_STREAM` 旁路、微冗余尾包克隆与 `on_datagram_bytes` 零拷贝接收路径。
-- [mpath-punch](./mpath-punch)：运行时无关的打洞协调层，定义 `PunchSignal`、`PunchHost<B>`、对称 `PunchStrategy<B, H>` 与带防撞裁决、退避、黑名单及并发锁的 `PunchCoordinator`。
-- [mpath-qio](./mpath-qio)：基于 `qio` 的异步零拷贝运行时，提供 `SlabPage`、定期缩容的 `LocalSlabPool`、批量收发与 GSO 卸载、`rx_arena` 零拷贝切片、`QioUdpLink`、`QioPunchHost`、泛型多路径驱动与共享线速遥测的线程外句柄 `MpShardHandle`。
-
-### 4. 具体载体与打洞策略层
-
-- [mpath-link-udp](./mpath-link-udp)：非阻塞多端口 UDP 载体池，支持 Linux 批量收发与 `UDP_SEGMENT` 卸载。
-- [mpath-link-tcp](./mpath-link-tcp)：基于 `qio` 且泛化缓冲类型 `B` 的多流成帧 TCP 载体，声明 `RELIABLE_STREAM` 避免包级重传死锁。
-- [mpath-link-relay](./mpath-link-relay)：基于泛型 `AsyncLink<B>` 的 4 字节 `ChannelData` 复用中继载体，提供有界保新弃旧队列并同时兼容真实运行时与仿真网络。
+- [mpath-punch](./mpath-punch)：打洞协调与多策略实现，内置 `PunchStrategy`、`PunchCoordinator` 以及 Cone UDP（`0x0200`）、对称 NAT 预测扫频（`0x0300`）、TCP 同时打开（`0x0400`）策略。
+- [mpath-qio](./mpath-qio)：基于 `qio` 的单核零拷贝异步运行时与传输载体，提供 `SlabPage`、`LocalSlabPool`、批量收发与 `UDP_SEGMENT` 卸载、`rx_arena` 零拷贝切片、`QioUdpLink`、`TcpLink` / `TcpListener`、`QioPunchHost` 与 `MpShardHandle`。
 - [mpath-ssh](./mpath-ssh)：基于 `qio` 原生实现的异步 SSHv2 控制面通道，无需派生外部 `ssh` 进程即可经标准流传输 `ControlMsg`。
-- [mpath-punch-cone](./mpath-punch-cone)：基于 `PunchStrategy` 的多端口 Cone-to-Cone UDP 并发打洞策略。
-- [mpath-punch-sym](./mpath-punch-sym)：基于 `PunchStrategy` 的对称 NAT 端口预测及并发套接字数组打洞策略。
-- [mpath-punch-tcp](./mpath-punch-tcp)：基于 `PunchStrategy` 的 TCP 同时打开打洞策略。
 
-### 5. 上层同步应用
+### 同步引擎与仿真包
 
-- [msync](./msync)：基于 FastCDC 分块、范围摘要比对、零 RTT 增量直推、`Bytes` 全链路零拷贝、基于真实线速的自适应 `zstd` 透传、SSH 控制引导、操作系统随机固定多端口池（1-RTT 单入口自动发现）与解耦 UDP（默认 `4`）/ TCP（默认 `3`）并发的多路径打洞高速增量同步库与命令行工具。
-
-### 6. 确定性网络仿真层（`publish = false`）
-
-- [mpath-sim-net](./mpath-sim-net)：确定性离散事件网络仿真器，支持延迟抖动、DropTail 瓶颈、无队列 ISP 令牌桶限速、突发丢包、乱序、9 态虚拟 NAT 路由与 PCAP 导出。
-- [mpath-sim-case](./mpath-sim-case)：覆盖 400ms 高丢包广域网、70 Mbps 无队列 policer、前后台流共存、传输中路径故障切换、NAT 重绑迁移、跨洋限速叠加高丢包的实测校准、NAT 全组合打洞与 UDP 阻断切 TCP 的回归仿真场景库。
+- [msync](./msync)：基于 FastCDC 分块、范围摘要比对、零 RTT 增量直推、`Rc<[ChunkMeta]>` 与每核 SPSC `ComputePool`、自适应 `zstd` 透传、SSH 控制引导、操作系统随机固定多端口池与解耦 UDP/TCP 并发的多路径高速增量同步引擎。
+- [mpath-sim](./mpath-sim)：确定性离散事件网络仿真、ISP 令牌桶限速、`ChannelData` 复用中继 `RelayLink`、9 态虚拟 NAT 与端到端故障注入及 NAT 打洞测试包（`publish = false`）。

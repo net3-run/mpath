@@ -16,11 +16,10 @@ use bytes::Bytes;
 use getrandom::fill as rand_fill;
 use log_init::init as init_log;
 use msync::{
-  AreaSlice, CatalogEntry, Compressor, Entry, Error, PACK_BATCH_MAX, PackBatch, PackBatchBuilder,
-  Path as WillowPath, PayloadDigest, ReconciliationIndex, ReconciliationRange,
-  StandaloneSecretAuth, StreamFrameMux, SubspaceId, Summary, SyncCatalog, SyncConfig, SyncFrame,
-  SyncStats, Timestamp, bind_listener, empty_chunk_li, encode_wire_frame, payload_root, run_push,
-  serve_conn,
+  AreaSlice, CatalogEntry, Compressor, Entry, Error, PackBatch, Path as WillowPath, PayloadDigest,
+  ReconciliationIndex, ReconciliationRange, StandaloneSecretAuth, StreamFrameMux, SubspaceId,
+  Summary, SyncCatalog, SyncConfig, SyncFrame, SyncStats, Timestamp, bind_listener, empty_chunk_li,
+  encode_wire_frame, payload_root, run_push, serve_conn,
 };
 use qio::{Runtime, spawn_local};
 
@@ -244,21 +243,7 @@ fn pack_batch_encode_item_li_matches_builder_and_zero_copy_unpack() -> Void {
     ));
   }
 
-  let mut builder = PackBatchBuilder::new(PACK_BATCH_MAX);
-  for (rel_path, mtime_ns, digest, data) in &item_li {
-    assert!(
-      builder
-        .push(rel_path.clone(), *mtime_ns, *digest, data)?
-        .is_none()
-    );
-  }
-  let builder_bytes = builder
-    .finish()
-    .expect("batch must not be empty")
-    .to_bytes();
-
   let encoded = PackBatch::encode_item_li_owned(&item_li)?;
-  assert_eq!(encoded, builder_bytes);
 
   let unpacked = PackBatch::from_bytes_owned(Bytes::from(encoded.clone()))?.into_unpack()?;
   assert_eq!(unpacked.len(), ITEM_CNT);

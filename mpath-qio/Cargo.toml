@@ -18,16 +18,19 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 bytes = "1.12.2"
-ihash = "0.1.2"
+ihash.workspace = true
 libc = "0.2.191"
 mpath-cc = { version = "0.1.0", path = "../mpath-cc" }
 mpath-core = { version = "0.1.0", path = "../mpath-core" }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
-mpath-link-tcp = { version = "0.1.0", path = "../mpath-link-tcp" }
 mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
-qio = { workspace = true, features = ["chan", "sync", "udp"] }
+qio = { workspace = true, features = ["chan", "sync", "tcp", "udp"] }
+thiserror = "2"
 
 [dev-dependencies]
 aok = "0.1"
 ctor = "1"
 log_init = "0.1"
+
+[lints]
+workspace = true

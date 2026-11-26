@@ -156,7 +156,7 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
           if entry.lengthy.entry.payload_len as usize <= SMALL_FILE_MAX {
             self
               .ctx
-              .stream_small_pack_batch_li(self.conn.handle(), self.smooth_tx, &[entry], req_id)
+              .stream_small_pack_batch_li(&self.conn, self.smooth_tx, &[entry], req_id)
               .await?;
           } else {
             let mut index_li = selection.to_index_li();
@@ -165,13 +165,7 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
             }
             self
               .ctx
-              .stream_file_chunk_li(
-                self.conn.handle(),
-                self.smooth_tx,
-                req_id,
-                &entry,
-                &index_li,
-              )
+              .stream_file_chunk_li(&self.conn, self.smooth_tx, req_id, &entry, &index_li)
               .await?;
           }
         }

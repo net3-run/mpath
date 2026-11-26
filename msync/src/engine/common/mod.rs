@@ -3,11 +3,9 @@ mod rx_chunk;
 mod transfer;
 
 use std::{
+  cell::Cell,
   path::{Path as FsPath, PathBuf},
-  sync::{
-    Arc, OnceLock,
-    atomic::{AtomicU64, Ordering},
-  },
+  rc::Rc,
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -31,26 +29,30 @@ use crate::{
 pub(crate) const MAX_RX_PIPELINE: usize = 32;
 pub(crate) const MAX_EAGER_PUSH_BYTES: usize = 24 * 1024 * 1024;
 
-static NONCE_SEED: OnceLock<u64> = OnceLock::new();
-static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn seed_nonce() -> Result<u64> {
-  if let Some(&seed) = NONCE_SEED.get() {
-    return Ok(seed);
-  }
-  let mut buf = [0u8; 8];
-  rand_fill(&mut buf)?;
-  Ok(*NONCE_SEED.get_or_init(|| u64::from_le_bytes(buf)))
+thread_local! {
+  static NONCE_STATE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
 
 /// Generates a unique 64-bit nonce for staging `.msync.part.<nonce>` files.
 ///
-/// The seed is drawn once from the OS RNG; each call is a SplitMix64 step over
-/// an atomic counter, avoiding a syscall per nonce while staying collision-free.
+/// The seed is drawn once per thread from the OS RNG; each call advances a
+/// local counter through SplitMix64 without syscalls or atomics.
 pub fn random_nonce() -> Result<u64> {
-  let seed = seed_nonce()?;
-  let seq = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
-  let mut z = seed.wrapping_add(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+  let (mut seed, mut seq) = NONCE_STATE.get();
+  if seq == 0 {
+    let mut buf = [0u8; 8];
+    rand_fill(&mut buf)?;
+    seed = u64::from_le_bytes(buf);
+    seq = 1;
+  }
+  let cur_seq = seq;
+  let mut next_seq = seq.wrapping_add(1);
+  if next_seq == 0 {
+    next_seq = 1;
+  }
+  NONCE_STATE.set((seed, next_seq));
+
+  let mut z = seed.wrapping_add(cur_seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
   z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
   z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
   Ok(z ^ (z >> 31))
@@ -143,7 +145,7 @@ pub struct ActiveFileDownload {
   pub part_path: PathBuf,
   pub part_file: File,
   pub entry: Entry,
-  pub chunk_li: Arc<[ChunkMeta]>,
+  pub chunk_li: Rc<[ChunkMeta]>,
   pub missing_idx_set: HashSet<u32>,
   pub mtime_ns: u64,
 }

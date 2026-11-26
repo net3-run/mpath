@@ -3,7 +3,8 @@ use std::num::NonZeroU8;
 use ihash::HashMap;
 use log::debug;
 use mpath_core::StreamClass;
-use mpath_qio::MpShardHandle;
+use mpath_link::AsyncLink;
+use mpath_qio::{QioMpConn, SlabPage};
 
 use crate::{
   Result,
@@ -22,8 +23,8 @@ const RBSR_BRANCH_FACTOR: NonZeroU8 = match NonZeroU8::new(4) {
   None => NonZeroU8::MIN,
 };
 
-pub(crate) struct ServerPeer<'a, A: SyncAuth> {
-  pub handle: &'a MpShardHandle,
+pub(crate) struct ServerPeer<'a, L: AsyncLink<SlabPage> + 'static, A: SyncAuth> {
+  pub conn: &'a QioMpConn<L>,
   pub ctrl_tx: u32,
   pub auth: &'a A,
   pub session: &'a AuthSession,
@@ -37,13 +38,14 @@ pub(crate) struct ChunkNeedReq {
   pub selection: ChunkSelection,
 }
 
-pub(crate) async fn handle_rbsr_req<A: SyncAuth>(
+pub(crate) async fn handle_rbsr_req<L: AsyncLink<SlabPage> + 'static, A: SyncAuth>(
   ctx: &mut TransferCtx,
-  peer: &ServerPeer<'_, A>,
+  peer: &ServerPeer<'_, L, A>,
   req_id: u32,
   slice: &AreaSlice,
   summary: Summary,
 ) -> Result<()> {
+  let handle = peer.conn.handle();
   let local_sum = ctx.catalog.summarise_slice(slice);
   if local_sum == summary {
     for entry in ctx.catalog.iter_slice(slice) {
@@ -54,13 +56,12 @@ pub(crate) async fn handle_rbsr_req<A: SyncAuth>(
     }
     ctx
       .send_frame(
-        peer.handle,
+        handle,
         peer.ctrl_tx,
         &SyncFrame::RbsrRangeResp {
           req_id,
           matched: true,
           subslice_li: Vec::new(),
-          leaf_entry_li: Vec::new(),
         },
       )
       .await?;
@@ -68,13 +69,12 @@ pub(crate) async fn handle_rbsr_req<A: SyncAuth>(
     send_slice_manifest(ctx, peer, slice, req_id).await?;
     ctx
       .send_frame(
-        peer.handle,
+        handle,
         peer.ctrl_tx,
         &SyncFrame::RbsrRangeResp {
           req_id,
           matched: false,
           subslice_li: Vec::new(),
-          leaf_entry_li: Vec::new(),
         },
       )
       .await?;
@@ -84,26 +84,24 @@ pub(crate) async fn handle_rbsr_req<A: SyncAuth>(
       send_slice_manifest(ctx, peer, slice, req_id).await?;
       ctx
         .send_frame(
-          peer.handle,
+          handle,
           peer.ctrl_tx,
           &SyncFrame::RbsrRangeResp {
             req_id,
             matched: false,
             subslice_li: Vec::new(),
-            leaf_entry_li: Vec::new(),
           },
         )
         .await?;
     } else {
       ctx
         .send_frame(
-          peer.handle,
+          handle,
           peer.ctrl_tx,
           &SyncFrame::RbsrRangeResp {
             req_id,
             matched: false,
             subslice_li,
-            leaf_entry_li: Vec::new(),
           },
         )
         .await?;
@@ -112,43 +110,9 @@ pub(crate) async fn handle_rbsr_req<A: SyncAuth>(
   Ok(())
 }
 
-pub(crate) async fn handle_fetch_meta_req<A: SyncAuth>(
+pub(crate) async fn handle_chunk_need<L: AsyncLink<SlabPage> + 'static, A: SyncAuth>(
   ctx: &mut TransferCtx,
-  peer: &ServerPeer<'_, A>,
-  req_id: u32,
-  path_prefix: &WillowPath,
-) -> Result<()> {
-  let meta_li: Vec<SyncEntryMeta> = ctx
-    .catalog
-    .iter_prefix(path_prefix)
-    .filter(|e| peer.auth.can_read(peer.session, &e.lengthy.entry.path))
-    .map(|e| e.to_sync_meta())
-    .collect();
-  let entry_cnt = meta_li.len() as u64;
-  let total_byte_cnt: u64 = meta_li
-    .iter()
-    .filter(|m| !m.tombstone)
-    .map(|m| m.lengthy.entry.payload_len)
-    .sum();
-  ctx
-    .send_manifest_batch_li(peer.handle, peer.ctrl_tx, &meta_li, req_id)
-    .await?;
-  ctx
-    .send_frame(
-      peer.handle,
-      peer.ctrl_tx,
-      &SyncFrame::FetchMetaDone {
-        req_id,
-        entry_cnt,
-        total_byte_cnt,
-      },
-    )
-    .await
-}
-
-pub(crate) async fn handle_chunk_need<A: SyncAuth>(
-  ctx: &mut TransferCtx,
-  peer: &ServerPeer<'_, A>,
+  peer: &ServerPeer<'_, L, A>,
   seed_policy: SeedPolicy,
   req_stream_map: &mut HashMap<u32, u32>,
   small_need_li: &mut Vec<(StreamClass, CatalogEntry)>,
@@ -162,10 +126,11 @@ pub(crate) async fn handle_chunk_need<A: SyncAuth>(
     selection,
   } = req;
   debug!("server: ChunkNeed req={req_id} path={path}");
+  let handle = peer.conn.handle();
   if !peer.auth.can_read(peer.session, &path) {
     ctx
       .send_frame(
-        peer.handle,
+        handle,
         peer.ctrl_tx,
         &SyncFrame::ErrorMsg {
           code: 403,
@@ -178,7 +143,7 @@ pub(crate) async fn handle_chunk_need<A: SyncAuth>(
   if !peer.auth.can_seed(peer.session, seed_policy) {
     ctx
       .send_frame(
-        peer.handle,
+        handle,
         peer.ctrl_tx,
         &SyncFrame::ErrorMsg {
           code: 403,
@@ -191,7 +156,7 @@ pub(crate) async fn handle_chunk_need<A: SyncAuth>(
   let Some(entry) = ctx.catalog.get(&path).cloned() else {
     ctx
       .send_frame(
-        peer.handle,
+        handle,
         peer.ctrl_tx,
         &SyncFrame::ErrorMsg {
           code: 404,
@@ -207,7 +172,7 @@ pub(crate) async fn handle_chunk_need<A: SyncAuth>(
   {
     ctx
       .send_frame(
-        peer.handle,
+        handle,
         peer.ctrl_tx,
         &SyncFrame::ErrorMsg {
           code: 404,
@@ -232,7 +197,7 @@ pub(crate) async fn handle_chunk_need<A: SyncAuth>(
   let out_stream = match req_stream_map.get(&req_id) {
     Some(&s) => s,
     None => {
-      let s = peer.handle.open_stream(stream_class, false).await?;
+      let s = handle.open_stream(stream_class, false).await?;
       req_stream_map.insert(req_id, s);
       s
     }
@@ -242,14 +207,14 @@ pub(crate) async fn handle_chunk_need<A: SyncAuth>(
     index_li = (0..u32::try_from(entry.chunk_li.len()).unwrap_or(u32::MAX)).collect();
   }
   ctx
-    .stream_file_chunk_li(peer.handle, out_stream, req_id, &entry, &index_li)
+    .stream_file_chunk_li(peer.conn, out_stream, req_id, &entry, &index_li)
     .await?;
   Ok(false)
 }
 
-async fn send_slice_manifest<A: SyncAuth>(
+async fn send_slice_manifest<L: AsyncLink<SlabPage> + 'static, A: SyncAuth>(
   ctx: &mut TransferCtx,
-  peer: &ServerPeer<'_, A>,
+  peer: &ServerPeer<'_, L, A>,
   slice: &AreaSlice,
   base_batch_id: u32,
 ) -> Result<()> {
@@ -260,13 +225,13 @@ async fn send_slice_manifest<A: SyncAuth>(
     .map(|e| e.to_sync_meta())
     .collect();
   ctx
-    .send_manifest_batch_li(peer.handle, peer.ctrl_tx, &meta_li, base_batch_id)
+    .send_manifest_batch_li(peer.conn.handle(), peer.ctrl_tx, &meta_li, base_batch_id)
     .await
 }
 
-pub(crate) async fn flush_small_need(
+pub(crate) async fn flush_small_need<L: AsyncLink<SlabPage> + 'static>(
   ctx: &mut TransferCtx,
-  handle: &MpShardHandle,
+  conn: &QioMpConn<L>,
   high_tx: u32,
   smooth_tx: u32,
   small_need_li: Vec<(StreamClass, CatalogEntry)>,
@@ -286,7 +251,7 @@ pub(crate) async fn flush_small_need(
     *next_batch_id = next_batch_id.wrapping_add(16);
     let stream = stream_for_class(high_tx, smooth_tx, StreamClass::Highspeed);
     ctx
-      .stream_small_pack_batch_li(handle, stream, &high_li, start_id)
+      .stream_small_pack_batch_li(conn, stream, &high_li, start_id)
       .await?;
   }
   if !smooth_li.is_empty() {
@@ -294,7 +259,7 @@ pub(crate) async fn flush_small_need(
     *next_batch_id = next_batch_id.wrapping_add(16);
     let stream = stream_for_class(high_tx, smooth_tx, StreamClass::Smooth);
     ctx
-      .stream_small_pack_batch_li(handle, stream, &smooth_li, start_id)
+      .stream_small_pack_batch_li(conn, stream, &smooth_li, start_id)
       .await?;
   }
   Ok(())

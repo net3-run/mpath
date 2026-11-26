@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::rc::Rc;
 
 use bytes::Bytes;
 use ihash::HashSet;
@@ -171,7 +171,7 @@ impl TransferCtx {
       self.catalog.put(CatalogEntry::live(
         finished.entry,
         total_len,
-        Arc::clone(&finished.chunk_li),
+        Rc::clone(&finished.chunk_li),
       ));
       self.baseline.set(finished.rel_path.clone(), digest);
       self.cache.upsert(

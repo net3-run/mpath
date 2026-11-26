@@ -1,8 +1,3 @@
-use std::sync::{
-  Arc,
-  atomic::{AtomicU64, Ordering},
-};
-
 use bytes::Bytes;
 use mpath_cc::CongestionMode;
 use mpath_core::{Chunk, Error, Result, StreamClass, wire::CloseReason};
@@ -30,18 +25,16 @@ pub(crate) type CmdTx = MAsyncTx<mpsc::Ring<ShardCmd>>;
 pub(crate) type CmdRx = Rx<mpsc::Ring<ShardCmd>>;
 pub(crate) type ChunkTx = MTx<mpsc::Ring<Chunk>>;
 pub(crate) type ChunkRx = AsyncRx<mpsc::Ring<Chunk>>;
-/// Driver wakeup signal: RX tasks and shard senders `try_send(())`, the driver awaits the rx.
+/// Driver wakeup signal from cross-core shard callers.
 pub(crate) type SigTx = MTx<mpsc::Ring<()>>;
 pub(crate) type SigRx = AsyncRx<mpsc::Ring<()>>;
 
-/// Handle handed to CPU-pinned worker threads: sends `Bytes` chunks and
-/// lane-switch commands by value with hard backpressure, receives delivered
-/// chunks; both ends are bounded so memory stays capped.
+/// Handle handed to worker tasks: sends `Bytes` chunks and lane-switch
+/// commands by value with hard backpressure and receives delivered chunks.
 pub struct MpShardHandle {
   cmd_tx: CmdTx,
   chunk_rx: ChunkRx,
   sig_tx: SigTx,
-  wire_rate_bps: Arc<AtomicU64>,
 }
 
 const SHARD_CMD_CAP: usize = 128;
@@ -57,24 +50,12 @@ pub(crate) fn shard_pair_full() -> (CmdTx, CmdRx, ChunkTx, ChunkRx, SigTx, SigRx
 impl MpShardHandle {
   /// Assembles the handle from reactor-side channel ends.
   #[must_use]
-  pub(crate) fn from_parts(
-    cmd_tx: CmdTx,
-    chunk_rx: ChunkRx,
-    sig_tx: SigTx,
-    wire_rate_bps: Arc<AtomicU64>,
-  ) -> Self {
+  pub(crate) fn from_parts(cmd_tx: CmdTx, chunk_rx: ChunkRx, sig_tx: SigTx) -> Self {
     Self {
       cmd_tx,
       chunk_rx,
       sig_tx,
-      wire_rate_bps,
     }
-  }
-
-  /// Latest driver-published aggregate wire throughput estimate (bytes/s).
-  #[must_use]
-  pub fn wire_rate_bps(&self) -> u64 {
-    self.wire_rate_bps.load(Ordering::Relaxed)
   }
 
   fn wake(&self) {

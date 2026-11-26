@@ -76,10 +76,10 @@ pub fn derive_key(domain: &str, material: &[u8]) -> [u8; 32] {
   *h.finalize().as_bytes()
 }
 
-/// Computes the plain BLAKE3 root digest of `data` using `b3_tree`.
+/// Computes the plain BLAKE3 root digest of `data`.
 #[must_use]
 pub fn payload_root(data: &[u8]) -> PayloadDigest {
-  PayloadDigest::from(b3_tree::hash(data))
+  PayloadDigest::from(*blake3::hash(data).as_bytes())
 }
 
 /// Verifies `data` matches its expected root digest.

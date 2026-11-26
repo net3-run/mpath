@@ -19,16 +19,13 @@ use mpath_codec::{
 use mpath_core::Role;
 use mpath_ctl::{ControlChannel, ControlMsg, decode_payload, encode_payload_vec};
 use mpath_link::{LinkAddr, LinkId};
-use mpath_link_tcp::TcpLink;
 use mpath_nat::NatType;
 use mpath_punch::{
-  Candidate, CtlPunchSignal, Either, GlareRole, PunchContext, PunchCoordinator, PunchHost,
-  PunchMethod, PunchProfile, PunchedPath, Result as PunchResult, select2,
+  Candidate, ConePuncher, CtlPunchSignal, Either, GlareRole, PunchContext, PunchCoordinator,
+  PunchHost, PunchMethod, PunchProfile, PunchedPath, Result as PunchResult, SymPuncher, TcpPuncher,
+  select2,
 };
-use mpath_punch_cone::ConePuncher;
-use mpath_punch_sym::SymPuncher;
-use mpath_punch_tcp::TcpPuncher;
-use mpath_qio::{QioLink, QioMpConn, QioPunchHost, QioUdpLink, SlabPage};
+use mpath_qio::{QioLink, QioMpConn, QioPunchHost, QioUdpLink, SlabPage, TcpLink};
 use qio::{
   buf::{ReadRentExt, WriteRentExt},
   net::current_net_core,
@@ -630,13 +627,13 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
     .await;
 
     let use_tcp = exchange_carrier_ready(ctl, punch_res.is_err(), cfg.io_timeout).await?;
-    if !use_tcp && let Ok(paths) = punch_res {
-      path_li = Some(paths);
+    if !use_tcp && let Ok(found) = punch_res {
+      path_li = Some(found);
     }
   }
 
   let final_path_li = match path_li {
-    Some(paths) => paths,
+    Some(found) => found,
     None => {
       let Some(rip) = peer_ip else {
         return Err(Error::Protocol);
@@ -868,13 +865,13 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
     .await;
 
     let use_tcp = exchange_carrier_ready(ctl, punch_res.is_err(), base_cfg.io_timeout).await?;
-    if !use_tcp && let Ok(paths) = punch_res {
-      path_li = Some(paths);
+    if !use_tcp && let Ok(found) = punch_res {
+      path_li = Some(found);
     }
   }
 
   let final_path_li = match path_li {
-    Some(paths) => paths,
+    Some(found) => found,
     None => {
       let expected_tok = derive_key(DOMAIN_TCP_AUTH, &req.secret);
       let tcp_cnt = base_cfg.tcp_conn_cnt.clamp(1, MAX_TCP_CONN_CNT);

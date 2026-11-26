@@ -3,7 +3,7 @@ mod handler;
 mod watch;
 
 use std::{
-  sync::Arc,
+  rc::Rc,
   time::{Duration, Instant},
 };
 
@@ -15,18 +15,16 @@ use mpath_qio::{QioMpConn, QioUdpLink};
 
 use crate::{
   Error, Result,
-  auth::{SeedPolicy, SyncAuth},
+  auth::SyncAuth,
   catalog::CatalogEntry,
-  chunk::{SMALL_FILE_MAX, empty_chunk_li},
+  chunk::{SMALL_FILE_MAX, build_delta_plan, empty_chunk_li},
   engine::{
     SyncConfig, SyncStats,
     common::{TransferCtx, random_nonce},
   },
   ignore::IgnoreFilter,
   model::{LengthyEntry, Path as WillowPath, SubspaceId},
-  pipeline::{
-    ComputeOutput, ComputeTask, async_remove_optional, async_write_atomic, is_valid_sync_rel,
-  },
+  pipeline::{async_remove_optional, async_write_atomic, is_valid_sync_rel},
   proto::{ChunkSelection, SyncFrame},
   space::{SyncScope, rel_to_fs_path, willow_to_rel_path},
 };
@@ -85,25 +83,6 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
       self.drive_once(self.cfg.io_timeout).await?;
     }
 
-    if self.cfg.seed_policy != SeedPolicy::Off {
-      let digest_li = self
-        .ctx
-        .catalog
-        .seedable_digest_li(&self.scope.area.path_prefix);
-      self
-        .ctx
-        .send_frame(
-          self.conn.handle(),
-          self.ctrl_tx,
-          &SyncFrame::SeedOffer {
-            seed_policy: self.cfg.seed_policy,
-            area: self.scope.area.clone(),
-            digest_li,
-          },
-        )
-        .await?;
-    }
-
     self.ctx.save_local_state().await?;
     Ok(self.stats())
   }
@@ -158,22 +137,9 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
       .catalog
       .get(path)
       .filter(|e| e.lengthy.is_complete())
-      .map(|e| Arc::clone(&e.chunk_li))
+      .map(|e| Rc::clone(&e.chunk_li))
       .unwrap_or_else(empty_chunk_li);
-    let job_id = self.ctx.pool.next_id();
-    self
-      .ctx
-      .pool
-      .submit(ComputeTask::BuildDelta {
-        job_id,
-        rel_path: rel.clone(),
-        remote_chunk_li: Arc::clone(&entry.chunk_li),
-        local_chunk_li,
-      })
-      .await?;
-    let ComputeOutput::BuildDelta { plan, .. } = self.ctx.pool.recv_job(job_id).await? else {
-      return Err(Error::Protocol);
-    };
+    let plan = build_delta_plan(&entry.chunk_li, &local_chunk_li);
 
     if let Some(active) = self.ctx.begin_delta_download(&entry, &plan).await? {
       let selection = ChunkSelection::from_missing(&plan.missing_index_li, plan.total_chunk_cnt);

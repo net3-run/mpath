@@ -6,8 +6,8 @@ use ignore::Error as IgnoreError;
 use mpath_codec::Error as CodecError;
 use mpath_core::Error as MpError;
 use mpath_ctl::Error as CtlError;
-use mpath_link_tcp::Error as TcpError;
 use mpath_punch::Error as PunchError;
+use mpath_qio::TcpError;
 #[cfg(feature = "cli")]
 use mpath_ssh::Error as SshError;
 use thiserror::Error as ThisError;

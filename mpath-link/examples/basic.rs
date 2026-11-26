@@ -1,5 +1,4 @@
-//! Demonstrates constructing and round-tripping `LinkAddr`, `LinkMeta` and
-//! inspecting the `DatagramLink` trait boundary.
+//! Demonstrates constructing and round-tripping `LinkAddr` and `LinkMeta`.
 
 use std::net::SocketAddr;
 

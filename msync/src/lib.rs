@@ -23,7 +23,7 @@ pub mod cli;
 #[cfg(feature = "cli")]
 pub mod runner;
 
-pub use auth::{AuthChallenge, AuthSession, SeedPolicy, StandaloneSecretAuth, SyncAuth};
+pub use auth::{AuthSession, SeedPolicy, StandaloneSecretAuth, SyncAuth};
 pub use bootstrap::{
   MSG_SYNC_SETUP, MSG_SYNC_SETUP_ACK, MSG_SYNC_TCP_READY, SyncSetupAck, SyncSetupReq,
   bootstrap_client_over_ctl, bootstrap_server_over_ctl, resolve_server_root,
@@ -55,9 +55,7 @@ pub use proto::{
   ChunkSelection, ConflictPolicy, PROTO_VERSION, StreamFrameMux, SyncEntryMeta, SyncFrame,
   SyncMode, SyncPathRule, SyncRuleKind, TombstoneMeta, encode_manifest_list, encode_wire_frame,
 };
-pub use slab::{
-  Compressor, PACK_BATCH_MAX, PACK_BATCH_TARGET, PackBatch, PackBatchBuilder, PackBatchEntry,
-};
+pub use slab::{Compressor, PACK_BATCH_MAX, PACK_BATCH_TARGET, PackBatch, PackBatchEntry};
 pub use space::{
   BaselineMap, ConflictOutcome, SyncScope, compare_lww, make_conflict_rel_path, rel_to_fs_path,
   resolve_entry, willow_to_rel_path,

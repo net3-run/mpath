@@ -2,7 +2,7 @@ mod fs_io;
 mod pool;
 mod worker;
 
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 use bytes::Bytes;
 pub(crate) use fs_io::{
@@ -11,21 +11,20 @@ pub(crate) use fs_io::{
   async_sync_part, async_write_atomic, async_write_atomic_batch, async_write_chunk,
   is_valid_sync_rel,
 };
-use ihash::HashSet;
 pub use pool::ComputePool;
 use qio::{
   PlatPlatform, Runtime, RuntimeBuilder,
   topo::{Platform, Topology},
 };
+pub use worker::apply_baseline_delete;
 
 use crate::{
   Result,
   catalog::CatalogEntry,
-  chunk::{ChunkCache, ChunkMeta, DeltaPlan},
-  ignore::{IgnoreConfig, IgnoreFilter},
-  model::{Path as WillowPath, PayloadDigest, SubspaceId},
+  chunk::ChunkMeta,
+  ignore::{IgnoreConfig, IgnoreFilter, ScannedFile},
+  model::{Path as WillowPath, PayloadDigest},
   slab::PackBatchEntry,
-  space::BaselineMap,
 };
 
 pub(crate) const JOB_QUEUE_CAP: usize = 256;
@@ -45,38 +44,25 @@ pub fn build_io_runtime(pin_cpu: bool) -> Result<Runtime> {
   Ok(Runtime::new()?)
 }
 
-/// One locally indexed entry produced by a background scan worker.
+/// One locally indexed entry produced by tree walk + chunk fan-out.
 #[derive(Clone, Debug)]
 pub struct LocalIndexedEntry {
   pub rel_path: String,
   pub entry: CatalogEntry,
-  pub mtime_ns: u64,
 }
 
 /// Compute work dispatched from the Core 0 `qio` reactor to pinned worker threads.
 pub enum ComputeTask {
-  ScanTree {
+  WalkTree {
     job_id: u64,
     root: PathBuf,
     subdir: Option<WillowPath>,
     ignore_cfg: IgnoreConfig,
-    subspace: SubspaceId,
-    cache: ChunkCache,
   },
-  BaselineDelete {
+  ChunkFile {
     job_id: u64,
-    filter: IgnoreFilter,
-    subdir: Option<WillowPath>,
-    baseline: BaselineMap,
-    seen_rel: HashSet<String>,
-    subspace: SubspaceId,
-    ts_ns: u64,
-  },
-  BuildDelta {
-    job_id: u64,
-    rel_path: String,
-    remote_chunk_li: Arc<[ChunkMeta]>,
-    local_chunk_li: Arc<[ChunkMeta]>,
+    idx: usize,
+    path: PathBuf,
   },
   CompressChunk {
     job_id: u64,
@@ -129,19 +115,14 @@ pub enum ComputeTask {
 
 /// Result returned from a compute worker back to the Core 0 reactor.
 pub enum ComputeOutput {
-  ScanTree {
+  WalkTree {
     job_id: u64,
-    cache: ChunkCache,
-    result: Result<(Vec<LocalIndexedEntry>, IgnoreFilter)>,
+    result: Result<(Vec<ScannedFile>, IgnoreFilter)>,
   },
-  BaselineDelete {
+  ChunkFile {
     job_id: u64,
-    tombstone_li: Vec<CatalogEntry>,
-  },
-  BuildDelta {
-    job_id: u64,
-    rel_path: String,
-    plan: DeltaPlan,
+    idx: usize,
+    result: Result<(PayloadDigest, Vec<ChunkMeta>)>,
   },
   CompressChunk {
     job_id: u64,
@@ -194,9 +175,8 @@ impl ComputeOutput {
   #[must_use]
   pub const fn job_id(&self) -> u64 {
     match self {
-      Self::ScanTree { job_id, .. }
-      | Self::BaselineDelete { job_id, .. }
-      | Self::BuildDelta { job_id, .. }
+      Self::WalkTree { job_id, .. }
+      | Self::ChunkFile { job_id, .. }
       | Self::CompressChunk { job_id, .. }
       | Self::DecompressChunk { job_id, .. }
       | Self::CompressBlob { job_id, .. }

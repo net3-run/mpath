@@ -1,11 +1,4 @@
-use std::{
-  path::Path as FsPath,
-  sync::{
-    Arc,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
-  },
-  thread,
-};
+use std::path::Path as FsPath;
 
 use bytes::Bytes;
 use ihash::HashSet;
@@ -13,87 +6,36 @@ use ihash::HashSet;
 use crate::{
   Error, Result,
   catalog::CatalogEntry,
-  chunk::{
-    ChunkCache, ChunkMeta, FileChunkIndex, SMALL_FILE_MAX, build_delta_plan,
-    chunk_file_streaming_with_buf, empty_chunk_li, verify_chunk_digest, verify_file_root,
-  },
-  ignore::{IgnoreConfig, IgnoreFilter, is_reserved_rel},
+  chunk::{SMALL_FILE_MAX, chunk_file_streaming_with_buf, verify_chunk_digest, verify_file_root},
+  ignore::{IgnoreConfig, IgnoreFilter, ScannedFile, is_reserved_rel},
   model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
-  pipeline::{ComputeOutput, ComputeTask, LocalIndexedEntry},
+  pipeline::{ComputeOutput, ComputeTask},
   slab::{Compressor, DECODE_LIMIT_MAX, PACK_BATCH_MAX, PackBatch, PackBatchEntry},
   space::BaselineMap,
 };
 
-/// A scanned file joined with its freshly computed chunk index: scan slot, root digest, chunks.
-type HashedFile = (usize, PayloadDigest, Arc<[ChunkMeta]>);
-
 pub(crate) fn execute_task(
   task: ComputeTask,
   compressor: &mut Compressor,
-  net_speed: &AtomicU64,
-  in_flight: &AtomicUsize,
-  worker_cnt: usize,
+  small_buf: &mut Vec<u8>,
+  speed_bps: u64,
+  fast_only: bool,
 ) -> ComputeOutput {
-  let speed_bps = net_speed.load(Ordering::Relaxed);
-  let fast_only = in_flight.load(Ordering::Acquire) >= worker_cnt.saturating_mul(2);
   match task {
-    ComputeTask::ScanTree {
+    ComputeTask::WalkTree {
       job_id,
       root,
       subdir,
       ignore_cfg,
-      subspace,
-      cache,
-    } => {
-      let (cache, result) = scan_tree_worker(
-        &root,
-        subdir.as_ref(),
-        ignore_cfg,
-        subspace,
-        cache,
-        worker_cnt,
-      );
-      ComputeOutput::ScanTree {
-        job_id,
-        cache,
-        result,
-      }
-    }
-    ComputeTask::BaselineDelete {
+    } => ComputeOutput::WalkTree {
       job_id,
-      filter,
-      subdir,
-      baseline,
-      seen_rel,
-      subspace,
-      ts_ns,
-    } => {
-      let tombstone_li = apply_baseline_delete(
-        &filter,
-        subdir.as_ref(),
-        &baseline,
-        &seen_rel,
-        subspace,
-        ts_ns,
-      );
-      ComputeOutput::BaselineDelete {
-        job_id,
-        tombstone_li,
-      }
-    }
-    ComputeTask::BuildDelta {
+      result: walk_tree_worker(&root, subdir.as_ref(), ignore_cfg),
+    },
+    ComputeTask::ChunkFile { job_id, idx, path } => ComputeOutput::ChunkFile {
       job_id,
-      rel_path,
-      remote_chunk_li,
-      local_chunk_li,
-    } => {
-      let plan = build_delta_plan(&remote_chunk_li, &local_chunk_li);
-      ComputeOutput::BuildDelta {
-        job_id,
-        rel_path,
-        plan,
-      }
-    }
+      idx,
+      result: chunk_file_streaming_with_buf(&path, small_buf),
+    },
     ComputeTask::CompressChunk {
       job_id,
       req_id,
@@ -234,113 +176,17 @@ pub fn apply_baseline_delete(
   tombstone_li
 }
 
-/// Scans the local tree, always returning the (possibly updated) cache so the
-/// caller can restore it even when the scan fails.
-fn scan_tree_worker(
+/// Walks `root` (or `subdir`) and returns discovered files paired with the
+/// preloaded [`IgnoreFilter`] without hashing file contents yet.
+fn walk_tree_worker(
   root: &FsPath,
   subdir: Option<&WillowPath>,
   ignore_cfg: IgnoreConfig,
-  subspace: SubspaceId,
-  mut cache: ChunkCache,
-  worker_cnt: usize,
-) -> (ChunkCache, Result<(Vec<LocalIndexedEntry>, IgnoreFilter)>) {
-  let result = scan_tree_inner(root, subdir, ignore_cfg, subspace, &mut cache, worker_cnt);
-  (cache, result)
-}
-
-fn scan_tree_inner(
-  root: &FsPath,
-  subdir: Option<&WillowPath>,
-  ignore_cfg: IgnoreConfig,
-  subspace: SubspaceId,
-  cache: &mut ChunkCache,
-  worker_cnt: usize,
-) -> Result<(Vec<LocalIndexedEntry>, IgnoreFilter)> {
-  const PARALLEL_HASH_MIN_CNT: usize = 32;
-  const PARALLEL_HASH_THREADS_MAX: usize = 4;
-
+) -> Result<(Vec<ScannedFile>, IgnoreFilter)> {
   let mut filter = IgnoreFilter::new(root, ignore_cfg)?;
   filter.preload_gitignore(subdir);
   let scanned_li = filter.walk(subdir)?;
-  let mut slot_li: Vec<Option<(PayloadDigest, Arc<[ChunkMeta]>)>> = vec![None; scanned_li.len()];
-  let mut miss_idx_li = Vec::new();
-  for (idx, file) in scanned_li.iter().enumerate() {
-    if let Some(cached) = cache.get_if_fresh(&file.rel_path, file.mtime_ns, file.size) {
-      slot_li[idx] = Some((cached.root_digest, Arc::clone(&cached.chunk_li)));
-    } else {
-      miss_idx_li.push(idx);
-    }
-  }
-
-  let scan_threads = worker_cnt.min(PARALLEL_HASH_THREADS_MAX);
-  let hashed_li: Vec<HashedFile> = if miss_idx_li.len() > PARALLEL_HASH_MIN_CNT && scan_threads > 1
-  {
-    let chunk_cnt = miss_idx_li.len().div_ceil(scan_threads);
-    thread::scope(|scope| -> Result<Vec<HashedFile>> {
-      let mut handle_li = Vec::with_capacity(scan_threads);
-      for slice in miss_idx_li.chunks(chunk_cnt) {
-        let scanned_ref = &scanned_li;
-        handle_li.push(scope.spawn(move || {
-          let mut part = Vec::with_capacity(slice.len());
-          let mut small_buf = Vec::with_capacity(SMALL_FILE_MAX);
-          for &idx in slice {
-            let (digest, chunk_li) =
-              chunk_file_streaming_with_buf(&scanned_ref[idx].abs_path, &mut small_buf)?;
-            part.push((idx, digest, chunk_li));
-          }
-          Result::Ok(part)
-        }));
-      }
-      let mut merged = Vec::with_capacity(miss_idx_li.len());
-      for handle in handle_li {
-        let part = handle.join().map_err(|_| Error::ChannelClosed)??;
-        merged.extend(part);
-      }
-      Ok(merged)
-    })?
-  } else {
-    let mut part = Vec::with_capacity(miss_idx_li.len());
-    let mut small_buf = Vec::with_capacity(SMALL_FILE_MAX);
-    for idx in miss_idx_li {
-      let (digest, chunk_li) =
-        chunk_file_streaming_with_buf(&scanned_li[idx].abs_path, &mut small_buf)?;
-      part.push((idx, digest, chunk_li));
-    }
-    part
-  };
-
-  for (idx, digest, chunk_li) in hashed_li {
-    let file = &scanned_li[idx];
-    cache.upsert(
-      file.rel_path.clone(),
-      FileChunkIndex {
-        mtime_ns: file.mtime_ns,
-        size: file.size,
-        root_digest: digest,
-        chunk_li: Arc::clone(&chunk_li),
-      },
-    );
-    slot_li[idx] = Some((digest, chunk_li));
-  }
-
-  let mut out = Vec::with_capacity(scanned_li.len());
-  for (file, hash_opt) in scanned_li.into_iter().zip(slot_li) {
-    let (root_digest, chunk_li) =
-      hash_opt.unwrap_or_else(|| (PayloadDigest::ZERO, empty_chunk_li()));
-    let entry = Entry::new(
-      subspace,
-      file.willow_path,
-      Timestamp::new(file.mtime_ns),
-      file.size,
-      root_digest,
-    );
-    out.push(LocalIndexedEntry {
-      rel_path: file.rel_path,
-      entry: CatalogEntry::live(entry, file.size, chunk_li),
-      mtime_ns: file.mtime_ns,
-    });
-  }
-  Ok((out, filter))
+  Ok((scanned_li, filter))
 }
 
 fn pack_batch_worker(

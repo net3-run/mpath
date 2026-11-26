@@ -7,11 +7,7 @@ use std::{
   mem,
   pin::{Pin, pin},
   rc::Rc,
-  sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-  },
-  task::{Context, Poll, Waker},
+  task::{Context, Poll},
   time::{Duration, Instant},
 };
 
@@ -23,16 +19,17 @@ use mpath_core::{
   wire::{CloseReason, PacketKind},
 };
 use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkKind};
+use mpath_punch::select2;
 use qio::{
   chan::{OneshotTx, TryRecvErr, TrySendErr},
   spawn_local,
-  sync::{AbortFut, AbortSource},
+  sync::{AbortFut, AbortSource, Notify},
   time::{sleep, timeout_at},
   yield_now,
 };
 
 use super::{
-  shard::{CmdRx, ShardCmd, SigRx, SigTx},
+  shard::{CmdRx, ShardCmd, SigRx},
   slab::{LocalSlabPool, SlabPage},
 };
 
@@ -106,9 +103,7 @@ pub(crate) struct ConnView {
   pub state: Cell<u8>,
   pub conv: Cell<u32>,
   pub stats: RefCell<SessionStats>,
-  /// Latest aggregate wire throughput estimate shared with the shard handle.
-  wire_rate_bps: Arc<AtomicU64>,
-  waker_li: RefCell<Vec<Waker>>,
+  pub state_notify: Notify,
 }
 
 impl ConnView {
@@ -117,20 +112,7 @@ impl ConnView {
       state: Cell::new(0),
       conv: Cell::new(0),
       stats: RefCell::new(SessionStats::default()),
-      wire_rate_bps: Arc::new(AtomicU64::new(0)),
-      waker_li: RefCell::new(Vec::new()),
-    }
-  }
-
-  /// Shared throughput slot handed to the cross-core shard handle.
-  pub fn wire_rate_arc(&self) -> Arc<AtomicU64> {
-    Arc::clone(&self.wire_rate_bps)
-  }
-
-  pub fn register_waiter(&self, waker: &Waker) {
-    let mut waker_li = self.waker_li.borrow_mut();
-    if !waker_li.iter().any(|w| w.will_wake(waker)) {
-      waker_li.push(waker.clone());
+      state_notify: Notify::new(),
     }
   }
 
@@ -142,20 +124,9 @@ impl ConnView {
       SessionState::Closed(_) => 2,
     };
     self.state.set(next_state);
-    let st = session.stats();
-    // Prefer the measured delivery rate; fall back to half the pacing target
-    // before the first delivery sample exists.
-    let rate_bps = if st.delivery_rate_bps > 0 {
-      st.delivery_rate_bps
-    } else {
-      st.pacing_rate_bps / 2
-    };
-    self.wire_rate_bps.store(rate_bps, Ordering::Relaxed);
-    self.stats.replace(st);
+    self.stats.replace(session.stats());
     if next_state != 0 {
-      for waker in self.waker_li.borrow_mut().drain(..) {
-        waker.wake();
-      }
+      self.state_notify.notify_waiter_li();
     }
   }
 
@@ -207,11 +178,11 @@ pub(crate) struct Core<L: AsyncLink<SlabPage>> {
   pub link_li: Vec<L>,
   /// Path id -> `(link_idx, remote)`; mirrored for the transmit pump.
   pub bind_li: RefCell<Vec<(usize, LinkAddr)>>,
-  /// Held chunk when `chunk_tx` is temporarily full; retried next round.
+  /// Held `Chunk` when `chunk_tx` is temporarily full; retried next round.
   pub pending_chunk: RefCell<Option<Chunk>>,
   pub chunk_tx: super::shard::ChunkTx,
   pub cmd_rx: CmdRx,
-  pub sig_tx: SigTx,
+  pub local_notify: Notify,
   pub view: Rc<ConnView>,
 }
 
@@ -381,7 +352,7 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
   /// backpressure.
   fn deliver_chunk_li(&self) {
     loop {
-      let chunk = {
+      let item = {
         let mut pending = self.pending_chunk.borrow_mut();
         if let Some(c) = pending.take() {
           c
@@ -392,7 +363,7 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
           c
         }
       };
-      if let Err(err) = self.chunk_tx.try_send(chunk) {
+      if let Err(err) = self.chunk_tx.try_send(item) {
         if let TrySendErr::Full(returned) = err {
           *self.pending_chunk.borrow_mut() = Some(returned);
         }
@@ -650,11 +621,16 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
           }
         };
         page.truncate(len);
-        core.inbox.borrow_mut().push(InPkt {
-          link_idx,
-          src,
-          page,
-        });
+        let mut should_notify = {
+          let mut inbox = core.inbox.borrow_mut();
+          let was_empty = inbox.is_empty();
+          inbox.push(InPkt {
+            link_idx,
+            src,
+            page,
+          });
+          was_empty
+        };
         let mut drained = 0usize;
         if use_mmsg {
           while drained < RX_DRAIN_MAX {
@@ -678,6 +654,7 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
                 let take = n.min(need);
                 drained += take;
                 let mut inbox = core.inbox.borrow_mut();
+                should_notify |= inbox.is_empty();
                 for (mut extra_page, &(nbyte, extra_src)) in
                   rx_batch_page.drain(..take).zip(&out_arr[..take])
                 {
@@ -719,7 +696,9 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
               break;
             };
             extra_page.truncate(n);
-            core.inbox.borrow_mut().push(InPkt {
+            let mut inbox = core.inbox.borrow_mut();
+            should_notify |= inbox.is_empty();
+            inbox.push(InPkt {
               link_idx,
               src: extra_src,
               page: extra_page,
@@ -727,7 +706,9 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
             drained += 1;
           }
         }
-        let _ = core.sig_tx.try_send(());
+        if should_notify {
+          core.local_notify.notify_one();
+        }
       }
     })
     .detach();
@@ -735,7 +716,7 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
   spawn_local(async move {
     let mut burst_round = 0u16;
     loop {
-      // Drain pre-drive wakeups before inbox/command handling so wakeups
+      // Drain pre-drive cross-core wakeups before inbox/command handling so wakeups
       // arriving during async `send_to` stay armed for the next wait.
       while sig_rx.try_recv().is_ok() {}
       let (alive, did_tx) = core.drive(Instant::now()).await;
@@ -772,7 +753,11 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         deadline
       };
       let before = Instant::now();
-      let _ = timeout_at(effective, sig_rx.recv()).await;
+      let _ = timeout_at(
+        effective,
+        select2(core.local_notify.notified(), sig_rx.recv()),
+      )
+      .await;
       if Instant::now().saturating_duration_since(before) < Duration::from_micros(50) {
         burst_round += 1;
         if burst_round >= BURST_ROUND_MAX {

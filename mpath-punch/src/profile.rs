@@ -6,8 +6,6 @@ use mpath_nat::NatType;
 
 /// Control message kinds within [`mpath_ctl::NS_PUNCH`].
 pub const MSG_PUNCH_PROFILE: u16 = 0x0100;
-pub const MSG_PUNCH_GLARE_ACK: u16 = 0x0101;
-pub const MSG_PUNCH_FALLBACK_RELAY: u16 = 0x0102;
 
 /// Maximum candidate addresses advertised in one punch profile.
 pub const MAX_CANDIDATE_CNT: usize = 32;

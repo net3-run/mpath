@@ -6,12 +6,12 @@ use std::{
 
 use mpath_core::Error as CoreError;
 use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkId, LinkMeta, Result as LinkResult};
-use mpath_link_tcp::{Error as TcpError, TcpLink};
 use mpath_punch::{Error as PunchError, PunchHost, Result as PunchResult};
 use qio::time::{sleep, timeout};
 
 use super::{
   slab::{LocalSlabPool, SlabPage},
+  tcp::{TcpError, TcpLink},
   udp::QioUdpLink,
 };
 

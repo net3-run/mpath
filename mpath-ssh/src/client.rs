@@ -1,10 +1,9 @@
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   collections::VecDeque,
   future::poll_fn,
   net::{IpAddr, SocketAddr, ToSocketAddrs},
   rc::Rc,
-  sync::atomic::{AtomicU32, Ordering},
   task::{Poll, Waker},
 };
 
@@ -45,8 +44,6 @@ const INIT_WINDOW_BYTE: u32 = 2 * 1024 * 1024;
 const WINDOW_REPLENISH_AT: u32 = 1024 * 1024;
 const MAX_PACKET_BYTE: u32 = 32 * 1024;
 const MAX_STDERR_LEN: usize = 16 * 1024;
-
-static NEXT_CHAN_ID: AtomicU32 = AtomicU32::new(0);
 
 /// Opens a TCP stream to `host:port`, resolving names through the qio DNS layer.
 ///
@@ -116,6 +113,7 @@ pub struct SshClient {
   rx: SshRxLock,
   tx: SshTxLock,
   remote_ip: IpAddr,
+  next_chan_id: Cell<u32>,
 }
 
 impl SshClient {
@@ -135,7 +133,12 @@ impl SshClient {
     perform_kex(&mut transport, target).await?;
     authenticate(&mut transport, target, auth).await?;
     let (rx, tx, remote_ip, _session_id) = transport.split();
-    Ok(Self { rx, tx, remote_ip })
+    Ok(Self {
+      rx,
+      tx,
+      remote_ip,
+      next_chan_id: Cell::new(0),
+    })
   }
 
   /// Resolved peer IP address of the underlying TCP connection.
@@ -146,7 +149,8 @@ impl SshClient {
 
   /// Opens an RFC 4254 `"session"` channel and executes `command` non-interactively via `"exec"`.
   pub async fn exec(&self, command: &str) -> Result<SshExecChannel> {
-    let local_id = NEXT_CHAN_ID.fetch_add(1, Ordering::Relaxed);
+    let local_id = self.next_chan_id.get();
+    self.next_chan_id.set(local_id.wrapping_add(1));
     let mut open = SshBuf::with_msg(SSH_MSG_CHANNEL_OPEN);
     open.str("session");
     open.u32(local_id);

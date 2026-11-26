@@ -1,6 +1,6 @@
 use std::{
   mem,
-  sync::Arc,
+  rc::Rc,
   time::{Duration, Instant},
 };
 
@@ -81,25 +81,10 @@ pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
       ctx
         .catalog
         .get(&path)
-        .map(|e| Arc::clone(&e.chunk_li))
+        .map(|e| Rc::clone(&e.chunk_li))
         .unwrap_or_else(empty_chunk_li)
     };
-    let job_id = ctx.pool.next_id();
-    ctx
-      .pool
-      .submit(ComputeTask::BuildDelta {
-        job_id,
-        rel_path: target_rel.clone(),
-        remote_chunk_li: Arc::clone(&large.chunk_li),
-        local_chunk_li,
-      })
-      .await?;
-    let ComputeOutput::BuildDelta {
-      plan: delta_plan, ..
-    } = ctx.pool.recv_job(job_id).await?
-    else {
-      return Err(Error::Protocol);
-    };
+    let delta_plan = build_delta_plan(&large.chunk_li, &local_chunk_li);
     let rid = next_need_id;
     next_need_id = next_need_id.wrapping_add(1);
     let mut staged_remote = large.clone();
@@ -142,7 +127,7 @@ pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
           mtime_ns: large.lengthy.entry.timestamp.as_u64(),
           size: large.lengthy.entry.payload_len,
           root_digest: large.lengthy.entry.payload_digest,
-          chunk_li: Arc::clone(&large.chunk_li),
+          chunk_li: Rc::clone(&large.chunk_li),
         },
       );
     }
@@ -291,7 +276,7 @@ pub(crate) async fn execute_push<L: AsyncLink<SlabPage> + 'static>(
   }
   if !plan.push_small_li.is_empty() {
     ctx
-      .stream_small_pack_batch_li(handle, high_tx, &plan.push_small_li, 1)
+      .stream_small_pack_batch_li(conn, high_tx, &plan.push_small_li, 1)
       .await?;
   }
 
@@ -340,14 +325,14 @@ pub(crate) async fn execute_push<L: AsyncLink<SlabPage> + 'static>(
         eager_sent_map.insert(path, EagerSent::All);
         let index_li = all_chunk_index_li(entry);
         ctx
-          .stream_file_chunk_li(handle, high_tx, 0, entry, &index_li)
+          .stream_file_chunk_li(conn, high_tx, 0, entry, &index_li)
           .await?;
       }
       Some(missing_li) => {
         let sent_set: HashSet<u32> = missing_li.iter().copied().collect();
         eager_sent_map.insert(path, EagerSent::IndexSet(sent_set));
         ctx
-          .stream_file_chunk_li(handle, high_tx, 0, entry, &missing_li)
+          .stream_file_chunk_li(conn, high_tx, 0, entry, &missing_li)
           .await?;
       }
     }
@@ -417,7 +402,7 @@ pub(crate) async fn execute_push<L: AsyncLink<SlabPage> + 'static>(
           let index_li = pending_chunk_index_li(entry, &selection, sent);
           if !index_li.is_empty() {
             ctx
-              .stream_file_chunk_li(handle, high_tx, req_id, entry, &index_li)
+              .stream_file_chunk_li(conn, high_tx, req_id, entry, &index_li)
               .await?;
             min_backlog = u64::MAX;
             last_progress = Instant::now();

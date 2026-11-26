@@ -79,22 +79,12 @@ impl<'de> Decode<'de> for SyncFrame {
         req_id: r.u32_be()?,
         matched: r.bool()?,
         subslice_li: decode_subslice_li(r)?,
-        leaf_entry_li: decode_vec(r)?,
       }),
       7 => Ok(Self::ManifestBatch {
         batch_id: r.u32_be()?,
         is_last: r.bool()?,
         comp_type: r.u8()?,
         payload: decode_bytes(r)?,
-      }),
-      8 => Ok(Self::FetchMetaReq {
-        req_id: r.u32_be()?,
-        path_prefix: Path::decode(r)?,
-      }),
-      9 => Ok(Self::FetchMetaDone {
-        req_id: r.u32_be()?,
-        entry_cnt: r.u64_be()?,
-        total_byte_cnt: r.u64_be()?,
       }),
       10 => Ok(Self::ChunkNeed {
         req_id: r.u32_be()?,
@@ -120,11 +110,6 @@ impl<'de> Decode<'de> for SyncFrame {
         payload: decode_bytes(r)?,
       }),
       13 => Ok(Self::Tombstone(TombstoneMeta::decode(r)?)),
-      14 => Ok(Self::SeedOffer {
-        seed_policy: SeedPolicy::decode(r)?,
-        area: decode_area(r)?,
-        digest_li: decode_vec(r)?,
-      }),
       15 => Ok(Self::NotifyDelta {
         epoch: r.u64_be()?,
         upsert_li: decode_vec(r)?,

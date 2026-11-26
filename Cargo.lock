@@ -149,15 +149,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "b3_tree"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "774b5e818e607b56d29dd9ba418d90a29044c91b09e728532f4cdfc025442e68"
-dependencies = [
- "fearless_simd",
-]
-
-[[package]]
 name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -834,15 +825,6 @@ dependencies = [
 
 [[package]]
 name = "ihash"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b913746266c02574c88f4cb941269b2d819ffb48167612aa900b07722baa6b86"
-dependencies = [
- "fearless_simd",
-]
-
-[[package]]
-name = "ihash"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d570f63e5f8d0e31009939304687feaeaf6092b51c24a6d33e640ae5ff54b1a1"
@@ -1100,61 +1082,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mpath-cc-balanced"
-version = "0.1.0"
-dependencies = [
- "aok",
- "ctor",
- "log_init",
- "mpath-cc",
-]
-
-[[package]]
-name = "mpath-cc-fixed"
-version = "0.1.0"
-dependencies = [
- "aok",
- "ctor",
- "log_init",
- "mpath-cc",
-]
-
-[[package]]
-name = "mpath-cc-highspeed"
-version = "0.1.0"
-dependencies = [
- "aok",
- "ctor",
- "log_init",
- "mpath-cc",
-]
-
-[[package]]
-name = "mpath-cc-mix"
-version = "0.1.0"
-dependencies = [
- "aok",
- "ctor",
- "log_init",
- "mpath-cc",
- "mpath-cc-balanced",
- "mpath-cc-fixed",
- "mpath-cc-highspeed",
- "mpath-cc-smooth",
- "mpath-codec",
-]
-
-[[package]]
-name = "mpath-cc-smooth"
-version = "0.1.0"
-dependencies = [
- "aok",
- "ctor",
- "log_init",
- "mpath-cc",
-]
-
-[[package]]
 name = "mpath-codec"
 version = "0.1.0"
 dependencies = [
@@ -1174,13 +1101,11 @@ dependencies = [
  "criterion",
  "ctor",
  "getrandom 0.4.3",
- "ihash 0.1.2",
+ "ihash",
  "log_init",
  "mpath-cc",
- "mpath-cc-mix",
  "mpath-codec",
  "mpath-link",
- "mpath-link-udp",
  "thiserror",
 ]
 
@@ -1207,44 +1132,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mpath-link-relay"
-version = "0.1.0"
-dependencies = [
- "aok",
- "ctor",
- "log_init",
- "mpath-codec",
- "mpath-link",
- "thiserror",
-]
-
-[[package]]
-name = "mpath-link-tcp"
-version = "0.1.0"
-dependencies = [
- "aok",
- "ctor",
- "log_init",
- "mpath-link",
- "qio",
- "thiserror",
-]
-
-[[package]]
-name = "mpath-link-udp"
-version = "0.1.0"
-dependencies = [
- "aok",
- "ctor",
- "libc",
- "log",
- "log_init",
- "mpath-link",
- "socket2",
- "thiserror",
-]
-
-[[package]]
 name = "mpath-nat"
 version = "0.1.0"
 dependencies = [
@@ -1263,7 +1150,8 @@ dependencies = [
  "aok",
  "crc32fast",
  "ctor",
- "ihash 0.1.2",
+ "fastrand",
+ "ihash",
  "log_init",
  "mpath-codec",
  "mpath-ctl",
@@ -1273,98 +1161,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "mpath-punch-cone"
-version = "0.1.0"
-dependencies = [
- "aok",
- "ctor",
- "log_init",
- "mpath-codec",
- "mpath-ctl",
- "mpath-link",
- "mpath-nat",
- "mpath-punch",
-]
-
-[[package]]
-name = "mpath-punch-sym"
-version = "0.1.0"
-dependencies = [
- "aok",
- "ctor",
- "fastrand",
- "log_init",
- "mpath-codec",
- "mpath-ctl",
- "mpath-link",
- "mpath-nat",
- "mpath-punch",
-]
-
-[[package]]
-name = "mpath-punch-tcp"
-version = "0.1.0"
-dependencies = [
- "aok",
- "ctor",
- "fastrand",
- "log_init",
- "mpath-codec",
- "mpath-ctl",
- "mpath-link",
- "mpath-nat",
- "mpath-punch",
-]
-
-[[package]]
 name = "mpath-qio"
 version = "0.1.0"
 dependencies = [
  "aok",
  "bytes",
  "ctor",
- "ihash 0.1.2",
+ "ihash",
  "libc",
  "log_init",
  "mpath-cc",
  "mpath-core",
  "mpath-link",
- "mpath-link-tcp",
  "mpath-punch",
  "qio",
+ "thiserror",
 ]
 
 [[package]]
-name = "mpath-sim-case"
-version = "0.1.0"
-dependencies = [
- "aok",
- "bytes",
- "ctor",
- "ihash 0.1.2",
- "log_init",
- "mpath-core",
- "mpath-ctl",
- "mpath-link",
- "mpath-link-relay",
- "mpath-nat",
- "mpath-punch",
- "mpath-punch-cone",
- "mpath-punch-sym",
- "mpath-punch-tcp",
- "mpath-sim-net",
-]
-
-[[package]]
-name = "mpath-sim-net"
+name = "mpath-sim"
 version = "0.1.0"
 dependencies = [
  "aok",
  "bytes",
  "ctor",
  "fastrand",
- "ihash 0.1.2",
+ "ihash",
  "log_init",
+ "mpath-codec",
  "mpath-core",
  "mpath-ctl",
  "mpath-link",
@@ -1406,7 +1230,6 @@ dependencies = [
  "aes-gcm",
  "aok",
  "autozstd",
- "b3_tree",
  "blake3",
  "bytes",
  "clap_args",
@@ -1415,7 +1238,7 @@ dependencies = [
  "fastcdc",
  "getrandom 0.4.3",
  "ignore",
- "ihash 0.1.2",
+ "ihash",
  "log",
  "log_init",
  "mpath-cc",
@@ -1423,12 +1246,8 @@ dependencies = [
  "mpath-core",
  "mpath-ctl",
  "mpath-link",
- "mpath-link-tcp",
  "mpath-nat",
  "mpath-punch",
- "mpath-punch-cone",
- "mpath-punch-sym",
- "mpath-punch-tcp",
  "mpath-qio",
  "mpath-ssh",
  "mzstd",
@@ -1741,7 +1560,7 @@ dependencies = [
 name = "qio_dns"
 version = "0.1.0"
 dependencies = [
- "ihash 0.2.3",
+ "ihash",
  "qio_buf",
  "qio_exec",
  "qio_net",
@@ -1860,7 +1679,7 @@ dependencies = [
 name = "qio_queue"
 version = "0.1.0"
 dependencies = [
- "ihash 0.2.3",
+ "ihash",
  "libc",
  "qio_trait",
  "thiserror",
@@ -2236,16 +2055,6 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
-
-[[package]]
-name = "socket2"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "spin"

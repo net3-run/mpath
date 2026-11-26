@@ -19,9 +19,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 bytes = "1.12.2"
 getrandom = "0.4.3"
-ihash = "0.1.2"
+ihash.workspace = true
 mpath-cc = { version = "0.1.0", path = "../mpath-cc" }
-mpath-cc-mix = { version = "0.1.0", path = "../mpath-cc-mix" }
 mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
 thiserror = "2"
@@ -31,7 +30,9 @@ aok = "0.1"
 criterion = { version = "0.8.2", default-features = false }
 ctor = "1"
 log_init = "0.1"
-mpath-link-udp = { version = "0.1.0", path = "../mpath-link-udp" }
+
+[lints]
+workspace = true
 
 [[bench]]
 name = "core_hotpath"

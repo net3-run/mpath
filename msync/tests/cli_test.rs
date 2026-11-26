@@ -1,13 +1,11 @@
 use std::{
+  cell::Cell,
   env::temp_dir,
   fs,
   net::{SocketAddr, UdpSocket},
   path::{Path, PathBuf},
   process::{Command as ProcessCommand, id as process_id},
-  sync::{
-    atomic::{AtomicU16, AtomicU64, Ordering},
-    mpsc::{Receiver, channel},
-  },
+  sync::mpsc::{Receiver, channel},
   thread,
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -29,14 +27,27 @@ fn _log_init() {
   log_init::init();
 }
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-static CLI_PORT_CURSOR: AtomicU16 = AtomicU16::new(0);
+thread_local! {
+  static TMP_SEQ: Cell<u64> = const { Cell::new(0) };
+  static CLI_PORT_CURSOR: Cell<u16> = const { Cell::new(0) };
+}
 
 struct TempDir(PathBuf);
 
 impl TempDir {
   fn new(label: &str) -> aok::Result<Self> {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq = TMP_SEQ.with(|c| {
+      let cur = c.get();
+      let next = if cur == 0 {
+        let mut buf = [0u8; 4];
+        let _ = getrandom::fill(&mut buf);
+        (u64::from(u32::from_le_bytes(buf)) << 16) | 1
+      } else {
+        cur.wrapping_add(1)
+      };
+      c.set(next);
+      next
+    });
     let nanos = SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .unwrap_or_default()
@@ -60,22 +71,21 @@ impl Drop for TempDir {
 
 fn pick_udp_port_base(port_cnt: usize) -> aok::Result<u16> {
   let step = u16::try_from(port_cnt.max(1)).unwrap_or(4);
-  let seed = 28_000 + u16::try_from(process_id() % 250).unwrap_or(0) * 16;
+  let mut rand_buf = [0u8; 2];
+  let _ = getrandom::fill(&mut rand_buf);
+  let jitter = (u16::from_le_bytes(rand_buf) % 240) * 16;
+  let seed = 28_000 + (u16::try_from(process_id() % 250).unwrap_or(0) * 16 + jitter) % 3_600;
   for _ in 0..128 {
-    let base = loop {
-      let cur = CLI_PORT_CURSOR.load(Ordering::Relaxed);
+    let base = CLI_PORT_CURSOR.with(|c| {
+      let cur = c.get();
       let start = if (28_000..=31_800).contains(&cur) {
         cur
       } else {
         seed
       };
-      if CLI_PORT_CURSOR
-        .compare_exchange_weak(cur, start + step, Ordering::Relaxed, Ordering::Relaxed)
-        .is_ok()
-      {
-        break start;
-      }
-    };
+      c.set(start + step);
+      start
+    });
     let mut held = Vec::with_capacity(port_cnt);
     let mut all_ok = true;
     for offset in 0..port_cnt {

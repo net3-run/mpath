@@ -1,11 +1,8 @@
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
-  future::Future,
   net::SocketAddr,
-  pin::Pin,
   rc::{Rc, Weak},
-  task::{Context, Poll},
   time::{Duration, Instant},
 };
 
@@ -13,7 +10,10 @@ use bytes::BytesMut;
 use mpath_core::{Error, MpConfig, MpSession, Result, Role, SessionStats};
 use mpath_link::{AsyncLink, LinkAddr};
 use mpath_punch::PunchedPath;
-use qio::{sync::AbortSource, time::timeout};
+use qio::{
+  sync::{AbortSource, Notify},
+  time::timeout,
+};
 
 use super::{
   driver::{ConnView, Core, RX_ARENA_CAP, SLAB_PREALLOC, spawn_task_li},
@@ -135,30 +135,18 @@ impl<L: AsyncLink<SlabPage> + 'static> QioMpConn<L> {
 
   /// Waits until the handshake completes, bounded by `dur`.
   pub async fn wait_established(&self, dur: Duration) -> Result<u32> {
-    struct WaitEst<'a>(&'a ConnView);
-
-    impl Future for WaitEst<'_> {
-      type Output = Result<u32>;
-
-      fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.0.state() {
-          1 => Poll::Ready(Ok(self.0.conv.get())),
-          2 => Poll::Ready(Err(Error::Handshake)),
-          _ => {
-            self.0.register_waiter(cx.waker());
-            match self.0.state() {
-              1 => Poll::Ready(Ok(self.0.conv.get())),
-              2 => Poll::Ready(Err(Error::Handshake)),
-              _ => Poll::Pending,
-            }
-          }
+    timeout(dur, async {
+      loop {
+        let wait = self.view.state_notify.notified();
+        match self.view.state() {
+          1 => return Ok(self.view.conv.get()),
+          2 => return Err(Error::Handshake),
+          _ => wait.await,
         }
       }
-    }
-
-    timeout(dur, WaitEst(&self.view))
-      .await
-      .map_err(|_| Error::Handshake)?
+    })
+    .await
+    .map_err(|_| Error::Handshake)?
   }
 
   /// Latest driver-published session statistics.
@@ -210,11 +198,11 @@ fn spawn_built<L: AsyncLink<SlabPage> + 'static>(
     pending_chunk: RefCell::new(None),
     chunk_tx,
     cmd_rx,
-    sig_tx: sig_tx.clone(),
+    local_notify: Notify::new(),
     view: Rc::clone(&view),
   });
   spawn_task_li(core.clone(), sig_rx);
-  let handle = MpShardHandle::from_parts(cmd_tx, chunk_rx, sig_tx, view.wire_rate_arc());
+  let handle = MpShardHandle::from_parts(cmd_tx, chunk_rx, sig_tx);
   let conn = QioMpConn {
     handle,
     view,

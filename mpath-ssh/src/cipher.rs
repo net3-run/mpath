@@ -87,7 +87,6 @@ impl CipherKind {
 }
 
 /// Active per-direction AEAD cipher state maintaining sequence / GCM IV state.
-#[derive(Clone)]
 pub(crate) enum CipherState {
   None,
   ChaCha20Poly1305 {
@@ -95,11 +94,11 @@ pub(crate) enum CipherState {
     k1: [u8; CHACHA_KEY_LEN],
   },
   Aes256Gcm {
-    key: [u8; 32],
+    cipher: Box<Aes256Gcm>,
     iv: [u8; 12],
   },
   Aes128Gcm {
-    key: [u8; 16],
+    cipher: Box<Aes128Gcm>,
     iv: [u8; 12],
   },
 }
@@ -112,12 +111,7 @@ impl Drop for CipherState {
         k2.zeroize();
         k1.zeroize();
       }
-      Self::Aes256Gcm { key, iv } => {
-        key.zeroize();
-        iv.zeroize();
-      }
-      Self::Aes128Gcm { key, iv } => {
-        key.zeroize();
+      Self::Aes256Gcm { iv, .. } | Self::Aes128Gcm { iv, .. } => {
         iv.zeroize();
       }
     }
@@ -142,21 +136,27 @@ impl CipherState {
         if key.len() < 32 || iv.len() < 12 {
           return Err(Error::Crypto("aes256-gcm key/iv too short"));
         }
-        let mut k = [0u8; 32];
+        let cipher =
+          Aes256Gcm::new_from_slice(&key[..32]).map_err(|_| Error::Crypto("aes256 key"))?;
         let mut v = [0u8; 12];
-        k.copy_from_slice(&key[..32]);
         v.copy_from_slice(&iv[..12]);
-        Ok(Self::Aes256Gcm { key: k, iv: v })
+        Ok(Self::Aes256Gcm {
+          cipher: Box::new(cipher),
+          iv: v,
+        })
       }
       CipherKind::Aes128Gcm => {
         if key.len() < 16 || iv.len() < 12 {
           return Err(Error::Crypto("aes128-gcm key/iv too short"));
         }
-        let mut k = [0u8; 16];
+        let cipher =
+          Aes128Gcm::new_from_slice(&key[..16]).map_err(|_| Error::Crypto("aes128 key"))?;
         let mut v = [0u8; 12];
-        k.copy_from_slice(&key[..16]);
         v.copy_from_slice(&iv[..12]);
-        Ok(Self::Aes128Gcm { key: k, iv: v })
+        Ok(Self::Aes128Gcm {
+          cipher: Box::new(cipher),
+          iv: v,
+        })
       }
     }
   }
@@ -222,10 +222,9 @@ impl CipherState {
         packet.extend_from_slice(tag.as_slice());
         Ok(packet)
       }
-      Self::Aes256Gcm { key, iv } => {
+      Self::Aes256Gcm { cipher, iv } => {
         let nonce = *iv;
         bump_gcm_iv(iv);
-        let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::Crypto("aes256 key"))?;
         let (aad, body) = packet.split_at_mut(4);
         let tag = cipher
           .encrypt_in_place_detached((&nonce).into(), aad, body)
@@ -233,10 +232,9 @@ impl CipherState {
         packet.extend_from_slice(tag.as_slice());
         Ok(packet)
       }
-      Self::Aes128Gcm { key, iv } => {
+      Self::Aes128Gcm { cipher, iv } => {
         let nonce = *iv;
         bump_gcm_iv(iv);
-        let cipher = Aes128Gcm::new_from_slice(key).map_err(|_| Error::Crypto("aes128 key"))?;
         let (aad, body) = packet.split_at_mut(4);
         let tag = cipher
           .encrypt_in_place_detached((&nonce).into(), aad, body)
@@ -288,10 +286,8 @@ impl CipherState {
         main.seek(64);
         main.apply_keystream(&mut frame[4..body_end]);
       }
-      Self::Aes256Gcm { key, iv } => {
+      Self::Aes256Gcm { cipher, iv } => {
         let nonce = *iv;
-        bump_gcm_iv(iv);
-        let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::Crypto("aes256 key"))?;
         let (msg_part, tag_part) = frame.split_at_mut(body_end);
         let (aad, body) = msg_part.split_at_mut(4);
         let tag_arr: [u8; 16] = tag_part
@@ -300,11 +296,10 @@ impl CipherState {
         cipher
           .decrypt_in_place_detached((&nonce).into(), aad, body, (&tag_arr).into())
           .map_err(|_| Error::Crypto("aes256-gcm tag mismatch"))?;
-      }
-      Self::Aes128Gcm { key, iv } => {
-        let nonce = *iv;
         bump_gcm_iv(iv);
-        let cipher = Aes128Gcm::new_from_slice(key).map_err(|_| Error::Crypto("aes128 key"))?;
+      }
+      Self::Aes128Gcm { cipher, iv } => {
+        let nonce = *iv;
         let (msg_part, tag_part) = frame.split_at_mut(body_end);
         let (aad, body) = msg_part.split_at_mut(4);
         let tag_arr: [u8; 16] = tag_part
@@ -313,6 +308,7 @@ impl CipherState {
         cipher
           .decrypt_in_place_detached((&nonce).into(), aad, body, (&tag_arr).into())
           .map_err(|_| Error::Crypto("aes128-gcm tag mismatch"))?;
+        bump_gcm_iv(iv);
       }
     }
 

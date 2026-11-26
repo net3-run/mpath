@@ -1,20 +1,20 @@
-use std::sync::Arc;
+use std::rc::Rc;
 
 use bytes::Bytes;
 use ihash::HashSet;
 use mpath_core::StreamClass;
-use mpath_qio::MpShardHandle;
+use mpath_link::AsyncLink;
+use mpath_qio::SlabPage;
 
+use super::handler::ServerPeer;
 use crate::{
   Error, Result,
-  auth::{AuthSession, SyncAuth},
+  auth::SyncAuth,
   catalog::CatalogEntry,
-  chunk::{FileChunkIndex, SMALL_FILE_MAX, empty_chunk_li},
+  chunk::{FileChunkIndex, SMALL_FILE_MAX, build_delta_plan, empty_chunk_li},
   engine::common::{TransferCtx, random_nonce},
   model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
-  pipeline::{
-    ComputeOutput, ComputeTask, async_remove_optional, async_write_atomic, is_valid_sync_rel,
-  },
+  pipeline::{async_remove_optional, async_write_atomic, is_valid_sync_rel},
   proto::{ChunkSelection, SyncEntryMeta, SyncFrame},
   space::{rel_to_fs_path, willow_to_rel_path},
 };
@@ -40,27 +40,20 @@ pub(crate) async fn apply_tombstone(
   Ok(())
 }
 
-/// Endpoint context shared while applying incoming manifest entries.
-pub(crate) struct ManifestPeer<'a, A: SyncAuth> {
-  pub handle: &'a MpShardHandle,
-  pub ctrl_tx: u32,
-  pub auth: &'a A,
-  pub session: &'a AuthSession,
-}
-
-pub(crate) async fn apply_manifest_entry_li<A: SyncAuth>(
+pub(crate) async fn apply_manifest_entry_li<L: AsyncLink<SlabPage> + 'static, A: SyncAuth>(
   ctx: &mut TransferCtx,
-  peer: ManifestPeer<'_, A>,
+  peer: &ServerPeer<'_, L, A>,
   meta_li: Vec<SyncEntryMeta>,
   pending_small_push_set: &mut HashSet<WillowPath>,
   decompress_inflight: &mut HashSet<u64>,
 ) -> Result<()> {
-  let ManifestPeer {
-    handle,
+  let &ServerPeer {
+    conn,
     ctrl_tx,
     auth,
     session,
   } = peer;
+  let handle = conn.handle();
   for meta in meta_li {
     let path = meta.lengthy.entry.path.clone();
     if !auth.can_write(session, &path) {
@@ -128,21 +121,9 @@ pub(crate) async fn apply_manifest_entry_li<A: SyncAuth>(
     let local_chunk_li = ctx
       .catalog
       .get(&path)
-      .map(|e| Arc::clone(&e.chunk_li))
+      .map(|e| Rc::clone(&e.chunk_li))
       .unwrap_or_else(empty_chunk_li);
-    let job_id = ctx.pool.next_id();
-    ctx
-      .pool
-      .submit(ComputeTask::BuildDelta {
-        job_id,
-        rel_path: rel.clone(),
-        remote_chunk_li: Arc::clone(&remote.chunk_li),
-        local_chunk_li,
-      })
-      .await?;
-    let ComputeOutput::BuildDelta { plan, .. } = ctx.pool.recv_job(job_id).await? else {
-      return Err(Error::Protocol);
-    };
+    let plan = build_delta_plan(&remote.chunk_li, &local_chunk_li);
     let req_id = ctx.alloc_req_id();
     if let Some(active) = ctx.begin_delta_download(&remote, &plan).await? {
       let selection = ChunkSelection::from_missing(&plan.missing_index_li, plan.total_chunk_cnt);

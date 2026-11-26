@@ -3,7 +3,7 @@ use std::{
   fs,
   net::SocketAddr,
   path::{Path, PathBuf},
-  sync::Arc,
+  rc::Rc,
   time::Duration,
 };
 
@@ -15,9 +15,9 @@ use mpath_qio::{QioMpConn, QioUdpLink};
 use msync::{
   Compressor, ComputeOutput, ComputePool, ComputeTask, ConflictPolicy, Entry, Error, LengthyEntry,
   PROTO_VERSION, Path as WillowPath, SeedPolicy, StandaloneSecretAuth, StreamFrameMux, SyncAuth,
-  SyncConfig, SyncEntryMeta, SyncFrame, SyncMode, SyncStats, Timestamp, bind_listener,
-  build_delta_plan, chunk_bytes, empty_chunk_li, encode_manifest_list, encode_wire_frame,
-  payload_root, run_bidi_sync, run_pull, run_push, serve_conn,
+  SyncConfig, SyncEntryMeta, SyncFrame, SyncMode, SyncStats, Timestamp, bind_listener, chunk_bytes,
+  encode_manifest_list, encode_wire_frame, payload_root, run_bidi_sync, run_pull, run_push,
+  serve_conn,
 };
 use qio::{Runtime, spawn_local};
 
@@ -207,9 +207,7 @@ fn delete_flag_controls_baseline_deletion() -> Void {
 fn compute_pool_recv_job_preserves_ooo_outputs() -> Void {
   Runtime::new()?.block_on(async {
     let mut pool = ComputePool::new(false, 2, None)?;
-    let data_a = make_compressible_payload(128 * 1024);
-    let (_, chunk_li) = chunk_bytes(&data_a);
-    let plan_expect = build_delta_plan(&chunk_li, &[]);
+    let data_b = make_compressible_payload(128 * 1024);
 
     let j1 = pool.next_id();
     let j2 = pool.next_id();
@@ -223,11 +221,10 @@ fn compute_pool_recv_job_preserves_ooo_outputs() -> Void {
       })
       .await?;
     pool
-      .submit(ComputeTask::BuildDelta {
+      .submit(ComputeTask::CompressBlob {
         job_id: j2,
-        rel_path: "a.bin".to_owned(),
-        remote_chunk_li: Arc::from(chunk_li),
-        local_chunk_li: empty_chunk_li(),
+        tag: 22,
+        raw: data_b,
       })
       .await?;
     pool
@@ -244,12 +241,7 @@ fn compute_pool_recv_job_preserves_ooo_outputs() -> Void {
     let out1 = pool.recv_job(j1).await?;
     assert!(matches!(out1, ComputeOutput::CompressBlob { tag: 11, .. }));
     let out2 = pool.recv_job(j2).await?;
-    match out2 {
-      ComputeOutput::BuildDelta { plan, .. } => {
-        assert_eq!(plan.missing_index_li, plan_expect.missing_index_li);
-      }
-      _ => return Err(Error::Protocol.into()),
-    }
+    assert!(matches!(out2, ComputeOutput::CompressBlob { tag: 22, .. }));
     pool.shutdown();
     OK
   })
@@ -329,7 +321,7 @@ fn duplicate_and_ooo_data_frames_avoid_digest_mismatch() -> Void {
     let meta = SyncEntryMeta {
       lengthy: LengthyEntry::new(entry, payload.len() as u64),
       tombstone: false,
-      chunk_li: Arc::from(chunk_li.clone()),
+      chunk_li: Rc::from(chunk_li.clone()),
     };
     handle
       .send(

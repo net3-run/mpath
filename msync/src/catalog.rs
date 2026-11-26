@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, num::NonZeroU8, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroU8, rc::Rc};
 
 use crate::{
   chunk::{ChunkMeta, empty_chunk_li},
@@ -16,13 +16,13 @@ const DOMAIN_TREE_ROOT: &str = "mpath/sync-tree-root/v1";
 pub struct CatalogEntry {
   pub lengthy: LengthyEntry,
   pub tombstone: bool,
-  pub chunk_li: Arc<[ChunkMeta]>,
+  pub chunk_li: Rc<[ChunkMeta]>,
 }
 
 impl CatalogEntry {
   /// Builds a live catalog entry.
   #[must_use]
-  pub fn live(entry: Entry, available: u64, chunk_li: impl Into<Arc<[ChunkMeta]>>) -> Self {
+  pub fn live(entry: Entry, available: u64, chunk_li: impl Into<Rc<[ChunkMeta]>>) -> Self {
     Self {
       lengthy: LengthyEntry::new(entry, available),
       tombstone: false,
@@ -46,7 +46,7 @@ impl CatalogEntry {
     SyncEntryMeta {
       lengthy: self.lengthy.clone(),
       tombstone: self.tombstone,
-      chunk_li: Arc::clone(&self.chunk_li),
+      chunk_li: Rc::clone(&self.chunk_li),
     }
   }
 
@@ -267,21 +267,6 @@ impl SyncCatalog {
       }
     }
     (file_cnt, byte_cnt)
-  }
-
-  /// Returns seedable payload digests for complete local entries.
-  #[must_use]
-  pub fn seedable_digest_li(&self, prefix: &Path) -> Vec<PayloadDigest> {
-    self
-      .by_path
-      .values()
-      .filter(|item| {
-        !item.tombstone
-          && item.lengthy.is_complete()
-          && prefix.is_prefix_of(&item.lengthy.entry.path)
-      })
-      .map(|item| item.lengthy.entry.payload_digest)
-      .collect()
   }
 
   /// Checks whether any local entry matches `subspace` and `path`.

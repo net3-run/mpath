@@ -24,14 +24,13 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 autozstd = { version = "0.2.0", features = ["adaptive"] }
-b3_tree = "0.1.0"
 blake3 = "1.8.7"
 bytes = "1.12.2"
 clap_args = { version = "0.1.9", features = ["macro"], optional = true }
 fastcdc = "5.0.0"
 getrandom = "0.4.3"
 ignore = "0.4.34"
-ihash = "0.1.2"
+ihash.workspace = true
 log = "0.4.35"
 log_init = { version = "0.1", optional = true }
 mpath-cc = { version = "0.1.0", path = "../mpath-cc" }
@@ -39,12 +38,8 @@ mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
 mpath-core = { version = "0.1.0", path = "../mpath-core" }
 mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
-mpath-link-tcp = { version = "0.1.0", path = "../mpath-link-tcp" }
 mpath-nat = { version = "0.1.0", path = "../mpath-nat" }
 mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
-mpath-punch-cone = { version = "0.1.0", path = "../mpath-punch-cone" }
-mpath-punch-sym = { version = "0.1.0", path = "../mpath-punch-sym" }
-mpath-punch-tcp = { version = "0.1.0", path = "../mpath-punch-tcp" }
 mpath-qio = { version = "0.1.0", path = "../mpath-qio" }
 mpath-ssh = { version = "0.1.0", path = "../mpath-ssh", optional = true }
 mzstd = "0.2.15"
@@ -70,3 +65,6 @@ x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 [[bench]]
 name = "sync_hotpath"
 harness = false
+
+[lints]
+workspace = true

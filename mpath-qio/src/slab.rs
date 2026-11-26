@@ -110,9 +110,9 @@ unsafe impl IoBuf for SlabPage {
 
   #[inline]
   unsafe fn from_raw(raw: Self::Raw) -> Self {
-    // SAFETY: the caller passes one un-restored token produced by the
-    // decomposition above, so the vector is rebuilt over the same allocation.
     Self {
+      // SAFETY: the caller passes one un-restored token produced by the
+      // decomposition above, so the vector is rebuilt over the same allocation.
       buf: unsafe { <Vec<u8> as IoBuf>::from_raw(raw) },
     }
   }

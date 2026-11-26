@@ -10,10 +10,12 @@ mod driver;
 mod punch;
 mod shard;
 mod slab;
+mod tcp;
 mod udp;
 
 pub use conn::{QioMpConn, QioMpListener};
 pub use punch::{QioLink, QioPunchHost};
 pub use shard::MpShardHandle;
 pub use slab::{LocalSlabPool, SLAB_CAP, SlabPage};
+pub use tcp::{TcpError, TcpLink, TcpListener, TcpResult};
 pub use udp::{QioUdpLink, RCVBUF_TARGET, SNDBUF_TARGET};

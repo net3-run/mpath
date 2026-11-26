@@ -3,7 +3,8 @@ use std::{collections::VecDeque, mem, path::PathBuf};
 use bytes::Bytes;
 use ihash::{HashSet, HashSetExt};
 use log::trace;
-use mpath_qio::MpShardHandle;
+use mpath_link::AsyncLink;
+use mpath_qio::{QioMpConn, SlabPage};
 use qio::fs::OpenOpt;
 
 use crate::{
@@ -40,14 +41,15 @@ pub(crate) enum PackApply {
 
 impl TransferCtx {
   /// Pipelined sender for requested chunks of one large file.
-  pub async fn stream_file_chunk_li(
+  pub async fn stream_file_chunk_li<L: AsyncLink<SlabPage> + 'static>(
     &mut self,
-    handle: &MpShardHandle,
+    conn: &QioMpConn<L>,
     out_stream: u32,
     req_id: u32,
     entry: &CatalogEntry,
     index_li: &[u32],
   ) -> Result<()> {
+    let handle = conn.handle();
     let rel = willow_to_rel_path(&entry.lengthy.entry.path);
     let fs_path = rel_to_fs_path(&self.root, &rel)?;
     let file = OpenOpt::new().read(true).open(&fs_path).await?;
@@ -103,7 +105,7 @@ impl TransferCtx {
         );
         completed += 1;
         if completed.is_multiple_of(16) {
-          self.sync_shard_net_speed(handle);
+          self.sync_net_speed(conn);
         }
         self.counter.data_frame_cnt += 1;
         self.counter.record_codec(comp_type, payload.len());
@@ -132,9 +134,9 @@ impl TransferCtx {
 
   /// Pipelined sender for small files (`<= 32 KiB`) packed into 256..512 KiB
   /// `PackBatchFrame` super-slabs.
-  pub async fn stream_small_pack_batch_li(
+  pub async fn stream_small_pack_batch_li<L: AsyncLink<SlabPage> + 'static>(
     &mut self,
-    handle: &MpShardHandle,
+    conn: &QioMpConn<L>,
     out_stream: u32,
     entry_li: &[CatalogEntry],
     base_batch_id: u32,
@@ -167,7 +169,7 @@ impl TransferCtx {
           && let Some(done_job) = inflight_q.pop_front()
         {
           self
-            .recv_and_send_pack_job(handle, out_stream, done_job, &mut batch_id)
+            .recv_and_send_pack_job(conn, out_stream, done_job, &mut batch_id)
             .await?;
         }
       }
@@ -187,7 +189,7 @@ impl TransferCtx {
     }
     while let Some(done_job) = inflight_q.pop_front() {
       self
-        .recv_and_send_pack_job(handle, out_stream, done_job, &mut batch_id)
+        .recv_and_send_pack_job(conn, out_stream, done_job, &mut batch_id)
         .await?;
     }
     Ok(())
@@ -222,13 +224,14 @@ impl TransferCtx {
     Ok(job_id)
   }
 
-  async fn recv_and_send_pack_job(
+  async fn recv_and_send_pack_job<L: AsyncLink<SlabPage> + 'static>(
     &mut self,
-    handle: &MpShardHandle,
+    conn: &QioMpConn<L>,
     out_stream: u32,
     job_id: u64,
     batch_id: &mut u32,
   ) -> Result<()> {
+    let handle = conn.handle();
     let ComputeOutput::PackSmallBatch { result, .. } = self.pool.recv_job(job_id).await? else {
       return Err(Error::Protocol);
     };
@@ -251,7 +254,7 @@ impl TransferCtx {
         )
         .await?;
     }
-    self.sync_shard_net_speed(handle);
+    self.sync_net_speed(conn);
     Ok(())
   }
 

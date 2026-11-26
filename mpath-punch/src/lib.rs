@@ -1,13 +1,8 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-//! Runtime-agnostic NAT hole-punching coordination layer.
-//!
-//! Defines the NAT decision policy, 32-byte [`PunchPacket`] verification probe,
-//! control signaling adapter [`PunchSignal`], async zero-copy [`PunchHost`],
-//! symmetric [`PunchStrategy`] (`initiate` / `respond`), and
-//! [`PunchCoordinator`] with simultaneous-open glare resolution, backoff,
-//! blacklisting, single-flight symmetric scan lock, and zero-fd path handoff.
+//! Runtime-agnostic NAT hole-punching coordination layer and Cone/Sym/TCP strategies.
 
+mod cone;
 mod coord;
 mod error;
 mod host;
@@ -15,7 +10,10 @@ mod packet;
 mod policy;
 mod probe;
 mod profile;
+mod sym;
+mod tcp;
 
+pub use cone::{ConePuncher, MSG_CONE_ACK, MSG_CONE_SYN};
 pub use coord::{
   GlareRole, PunchBackoff, PunchBlacklist, PunchContext, PunchCoordinator, PunchStrategy,
   PunchedPath, SymPunchGuard, SymPunchLock, push_unique_addr, recv_ctl_decode, resolve_glare,
@@ -26,7 +24,6 @@ pub use host::{CtlPunchSignal, Either, PunchHost, PunchSignal, select2};
 pub use packet::{PUNCH_MAGIC, PUNCH_PKT_LEN, PunchPacket, PunchProbeKind};
 pub use policy::{PunchMethod, UdpNatClass, select_punch_method};
 pub use probe::{UdpProbeCfg, probe_udp_links};
-pub use profile::{
-  Candidate, MAX_CANDIDATE_CNT, MSG_PUNCH_FALLBACK_RELAY, MSG_PUNCH_GLARE_ACK, MSG_PUNCH_PROFILE,
-  PunchProfile,
-};
+pub use profile::{Candidate, MAX_CANDIDATE_CNT, MSG_PUNCH_PROFILE, PunchProfile};
+pub use sym::{MSG_SYM_ACK, MSG_SYM_SYN, SymPuncher};
+pub use tcp::{MSG_TCP_GO, MSG_TCP_SYN, TcpPuncher};

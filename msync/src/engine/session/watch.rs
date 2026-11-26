@@ -114,7 +114,7 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
       self
         .ctx
         .stream_small_pack_batch_li(
-          self.conn.handle(),
+          &self.conn,
           self.smooth_tx,
           &small_push_li,
           u32::try_from(self.epoch).unwrap_or(1),
@@ -148,13 +148,7 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
           }
           self
             .ctx
-            .stream_file_chunk_li(
-              self.conn.handle(),
-              self.smooth_tx,
-              req_id,
-              &entry,
-              &index_li,
-            )
+            .stream_file_chunk_li(&self.conn, self.smooth_tx, req_id, &entry, &index_li)
             .await?;
         }
       }

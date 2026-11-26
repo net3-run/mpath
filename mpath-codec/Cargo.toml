@@ -20,3 +20,6 @@ log_init = "0.1"
 
 [features]
 bytes = ["dep:bytes"]
+
+[lints]
+workspace = true

@@ -1,0 +1,48 @@
+# mpath & msync 架构演进与高性能同步任务总览
+
+本文档为 `mpath` 多路径传输协议栈与 `msync` 高速增量同步引擎的架构审查、瓶颈分析与演进路线总索引。
+
+## 核心架构目标
+
+1. **全面超越 `rsync`，逼近并超越 IBM Aspera FASP / 镭速（Raysync）WAN 吞吐**
+   - 仅以 `rsync` 作为对标基准（已停止与原版 `compio` 对比）。
+   - **严禁使用喷泉码**：采用「精准主动 Pacing + 延迟队列梯度感知 + 无损/丢包解耦速率控制 + 选择性 NACK」架构，以极低 CPU 开销跑满高延迟、高丢包及受 ISP 令牌桶限速的广域网链路。
+2. **Thread-Per-Core 零共享原语与 `qio` 深度复用**
+   - 全工作区同步 `qio/clippy.toml` 的 `disallowed-types` 静态封禁清单：禁止 `Arc`、`Weak`、`Mutex`、`RwLock`、全部 `Atomic*` 以及标准库 `HashMap`/`HashSet`/`RandomState`/`DefaultHasher`。
+   - 统一使用 workspace `ihash 0.2.3`（`HashMap`/`HashSet`/`hash64`/`hash128`/`hash256`）及 `qio` 原语（`LocalBuf`/`PooledBuf`/`BufPool`、`qio::chan::spsc`、`qio::sync::Notify`、`qio::time`）。
+3. **奥卡姆剃刀精简与模块化**
+   - 清理零生产调用方的死代码与空壳抽象，将过度拆分的 23 个 crate 收敛为高内聚、低耦合的精简工作区（`mpath-codec`、`mpath-link`、`mpath-cc`、`mpath-core`、`mpath-ctl`、`mpath-nat`、`mpath-punch`、`mpath-qio`、`mpath-ssh`、`msync`、`mpath-sim`）。
+4. **SOTA 内容分块、零拷贝流水线与高成功率 NAT 穿透**
+   - 参考 **FastCDC (USENIX ATC '16)**、**UltraCDC (IPCCC '22)**、**SuperCDC (IEEE ICCD '22)**、**VectorCDC (USENIX FAST '25, VRAM/VAE 13–30 GB/s SIMD)** 与 `ihash 0.2.3` 优化分块与增量校验热路径。
+   - 参考 `../easytier`（`EasyTier`）与 RFC 5128 重构多 STUN 分类、多网卡双栈候选、低 TTL 生日悖论/预测对称打洞与 TCP 同时打开，覆盖 `~/.config/action/host.js` 全部服务器两两打洞测试与 SSH 自动化前后置清理。
+
+## 学术论文与工程参考矩阵
+
+| 领域             | 参考论文 / 工程                                                                        | 核心机制                                                                                                                                                             | 对应 Issue                                                                                                                           |
+| ---------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| 内容分块与摘要   | FastCDC (ATC '16), UltraCDC (IPCCC '22), SuperCDC (ICCD '22), **VectorCDC (FAST '25)** | hashless RAM/VRAM 极值搜索 SIMD（15x–207x）、单滑动窗零拷贝切分、以 `ihash::hash128/256`（20–40 GB/s）替代单块重复 BLAKE3                                            | [`006`](./todo/006_msync_sota_cdc_ihash_and_delta_protocol.md)                                                                       |
+| 高速 WAN 传输    | IBM Aspera FASP / Raysync、BBRv3、Copa (MIT)、PCC Vivace (NSDI '18)                    | Pacing 整形防突发、延迟梯度避拥塞（Bufferbloat）、随机丢包与拥塞退让解耦、选择性 SACK/NACK 精准补传、trTCM policer 自适应重探测                                      | [`005`](./todo/005_qio_subms_pacing_gro_and_tx_nonblocking.md), [`007`](./todo/007_aspera_raysync_adaptive_cc_and_mp_scheduler.md)   |
+| 多路径与端口调度 | SIGCOMM '11 / '16、Altman et al. (INFOCOM '06)、ECF / BLEST / Peekaboo                 | UDP 默认 `4`（上限 `8`）与 TCP 默认 `3`（上限 `6`）解耦并发；按 RTT 异构度选路防接收端乱序阻塞；操作系统分配并固定的随机端口池                                       | [`002`](./done/002_random_fixed_port_and_udp_tcp_concurrency.md), [`007`](./todo/007_aspera_raysync_adaptive_cc_and_mp_scheduler.md) |
+| NAT 穿透         | `../easytier` (`easytier-core/src/connectivity/`)、RFC 5128 / 6887                     | 多公网 STUN 无 `CHANGE-REQUEST` 判定、`EasySym` 步长+回绕预测、`HardSym` 84+ socket 预置置换喷射、UDP 双向确认、TCP STUN + `accept`/`connect` 协同、UPnP/NAT-PMP/PCP | [`008`](./todo/008_easytier_nat_punch_and_all_pairs_server_matrix.md)                                                                |
+
+## 任务队列
+
+### 已完成 (`done/`)
+
+| 编号  | 标题                                                          | 状态             | 文档                                                                  |
+| ----- | ------------------------------------------------------------- | ---------------- | --------------------------------------------------------------------- |
+| `001` | `compio`/`crossfire` 全量迁移至 `qio` 与零拷贝运行时          | Done (`3e1868a`) | [001](./done/001_qio_migration_and_zero_copy_runtime.md)              |
+| `002` | 操作系统随机固定端口池与 UDP/TCP 解耦并发                     | Done (`12a7a93`) | [002](./done/002_random_fixed_port_and_udp_tcp_concurrency.md)        |
+| `003` | 全工作区 `clippy.toml` 零原子/零锁门禁与奥卡姆剃刀 Crate 合并 | Done             | [003](./done/003_clippy_zero_atomic_and_occam_crate_consolidation.md) |
+
+### 待办 (`todo/`)
+
+| 编号  | 标题                                                                   | 依赖         | 优先级 | 文档                                                                    |
+| ----- | ---------------------------------------------------------------------- | ------------ | ------ | ----------------------------------------------------------------------- |
+| `004` | `mpath-core`/`mpath-qio` 热路径 $O(1)$ 数据结构与零拷贝 `qio_buf` 重构 | `003`        | P0     | [004](./todo/004_mpath_core_hotpath_o1_structures_and_zero_copy_qio.md) |
+| `005` | `qio` 亚毫秒 Pacing、`UDP_GRO`/`recvmmsg` 批处理与无阻塞 TX 调度       | `003`, `004` | P0     | [005](./todo/005_qio_subms_pacing_gro_and_tx_nonblocking.md)            |
+| `006` | `msync` SOTA VectorCDC/`ihash` 引擎、`mtime`/RBSR 修复与精简协议帧     | `003`, `004` | P0     | [006](./todo/006_msync_sota_cdc_ihash_and_delta_protocol.md)            |
+| `007` | Aspera/Raysync 风格自适应拥塞控制（无喷泉码）与 ECF/BLEST 多路径调度   | `004`, `005` | P1     | [007](./todo/007_aspera_raysync_adaptive_cc_and_mp_scheduler.md)        |
+| `008` | 移植 EasyTier 打洞策略与 `~/.config/action` 全服务器两两实测矩阵       | `003`        | P1     | [008](./todo/008_easytier_nat_punch_and_all_pairs_server_matrix.md)     |
+| `009` | 广域网高保真仿真对齐与 CPU/零堆分配 Profiling 体系                     | `004`..`007` | P1     | [009](./todo/009_wan_sim_calibration_and_cpu_alloc_profiling.md)        |
+| `010` | SSH 测试前后置清理固化与广域网基准（仅对标 `rsync`）                   | `005`..`009` | P1     | [010](./todo/010_wan_bench_vs_rsync_and_ssh_cleanup_hardening.md)       |

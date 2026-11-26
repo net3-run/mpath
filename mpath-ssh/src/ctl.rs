@@ -1,8 +1,6 @@
 use std::{
-  cell::RefCell,
   io::{self, Read, Write},
   net::IpAddr,
-  rc::Rc,
   thread,
 };
 
@@ -51,15 +49,17 @@ pub fn shell_quote(raw: &str) -> String {
   out
 }
 
+struct SshCtlRx {
+  reader: SshExecReader,
+  stash: Vec<u8>,
+}
+
 /// Framed [`ControlChannel`] multiplexed inside an SSHv2 `"exec"` stream (`MPCTL1\n` + `[u32_be len | ControlMsg]`).
 pub struct SshControlChannel {
-  rx: Rc<Mutex<SshExecReader>>,
-  tx: Rc<Mutex<SshExecWriter>>,
-  stash: Rc<RefCell<Vec<u8>>>,
+  rx: Mutex<SshCtlRx>,
+  tx: Mutex<SshExecWriter>,
   remote: PeerEndpoint,
   remote_ip: IpAddr,
-  cmd_name: String,
-  prelude_done: Rc<RefCell<bool>>,
 }
 
 impl SshControlChannel {
@@ -71,17 +71,17 @@ impl SshControlChannel {
   ) -> Result<Self> {
     let remote_ip = chan.remote_ip();
     let (reader, writer) = chan.split();
-    let ctrl = Self {
-      rx: Rc::new(Mutex::new(reader)),
-      tx: Rc::new(Mutex::new(writer)),
-      stash: Rc::new(RefCell::new(Vec::with_capacity(4096))),
+    let mut ctl_rx = SshCtlRx {
+      reader,
+      stash: Vec::with_capacity(4096),
+    };
+    await_prelude(&mut ctl_rx, &cmd_name).await?;
+    Ok(Self {
+      rx: Mutex::new(ctl_rx),
+      tx: Mutex::new(writer),
       remote,
       remote_ip,
-      cmd_name,
-      prelude_done: Rc::new(RefCell::new(false)),
-    };
-    ctrl.await_prelude().await?;
-    Ok(ctrl)
+    })
   }
 
   /// Resolved IP address of the connected SSH server (for direct/punched UDP/TCP endpoints).
@@ -95,73 +95,51 @@ impl SshControlChannel {
     let guard = self.tx.lock().await;
     guard.stderr()
   }
+}
 
-  async fn await_prelude(&self) -> Result<()> {
-    if *self.prelude_done.borrow() {
+async fn await_prelude(ctl_rx: &mut SshCtlRx, cmd_name: &str) -> Result<()> {
+  loop {
+    if let Some(pos) = ctl_rx
+      .stash
+      .windows(CTL_PRELUDE.len())
+      .position(|w| w == CTL_PRELUDE)
+    {
+      ctl_rx.stash.drain(..pos + CTL_PRELUDE.len());
       return Ok(());
     }
-    loop {
-      {
-        let mut stash = self.stash.borrow_mut();
-        if let Some(pos) = stash
-          .windows(CTL_PRELUDE.len())
-          .position(|w| w == CTL_PRELUDE)
-        {
-          stash.drain(..pos + CTL_PRELUDE.len());
-          *self.prelude_done.borrow_mut() = true;
-          return Ok(());
+    if ctl_rx.stash.len() > MAX_PRELUDE_GARBAGE {
+      return Err(Error::Protocol(
+        "remote stdout exceeded prelude scan cap without MPCTL1 header".into(),
+      ));
+    }
+    match ctl_rx.reader.read_stdout_chunk().await? {
+      Some(chunk) => ctl_rx.stash.extend_from_slice(&chunk),
+      None => {
+        let exit = ctl_rx.reader.finish_exit_status().await;
+        let stderr = ctl_rx.reader.stderr().trim().to_string();
+        if exit == Some(127) || stderr.contains("not found") || stderr.contains("No such file") {
+          return Err(Error::RemoteCommandNotFound {
+            cmd: cmd_name.to_owned(),
+            stderr,
+          });
         }
-        if stash.len() > MAX_PRELUDE_GARBAGE {
-          return Err(Error::Protocol(
-            "remote stdout exceeded prelude scan cap without MPCTL1 header".into(),
-          ));
+        if let Some(code) = exit {
+          return Err(Error::RemoteExit { code, stderr });
         }
-      }
-      let next = {
-        let mut guard = self.rx.lock().await;
-        guard.read_stdout_chunk().await?
-      };
-      match next {
-        Some(chunk) => {
-          self.stash.borrow_mut().extend_from_slice(&chunk);
-        }
-        None => {
-          let mut guard = self.rx.lock().await;
-          let exit = guard.finish_exit_status().await;
-          let stderr = guard.stderr().trim().to_string();
-          if exit == Some(127) || stderr.contains("not found") || stderr.contains("No such file") {
-            return Err(Error::RemoteCommandNotFound {
-              cmd: self.cmd_name.clone(),
-              stderr,
-            });
-          }
-          if let Some(code) = exit {
-            return Err(Error::RemoteExit { code, stderr });
-          }
-          return Err(Error::Closed);
-        }
+        return Err(Error::Closed);
       }
     }
   }
+}
 
-  async fn read_exact_stdout(&self, want: usize) -> Result<Vec<u8>> {
-    loop {
-      {
-        let mut stash = self.stash.borrow_mut();
-        if stash.len() >= want {
-          return Ok(stash.drain(..want).collect());
-        }
-      }
-      let chunk = {
-        let mut guard = self.rx.lock().await;
-        guard.read_stdout_chunk().await?
-      };
-      match chunk {
-        Some(data) => self.stash.borrow_mut().extend_from_slice(&data),
-        None => return Err(Error::Closed),
-      }
+async fn ensure_stdout_bytes(ctl_rx: &mut SshCtlRx, want: usize) -> Result<()> {
+  while ctl_rx.stash.len() < want {
+    match ctl_rx.reader.read_stdout_chunk().await? {
+      Some(data) => ctl_rx.stash.extend_from_slice(&data),
+      None => return Err(Error::Closed),
     }
   }
+  Ok(())
 }
 
 impl ControlChannel for SshControlChannel {
@@ -176,9 +154,15 @@ impl ControlChannel for SshControlChannel {
   }
 
   async fn recv(&self) -> mpath_ctl::Result<ControlMsg> {
-    let len_raw = self.read_exact_stdout(4).await.map_err(to_ctl_err)?;
+    let mut ctl_rx = self.rx.lock().await;
+    ensure_stdout_bytes(&mut ctl_rx, 4)
+      .await
+      .map_err(to_ctl_err)?;
     let len = usize::try_from(u32::from_be_bytes([
-      len_raw[0], len_raw[1], len_raw[2], len_raw[3],
+      ctl_rx.stash[0],
+      ctl_rx.stash[1],
+      ctl_rx.stash[2],
+      ctl_rx.stash[3],
     ]))
     .map_err(|_| to_ctl_err(Error::Protocol("control frame length overflow".into())))?;
     if len == 0 || len > CTL_SCRATCH_CAP {
@@ -186,8 +170,13 @@ impl ControlChannel for SshControlChannel {
         "invalid control frame size: {len}"
       ))));
     }
-    let body = self.read_exact_stdout(len).await.map_err(to_ctl_err)?;
-    decode_exact(&body).map_err(|e| to_ctl_err(Error::from(e)))
+    let total = 4 + len;
+    ensure_stdout_bytes(&mut ctl_rx, total)
+      .await
+      .map_err(to_ctl_err)?;
+    let res = decode_exact(&ctl_rx.stash[4..total]).map_err(|e| to_ctl_err(Error::from(e)));
+    ctl_rx.stash.drain(..total);
+    res
   }
 
   async fn close(&self) -> mpath_ctl::Result<()> {
@@ -247,7 +236,7 @@ impl ControlBootstrap for SshControlBootstrap {
 /// over OS `stdin`/`stdout` (or custom blocking streams) via background pipe threads.
 pub struct StdioControlChannel {
   remote: PeerEndpoint,
-  rx: Rc<Mutex<AsyncRx<mpsc::Ring<Result<ControlMsg>>>>>,
+  rx: Mutex<AsyncRx<mpsc::Ring<Result<ControlMsg>>>>,
   tx: MAsyncTx<mpsc::Ring<Option<Vec<u8>>>>,
 }
 
@@ -321,7 +310,7 @@ impl StdioControlChannel {
 
     Ok(Self {
       remote,
-      rx: Rc::new(Mutex::new(in_rx)),
+      rx: Mutex::new(in_rx),
       tx: out_tx,
     })
   }

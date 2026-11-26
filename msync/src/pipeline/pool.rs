@@ -1,9 +1,6 @@
 use std::{
+  cell::Cell,
   collections::VecDeque,
-  sync::{
-    Arc,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
-  },
   thread::{self, JoinHandle, available_parallelism},
 };
 
@@ -11,15 +8,19 @@ use autozstd::Level;
 use ihash::HashSet;
 use qio::{
   PlatPlatform,
-  chan::{AsyncRx, MAsyncTx, MRx, MTx, mpmc, mpsc},
+  chan::{AsyncRx, AsyncTx, MTx, mpsc, spsc},
   topo::{CpuInfo, Platform, Topology, pin_current},
 };
 
 use crate::{
   Error, Result,
+  chunk::SMALL_FILE_MAX,
   pipeline::{ComputeOutput, ComputeTask, JOB_QUEUE_CAP, worker::execute_task},
   slab::Compressor,
 };
+
+/// Bounded capacity per dedicated Core 0 -> worker SPSC ring.
+const PER_WORKER_CAP: usize = 64;
 
 /// Initial throughput assumption (16 MiB/s) so `autozstd` avoids ultra-slow levels
 /// before sufficient wire bytes establish the true path speed.
@@ -28,43 +29,29 @@ const DEFAULT_NET_SPEED_BPS: u64 = 16 * 1024 * 1024;
 /// never drop into `Level::Best` (Level 19) CPU stalls.
 const MIN_NET_SPEED_BPS: u64 = 4 * 1024 * 1024;
 
-/// Releases one queued job slot on early future drop, channel error, or task completion.
-struct FlightGuard<'a> {
-  counter: &'a AtomicUsize,
-  armed: bool,
+type DoneTx = MTx<mpsc::Ring<(usize, ComputeOutput)>>;
+type DoneRx = AsyncRx<mpsc::Ring<(usize, ComputeOutput)>>;
+
+struct WorkerJob {
+  speed_bps: u64,
+  fast_only: bool,
+  task: ComputeTask,
 }
 
-impl<'a> FlightGuard<'a> {
-  fn new(counter: &'a AtomicUsize) -> Self {
-    Self {
-      counter,
-      armed: true,
-    }
-  }
-
-  fn disarm(&mut self) {
-    self.armed = false;
-  }
+struct WorkerSlot {
+  tx: Option<AsyncTx<spsc::Ring<WorkerJob>>>,
+  in_flight: Cell<usize>,
+  handle: Option<JoinHandle<()>>,
 }
 
-impl Drop for FlightGuard<'_> {
-  fn drop(&mut self) {
-    if self.armed {
-      self.counter.fetch_sub(1, Ordering::AcqRel);
-    }
-  }
-}
-
-/// CPU-pinned compute pool connected to Core 0 via bounded lock-free `qio`
-/// channels (`mpmc::bounded_async_block` + `mpsc::bounded_block_async`).
+/// CPU-pinned compute pool connected to Core 0 via per-worker lock-free `qio`
+/// SPSC queues and a single MPSC completion queue (zero atomics).
 pub struct ComputePool {
-  job_tx: Option<MAsyncTx<mpmc::Ring<ComputeTask>>>,
-  done_rx: Option<AsyncRx<mpsc::Ring<ComputeOutput>>>,
+  worker_li: Vec<WorkerSlot>,
+  done_rx: Option<DoneRx>,
   pending: VecDeque<ComputeOutput>,
-  net_speed_bps: Arc<AtomicU64>,
-  in_flight_job_cnt: Arc<AtomicUsize>,
-  worker_cnt: usize,
-  worker_li: Vec<JoinHandle<()>>,
+  net_speed_bps: Cell<u64>,
+  total_in_flight: Cell<usize>,
   next_job_id: u64,
 }
 
@@ -96,33 +83,13 @@ impl ComputePool {
       worker_cnt.max(1)
     };
 
-    let (job_tx, job_rx): (
-      MAsyncTx<mpmc::Ring<ComputeTask>>,
-      MRx<mpmc::Ring<ComputeTask>>,
-    ) = mpmc::bounded_async_block(JOB_QUEUE_CAP);
-    let (done_tx, done_rx): (
-      MTx<mpsc::Ring<ComputeOutput>>,
-      AsyncRx<mpsc::Ring<ComputeOutput>>,
-    ) = mpsc::bounded_block_async(JOB_QUEUE_CAP);
-    let net_speed_bps = Arc::new(AtomicU64::new(DEFAULT_NET_SPEED_BPS));
-    let in_flight_job_cnt = Arc::new(AtomicUsize::new(0));
+    let done_cap = JOB_QUEUE_CAP.max(count.saturating_mul(PER_WORKER_CAP));
+    let (done_tx, done_rx): (DoneTx, DoneRx) = mpsc::bounded_block_async(done_cap);
 
-    let mut pool = Self {
-      job_tx: Some(job_tx),
-      done_rx: Some(done_rx),
-      pending: VecDeque::new(),
-      net_speed_bps: Arc::clone(&net_speed_bps),
-      in_flight_job_cnt: Arc::clone(&in_flight_job_cnt),
-      worker_cnt: count,
-      worker_li: Vec::with_capacity(count),
-      next_job_id: 1,
-    };
-
+    let mut worker_li = Vec::with_capacity(count);
     for idx in 0..count {
-      let rx = job_rx.clone();
-      let tx = done_tx.clone();
-      let speed = Arc::clone(&net_speed_bps);
-      let in_flight = Arc::clone(&in_flight_job_cnt);
+      let (tx, rx) = spsc::bounded_async_block::<WorkerJob>(PER_WORKER_CAP);
+      let done = done_tx.clone();
       let pin_core = if pin_cpu && cpu_li.len() > 1 {
         Some(cpu_li[1 + (idx % (cpu_li.len() - 1))])
       } else {
@@ -135,40 +102,53 @@ impl ComputePool {
             let _ = pin_current(cpu);
           }
           let mut compressor = Compressor::with_policy(fixed_level, compress_disabled);
-          while let Ok(task) = rx.recv() {
-            let output = {
-              let _done = FlightGuard::new(&in_flight);
-              execute_task(task, &mut compressor, &speed, &in_flight, count)
-            };
-            if tx.send(output).is_err() {
+          let mut small_buf = Vec::with_capacity(SMALL_FILE_MAX);
+          while let Ok(job) = rx.recv() {
+            let output = execute_task(
+              job.task,
+              &mut compressor,
+              &mut small_buf,
+              job.speed_bps,
+              job.fast_only,
+            );
+            if done.send((idx, output)).is_err() {
               break;
             }
           }
         })?;
-      pool.worker_li.push(handle);
+      worker_li.push(WorkerSlot {
+        tx: Some(tx),
+        in_flight: Cell::new(0),
+        handle: Some(handle),
+      });
     }
 
-    Ok(pool)
+    Ok(Self {
+      worker_li,
+      done_rx: Some(done_rx),
+      pending: VecDeque::new(),
+      net_speed_bps: Cell::new(DEFAULT_NET_SPEED_BPS),
+      total_in_flight: Cell::new(0),
+      next_job_id: 1,
+    })
   }
 
   /// Current queued + executing worker job count.
   #[must_use]
   pub fn in_flight_job_cnt(&self) -> usize {
-    self.in_flight_job_cnt.load(Ordering::Acquire)
+    self.total_in_flight.get()
   }
 
   /// Configured worker thread count.
   #[must_use]
   pub const fn worker_cnt(&self) -> usize {
-    self.worker_cnt
+    self.worker_li.len()
   }
 
   /// Updates the live link throughput estimate (bytes/s) consumed by `autozstd::Adaptive`.
   pub fn set_net_speed_bps(&self, bps: u64) {
     if bps > 0 {
-      self
-        .net_speed_bps
-        .store(bps.max(MIN_NET_SPEED_BPS), Ordering::Relaxed);
+      self.net_speed_bps.set(bps.max(MIN_NET_SPEED_BPS));
     }
   }
 
@@ -179,15 +159,51 @@ impl ComputePool {
     id
   }
 
-  /// Submits a compute task asynchronously with backpressure.
+  /// Picks the least-loaded worker and submits `task` over its private SPSC ring.
   pub async fn submit(&self, task: ComputeTask) -> Result<()> {
-    let tx = self.job_tx.as_ref().ok_or(Error::ChannelClosed)?;
-    self.in_flight_job_cnt.fetch_add(1, Ordering::AcqRel);
-    let mut guard = FlightGuard::new(&self.in_flight_job_cnt);
-    tx.send(task).await.map_err(|_| Error::ChannelClosed)?;
-    // Transfer completion decrement responsibility to the worker consuming `task`.
-    guard.disarm();
+    let target_idx = self
+      .worker_li
+      .iter()
+      .enumerate()
+      .min_by_key(|(_, slot)| slot.in_flight.get())
+      .map(|(idx, _)| idx)
+      .ok_or(Error::ChannelClosed)?;
+    let slot = &self.worker_li[target_idx];
+    let tx = slot.tx.as_ref().ok_or(Error::ChannelClosed)?;
+    let job = WorkerJob {
+      speed_bps: self.net_speed_bps.get(),
+      fast_only: self.total_in_flight.get() >= self.worker_li.len().saturating_mul(2),
+      task,
+    };
+    tx.send(job).await.map_err(|_| Error::ChannelClosed)?;
+    // Increment only after enqueuing succeeds so future cancellation cannot underflow.
+    slot.in_flight.set(slot.in_flight.get().saturating_add(1));
+    self
+      .total_in_flight
+      .set(self.total_in_flight.get().saturating_add(1));
     Ok(())
+  }
+
+  fn record_worker_done(&self, worker_idx: usize) {
+    if let Some(slot) = self.worker_li.get(worker_idx) {
+      slot.in_flight.set(slot.in_flight.get().saturating_sub(1));
+    }
+    self
+      .total_in_flight
+      .set(self.total_in_flight.get().saturating_sub(1));
+  }
+
+  async fn recv_from_workers(&self) -> Result<ComputeOutput> {
+    let rx = self.done_rx.as_ref().ok_or(Error::ChannelClosed)?;
+    let (worker_idx, out) = rx.recv().await.map_err(|_| Error::ChannelClosed)?;
+    self.record_worker_done(worker_idx);
+    Ok(out)
+  }
+
+  fn try_recv_from_workers(&self) -> Option<ComputeOutput> {
+    let (worker_idx, out) = self.done_rx.as_ref().and_then(|rx| rx.try_recv().ok())?;
+    self.record_worker_done(worker_idx);
+    Some(out)
   }
 
   /// Receives the next completed compute output asynchronously, draining buffered outputs first.
@@ -195,21 +211,19 @@ impl ComputePool {
     if let Some(out) = self.pending.pop_front() {
       return Ok(out);
     }
-    let rx = self.done_rx.as_ref().ok_or(Error::ChannelClosed)?;
-    rx.recv().await.map_err(|_| Error::ChannelClosed)
+    self.recv_from_workers().await
   }
 
   /// Receives the completed output matching `job_id`, buffering out-of-order
   /// outputs in `pending` so no compute result is ever dropped.
   pub async fn recv_job(&mut self, job_id: u64) -> Result<ComputeOutput> {
     if let Some(pos) = self.pending.iter().position(|out| out.job_id() == job_id)
-      && let Some(out) = self.pending.swap_remove_back(pos)
+      && let Some(out) = self.pending.remove(pos)
     {
       return Ok(out);
     }
     loop {
-      let rx = self.done_rx.as_ref().ok_or(Error::ChannelClosed)?;
-      let out = rx.recv().await.map_err(|_| Error::ChannelClosed)?;
+      let out = self.recv_from_workers().await?;
       if out.job_id() == job_id {
         return Ok(out);
       }
@@ -224,13 +238,12 @@ impl ComputePool {
       .pending
       .iter()
       .position(|out| job_set.contains(&out.job_id()))
-      && let Some(out) = self.pending.swap_remove_back(pos)
+      && let Some(out) = self.pending.remove(pos)
     {
       return Ok(out);
     }
     loop {
-      let rx = self.done_rx.as_ref().ok_or(Error::ChannelClosed)?;
-      let out = rx.recv().await.map_err(|_| Error::ChannelClosed)?;
+      let out = self.recv_from_workers().await?;
       if job_set.contains(&out.job_id()) {
         return Ok(out);
       }
@@ -244,16 +257,20 @@ impl ComputePool {
     if let Some(out) = self.pending.pop_front() {
       return Some(out);
     }
-    self.done_rx.as_ref().and_then(|rx| rx.try_recv().ok())
+    self.try_recv_from_workers()
   }
 
   fn finish(&mut self) {
-    self.job_tx.take();
+    for slot in &mut self.worker_li {
+      slot.tx.take();
+    }
     // Drop done_rx before joining so workers blocked on a full bounded done
     // queue receive a disconnect error and exit instead of deadlocking.
     self.done_rx.take();
-    for handle in self.worker_li.drain(..) {
-      let _ = handle.join();
+    for slot in &mut self.worker_li {
+      if let Some(handle) = slot.handle.take() {
+        let _ = handle.join();
+      }
     }
   }
 

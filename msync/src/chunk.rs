@@ -2,7 +2,7 @@ use std::{
   fs::File,
   io::{self, BufReader, Read},
   path::{Path as FsPath, PathBuf},
-  sync::{Arc, OnceLock},
+  rc::Rc,
 };
 
 use blake3::{Hasher, hash as blake3_hash};
@@ -59,9 +59,19 @@ impl<'de> Decode<'de> for ChunkMeta {
 
 /// Returns a shared empty chunk slice without heap allocation.
 #[must_use]
-pub fn empty_chunk_li() -> Arc<[ChunkMeta]> {
-  static EMPTY: OnceLock<Arc<[ChunkMeta]>> = OnceLock::new();
-  Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+pub fn empty_chunk_li() -> Rc<[ChunkMeta]> {
+  thread_local! {
+    static EMPTY: Rc<[ChunkMeta]> = Rc::from([]);
+  }
+  EMPTY.with(Rc::clone)
+}
+
+pub(crate) fn rc_chunk_li(chunk_vec: Vec<ChunkMeta>) -> Rc<[ChunkMeta]> {
+  if chunk_vec.is_empty() {
+    empty_chunk_li()
+  } else {
+    Rc::from(chunk_vec)
+  }
 }
 
 /// Cached FastCDC chunk index for one local file keyed by `(mtime_ns, size)`.
@@ -70,7 +80,7 @@ pub struct FileChunkIndex {
   pub mtime_ns: u64,
   pub size: u64,
   pub root_digest: PayloadDigest,
-  pub chunk_li: Arc<[ChunkMeta]>,
+  pub chunk_li: Rc<[ChunkMeta]>,
 }
 
 impl Encode for FileChunkIndex {
@@ -88,16 +98,11 @@ impl<'de> Decode<'de> for FileChunkIndex {
     let size = r.u64_be()?;
     let root_digest = PayloadDigest::decode(r)?;
     let chunk_vec: Vec<ChunkMeta> = decode_vec(r)?;
-    let chunk_li = if chunk_vec.is_empty() {
-      empty_chunk_li()
-    } else {
-      Arc::from(chunk_vec)
-    };
     Ok(Self {
       mtime_ns,
       size,
       root_digest,
-      chunk_li,
+      chunk_li: rc_chunk_li(chunk_vec),
     })
   }
 }
@@ -221,17 +226,17 @@ pub fn chunk_bytes(data: &[u8]) -> (PayloadDigest, Vec<ChunkMeta>) {
 pub(crate) fn chunk_file_streaming_with_buf(
   path: &FsPath,
   small_buf: &mut Vec<u8>,
-) -> Result<(PayloadDigest, Arc<[ChunkMeta]>)> {
+) -> Result<(PayloadDigest, Vec<ChunkMeta>)> {
   let mut file = File::open(path)?;
   let len = file.metadata()?.len();
   if len == 0 {
-    return Ok((payload_root(&[]), empty_chunk_li()));
+    return Ok((payload_root(&[]), Vec::new()));
   }
   if len <= SMALL_FILE_MAX as u64 {
     small_buf.clear();
     small_buf.reserve(len as usize);
     Read::read_to_end(&mut file, small_buf)?;
-    return Ok((payload_root(small_buf), empty_chunk_li()));
+    return Ok((payload_root(small_buf), Vec::new()));
   }
   let mut hasher = Hasher::new();
   let reader = BufReader::with_capacity(CHUNK_MAX_LEN, file);
@@ -248,11 +253,6 @@ pub(crate) fn chunk_file_streaming_with_buf(
     });
   }
   let root = PayloadDigest::from(*hasher.finalize().as_bytes());
-  let chunk_li = if chunk_li.is_empty() {
-    empty_chunk_li()
-  } else {
-    Arc::from(chunk_li)
-  };
   Ok((root, chunk_li))
 }
 
@@ -260,8 +260,7 @@ pub(crate) fn chunk_file_streaming_with_buf(
 /// FastCDC chunk list (called on compute worker threads).
 pub fn chunk_file_streaming(path: &FsPath) -> Result<(PayloadDigest, Vec<ChunkMeta>)> {
   let mut small_buf = Vec::new();
-  let (root, chunk_li) = chunk_file_streaming_with_buf(path, &mut small_buf)?;
-  Ok((root, chunk_li.to_vec()))
+  chunk_file_streaming_with_buf(path, &mut small_buf)
 }
 
 /// Verifies an in-memory buffer against its expected Willow BLAKE3 root.

@@ -16,7 +16,7 @@ pub fn encode_wire_frame(frame: &SyncFrame) -> Result<Bytes> {
     SyncFrame::PackBatchFrame { payload, .. } | SyncFrame::ManifestBatch { payload, .. } => {
       payload.len() + 32
     }
-    SyncFrame::RbsrRangeResp { leaf_entry_li, .. } => leaf_entry_li.len() * 128 + 256,
+    SyncFrame::RbsrRangeResp { subslice_li, .. } => subslice_li.len() * 64 + 128,
     SyncFrame::NotifyDelta {
       upsert_li,
       tombstone_li,

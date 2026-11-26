@@ -1,0 +1,30 @@
+# 008 移植 EasyTier 打洞策略与 `~/.config/action` 全服务器两两实测矩阵
+
+状态：Todo（P1）
+前置依赖：`003`
+参考代码：`../easytier`（`easytier-core/src/connectivity/`）
+
+## EasyTier 参考机制拆解（实读 `../easytier` 提取）
+
+1. **多公网 STUN 分类（无 `CHANGE-REQUEST` 强依赖）**：
+   - `stun/client.rs` 向 ≥2 个公网 STUN 发送探测并追加第 3 次同端口/新目标探测，通过比较返回端口差值 `max_port_diff < 100` / `min_port_diff < 100` 区分 `OpenInternet / FullCone / PortRestricted / SymmetricEasyInc / SymmetricEasyDec / Symmetric`，同时分别执行 UDPv4、TCPv4 与 UDPv6 STUN。
+2. **UDPv4 完整穿透矩阵与核心参数**（`hole_punch/udp/{client,server,common,socket_array}.rs`）：
+   - `NatType` 判定决策树：`Cone<->Cone` 走直打（`send_punch_packet_cone`）；`Sym->Cone`（支持 `HardSym` 与 `EasySym`）优先 `send_punch_packet_easy_sym`（50 端口定向窗口），失败即回落预洗牌 `1..=65535` 置换队列（`shuffled_port_vec`）每轮连续喷射 `600..800` 端口 × 2 批并配合客户端 **`84` socket 阵列**（`UDP_ARRAY_SIZE_FOR_HARD_SYM = 84`）+ 持久 `last_port_idx` 防重扫；`EasySym<->EasySym` 严格由 `my_peer_id < dst_peer_id` 单方发起，两端各建 **`25` socket 阵列**（`UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM = 25`）并以各自实时 STUN 映射端口 `± DST_PORT_OFFSET(20)` **指向单一预测端口**发送，避免推进自身 NAT 计数器！
+3. **TCP 同时打开打洞**（`hole_punch/tcp.rs`）：
+   - 分别检测 TCP NAT 类型，通过相同 `SO_REUSEADDR | SO_REUSEPORT` 端口先行 TCP STUN 取映射外网端口，随后并发运行 `TcpListener::accept` 与带随机微退避（10–100ms）的 `TcpStream::connect`；并含 3600s 失败黑名单与公共中继兜底策略。
+
+## 当前 `mpath` / `msync` 缺陷修复项
+
+1. **打通真实 STUN / NAT 画像采集**：彻底消除 `msync/src/bootstrap.rs:600-601,849` 硬编码 `NatType::FullCone` 与单 LAN IP，集成并行多 STUN + 全网卡 IPv4/IPv6 候选（优先级 `LAN > IPv6 > UPnP/PCP > STUN V4`），在 `QioPunchHost` 暴露反射公网地址与 `set_ttl`。
+2. **升级 `mpath-nat`**：不依赖 RFC 5780 `OTHER-ADDRESS`，支持 ≥2 STUN 对照分类、端口 65535->1024 回绕感知与抗噪声 EasySym 步长推断，补齐 UPnP IGD / NAT-PMP / RFC 6887 PCP 异步租约驱动。
+3. **升级 `mpath-punch`**：
+   - 修复 `probe_udp_links` 单向收到 `Ping` 即提前退出导致的半开竞态，改为双向 `Ping->Pong` 确认；
+   - 按 EasyTier 参数升级 `SymToCone`（84+ socket 阵列 + O(1) LCG/Fisher-Yates 无重复喷射 600–1000 端口 + 低 TTL 探针）、`BothEasySym`（25 socket 多对一瞄准预测端口，禁止单 socket 扫描推进 NAT 计数）、`SymToSym`（支持受控 `HardSym` 尝试与快速回退）；
+   - 实现双栈 V4/V6 独立 socket 并发竞争（禁止混族 `EINVAL`）；
+   - 打通真正可用的 TCP STUN + `accept`/`connect` 并发 TCP 打洞并接入策略选择矩阵。
+
+## 全服务器两两打洞实测与前后置清理
+
+- 对 `~/.config/action/host.js` 定义的所有可达服务器（包括 `local`、`m2`、`n1`、`c1`、`c2`、`sea`、`6t` 等视真实网络拓扑连通的节点）编写自动化两两打洞评测脚本。
+- **强制固化清理逻辑到 SSH 执行框架**：每次测试开始前与结束（含异常超时）均无条件清理远端临时文件与残余测试进程，并二次校验 `CLEAN_OK`。
+- 输出详尽的**节点 NAT 类型画像 + 两两打洞成功率矩阵表**（UDP 直连 / EasySym / HardSym / IPv6 / TCP 同时打开 / 回退延迟与耗时）。

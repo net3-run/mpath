@@ -49,22 +49,12 @@ pub enum SyncFrame {
     req_id: u32,
     matched: bool,
     subslice_li: Vec<(AreaSlice, Summary)>,
-    leaf_entry_li: Vec<SyncEntryMeta>,
   },
   ManifestBatch {
     batch_id: u32,
     is_last: bool,
     comp_type: u8,
     payload: Bytes,
-  },
-  FetchMetaReq {
-    req_id: u32,
-    path_prefix: Path,
-  },
-  FetchMetaDone {
-    req_id: u32,
-    entry_cnt: u64,
-    total_byte_cnt: u64,
   },
   ChunkNeed {
     req_id: u32,
@@ -90,11 +80,6 @@ pub enum SyncFrame {
     payload: Bytes,
   },
   Tombstone(TombstoneMeta),
-  SeedOffer {
-    seed_policy: SeedPolicy,
-    area: Area,
-    digest_li: Vec<PayloadDigest>,
-  },
   NotifyDelta {
     epoch: u64,
     upsert_li: Vec<SyncEntryMeta>,
@@ -204,13 +189,11 @@ impl Encode for SyncFrame {
         req_id,
         matched,
         subslice_li,
-        leaf_entry_li,
       } => {
         w.u8(6)?;
         w.u32_be(*req_id)?;
         w.bool(*matched)?;
-        encode_subslice_li(subslice_li, w)?;
-        encode_vec(leaf_entry_li, w)
+        encode_subslice_li(subslice_li, w)
       }
       Self::ManifestBatch {
         batch_id,
@@ -223,24 +206,6 @@ impl Encode for SyncFrame {
         w.bool(*is_last)?;
         w.u8(*comp_type)?;
         encode_bytes(payload, w)
-      }
-      Self::FetchMetaReq {
-        req_id,
-        path_prefix,
-      } => {
-        w.u8(8)?;
-        w.u32_be(*req_id)?;
-        path_prefix.encode(w)
-      }
-      Self::FetchMetaDone {
-        req_id,
-        entry_cnt,
-        total_byte_cnt,
-      } => {
-        w.u8(9)?;
-        w.u32_be(*req_id)?;
-        w.u64_be(*entry_cnt)?;
-        w.u64_be(*total_byte_cnt)
       }
       Self::ChunkNeed {
         req_id,
@@ -291,16 +256,6 @@ impl Encode for SyncFrame {
       Self::Tombstone(meta) => {
         w.u8(13)?;
         meta.encode(w)
-      }
-      Self::SeedOffer {
-        seed_policy,
-        area,
-        digest_li,
-      } => {
-        w.u8(14)?;
-        seed_policy.encode(w)?;
-        encode_area(area, w)?;
-        encode_vec(digest_li, w)
       }
       Self::NotifyDelta {
         epoch,

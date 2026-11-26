@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::rc::Rc;
 
 use bytes::Bytes;
 use mpath_codec::{Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer};
 
 use crate::{
-  chunk::{ChunkMeta, empty_chunk_li},
+  chunk::{ChunkMeta, rc_chunk_li},
   model::{
     LengthyEntry, Path, SubspaceId, Timestamp, decode_bytes, decode_vec, encode_bytes, encode_vec,
   },
@@ -160,7 +160,7 @@ impl<'de> Decode<'de> for SyncPathRule {
 pub struct SyncEntryMeta {
   pub lengthy: LengthyEntry,
   pub tombstone: bool,
-  pub chunk_li: Arc<[ChunkMeta]>,
+  pub chunk_li: Rc<[ChunkMeta]>,
 }
 
 impl Encode for SyncEntryMeta {
@@ -176,15 +176,10 @@ impl<'de> Decode<'de> for SyncEntryMeta {
     let lengthy = LengthyEntry::decode(r)?;
     let tombstone = r.bool()?;
     let chunk_vec: Vec<ChunkMeta> = decode_vec(r)?;
-    let chunk_li = if chunk_vec.is_empty() {
-      empty_chunk_li()
-    } else {
-      Arc::from(chunk_vec)
-    };
     Ok(Self {
       lengthy,
       tombstone,
-      chunk_li,
+      chunk_li: rc_chunk_li(chunk_vec),
     })
   }
 }

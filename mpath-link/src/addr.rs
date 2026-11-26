@@ -317,17 +317,6 @@ impl<'de> Decode<'de> for LinkAddr {
   }
 }
 
-/// Per-datagram receive metadata.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LinkRecvMeta {
-  /// Payload bytes written into the receive buffer.
-  pub len: usize,
-  /// Coalesced segment size when GRO is active; equals `len` otherwise.
-  pub stride: usize,
-  /// Raw low TOS/traffic-class byte of the datagram; 0 when unset.
-  pub ecn: u8,
-}
-
 /// Static description of one link, filled once at bind time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkMeta {
@@ -339,33 +328,4 @@ pub struct LinkMeta {
   /// Max segments per GSO send; 1 when GSO is unavailable.
   pub gso_max_seg: u16,
   pub local: LinkAddr,
-}
-
-/// One receive slot of a batch: the caller owns `buf`, the callee fills
-/// `src` and `meta` for every slot up to the returned count.
-pub struct RxSlot<'a> {
-  pub buf: &'a mut [u8],
-  pub src: LinkAddr,
-  pub meta: LinkRecvMeta,
-}
-
-impl<'a> RxSlot<'a> {
-  #[must_use]
-  pub fn new(buf: &'a mut [u8]) -> Self {
-    Self {
-      buf,
-      src: LinkAddr::unspec(LinkKind::Custom),
-      meta: LinkRecvMeta::default(),
-    }
-  }
-}
-
-impl Debug for RxSlot<'_> {
-  fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-    f.debug_struct("RxSlot")
-      .field("buf_len", &self.buf.len())
-      .field("src", &self.src)
-      .field("meta", &self.meta)
-      .finish()
-  }
 }

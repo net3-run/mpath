@@ -1,9 +1,6 @@
-use std::{cell::RefCell, mem, time::Instant};
+use std::{cell::RefCell, time::Instant};
 
-use autozstd::{
-  Adaptive, Choice, Error as AutozstdError, Level, Type, decode_limit, encode as encode_envelope,
-  encode_owned,
-};
+use autozstd::{Adaptive, Choice, Error as AutozstdError, Level, Type, encode_owned};
 use bytes::Bytes;
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, varint,
@@ -173,8 +170,7 @@ impl PackBatch {
     Ok(out)
   }
 
-  /// Encodes `item_li` into one batch buffer: one allocation, one copy per
-  /// payload, and bytes identical to [`PackBatchBuilder`] + [`Self::to_bytes`].
+  /// Encodes `item_li` into one batch buffer: one allocation, one copy per payload.
   pub fn encode_item_li_owned(item_li: &[(String, u64, PayloadDigest, Bytes)]) -> Result<Vec<u8>> {
     let mut body_len = 0usize;
     let mut meta_len = 0usize;
@@ -232,97 +228,6 @@ impl<'de> Decode<'de> for PackBatch {
       entry_li: decode_vec(r)?,
       body: decode_bytes(r)?,
     })
-  }
-}
-
-/// Incremental builder that emits `PackBatch` super-slabs bounded to
-/// [`PACK_BATCH_MAX`].
-#[derive(Debug)]
-pub struct PackBatchBuilder {
-  entry_li: Vec<PackBatchEntry>,
-  body: Vec<u8>,
-  est_len: usize,
-  max_batch_len: usize,
-}
-
-impl Default for PackBatchBuilder {
-  fn default() -> Self {
-    Self::new(PACK_BATCH_MAX)
-  }
-}
-
-impl PackBatchBuilder {
-  /// Creates a new builder targeting `max_batch_len` bytes (clamped to at least
-  /// [`PACK_BATCH_TARGET`]).
-  #[must_use]
-  pub fn new(max_batch_len: usize) -> Self {
-    let cap = max_batch_len.max(PACK_BATCH_TARGET);
-    Self {
-      entry_li: Vec::new(),
-      body: Vec::with_capacity(cap),
-      est_len: 16,
-      max_batch_len: cap,
-    }
-  }
-
-  /// Appends one small file (`<= 32 KiB`). If adding it would exceed the batch
-  /// ceiling, returns the completed prior batch and starts a fresh batch with
-  /// this file.
-  pub fn push(
-    &mut self,
-    rel_path: String,
-    mtime_ns: u64,
-    digest: PayloadDigest,
-    data: &[u8],
-  ) -> Result<Option<PackBatch>> {
-    if data.len() > SMALL_FILE_MAX {
-      return Err(Error::PackBatchOverflow);
-    }
-    let item_overhead = 64 + rel_path.len() + data.len();
-    let flushed = if !self.entry_li.is_empty() && self.est_len + item_overhead > self.max_batch_len
-    {
-      Some(self.take_batch())
-    } else {
-      None
-    };
-
-    let offset = u32::try_from(self.body.len()).map_err(|_| Error::PackBatchOverflow)?;
-    let len = u32::try_from(data.len()).map_err(|_| Error::PackBatchOverflow)?;
-    self.body.extend_from_slice(data);
-    self.entry_li.push(PackBatchEntry {
-      rel_path,
-      mtime_ns,
-      digest,
-      offset,
-      len,
-    });
-    self.est_len += item_overhead;
-    Ok(flushed)
-  }
-
-  /// Finalizes any remaining buffered entries into a `PackBatch`.
-  #[must_use]
-  pub fn finish(self) -> Option<PackBatch> {
-    if self.entry_li.is_empty() {
-      None
-    } else {
-      Some(PackBatch {
-        version: PACK_BATCH_VERSION,
-        entry_li: self.entry_li,
-        body: Bytes::from(self.body),
-      })
-    }
-  }
-
-  fn take_batch(&mut self) -> PackBatch {
-    let entry_li = mem::take(&mut self.entry_li);
-    let body = mem::replace(&mut self.body, Vec::with_capacity(self.max_batch_len));
-    self.est_len = 16;
-    PackBatch {
-      version: PACK_BATCH_VERSION,
-      entry_li,
-      body: Bytes::from(body),
-    }
   }
 }
 
@@ -452,21 +357,6 @@ impl Compressor {
     self.adaptive.encode_owned(data, net_speed_bps).into_parts()
   }
 
-  /// Encodes `data` into a `[Type | payload]` envelope.
-  #[must_use]
-  pub fn encode_envelope(&mut self, data: &[u8], net_speed_bps: u64) -> Vec<u8> {
-    if self.disabled {
-      let mut out = Vec::with_capacity(1 + data.len());
-      out.push(Type::Raw as u8);
-      out.extend_from_slice(data);
-      return out;
-    }
-    match self.fixed_level {
-      Some(lvl) => encode_envelope(data, lvl),
-      None => self.adaptive.encode(data, net_speed_bps),
-    }
-  }
-
   /// Decodes a `(type_tag, payload)` pair with a strict output size ceiling,
   /// preserving `Type::Raw` zero-copy and decompressing `Type::Zstd` directly
   /// without copying into an intermediate envelope buffer.
@@ -480,10 +370,5 @@ impl Compressor {
       }
       Type::Zstd => Ok(Bytes::from(decompress_zstd_limit(&payload, max_len)?)),
     }
-  }
-
-  /// Decodes a `[Type | payload]` envelope with a strict output size ceiling.
-  pub fn decode_envelope(envelope: &[u8], max_len: usize) -> Result<Vec<u8>> {
-    Ok(decode_limit(envelope, max_len)?)
   }
 }

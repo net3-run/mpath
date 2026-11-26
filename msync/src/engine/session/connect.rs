@@ -183,13 +183,9 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
           SyncFrame::RbsrRangeResp {
             matched,
             subslice_li,
-            leaf_entry_li,
             ..
           } => {
             pending_rbsr_cnt = pending_rbsr_cnt.saturating_sub(1);
-            for meta in leaf_entry_li {
-              insert_metadata_placeholder(&scope, &ignore_filter, &mut ctx.catalog, meta);
-            }
             if !matched {
               for (subslice, remote_sum) in subslice_li {
                 let local_sum = ctx.catalog.summarise_slice(&subslice);

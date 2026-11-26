@@ -1,7 +1,6 @@
 use std::{
-  mem,
   path::{Path as FsPath, PathBuf},
-  sync::Arc,
+  rc::Rc,
   time::Duration,
 };
 
@@ -17,22 +16,30 @@ use qio::{
 use crate::{
   Error, Result,
   catalog::{CatalogEntry, SyncCatalog},
-  chunk::{ChunkCache, DeltaPlan},
+  chunk::{ChunkCache, ChunkMeta, DeltaPlan, FileChunkIndex, empty_chunk_li, rc_chunk_li},
   engine::common::{
     ActiveFileDownload, EarlyDataFrame, TransferCounter, UploadPacer, load_local_state, now_ns,
     random_nonce, save_local_state,
   },
   ignore::{IgnoreConfig, IgnoreFilter},
-  model::{Path as WillowPath, PayloadDigest, SubspaceId},
+  model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
   pipeline::{
-    ComputeOutput, ComputePool, ComputeTask, LocalIndexedEntry, async_prepare_part_with_reuse,
-    async_remove_optional, async_rename_part, async_sync_part, is_valid_sync_rel,
+    ComputeOutput, ComputePool, ComputeTask, JOB_QUEUE_CAP, LocalIndexedEntry,
+    apply_baseline_delete, async_prepare_part_with_reuse, async_remove_optional, async_rename_part,
+    async_sync_part, is_valid_sync_rel,
   },
   proto::{StreamFrameMux, SyncEntryMeta, SyncFrame, encode_manifest_list, encode_wire_frame},
   space::{BaselineMap, make_part_path, rel_to_fs_path_cached, willow_to_rel_path},
 };
 
 const NET_SPEED_WARM_WIRE_MIN: u64 = 256 * 1024;
+
+/// Handle returned by [`TransferCtx::start_scan_local_tree`] tying an async
+/// directory walk job to its target Willow subspace.
+pub struct ScanJob {
+  job_id: u64,
+  subspace: SubspaceId,
+}
 
 /// Shared session state owning the pinned `ComputePool`, catalog, caches,
 /// counters, pacer, and active staging downloads.
@@ -98,17 +105,6 @@ impl TransferCtx {
     self.pool.set_net_speed_bps(bps);
   }
 
-  /// Propagates the live driver-published wire throughput from `handle` into `ComputePool`.
-  pub fn sync_shard_net_speed(&self, handle: &MpShardHandle) {
-    if self.counter.wire_byte_cnt < NET_SPEED_WARM_WIRE_MIN {
-      return;
-    }
-    let bps = handle.wire_rate_bps();
-    if bps > 0 {
-      self.pool.set_net_speed_bps(bps);
-    }
-  }
-
   /// Returns `true` if `rel` matches local ignore rules (when loaded).
   #[must_use]
   pub fn is_ignored_rel(&self, rel: &str) -> bool {
@@ -130,87 +126,189 @@ impl TransferCtx {
     save_local_state(&self.root, &self.cache, &self.baseline).await
   }
 
-  /// Starts an asynchronous local directory tree scan on `ComputePool`.
+  /// Starts an asynchronous local directory tree walk on `ComputePool`.
   pub async fn start_scan_local_tree(
     &mut self,
     ignore_cfg: IgnoreConfig,
     subdir: Option<WillowPath>,
     subspace: SubspaceId,
-  ) -> Result<u64> {
+  ) -> Result<ScanJob> {
     let job_id = self.pool.next_id();
     self
       .pool
-      .submit(ComputeTask::ScanTree {
+      .submit(ComputeTask::WalkTree {
         job_id,
         root: self.root.clone(),
         subdir,
         ignore_cfg,
-        subspace,
-        cache: mem::take(&mut self.cache),
       })
       .await?;
-    Ok(job_id)
+    Ok(ScanJob { job_id, subspace })
   }
 
-  /// Awaits a previously started [`Self::start_scan_local_tree`] job and
-  /// updates `cache` + `ignore_filter`.
+  /// Awaits a previously started [`Self::start_scan_local_tree`] walk, fans out
+  /// cache-miss files across pinned `ComputePool` workers, and updates `cache`
+  /// and `ignore_filter`.
   pub async fn finish_scan_local_tree(
     &mut self,
-    job_id: u64,
+    job: ScanJob,
   ) -> Result<(Vec<LocalIndexedEntry>, IgnoreFilter)> {
-    let ComputeOutput::ScanTree { cache, result, .. } = self.pool.recv_job(job_id).await? else {
+    let ComputeOutput::WalkTree { result, .. } = self.pool.recv_job(job.job_id).await? else {
       return Err(Error::Protocol);
     };
-    self.cache = cache;
-    let (entry_li, filter) = result?;
+    let (scanned_li, filter) = result?;
     self.ignore_filter = Some(filter.clone());
-    Ok((entry_li, filter))
+
+    let mut slot_li: Vec<Option<(PayloadDigest, Rc<[ChunkMeta]>)>> = vec![None; scanned_li.len()];
+    let mut miss_idx_li = Vec::new();
+    for (idx, file) in scanned_li.iter().enumerate() {
+      if let Some(cached) = self
+        .cache
+        .get_if_fresh(&file.rel_path, file.mtime_ns, file.size)
+      {
+        slot_li[idx] = Some((cached.root_digest, Rc::clone(&cached.chunk_li)));
+      } else {
+        miss_idx_li.push(idx);
+      }
+    }
+
+    if !miss_idx_li.is_empty() {
+      let max_inflight = (self.pool.worker_cnt().saturating_mul(4)).clamp(8, JOB_QUEUE_CAP / 2);
+      let mut inflight: HashSet<u64> = HashSet::with_capacity(max_inflight.min(miss_idx_li.len()));
+      let mut first_err: Option<Error> = None;
+
+      for &idx in &miss_idx_li {
+        while inflight.len() >= max_inflight {
+          let ComputeOutput::ChunkFile {
+            job_id,
+            idx: done_idx,
+            result: chunk_res,
+          } = self.pool.recv_any_in(&inflight).await?
+          else {
+            return Err(Error::Protocol);
+          };
+          inflight.remove(&job_id);
+          match chunk_res {
+            Ok((digest, chunk_vec)) => {
+              let chunk_li = rc_chunk_li(chunk_vec);
+              let file = &scanned_li[done_idx];
+              self.cache.upsert(
+                file.rel_path.clone(),
+                FileChunkIndex {
+                  mtime_ns: file.mtime_ns,
+                  size: file.size,
+                  root_digest: digest,
+                  chunk_li: Rc::clone(&chunk_li),
+                },
+              );
+              slot_li[done_idx] = Some((digest, chunk_li));
+            }
+            Err(err) => {
+              if first_err.is_none() {
+                first_err = Some(err);
+              }
+            }
+          }
+        }
+        if first_err.is_some() {
+          break;
+        }
+        let job_id = self.pool.next_id();
+        self
+          .pool
+          .submit(ComputeTask::ChunkFile {
+            job_id,
+            idx,
+            path: scanned_li[idx].abs_path.clone(),
+          })
+          .await?;
+        inflight.insert(job_id);
+      }
+
+      while !inflight.is_empty() {
+        let ComputeOutput::ChunkFile {
+          job_id,
+          idx: done_idx,
+          result: chunk_res,
+        } = self.pool.recv_any_in(&inflight).await?
+        else {
+          return Err(Error::Protocol);
+        };
+        inflight.remove(&job_id);
+        match chunk_res {
+          Ok((digest, chunk_vec)) if first_err.is_none() => {
+            let chunk_li = rc_chunk_li(chunk_vec);
+            let file = &scanned_li[done_idx];
+            self.cache.upsert(
+              file.rel_path.clone(),
+              FileChunkIndex {
+                mtime_ns: file.mtime_ns,
+                size: file.size,
+                root_digest: digest,
+                chunk_li: Rc::clone(&chunk_li),
+              },
+            );
+            slot_li[done_idx] = Some((digest, chunk_li));
+          }
+          Ok(_) => {}
+          Err(err) => {
+            if first_err.is_none() {
+              first_err = Some(err);
+            }
+          }
+        }
+      }
+      if let Some(err) = first_err {
+        return Err(err);
+      }
+    }
+
+    let mut out = Vec::with_capacity(scanned_li.len());
+    for (file, hash_opt) in scanned_li.into_iter().zip(slot_li) {
+      let (root_digest, chunk_li) =
+        hash_opt.unwrap_or_else(|| (PayloadDigest::ZERO, empty_chunk_li()));
+      let entry = Entry::new(
+        job.subspace,
+        file.willow_path,
+        Timestamp::new(file.mtime_ns),
+        file.size,
+        root_digest,
+      );
+      out.push(LocalIndexedEntry {
+        rel_path: file.rel_path,
+        entry: CatalogEntry::live(entry, file.size, chunk_li),
+      });
+    }
+    Ok((out, filter))
   }
 
-  /// Scans the local directory tree on `ComputePool` and returns indexed entries
-  /// alongside a preloaded [`IgnoreFilter`] with zero Core-0 `std::fs`.
+  /// Scans the local directory tree and hashes cache-miss files on `ComputePool`.
   pub async fn scan_local_tree(
     &mut self,
     ignore_cfg: IgnoreConfig,
     subdir: Option<WillowPath>,
     subspace: SubspaceId,
   ) -> Result<(Vec<LocalIndexedEntry>, IgnoreFilter)> {
-    let job_id = self
+    let job = self
       .start_scan_local_tree(ignore_cfg, subdir, subspace)
       .await?;
-    self.finish_scan_local_tree(job_id).await
+    self.finish_scan_local_tree(job).await
   }
 
-  /// Computes baseline deletion tombstones on `ComputePool` and inserts them
+  /// Computes baseline deletion tombstones inline on Core 0 and inserts them
   /// into `self.catalog`.
-  pub async fn run_baseline_delete(
+  pub fn run_baseline_delete(
     &mut self,
     filter: &IgnoreFilter,
-    subdir: Option<WillowPath>,
-    seen_rel: HashSet<String>,
+    subdir: Option<&WillowPath>,
+    seen_rel: &HashSet<String>,
     subspace: SubspaceId,
-  ) -> Result<()> {
-    let job_id = self.pool.next_id();
-    self
-      .pool
-      .submit(ComputeTask::BaselineDelete {
-        job_id,
-        filter: filter.clone(),
-        subdir,
-        baseline: self.baseline.clone(),
-        seen_rel,
-        subspace,
-        ts_ns: now_ns(),
-      })
-      .await?;
-    let ComputeOutput::BaselineDelete { tombstone_li, .. } = self.pool.recv_job(job_id).await?
-    else {
-      return Err(Error::Protocol);
-    };
+  ) {
+    let tombstone_li =
+      apply_baseline_delete(filter, subdir, &self.baseline, seen_rel, subspace, now_ns());
     for tombstone in tombstone_li {
       self.catalog.put(tombstone);
     }
-    Ok(())
   }
 
   /// Sends a [`SyncFrame`] over `stream` and records wire byte telemetry.
@@ -353,7 +451,7 @@ impl TransferCtx {
       part_path,
       part_file,
       entry: remote.lengthy.entry.clone(),
-      chunk_li: Arc::clone(&remote.chunk_li),
+      chunk_li: Rc::clone(&remote.chunk_li),
       missing_idx_set,
       mtime_ns: remote.lengthy.entry.timestamp.as_u64(),
     }))

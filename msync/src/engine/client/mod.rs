@@ -137,9 +137,12 @@ pub async fn run_client_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     ctx.catalog.put(item.entry);
   }
   if collect_seen {
-    ctx
-      .run_baseline_delete(&ignore_filter, cfg.subdir.clone(), seen_rel, local_subspace)
-      .await?;
+    ctx.run_baseline_delete(
+      &ignore_filter,
+      cfg.subdir.as_ref(),
+      &seen_rel,
+      local_subspace,
+    );
   }
 
   // 2. Subscribe & RBSR range reconciliation.
@@ -205,22 +208,9 @@ pub async fn run_client_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           req_id,
           matched,
           subslice_li,
-          leaf_entry_li,
         } => {
           pending_rbsr_cnt = pending_rbsr_cnt.saturating_sub(1);
           let orig_slice = rbsr_slice_map.remove(&req_id);
-          for meta in leaf_entry_li {
-            let entry = CatalogEntry::from_remote_meta(meta);
-            let rel = willow_to_rel_path(&entry.lengthy.entry.path);
-            if scope.includes_path(&entry.lengthy.entry.path)
-              && is_valid_sync_rel(&rel)
-              && !ignore_filter.is_ignored(&rel, false)
-            {
-              ctx
-                .remote_meta_map
-                .insert(entry.lengthy.entry.path.clone(), entry);
-            }
-          }
           if matched && req_id == init_req_id {
             all_matched = true;
           } else if !matched {

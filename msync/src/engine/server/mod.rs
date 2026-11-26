@@ -8,14 +8,11 @@ use std::{
 };
 
 use bytes::Bytes;
-use handler::{
-  ChunkNeedReq, ServerPeer, flush_small_need, handle_chunk_need, handle_fetch_meta_req,
-  handle_rbsr_req,
-};
+use handler::{ChunkNeedReq, ServerPeer, flush_small_need, handle_chunk_need, handle_rbsr_req};
 use handshake::server_handshake;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use log::debug;
-use manifest::{ManifestPeer, apply_manifest_entry_li, apply_tombstone};
+use manifest::{apply_manifest_entry_li, apply_tombstone};
 use mpath_core::StreamClass;
 use mpath_link::AsyncLink;
 use mpath_qio::{QioMpConn, SlabPage};
@@ -23,7 +20,7 @@ use qio::time::timeout;
 
 use crate::{
   Error, Result,
-  auth::{SeedPolicy, SyncAuth},
+  auth::SyncAuth,
   catalog::CatalogEntry,
   engine::{
     SyncConfig, SyncStats,
@@ -99,9 +96,12 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     ctx.catalog.put(item.entry);
   }
   if collect_seen {
-    ctx
-      .run_baseline_delete(&ignore_filter, cfg.subdir.clone(), seen_rel, local_subspace)
-      .await?;
+    ctx.run_baseline_delete(
+      &ignore_filter,
+      cfg.subdir.as_ref(),
+      &seen_rel,
+      local_subspace,
+    );
   }
 
   let mut pending_small_push_set = HashSet::new();
@@ -114,7 +114,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
   let mut deferred_pack_li: Vec<DeferredPack> = Vec::new();
   let mut deferred_pack_byte_cnt = 0usize;
   let peer = ServerPeer {
-    handle,
+    conn: &conn,
     ctrl_tx,
     auth: &auth,
     session: &session,
@@ -156,20 +156,6 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           if scope.area.path_prefix.is_prefix_of(&area.path_prefix) {
             scope = SyncScope::for_prefix(area.path_prefix.clone(), None);
           }
-          if cfg.seed_policy != SeedPolicy::Off {
-            let digest_li = ctx.catalog.seedable_digest_li(&scope.area.path_prefix);
-            ctx
-              .send_frame(
-                handle,
-                ctrl_tx,
-                &SyncFrame::SeedOffer {
-                  seed_policy: cfg.seed_policy,
-                  area: scope.area.clone(),
-                  digest_li,
-                },
-              )
-              .await?;
-          }
         }
         SyncFrame::RbsrRangeReq {
           req_id,
@@ -177,12 +163,6 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           summary,
         } => {
           handle_rbsr_req(&mut ctx, &peer, req_id, &slice, summary).await?;
-        }
-        SyncFrame::FetchMetaReq {
-          req_id,
-          path_prefix,
-        } => {
-          handle_fetch_meta_req(&mut ctx, &peer, req_id, &path_prefix).await?;
         }
         SyncFrame::ChunkNeed {
           req_id,
@@ -235,12 +215,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           let meta_li = decompress_manifest(&mut ctx.pool, comp_type, payload).await?;
           apply_manifest_entry_li(
             &mut ctx,
-            ManifestPeer {
-              handle,
-              ctrl_tx,
-              auth: &auth,
-              session: &session,
-            },
+            &peer,
             meta_li,
             &mut pending_small_push_set,
             &mut decompress_inflight,
@@ -335,12 +310,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           if !upsert_li.is_empty() {
             apply_manifest_entry_li(
               &mut ctx,
-              ManifestPeer {
-                handle,
-                ctrl_tx,
-                auth: &auth,
-                session: &session,
-              },
+              &peer,
               upsert_li,
               &mut pending_small_push_set,
               &mut decompress_inflight,
@@ -407,7 +377,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     if !small_need_li.is_empty() {
       flush_small_need(
         &mut ctx,
-        handle,
+        &conn,
         high_tx,
         smooth_tx,
         small_need_li,

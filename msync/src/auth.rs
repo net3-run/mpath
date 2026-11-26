@@ -51,13 +51,6 @@ impl<'de> Decode<'de> for SeedPolicy {
   }
 }
 
-/// Server-to-client authentication challenge sent after multipath establishment.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AuthChallenge {
-  pub nonce: [u8; 32],
-  pub subspace: SubspaceId,
-}
-
 /// Verified peer authorization state for a single sync session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthSession {
@@ -83,7 +76,7 @@ impl AuthSession {
 }
 
 /// Pluggable authentication and authorization interface for `msync`.
-pub trait SyncAuth: Send + Sync {
+pub trait SyncAuth {
   /// Local node's Willow subspace identifier.
   fn local_subspace(&self) -> SubspaceId;
 
