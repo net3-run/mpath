@@ -12,11 +12,12 @@ use std::{
 use aok::{OK, Void};
 use mpath_nat::{NatType, StunReq, StunResp};
 use mpath_pubip::{
-  ConsensusTally, MockNetChangeSource, NetChangeEvent, NetChangeKind, PubIpCfg, PubIpService,
-  QuorumStatus, clear_default, current, decode_bencode, decode_find_node_resp,
+  ConsensusTally, LocalNetInfo, MockNetChangeSource, NetChangeEvent, NetChangeKind, PubIpCfg,
+  PubIpService, QuorumStatus, clear_default, current, decode_bencode, decode_find_node_resp,
   decode_tracker_peer_li, encode_bt_handshake, encode_find_node, install_default, is_cn_ipv6,
-  is_public_ipv4, is_public_ipv6, is_virtual_iface, parse_bt_port_from_stream, parse_torrent_meta,
-  scan_local_iface_li, sha1_digest,
+  is_overlay_iface, is_overlay_ipv4, is_overlay_ipv6, is_public_ipv4, is_public_ipv6,
+  is_virtual_iface, parse_bt_port_from_stream, parse_torrent_meta, scan_local_iface_li,
+  sha1_digest,
 };
 use qio::{
   Runtime,
@@ -77,6 +78,107 @@ fn public_ip_and_iface_filtering() -> Void {
     assert!(is_public_ipv6(*ip));
   }
   OK
+}
+
+#[test]
+fn overlay_iface_and_addr_classification() -> Void {
+  for name in [
+    "tailscale0",
+    "Tailscale0",
+    "TS0",
+    "wg0",
+    "utun3",
+    "tun0",
+    "zt0",
+    "zerotier-one",
+    "nebula1",
+    "easytier0",
+  ] {
+    assert!(is_overlay_iface(name), "expected overlay: {name}");
+  }
+  for name in [
+    "lo",
+    "lo0",
+    "docker0",
+    "br-0c78d610d10d",
+    "veth7cea579",
+    "virbr0",
+    "cni0",
+    "flannel.1",
+    "podman0",
+    "kube-ipvs0",
+    "clash0",
+    "mihomo",
+    "meta",
+    "sing-box",
+    "eth0",
+    "wlp195s0",
+    "en0",
+  ] {
+    assert!(!is_overlay_iface(name), "expected non-overlay: {name}");
+  }
+
+  for ip in [
+    "100.64.1.1",
+    "100.100.100.100",
+    "10.0.0.1",
+    "172.16.5.4",
+    "192.168.1.10",
+  ] {
+    assert!(is_overlay_ipv4(ip.parse()?), "expected overlay v4: {ip}");
+  }
+  for ip in [
+    "198.18.0.1",
+    "198.19.255.254",
+    "127.0.0.1",
+    "169.254.1.1",
+    "224.0.0.1",
+    "255.255.255.255",
+    "0.0.0.0",
+    "8.8.8.8",
+    "1.1.1.1",
+  ] {
+    assert!(!is_overlay_ipv4(ip.parse()?), "expected rejected v4: {ip}");
+  }
+
+  for ip in ["fd7a:115c:a1e0::1", "fd00::1", "fc00::abcd"] {
+    assert!(is_overlay_ipv6(ip.parse()?), "expected overlay v6: {ip}");
+  }
+  for ip in ["fe80::1", "::1", "::", "ff02::1", "2606:4700:4700::1111"] {
+    assert!(!is_overlay_ipv6(ip.parse()?), "expected rejected v6: {ip}");
+  }
+  OK
+}
+
+#[test]
+fn local_net_info_keeps_overlay_addresses_separate() -> Void {
+  let info = scan_local_iface_li();
+  for ip in &info.overlay_v4_li {
+    assert!(is_overlay_ipv4(*ip), "bad overlay v4: {ip}");
+    assert!(
+      !info.public_v4_li.contains(ip),
+      "overlay leaked to WAN: {ip}"
+    );
+    assert!(!info.lan_v4_li.contains(ip), "overlay leaked to LAN: {ip}");
+  }
+  for ip in &info.overlay_v6_li {
+    assert!(is_overlay_ipv6(*ip), "bad overlay v6: {ip}");
+    assert!(
+      !info.public_v6_li.contains(ip),
+      "overlay leaked to WAN: {ip}"
+    );
+  }
+  for ip in &info.public_v4_li {
+    assert!(is_public_ipv4(*ip), "bad public v4: {ip}");
+  }
+  for ip in &info.public_v6_li {
+    assert!(is_public_ipv6(*ip), "bad public v6: {ip}");
+  }
+
+  let empty = LocalNetInfo::default();
+  assert!(empty.overlay_v4_li.is_empty());
+  assert!(empty.overlay_v6_li.is_empty());
+  Ok(())
 }
 
 #[test]

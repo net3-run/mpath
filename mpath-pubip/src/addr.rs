@@ -122,11 +122,89 @@ pub fn is_virtual_iface(name: &str) -> bool {
   PREFIX_LI.iter().any(|p| lower.starts_with(p))
 }
 
+/// Returns `true` when `name` identifies a VPN/overlay tunnel interface
+/// (`tailscale*`, `ts*`, `wg*`, `utun*`, `tun*`, `zt*`, `zerotier*`, `nebula*`,
+/// `easytier*`), matched case-insensitively.
+///
+/// Container, proxy, bridge and loopback names always return `false`.
+#[must_use]
+pub fn is_overlay_iface(name: &str) -> bool {
+  let lower = name.to_ascii_lowercase();
+  const DENY_PREFIX_LI: &[&str] = &[
+    "lo", "docker", "br-", "veth", "virbr", "cni", "flannel", "podman", "kube", "clash", "mihomo",
+    "meta", "sing",
+  ];
+  if DENY_PREFIX_LI.iter().any(|p| lower.starts_with(p)) {
+    return false;
+  }
+  const OVERLAY_PREFIX_LI: &[&str] = &[
+    "tailscale",
+    "ts",
+    "wg",
+    "utun",
+    "tun",
+    "zt",
+    "zerotier",
+    "nebula",
+    "easytier",
+  ];
+  OVERLAY_PREFIX_LI.iter().any(|p| lower.starts_with(p))
+}
+
+/// Returns `true` when `ip` is a plausible overlay tunnel IPv4 address.
+///
+/// Accepts RFC 6598 CGNAT `100.64.0.0/10` (Tailscale, carrier-grade NAT) and
+/// RFC 1918 private ranges. Strictly rejects Clash/Mihomo fake-IP `198.18.0.0/15`,
+/// loopback, link-local `169.254.0.0/16`, multicast, broadcast, and unspecified.
+#[must_use]
+pub const fn is_overlay_ipv4(ip: Ipv4Addr) -> bool {
+  let [a, b, ..] = ip.octets();
+  if ip.is_unspecified()
+    || ip.is_loopback()
+    || ip.is_link_local()
+    || ip.is_multicast()
+    || ip.is_broadcast()
+  {
+    return false;
+  }
+  if a == 198 && (b & 0xFE) == 0x12 {
+    return false;
+  }
+  if a == 100 && (b & 0xC0) == 0x40 {
+    return true;
+  }
+  a == 10 || (a == 172 && (b & 0xF0) == 0x10) || (a == 192 && b == 168)
+}
+
+/// Returns `true` when `ip` is a plausible overlay tunnel IPv6 address.
+///
+/// Accepts ULA `fc00::/7`, including Tailscale `fd7a:115c:a1e0::/48`. Strictly
+/// rejects loopback, link-local `fe80::/10`, multicast, and unspecified.
+#[must_use]
+pub const fn is_overlay_ipv6(ip: Ipv6Addr) -> bool {
+  let seg = ip.segments();
+  // Reject unspecified `::` and loopback `::1` without const trait equality.
+  let head_zero =
+    seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0;
+  if head_zero && seg[6] == 0 && (seg[7] == 0 || seg[7] == 1) {
+    return false;
+  }
+  if (seg[0] & 0xFF00) == 0xFF00 || (seg[0] & 0xFFC0) == 0xFE80 {
+    return false;
+  }
+  (seg[0] & 0xFE00) == 0xFC00
+}
+
 /// Snapshot of physical non-virtual local network interfaces and addresses.
+///
+/// `public_v4_li` / `public_v6_li` only carry globally routable WAN addresses;
+/// overlay tunnel addresses are kept apart in `overlay_v4_li` / `overlay_v6_li`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalNetInfo {
   pub public_v4_li: Vec<Ipv4Addr>,
   pub public_v6_li: Vec<Ipv6Addr>,
+  pub overlay_v4_li: Vec<Ipv4Addr>,
+  pub overlay_v6_li: Vec<Ipv6Addr>,
   pub lan_v4_li: Vec<Ipv4Addr>,
   pub has_non_loopback_up: bool,
   pub fingerprint: u64,
@@ -138,17 +216,27 @@ impl LocalNetInfo {
     self.public_v4_li.dedup();
     self.public_v6_li.sort_unstable();
     self.public_v6_li.dedup();
+    self.overlay_v4_li.sort_unstable();
+    self.overlay_v4_li.dedup();
+    self.overlay_v6_li.sort_unstable();
+    self.overlay_v6_li.dedup();
     self.lan_v4_li.sort_unstable();
     self.lan_v4_li.dedup();
 
-    let mut raw = Vec::with_capacity(
-      1 + (self.public_v4_li.len() + self.lan_v4_li.len()) * 4 + self.public_v6_li.len() * 16,
-    );
+    let v4_cnt = self.public_v4_li.len() + self.overlay_v4_li.len() + self.lan_v4_li.len();
+    let v6_cnt = self.public_v6_li.len() + self.overlay_v6_li.len();
+    let mut raw = Vec::with_capacity(1 + v4_cnt * 4 + v6_cnt * 16);
     raw.push(u8::from(self.has_non_loopback_up));
     for v4 in &self.public_v4_li {
       raw.extend_from_slice(&v4.octets());
     }
+    for v4 in &self.overlay_v4_li {
+      raw.extend_from_slice(&v4.octets());
+    }
     for v6 in &self.public_v6_li {
+      raw.extend_from_slice(&v6.octets());
+    }
+    for v6 in &self.overlay_v6_li {
       raw.extend_from_slice(&v6.octets());
     }
     for lan in &self.lan_v4_li {
@@ -158,8 +246,11 @@ impl LocalNetInfo {
   }
 }
 
-/// Enumerates local active physical interfaces, extracting real public IPv4/IPv6
-/// and RFC1918 LAN IPv4 addresses while ignoring Tailscale, utun, docker, and down links.
+/// Enumerates local active interfaces, extracting real public IPv4/IPv6 WAN addresses,
+/// RFC1918 LAN IPv4 addresses, and overlay tunnel addresses into separate lists.
+///
+/// Overlay interfaces (Tailscale, WireGuard, utun, ZeroTier, Nebula, EasyTier) never
+/// leak into the public/LAN lists; container and proxy interfaces are skipped entirely.
 #[must_use]
 pub fn scan_local_iface_li() -> LocalNetInfo {
   scan_local_iface_li_impl()
@@ -204,7 +295,8 @@ fn scan_local_iface_li_impl() -> LocalNetInfo {
     }
     // SAFETY: `ifa_name` is a non-null NUL-terminated kernel interface name.
     let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-    if is_virtual_iface(&name) {
+    let is_overlay = is_overlay_iface(&name);
+    if !is_overlay && is_virtual_iface(&name) {
       continue;
     }
     out.has_non_loopback_up = true;
@@ -215,7 +307,11 @@ fn scan_local_iface_li_impl() -> LocalNetInfo {
       // SAFETY: `sa_family == AF_INET` guarantees a properly populated `sockaddr_in`.
       let sa = unsafe { &*ifa.ifa_addr.cast::<libc::sockaddr_in>() };
       let v4 = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
-      if is_public_ipv4(v4) {
+      if is_overlay {
+        if is_overlay_ipv4(v4) {
+          out.overlay_v4_li.push(v4);
+        }
+      } else if is_public_ipv4(v4) {
         out.public_v4_li.push(v4);
       } else if v4.is_private() {
         out.lan_v4_li.push(v4);
@@ -224,7 +320,11 @@ fn scan_local_iface_li_impl() -> LocalNetInfo {
       // SAFETY: `sa_family == AF_INET6` guarantees a properly populated `sockaddr_in6`.
       let sa6 = unsafe { &*ifa.ifa_addr.cast::<libc::sockaddr_in6>() };
       let v6 = Ipv6Addr::from(sa6.sin6_addr.s6_addr);
-      if is_public_ipv6(v6) {
+      if is_overlay {
+        if is_overlay_ipv6(v6) {
+          out.overlay_v6_li.push(v6);
+        }
+      } else if is_public_ipv6(v6) {
         out.public_v6_li.push(v6);
       }
     }

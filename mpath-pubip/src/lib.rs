@@ -13,8 +13,8 @@ mod service;
 mod stun;
 
 pub use addr::{
-  IpFamily, LocalNetInfo, is_cn_ipv6, is_public_ip, is_public_ipv4, is_public_ipv6,
-  is_virtual_iface, scan_local_iface_li,
+  IpFamily, LocalNetInfo, is_cn_ipv6, is_overlay_iface, is_overlay_ipv4, is_overlay_ipv6,
+  is_public_ip, is_public_ipv4, is_public_ipv6, is_virtual_iface, scan_local_iface_li,
 };
 pub use builtin::{
   BUILTIN_CN_MIRROR_TORRENT_INDEX_LI, BUILTIN_DHT_SEED_LI, BUILTIN_STUN_V4_LI, BUILTIN_STUN_V6_LI,
