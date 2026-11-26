@@ -8,7 +8,7 @@ use std::{
 
 use bytes::BytesMut;
 use ihash::{HashMap, HashMapExt};
-use mpath_core::{Error, MpConfig, MpSession, Result, Role, SessionStats};
+use mpath_core::{Error, MpConfig, MpSession, Result, Role, SessionStats, wire::CloseReason};
 use mpath_link::{AsyncLink, LinkAddr};
 use mpath_punch::PunchedPath;
 use qio::{
@@ -17,24 +17,69 @@ use qio::{
 };
 
 use super::{
-  driver::{ConnView, Core, RX_ARENA_CAP, SLAB_PREALLOC, spawn_task_li},
+  driver::{
+    ConnView, Core, RX_ARENA_CAP, SLAB_PREALLOC, add_punched_path as driver_add_punched_path,
+    spawn_task_li,
+  },
   shard::{MpShardHandle, shard_pair_full},
   slab::{LocalSlabPool, SlabPage},
   udp::QioUdpLink,
 };
 
+/// Reactor-local hot-adder handle allowing background tasks (such as secondary
+/// address-family hole punching) to append paths into a live [`QioMpConn`].
+pub struct QioMpPathAdder<L: AsyncLink<SlabPage>> {
+  core: Weak<Core<L>>,
+}
+
+impl<L: AsyncLink<SlabPage>> Clone for QioMpPathAdder<L> {
+  fn clone(&self) -> Self {
+    Self {
+      core: Weak::clone(&self.core),
+    }
+  }
+}
+
+impl<L: AsyncLink<SlabPage> + 'static> QioMpPathAdder<L> {
+  /// Returns `true` while the target session core is still live.
+  #[must_use]
+  pub fn is_alive(&self) -> bool {
+    self.core.strong_count() > 0
+  }
+
+  /// Appends one zero-fd [`PunchedPath`] to the live multipath session and starts its RX loop.
+  pub fn add_punched_path(&self, path: PunchedPath<L>) -> Result<usize> {
+    let Some(core) = self.core.upgrade() else {
+      return Err(Error::Closed(CloseReason::Normal));
+    };
+    driver_add_punched_path(&core, path)
+  }
+
+  /// Appends a batch of [`PunchedPath`] entries, returning assigned path ids.
+  pub fn add_punched_path_li(&self, path_li: Vec<PunchedPath<L>>) -> Vec<usize> {
+    let mut id_li = Vec::with_capacity(path_li.len());
+    for path in path_li {
+      match self.add_punched_path(path) {
+        Ok(id) => id_li.push(id),
+        Err(_) => break,
+      }
+    }
+    id_li
+  }
+}
+
 /// Connection handle; the driver task keeps running until closed.
 pub struct QioMpConn<L: AsyncLink<SlabPage>> {
   handle: MpShardHandle,
   view: Rc<ConnView>,
-  _core: Weak<Core<L>>,
+  core: Weak<Core<L>>,
 }
 
 impl<L: AsyncLink<SlabPage>> QioMpConn<L> {
   /// Binds the connection to its live core, keeping the reactor tasks
   /// referenced until the handle drops.
   fn attach(mut self, core: &Rc<Core<L>>) -> Self {
-    self._core = Rc::downgrade(core);
+    self.core = Rc::downgrade(core);
     self
   }
 }
@@ -98,17 +143,42 @@ impl<L: AsyncLink<SlabPage> + 'static> QioMpConn<L> {
   #[must_use]
   pub fn local_addr_li(&self) -> Vec<LinkAddr> {
     self
-      ._core
+      .core
       .upgrade()
-      .map(|core| core.link_li.iter().map(|link| link.meta().local).collect())
+      .map(|core| {
+        core
+          .link_li
+          .borrow()
+          .iter()
+          .map(|link| link.meta().local)
+          .collect()
+      })
       .unwrap_or_default()
+  }
+
+  /// Returns a cloneable hot-adder handle for dynamically appending punched paths.
+  #[must_use]
+  pub fn path_adder(&self) -> QioMpPathAdder<L> {
+    QioMpPathAdder {
+      core: Weak::clone(&self.core),
+    }
+  }
+
+  /// Hot-adds one [`PunchedPath`] onto this live multipath session.
+  pub fn add_punched_path(&self, path: PunchedPath<L>) -> Result<usize> {
+    self.path_adder().add_punched_path(path)
+  }
+
+  /// Hot-adds multiple [`PunchedPath`] instances onto this live multipath session.
+  pub fn add_punched_path_li(&self, path_li: Vec<PunchedPath<L>>) -> Vec<usize> {
+    self.path_adder().add_punched_path_li(path_li)
   }
 
   /// Per-path cumulative acked byte counts on the live session.
   #[must_use]
   pub fn path_delivered_li(&self) -> Vec<u64> {
     self
-      ._core
+      .core
       .upgrade()
       .map(|core| {
         let session = core.session.borrow();
@@ -123,7 +193,7 @@ impl<L: AsyncLink<SlabPage> + 'static> QioMpConn<L> {
   #[must_use]
   pub fn path_rx_byte_li(&self) -> Vec<u64> {
     self
-      ._core
+      .core
       .upgrade()
       .map(|core| {
         let session = core.session.borrow();
@@ -199,7 +269,7 @@ fn spawn_built<L: AsyncLink<SlabPage> + 'static>(
     last_pub_state: Cell::new(0),
     last_shrink: Cell::new(now),
     close_waiter_li: RefCell::new(Vec::new()),
-    link_li,
+    link_li: RefCell::new(link_li.into_iter().map(Rc::new).collect()),
     bind_li: RefCell::new(bind_li),
     path_map: RefCell::new(path_map),
     pending_chunk: RefCell::new(None),
@@ -213,7 +283,7 @@ fn spawn_built<L: AsyncLink<SlabPage> + 'static>(
   let conn = QioMpConn {
     handle,
     view,
-    _core: Weak::new(),
+    core: Weak::new(),
   }
   .attach(&core);
   (core, conn)

@@ -4,6 +4,7 @@
 
 mod cone;
 mod coord;
+mod dual;
 mod error;
 mod host;
 mod packet;
@@ -19,11 +20,15 @@ pub use coord::{
   PunchedPath, SymPunchGuard, SymPunchLock, push_unique_addr, recv_ctl_decode, resolve_glare,
   send_ctl_encode,
 };
+pub use dual::{
+  DualFamily, DualStackProfile, MSG_DUAL_PROFILE, NoopSignal, build_family_dst_li,
+  exchange_dual_profile,
+};
 pub use error::{Error, Result};
 pub use host::{CtlPunchSignal, Either, PunchHost, PunchSignal, select2};
 pub use packet::{PUNCH_MAGIC, PUNCH_PKT_LEN, PunchPacket, PunchProbeKind};
 pub use policy::{PunchMethod, UdpNatClass, select_punch_method};
-pub use probe::{UdpProbeCfg, probe_udp_links};
+pub use probe::{UdpProbeCfg, probe_udp_links, same_ip_family};
 pub use profile::{Candidate, MAX_CANDIDATE_CNT, MSG_PUNCH_PROFILE, PunchProfile};
 pub use sym::{MSG_SYM_ACK, MSG_SYM_SYN, SymPuncher};
 pub use tcp::{MSG_TCP_GO, MSG_TCP_SYN, TcpPuncher};

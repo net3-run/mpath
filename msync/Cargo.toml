@@ -39,6 +39,7 @@ mpath-core = { version = "0.1.0", path = "../mpath-core" }
 mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
 mpath-nat = { version = "0.1.0", path = "../mpath-nat" }
+mpath-pubip = { version = "0.1.0", path = "../mpath-pubip" }
 mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
 mpath-qio = { version = "0.1.0", path = "../mpath-qio" }
 mpath-ssh = { version = "0.1.0", path = "../mpath-ssh", optional = true }

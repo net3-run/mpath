@@ -21,7 +21,7 @@ use mpath_core::{
   wire::{CloseReason, PacketKind},
 };
 use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkKind};
-use mpath_punch::select2;
+use mpath_punch::{PunchedPath, select2};
 use qio::{
   chan::{OneshotTx, TryRecvErr, TrySendErr},
   spawn_local,
@@ -213,7 +213,7 @@ pub(crate) struct Core<L: AsyncLink<SlabPage>> {
   pub last_pub_state: Cell<u8>,
   pub last_shrink: Cell<Instant>,
   pub close_waiter_li: RefCell<Vec<OneshotTx<()>>>,
-  pub link_li: Vec<L>,
+  pub link_li: RefCell<Vec<Rc<L>>>,
   /// Path id -> `(link_idx, remote)`; mirrored for the transmit pump.
   pub bind_li: RefCell<Vec<(usize, LinkAddr)>>,
   /// Reverse O(1) lookup `(link_idx, remote) -> path_id`.
@@ -235,6 +235,7 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
     let idx16 = u16::try_from(link_idx).ok()?;
     let caps = self
       .link_li
+      .borrow()
       .get(link_idx)
       .map_or(LinkCaps::NONE, |l| l.meta().caps);
     let path_id = self
@@ -282,10 +283,11 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
     let Some(base) = base else {
       return;
     };
+    let link_cnt = self.link_li.borrow().len();
     let pair_li = self
       .session
       .borrow_mut()
-      .plan_peer_port_expansion(base, self.link_li.len());
+      .plan_peer_port_expansion(base, link_cnt);
     for (link_idx, remote) in pair_li {
       self.try_add_path(link_idx, remote, now);
     }
@@ -554,13 +556,24 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
           if queue.is_empty() {
             continue;
           }
-          let bind = self.bind_li.borrow().get(path_id).copied();
-          if let Some((link_idx, remote)) = bind
-            && let Some(link) = self.link_li.get(link_idx)
-          {
+          let target =
+            self
+              .bind_li
+              .borrow()
+              .get(path_id)
+              .copied()
+              .and_then(|(link_idx, remote)| {
+                self
+                  .link_li
+                  .borrow()
+                  .get(link_idx)
+                  .cloned()
+                  .map(|link| (link, remote))
+              });
+          if let Some((link, remote)) = target {
             let is_rel = link.meta().caps.contains(LinkCaps::RELIABLE_STREAM);
             if is_rel == want_reliable {
-              self.flush_path_queue(link, remote, queue).await;
+              self.flush_path_queue(link.as_ref(), remote, queue).await;
             }
           } else if !want_reliable {
             queue.clear();
@@ -603,134 +616,178 @@ impl<L: AsyncLink<SlabPage>> Core<L> {
   }
 }
 
-/// Spawns N RX tasks plus the pacing driver on the current `qio` runtime.
-pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>, sig_rx: SigRx) {
-  for link_idx in 0..core.link_li.len() {
-    let core = Rc::clone(&core);
-    spawn_local(async move {
-      let Some(link) = core.link_li.get(link_idx) else {
-        return;
+/// Hot-adds a newly punched link to a live reactor core and spawns its RX task.
+pub(crate) fn add_punched_path<L: AsyncLink<SlabPage> + 'static>(
+  core: &Rc<Core<L>>,
+  path: PunchedPath<L>,
+) -> StdResult<usize, Error> {
+  if core.stop.is_aborted() {
+    return Err(Error::Closed(CloseReason::Normal));
+  }
+  {
+    let session = core.session.borrow();
+    if session.path_li_len() >= session.path_max() {
+      return Err(Error::NoPath);
+    }
+  }
+  let link_idx = core.link_li.borrow().len();
+  let idx16 = u16::try_from(link_idx).map_err(|_| Error::NoPath)?;
+  let caps = path.link.meta().caps;
+  let now = Instant::now();
+  let path_id = {
+    let mut session = core.session.borrow_mut();
+    session.register_peer_addr(path.remote);
+    session.add_path_with_caps(idx16, path.remote, caps, now)?
+  };
+  core.link_li.borrow_mut().push(Rc::new(path.link));
+  {
+    let mut bind_li = core.bind_li.borrow_mut();
+    if path_id == bind_li.len() {
+      bind_li.push((link_idx, path.remote));
+    }
+  }
+  core
+    .path_map
+    .borrow_mut()
+    .insert((link_idx, path.remote), path_id);
+  spawn_rx_task(Rc::clone(core), link_idx);
+  core.local_notify.notify_waiter_li();
+  Ok(path_id)
+}
+
+/// Spawns one RX loop task for `core.link_li[link_idx]` on the current `qio` runtime.
+pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>, link_idx: usize) {
+  spawn_local(async move {
+    let Some(link) = core.link_li.borrow().get(link_idx).cloned() else {
+      return;
+    };
+    let mut use_mmsg = true;
+    let mut rx_batch_page: Vec<SlabPage> = Vec::with_capacity(RX_MMSG_BATCH);
+    let mut out_arr = [(0usize, LinkAddr::unspec(LinkKind::UdpV4)); RX_MMSG_BATCH];
+    loop {
+      let page = core.pool.take();
+      let Some((res, mut page)) = ({
+        let wait = core.stop.aborted();
+        let mut fut = pin!(link.recv_from(page));
+        OrStop {
+          wait,
+          fut: fut.as_mut(),
+        }
+        .await
+      }) else {
+        break;
       };
-      let mut use_mmsg = true;
-      let mut rx_batch_page: Vec<SlabPage> = Vec::with_capacity(RX_MMSG_BATCH);
-      let mut out_arr = [(0usize, LinkAddr::unspec(LinkKind::UdpV4)); RX_MMSG_BATCH];
-      loop {
-        let page = core.pool.take();
-        let Some((res, mut page)) = ({
-          let wait = core.stop.aborted();
-          let mut fut = pin!(link.recv_from(page));
-          OrStop {
-            wait,
-            fut: fut.as_mut(),
+      let (len, src) = match res {
+        Ok(res) => res,
+        Err(err) => {
+          core.pool.put(page);
+          if core.stop.is_aborted() || is_fatal_rx_err(&err) {
+            break;
           }
-          .await
-        }) else {
-          break;
-        };
-        let (len, src) = match res {
-          Ok(res) => res,
-          Err(err) => {
-            core.pool.put(page);
-            if core.stop.is_aborted() || is_fatal_rx_err(&err) {
-              break;
-            }
-            let retry_now = matches!(
-              err,
-              LinkError::Io(ref io_err)
-                if matches!(io_err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock)
-            );
-            if !retry_now {
-              sleep(Duration::from_millis(1)).await;
-            }
-            continue;
+          let retry_now = matches!(
+            err,
+            LinkError::Io(ref io_err)
+              if matches!(io_err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock)
+          );
+          if !retry_now {
+            sleep(Duration::from_millis(1)).await;
           }
-        };
-        page.truncate(len);
-        let mut should_notify = {
-          let mut inbox = core.inbox.borrow_mut();
-          let was_empty = inbox.is_empty();
-          inbox.push(InPkt {
-            link_idx,
-            src,
-            page,
-          });
-          was_empty
-        };
-        let mut drained = 0usize;
-        if use_mmsg {
-          while drained < RX_DRAIN_MAX {
-            let need = (RX_DRAIN_MAX - drained).min(RX_MMSG_BATCH);
-            while rx_batch_page.len() < need {
-              let mut batch_page = core.pool.take();
-              batch_page.prepare_for_rx();
-              rx_batch_page.push(batch_page);
-            }
-            let mmsg_res = {
-              let mut it = rx_batch_page.iter_mut();
-              let mut slice_arr: [&mut [u8]; RX_MMSG_BATCH] =
-                array::from_fn(|_| it.next().map_or(&mut [][..], SlabPage::as_mut_slice));
-              link.try_recv_mmsg(&mut slice_arr[..need], &mut out_arr[..need])
-            };
-            match mmsg_res {
-              Some(Ok(n)) => {
-                let take = n.min(need);
-                drained += take;
-                let mut inbox = core.inbox.borrow_mut();
-                should_notify |= inbox.is_empty();
-                for (mut extra_page, &(nbyte, extra_src)) in
-                  rx_batch_page.drain(..take).zip(&out_arr[..take])
-                {
-                  extra_page.truncate(nbyte);
-                  inbox.push(InPkt {
-                    link_idx,
-                    src: extra_src,
-                    page: extra_page,
-                  });
-                }
-                drop(inbox);
-                // Leave unused pre-prepared pages in `rx_batch_page` across
-                // wakeups so we avoid resetting and re-zeroing `SLAB_CAP` bytes
-                // for slots the kernel did not touch.
-                if take < need {
-                  break;
-                }
+          continue;
+        }
+      };
+      page.truncate(len);
+      let mut should_notify = {
+        let mut inbox = core.inbox.borrow_mut();
+        let was_empty = inbox.is_empty();
+        inbox.push(InPkt {
+          link_idx,
+          src,
+          page,
+        });
+        was_empty
+      };
+      let mut drained = 0usize;
+      if use_mmsg {
+        while drained < RX_DRAIN_MAX {
+          let need = (RX_DRAIN_MAX - drained).min(RX_MMSG_BATCH);
+          while rx_batch_page.len() < need {
+            let mut batch_page = core.pool.take();
+            batch_page.prepare_for_rx();
+            rx_batch_page.push(batch_page);
+          }
+          let mmsg_res = {
+            let mut it = rx_batch_page.iter_mut();
+            let mut slice_arr: [&mut [u8]; RX_MMSG_BATCH] =
+              array::from_fn(|_| it.next().map_or(&mut [][..], SlabPage::as_mut_slice));
+            link.try_recv_mmsg(&mut slice_arr[..need], &mut out_arr[..need])
+          };
+          match mmsg_res {
+            Some(Ok(n)) => {
+              let take = n.min(need);
+              drained += take;
+              let mut inbox = core.inbox.borrow_mut();
+              should_notify |= inbox.is_empty();
+              for (mut extra_page, &(nbyte, extra_src)) in
+                rx_batch_page.drain(..take).zip(&out_arr[..take])
+              {
+                extra_page.truncate(nbyte);
+                inbox.push(InPkt {
+                  link_idx,
+                  src: extra_src,
+                  page: extra_page,
+                });
               }
-              None => {
-                use_mmsg = false;
-                rx_batch_page.clear();
-                break;
-              }
-              Some(Err(_)) => {
+              drop(inbox);
+              // Leave unused pre-prepared pages in `rx_batch_page` across
+              // wakeups so we avoid resetting and re-zeroing `SLAB_CAP` bytes
+              // for slots the kernel did not touch.
+              if take < need {
                 break;
               }
             }
-          }
-        }
-        if !use_mmsg {
-          while drained < RX_DRAIN_MAX {
-            let mut extra_page = core.pool.take();
-            extra_page.prepare_for_rx();
-            let Some(Ok((n, extra_src))) = link.try_recv_from(extra_page.as_mut_slice()) else {
-              core.pool.put(extra_page);
+            None => {
+              use_mmsg = false;
+              rx_batch_page.clear();
               break;
-            };
-            extra_page.truncate(n);
-            let mut inbox = core.inbox.borrow_mut();
-            should_notify |= inbox.is_empty();
-            inbox.push(InPkt {
-              link_idx,
-              src: extra_src,
-              page: extra_page,
-            });
-            drained += 1;
+            }
+            Some(Err(_)) => {
+              break;
+            }
           }
-        }
-        if should_notify {
-          core.local_notify.notify_one();
         }
       }
-    })
-    .detach();
+      if !use_mmsg {
+        while drained < RX_DRAIN_MAX {
+          let mut extra_page = core.pool.take();
+          extra_page.prepare_for_rx();
+          let Some(Ok((n, extra_src))) = link.try_recv_from(extra_page.as_mut_slice()) else {
+            core.pool.put(extra_page);
+            break;
+          };
+          extra_page.truncate(n);
+          let mut inbox = core.inbox.borrow_mut();
+          should_notify |= inbox.is_empty();
+          inbox.push(InPkt {
+            link_idx,
+            src: extra_src,
+            page: extra_page,
+          });
+          drained += 1;
+        }
+      }
+      if should_notify {
+        core.local_notify.notify_one();
+      }
+    }
+  })
+  .detach();
+}
+
+/// Spawns N RX tasks plus the pacing driver on the current `qio` runtime.
+pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>, sig_rx: SigRx) {
+  let link_cnt = core.link_li.borrow().len();
+  for link_idx in 0..link_cnt {
+    spawn_rx_task(Rc::clone(&core), link_idx);
   }
   spawn_local(async move {
     let mut burst_round = 0u16;

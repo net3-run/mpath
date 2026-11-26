@@ -1,0 +1,325 @@
+use std::{
+  fmt::Write,
+  future::poll_fn,
+  io::Result as IoResult,
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+  pin::pin,
+  rc::Rc,
+  task::Poll,
+  time::{Duration, Instant},
+};
+
+use aok::{OK, Void};
+use mpath_nat::{NatType, StunReq, StunResp};
+use mpath_pubip::{
+  ConsensusTally, MockNetChangeSource, NetChangeEvent, NetChangeKind, PubIpCfg, PubIpService,
+  QuorumStatus, clear_default, current, decode_bencode, decode_find_node_resp,
+  decode_tracker_peer_li, encode_bt_handshake, encode_find_node, install_default, is_cn_ipv6,
+  is_public_ipv4, is_public_ipv6, is_virtual_iface, parse_bt_port_from_stream, parse_torrent_meta,
+  scan_local_iface_li, sha1_digest,
+};
+use qio::{
+  Runtime,
+  buf::{LocalBuf, LocalBufMut},
+  current_driver,
+  net::NetCore,
+  spawn_local,
+  sync::AbortSource,
+  time::sleep,
+  udp::UdpSock,
+};
+
+#[ctor::ctor(unsafe)]
+fn _log_init() {
+  log_init::init();
+}
+
+#[test]
+fn public_ip_and_iface_filtering() -> Void {
+  assert!(!is_public_ipv4("100.64.1.1".parse()?));
+  assert!(!is_public_ipv4("100.112.231.71".parse()?));
+  assert!(!is_public_ipv4("198.18.0.1".parse()?));
+  assert!(!is_public_ipv4("192.168.1.1".parse()?));
+  assert!(!is_public_ipv4("10.0.0.1".parse()?));
+  assert!(!is_public_ipv4("127.0.0.1".parse()?));
+  assert!(is_public_ipv4("66.94.126.189".parse()?));
+  assert!(is_public_ipv4("113.80.29.254".parse()?));
+
+  assert!(!is_public_ipv6("fd7a:115c:a1e0::bc3b:835d".parse()?));
+  assert!(!is_public_ipv6("fdfe:dcba:9876::1".parse()?));
+  assert!(!is_public_ipv6("fe80::1".parse()?));
+  assert!(!is_public_ipv6("2001::1f0d:4b05".parse()?));
+  assert!(!is_public_ipv6("2001:db8::1".parse()?));
+  assert!(is_public_ipv6("2605:a141:2288:4651::1".parse()?));
+  assert!(is_public_ipv6(
+    "240e:3bc:301f:6e50:8e17:dd2a:d744:dd86".parse()?
+  ));
+
+  assert!(is_cn_ipv6("240e:3bc:301f:6e50::1".parse()?));
+  assert!(is_cn_ipv6("2409:8a55::1".parse()?));
+  assert!(is_cn_ipv6("2408:8214::1".parse()?));
+  assert!(!is_cn_ipv6("2605:a141:2288:4651::1".parse()?));
+
+  assert!(is_virtual_iface("tailscale0"));
+  assert!(is_virtual_iface("utun"));
+  assert!(is_virtual_iface("docker0"));
+  assert!(is_virtual_iface("br-0c78d610d10d"));
+  assert!(is_virtual_iface("veth7cea579"));
+  assert!(!is_virtual_iface("eth0"));
+  assert!(!is_virtual_iface("wlp195s0"));
+  assert!(!is_virtual_iface("en0"));
+
+  let info = scan_local_iface_li();
+  for ip in &info.public_v4_li {
+    assert!(is_public_ipv4(*ip));
+  }
+  for ip in &info.public_v6_li {
+    assert!(is_public_ipv6(*ip));
+  }
+  OK
+}
+
+#[test]
+fn consensus_tally_prevents_single_group_spoofing() -> Void {
+  let mut tally = ConsensusTally::new(2, 3);
+  let real_ip: IpAddr = "66.94.126.189".parse()?;
+  let spoof_ip: IpAddr = "1.2.3.4".parse()?;
+
+  assert_eq!(tally.record(spoof_ip, 10, 1), QuorumStatus::Pending);
+  // Same group voting twice cannot amplify weight.
+  assert_eq!(tally.record(spoof_ip, 10, 5), QuorumStatus::Pending);
+
+  assert_eq!(tally.record(real_ip, 101, 2), QuorumStatus::Pending);
+  assert_eq!(
+    tally.record(real_ip, 102, 1),
+    QuorumStatus::Confirmed(real_ip)
+  );
+  assert_eq!(tally.best(), Some((real_ip, true)));
+  OK
+}
+
+#[test]
+fn bencode_bt_dht_and_tracker_roundtrip() -> Void {
+  assert_eq!(
+    hex_str(&sha1_digest(b"abc")),
+    "a9993e364706816aba3e25717850c26c9cd0d89d"
+  );
+
+  // Encode & decode BEP 32 find_node query.
+  let mut req_buf = [0u8; 128];
+  let node_id = [0x11u8; 20];
+  let target_id = [0x22u8; 20];
+  let len = encode_find_node(&mut req_buf, *b"aa", &node_id, &target_id);
+  let (decoded_q, used) = decode_bencode(&req_buf[..len])?;
+  assert_eq!(used, len);
+  assert!(decoded_q.dict_get(b"q").is_some());
+
+  // Decode BEP 42 IPv6 response with external IP + nodes6.
+  let ext_v6: Ipv6Addr = "2605:a141:2288:4651::1".parse()?;
+  let peer_v6: Ipv6Addr = "240e:94c:1::2".parse()?;
+  let mut resp = b"d2:ip18:".to_vec();
+  resp.extend_from_slice(&ext_v6.octets());
+  resp.extend_from_slice(&46812u16.to_be_bytes());
+  resp.extend_from_slice(b"1:rd2:id20:");
+  resp.extend_from_slice(&[0x33u8; 20]);
+  resp.extend_from_slice(b"6:nodes638:");
+  resp.extend_from_slice(&[0x44u8; 20]);
+  resp.extend_from_slice(&peer_v6.octets());
+  resp.extend_from_slice(&6881u16.to_be_bytes());
+  resp.extend_from_slice(b"e1:t2:aa1:y1:re");
+
+  let parsed = decode_find_node_resp(&resp, *b"aa")?;
+  assert_eq!(
+    parsed.reflected_ip,
+    Some(SocketAddr::new(IpAddr::V6(ext_v6), 46812))
+  );
+  assert_eq!(
+    parsed.node6_li,
+    vec![SocketAddr::new(IpAddr::V6(peer_v6), 6881)]
+  );
+
+  // Decode dict-list tracker response (as returned by ipv6.torrent.ubuntu.com).
+  let tr = b"d5:peersld2:ip20:240e:3bc:1::2:unuseded2:ip21:240e:3bc:301f:6e50::14:porti51413eeee";
+  let tr_peer_li = decode_tracker_peer_li(tr)?;
+  assert_eq!(
+    tr_peer_li,
+    vec![SocketAddr::new("240e:3bc:301f:6e50::1".parse()?, 51413)]
+  );
+
+  // Parse synthetic torrent info_hash + BT PORT wire message (id 9).
+  let ih = sha1_digest(b"d4:name4:teste");
+  let tor = b"d8:announce27:https://tracker.example/ann4:infod4:name4:testee";
+  let meta = parse_torrent_meta(tor)?;
+  assert_eq!(meta.info_hash, ih);
+  assert_eq!(meta.tracker_li, vec!["https://tracker.example/ann"]);
+
+  let hs = encode_bt_handshake(&ih, &[0x55u8; 20]);
+  let mut wire = hs.to_vec();
+  wire.extend_from_slice(&3u32.to_be_bytes());
+  wire.push(9);
+  wire.extend_from_slice(&51413u16.to_be_bytes());
+  let (ok, dht_bit, port) = parse_bt_port_from_stream(&wire);
+  assert!(ok && dht_bit);
+  assert_eq!(port, Some(51413));
+  OK
+}
+
+async fn spawn_mock_stun(
+  mapped_ip: IpAddr,
+  mapped_port: u16,
+  delay: Duration,
+  stop: Rc<AbortSource>,
+) -> IoResult<SocketAddr> {
+  let driver = current_driver();
+  let sock = UdpSock::bind(
+    NetCore::new(driver),
+    "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+  )?;
+  let addr = sock.local_addr()?;
+  spawn_local(async move {
+    loop {
+      let buf = LocalBufMut::with_cap(512);
+      let mut rfut = pin!(sock.recv_from(buf));
+      let mut pstop = pin!(stop.aborted());
+      let res = poll_fn(|cx| {
+        if pstop.as_mut().poll(cx).is_ready() {
+          return Poll::Ready(None);
+        }
+        match rfut.as_mut().poll(cx) {
+          Poll::Ready(out) => Poll::Ready(Some(out)),
+          Poll::Pending => Poll::Pending,
+        }
+      })
+      .await;
+      let Some((Ok((n, src)), buf)) = res else {
+        break;
+      };
+      let Ok(req) = StunReq::decode_from(&buf.as_slice()[..n]) else {
+        continue;
+      };
+      if !delay.is_zero() {
+        sleep(delay).await;
+      }
+      let resp = StunResp {
+        tx_id: req.tx_id,
+        mapped: Some(SocketAddr::new(mapped_ip, mapped_port)),
+        other: None,
+        add_fingerprint: false,
+      };
+      let mut raw = [0u8; 128];
+      if let Ok(len) = resp.encode_to(&mut raw) {
+        let _ = sock
+          .send_to(LocalBuf::copy_from_slice(&raw[..len]), src)
+          .await;
+      }
+    }
+  })
+  .detach();
+  Ok(addr)
+}
+
+#[test]
+fn mock_raced_stun_netmon_debounce_and_global_cache() -> Void {
+  Runtime::new()?.block_on(async {
+    let stop = Rc::new(AbortSource::new());
+    // Use real public IP ranges (203.0.113/198.51.100 are doc ranges filtered by is_public_ipv4!).
+    let valid_pub_v4: Ipv4Addr = "66.94.126.189".parse()?;
+    let srv1 = spawn_mock_stun(
+      IpAddr::V4(valid_pub_v4),
+      40001,
+      Duration::ZERO,
+      Rc::clone(&stop),
+    )
+    .await?;
+    let srv2 = spawn_mock_stun(
+      IpAddr::V4(valid_pub_v4),
+      40001,
+      Duration::from_millis(10),
+      Rc::clone(&stop),
+    )
+    .await?;
+    let srv3 = spawn_mock_stun(
+      IpAddr::V4("8.8.8.8".parse()?),
+      40002,
+      Duration::from_millis(800),
+      Rc::clone(&stop),
+    )
+    .await?;
+
+    let mock_net = MockNetChangeSource::new();
+    let cfg = PubIpCfg {
+      refresh_interval: Duration::from_secs(60),
+      debounce_window: Duration::from_millis(80),
+      probe_timeout: Duration::from_millis(800),
+      enable_doh: false,
+      enable_dht: false,
+      enable_mirror_cold_start: false,
+      enable_nat_classify: true,
+      stun_v4_li: vec![srv1, srv2, srv3],
+      stun_v6_li: Vec::new(),
+      ..PubIpCfg::default()
+    };
+
+    let svc = PubIpService::start_with_monitor(cfg, mock_net.clone());
+    install_default(svc.clone());
+    let snap1 = svc.wait_ready(Duration::from_secs(3)).await?;
+    assert_eq!(snap1.v4, Some(valid_pub_v4));
+    assert!(snap1.v4_confirmed);
+    assert_eq!(snap1.nat_v4, NatType::PortRestricted);
+    assert_eq!(current().map(|s| s.v4), Some(Some(valid_pub_v4)));
+
+    // Burst of 5 rapid OS network events should coalesce via debounce into 1 re-probe!
+    for idx in 0..5 {
+      mock_net.push(NetChangeEvent {
+        kind: NetChangeKind::AddrChanged,
+        family: None,
+        if_index: idx,
+      });
+    }
+    let deadline = tokio_free_deadline(Duration::from_secs(2));
+    loop {
+      let cur = svc.snapshot();
+      if cur.version > snap1.version {
+        assert!(cur.version <= snap1.version + 2);
+        break;
+      }
+      assert!(Instant::now() < deadline, "debounced refresh missing");
+      sleep(Duration::from_millis(20)).await;
+    }
+
+    clear_default();
+    stop.abort();
+    OK
+  })
+}
+
+fn tokio_free_deadline(d: Duration) -> Instant {
+  Instant::now() + d
+}
+
+fn hex_str(raw: &[u8]) -> String {
+  let mut s = String::with_capacity(raw.len() * 2);
+  for b in raw {
+    let _ = write!(&mut s, "{b:02x}");
+  }
+  s
+}
+
+#[test]
+#[ignore = "requires live internet access"]
+fn live_dual_stack_discovery() -> Void {
+  Runtime::new()?.block_on(async {
+    let svc = PubIpService::new(PubIpCfg::default());
+    let snap = svc.probe_once().await;
+    println!("live PubIpSnapshot: {snap:#?}");
+    assert!(snap.online);
+    assert!(snap.v4.is_some() || snap.v6.is_some());
+    if let Some(v4) = snap.v4 {
+      assert!(is_public_ipv4(v4));
+    }
+    if let Some(v6) = snap.v6 {
+      assert!(is_public_ipv6(v6));
+    }
+    OK
+  })
+}

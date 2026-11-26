@@ -6,14 +6,27 @@ use std::{
   time::{Duration, Instant},
 };
 
-use mpath_link::{AsyncLink, LinkAddr, OwnedBuf, Result as LinkResult};
+use mpath_link::{AsyncLink, LinkAddr, LinkKind, OwnedBuf, Result as LinkResult};
 
 use crate::{
   coord::{PunchContext, PunchedPath},
   error::{Error, Result},
   host::{Either, PunchHost, PunchSignal, select2},
-  packet::PunchPacket,
+  packet::{PunchPacket, PunchProbeKind},
 };
+
+/// Returns true when two endpoint addresses share a compatible IP address family.
+#[must_use]
+pub const fn same_ip_family(a: LinkAddr, b: LinkAddr) -> bool {
+  match (a.kind, b.kind) {
+    (LinkKind::UdpV4 | LinkKind::TcpV4, LinkKind::UdpV4 | LinkKind::TcpV4) => true,
+    (LinkKind::UdpV6 | LinkKind::TcpV6, LinkKind::UdpV6 | LinkKind::TcpV6) => true,
+    (LinkKind::UdpDual | LinkKind::TcpDual, _) | (_, LinkKind::UdpDual | LinkKind::TcpDual) => {
+      a.kind.is_udp() == b.kind.is_udp()
+    }
+    _ => a.kind as u8 == b.kind as u8,
+  }
+}
 
 /// Tuning parameters for shared concurrent UDP multi-port punching.
 #[derive(Clone, Copy, Debug)]
@@ -132,11 +145,16 @@ where
 
     if let Ok((len, src)) = res
       && let Some(pkt) = ctx.match_probe(&buf.as_slice()[..len], None)
+      && pkt.sender_nonce != local_nonce
     {
       ctx.host.recycle_buf(buf);
-      // Confirm bidirectional hole opening with two immediate Pong bursts using one buffer.
+      // Confirm bidirectional hole opening: Ping receives 3 Pong bursts, Pong receives 1.
+      let burst_cnt = match pkt.kind {
+        PunchProbeKind::Ping => 3,
+        PunchProbeKind::Pong => 1,
+      };
       let pong = pkt.pong(local_nonce);
-      for _ in 0..2 {
+      for _ in 0..burst_cnt {
         if ctx.fill_probe_buf(&mut pong_buf, &pong).is_ok() {
           let (_, ret) = link_li[idx].send_to(&src, pong_buf).await;
           pong_buf = ret;
@@ -170,10 +188,24 @@ async fn drive_tx<H, S>(
   H: PunchHost,
   S: PunchSignal,
 {
+  let fam_li: Vec<Vec<LinkAddr>> = link_li
+    .iter()
+    .map(|l| {
+      let local = l.meta().local;
+      dst_li
+        .iter()
+        .copied()
+        .filter(|&d| same_ip_family(local, d))
+        .collect()
+    })
+    .collect();
+  if fam_li.iter().all(Vec::is_empty) {
+    return;
+  }
+
   let mut seq = 0u32;
   let mut cursor = 0usize;
   let mut first_hit_at: Option<Instant> = None;
-  let ping_per_tick = cfg.ping_per_tick.max(1).min(dst_li.len());
   let mut tx_buf = ctx.host.alloc_buf();
 
   loop {
@@ -194,8 +226,13 @@ async fn drive_tx<H, S>(
       if done_mask.borrow()[idx] {
         continue;
       }
-      for off in 0..ping_per_tick {
-        let dst = dst_li[(cursor + idx + off) % dst_li.len()];
+      let link_dst_li = &fam_li[idx];
+      if link_dst_li.is_empty() {
+        continue;
+      }
+      let step_cnt = cfg.ping_per_tick.max(1).min(link_dst_li.len());
+      for off in 0..step_cnt {
+        let dst = link_dst_li[(cursor + idx + off) % link_dst_li.len()];
         seq = seq.wrapping_add(1);
         let pkt = PunchPacket::ping(ctx.session_token, ctx.local.nonce, seq);
         if ctx.fill_probe_buf(&mut tx_buf, &pkt).is_ok() {
@@ -204,7 +241,7 @@ async fn drive_tx<H, S>(
         }
       }
     }
-    cursor = (cursor + ping_per_tick) % dst_li.len();
+    cursor = cursor.wrapping_add(cfg.ping_per_tick.max(1));
     ctx.host.sleep(cfg.burst_interval).await;
   }
 }

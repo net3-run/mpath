@@ -139,6 +139,12 @@ impl QioUdpLink {
     self.meta.kind
   }
 
+  /// Underlying `qio` UDP socket handle (e.g. for pre-handoff STUN reflection).
+  #[must_use]
+  pub const fn sock(&self) -> &UdpSock {
+    &self.sock
+  }
+
   /// Wraps an already-bound `std::net::UdpSocket` (e.g. handed off from hole
   /// punching) into a [`QioUdpLink`] without reopening its file descriptor.
   pub fn from_std_with_id(std_sock: StdUdp, id: LinkId) -> Result<Self> {
@@ -170,6 +176,7 @@ fn tune_std_udp(sock: &StdUdp) {
   let rcv = i32::try_from(RCVBUF_TARGET).unwrap_or(i32::MAX);
   set_i32(libc::SOL_SOCKET, libc::SO_SNDBUF, snd);
   set_i32(libc::SOL_SOCKET, libc::SO_RCVBUF, rcv);
+  #[cfg(any(target_os = "linux", target_os = "macos"))]
   let is_v6 = sock.local_addr().is_ok_and(|sa| sa.is_ipv6());
   #[cfg(target_os = "linux")]
   {

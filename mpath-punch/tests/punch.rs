@@ -2,6 +2,8 @@ use std::{
   cell::RefCell,
   collections::VecDeque,
   future::{Future, poll_fn},
+  io::Error as IoError,
+  net::SocketAddr,
   pin::pin,
   ptr,
   rc::Rc,
@@ -18,9 +20,11 @@ use mpath_link::{
 };
 use mpath_nat::NatType;
 use mpath_punch::{
-  Candidate, CtlPunchSignal, Error, GlareRole, PUNCH_PKT_LEN, PunchBackoff, PunchBlacklist,
-  PunchContext, PunchCoordinator, PunchHost, PunchMethod, PunchPacket, PunchProbeKind,
-  PunchProfile, PunchStrategy, PunchedPath, SymPunchLock, resolve_glare, select_punch_method,
+  Candidate, CtlPunchSignal, DualStackProfile, Error, GlareRole, NoopSignal, PUNCH_PKT_LEN,
+  PunchBackoff, PunchBlacklist, PunchContext, PunchCoordinator, PunchHost, PunchMethod,
+  PunchPacket, PunchProbeKind, PunchProfile, PunchStrategy, PunchedPath, SymPunchLock, UdpProbeCfg,
+  build_family_dst_li, exchange_dual_profile, probe_udp_links, resolve_glare, same_ip_family,
+  select_punch_method,
 };
 
 #[ctor::ctor(unsafe)]
@@ -174,7 +178,17 @@ impl PunchHost for DummyHost {
   }
 
   async fn sleep(&self, dur: Duration) {
-    *self.now.borrow_mut() += dur;
+    let mut rem = (dur.as_millis() / 25).clamp(1, 2) as u8;
+    poll_fn(|_| {
+      if rem == 0 {
+        *self.now.borrow_mut() += dur;
+        Poll::Ready(())
+      } else {
+        rem -= 1;
+        Poll::Pending
+      }
+    })
+    .await;
   }
 
   fn now(&self) -> Instant {
@@ -403,4 +417,320 @@ fn coordinator_glare_backoff_blacklist_and_sym_lock() -> Void {
   bo.record_fail(*now.borrow());
   assert!(!bo.allow(*now.borrow()));
   OK
+}
+
+type PacketQueue = Rc<RefCell<VecDeque<(Vec<u8>, LinkAddr)>>>;
+
+struct PairedLink {
+  meta: LinkMeta,
+  tx_q: PacketQueue,
+  rx_q: PacketQueue,
+  tx_wake: Rc<RefCell<Option<Waker>>>,
+  rx_wake: Rc<RefCell<Option<Waker>>>,
+}
+
+impl AsyncLink<Vec<u8>> for PairedLink {
+  fn meta(&self) -> &LinkMeta {
+    &self.meta
+  }
+
+  async fn send_to(&self, dst: &LinkAddr, buf: Vec<u8>) -> (LinkResult<usize>, Vec<u8>) {
+    if !same_ip_family(self.meta.local, *dst) {
+      return (
+        Err(LinkError::Io(IoError::from_raw_os_error(libc_einval()))),
+        buf,
+      );
+    }
+    let len = buf.len();
+    self
+      .tx_q
+      .borrow_mut()
+      .push_back((buf.clone(), self.meta.local));
+    if let Some(w) = self.tx_wake.borrow_mut().take() {
+      w.wake();
+    }
+    (Ok(len), buf)
+  }
+
+  async fn recv_from(&self, mut buf: Vec<u8>) -> (LinkResult<(usize, LinkAddr)>, Vec<u8>) {
+    let rx_q = Rc::clone(&self.rx_q);
+    let rx_wake = Rc::clone(&self.rx_wake);
+    let (data, src) = poll_fn(|cx| {
+      if let Some(pkt) = rx_q.borrow_mut().pop_front() {
+        Poll::Ready(pkt)
+      } else {
+        *rx_wake.borrow_mut() = Some(cx.waker().clone());
+        Poll::Pending
+      }
+    })
+    .await;
+    buf.clear();
+    buf.extend_from_slice(&data);
+    (Ok((data.len(), src)), buf)
+  }
+}
+
+const fn libc_einval() -> i32 {
+  22
+}
+
+struct PairedHost {
+  now: Rc<RefCell<Instant>>,
+}
+
+impl PunchHost for PairedHost {
+  type Buf = Vec<u8>;
+  type Link = PairedLink;
+
+  fn alloc_buf(&self) -> Vec<u8> {
+    Vec::with_capacity(128)
+  }
+
+  async fn bind_udp(&self, _local: &LinkAddr) -> mpath_punch::Result<Self::Link> {
+    Err(Error::NoCandidate)
+  }
+
+  async fn bind_udp_pool(
+    &self,
+    _local: &LinkAddr,
+    _cnt: usize,
+  ) -> mpath_punch::Result<Vec<Self::Link>> {
+    Err(Error::NoCandidate)
+  }
+
+  async fn tcp_sim_open(
+    &self,
+    _local: &LinkAddr,
+    _remote: &LinkAddr,
+    _timeout: Duration,
+  ) -> mpath_punch::Result<Self::Link> {
+    Err(Error::NoCandidate)
+  }
+
+  async fn sleep(&self, dur: Duration) {
+    let mut rem = (dur.as_millis() / 25).clamp(1, 2) as u8;
+    poll_fn(|_| {
+      if rem == 0 {
+        *self.now.borrow_mut() += dur;
+        Poll::Ready(())
+      } else {
+        rem -= 1;
+        Poll::Pending
+      }
+    })
+    .await;
+  }
+
+  fn now(&self) -> Instant {
+    *self.now.borrow()
+  }
+}
+
+fn paired_v4_links(a: SocketAddr, b: SocketAddr) -> (PairedLink, PairedLink) {
+  let la = LinkAddr::from_socket_addr(a);
+  let lb = LinkAddr::from_socket_addr(b);
+  let q_ab = Rc::new(RefCell::new(VecDeque::new()));
+  let q_ba = Rc::new(RefCell::new(VecDeque::new()));
+  let w_ab = Rc::new(RefCell::new(None));
+  let w_ba = Rc::new(RefCell::new(None));
+  let mk_meta = |id: u32, local: LinkAddr| LinkMeta {
+    id: LinkId(id),
+    kind: local.kind,
+    caps: LinkCaps::NONE,
+    mtu: 1472,
+    gso_max_seg: 1,
+    local,
+  };
+  (
+    PairedLink {
+      meta: mk_meta(0, la),
+      tx_q: Rc::clone(&q_ab),
+      rx_q: Rc::clone(&q_ba),
+      tx_wake: Rc::clone(&w_ab),
+      rx_wake: Rc::clone(&w_ba),
+    },
+    PairedLink {
+      meta: mk_meta(1, lb),
+      tx_q: q_ba,
+      rx_q: q_ab,
+      tx_wake: w_ba,
+      rx_wake: w_ab,
+    },
+  )
+}
+
+#[test]
+fn dual_stack_profile_codec_and_concurrent_split() -> Void {
+  let v4_a = LinkAddr::from_socket_addr("66.94.126.189:40001".parse::<SocketAddr>()?);
+  let v4_b = LinkAddr::from_socket_addr("113.80.29.254:40002".parse::<SocketAddr>()?);
+  let v6_a = LinkAddr::from_socket_addr("[2605:a141:2288:4651::1]:40001".parse::<SocketAddr>()?);
+  let v6_b = LinkAddr::from_socket_addr("[240e:3bc:1::2]:40002".parse::<SocketAddr>()?);
+
+  assert!(same_ip_family(v4_a, v4_b));
+  assert!(same_ip_family(v6_a, v6_b));
+  assert!(!same_ip_family(v4_a, v6_a));
+
+  let prof_v4 = PunchProfile::new(
+    NatType::PortRestricted,
+    0,
+    2,
+    vec![Candidate {
+      addr: v4_a,
+      priority: 120,
+      reflexive: true,
+    }],
+  );
+  let prof_v6 = PunchProfile::new(
+    NatType::OpenInternet,
+    0,
+    2,
+    vec![Candidate {
+      addr: v6_a,
+      priority: 130,
+      reflexive: false,
+    }],
+  );
+
+  for dual in [
+    DualStackProfile {
+      v4: Some(prof_v4.clone()),
+      v6: Some(prof_v6.clone()),
+    },
+    DualStackProfile {
+      v4: Some(prof_v4.clone()),
+      v6: None,
+    },
+    DualStackProfile {
+      v4: None,
+      v6: Some(prof_v6.clone()),
+    },
+    DualStackProfile::default(),
+  ] {
+    let mut raw = [0u8; 512];
+    let mut w = Writer::new(&mut raw);
+    dual.encode(&mut w)?;
+    let n = w.position();
+    let mut r = Reader::new(&raw[..n]);
+    let decoded = DualStackProfile::decode(&mut r)?;
+    assert_eq!(decoded, dual);
+  }
+
+  // Verify build_family_dst_li handles BothEasySym stride prediction & SymToCone spray.
+  let easy_local = PunchProfile::new(NatType::SymmetricEasyInc, 2, 2, Vec::new());
+  let easy_remote = PunchProfile::new(
+    NatType::SymmetricEasyInc,
+    3,
+    1,
+    vec![Candidate {
+      addr: v4_b,
+      priority: 100,
+      reflexive: true,
+    }],
+  );
+  let (sym_dst_li, sym_tick) = build_family_dst_li(&easy_local, &easy_remote, 16, 4);
+  assert_eq!(sym_tick, 4);
+  let mut expected_stride = v4_b;
+  expected_stride.port_hint = 40005;
+  assert!(sym_dst_li.contains(&expected_stride));
+
+  let cone_local = PunchProfile::new(NatType::PortRestricted, 0, 2, Vec::new());
+  let (spray_li, spray_tick) = build_family_dst_li(&cone_local, &easy_remote, 32, 4);
+  assert_eq!(spray_tick, 32);
+  assert!(spray_li.len() > 100);
+
+  // Exchange DualStackProfile over MockChan without deadlocking.
+  let qa = Rc::new(RefCell::new(ChanQueue {
+    msg_li: VecDeque::new(),
+    waker: None,
+  }));
+  let qb = Rc::new(RefCell::new(ChanQueue {
+    msg_li: VecDeque::new(),
+    waker: None,
+  }));
+  let chan_a = MockChan {
+    remote: PeerEndpoint::direct(b"b"),
+    tx: Rc::clone(&qa),
+    rx: Rc::clone(&qb),
+  };
+  let chan_b = MockChan {
+    remote: PeerEndpoint::direct(b"a"),
+    tx: qb,
+    rx: qa,
+  };
+  let local_dual = DualStackProfile {
+    v4: Some(prof_v4.clone()),
+    v6: Some(prof_v6.clone()),
+  };
+  let remote_dual = DualStackProfile {
+    v4: Some(PunchProfile::new(
+      NatType::FullCone,
+      0,
+      1,
+      vec![Candidate {
+        addr: v4_b,
+        priority: 100,
+        reflexive: true,
+      }],
+    )),
+    v6: None,
+  };
+  let sig_a = CtlPunchSignal::new(&chan_a);
+  let sig_b = CtlPunchSignal::new(&chan_b);
+  let waker = noop_waker();
+  let mut cx = Context::from_waker(&waker);
+  let mut fa = pin!(exchange_dual_profile(&sig_a, &local_dual, 1));
+  let mut fb = pin!(exchange_dual_profile(&sig_b, &remote_dual, 1));
+  let _ = fa.as_mut().poll(&mut cx);
+  let got_a_on_b = match fb.as_mut().poll(&mut cx) {
+    Poll::Ready(res) => res?,
+    Poll::Pending => panic!("fb should decode peer dual profile"),
+  };
+  let got_b_on_a = match fa.as_mut().poll(&mut cx) {
+    Poll::Ready(res) => res?,
+    Poll::Pending => panic!("fa should decode peer dual profile"),
+  };
+  assert_eq!(got_a_on_b, local_dual);
+  assert_eq!(got_b_on_a, remote_dual);
+
+  // Concurrent paired V4 link punches cleanly under PairedHost + mixed dst filter (includes V6).
+  let now = Rc::new(RefCell::new(Instant::now()));
+  let host = PairedHost {
+    now: Rc::clone(&now),
+  };
+  let (link_a, link_b) = paired_v4_links(
+    "66.94.126.189:40001".parse()?,
+    "113.80.29.254:40002".parse()?,
+  );
+  let noop = NoopSignal;
+  let rem_v4 = remote_dual.v4.as_ref().unwrap();
+  let ctx_a = PunchContext::new(&host, &noop, 777, &prof_v4, rem_v4, Duration::from_secs(1));
+  let ctx_b = PunchContext::new(&host, &noop, 777, rem_v4, &prof_v4, Duration::from_secs(1));
+  let mut link_a_li = vec![link_a];
+  let mut link_b_li = vec![link_b];
+  // Mixed V6+V4 destination list must filter out V6 safely instead of returning EINVAL.
+  let mixed_dst_a = vec![v6_b, v4_b];
+  let mixed_dst_b = vec![v6_a, v4_a];
+  let cfg = UdpProbeCfg::default();
+  let mut pa = pin!(probe_udp_links(&ctx_a, &mut link_a_li, &mixed_dst_a, cfg));
+  let mut pb = pin!(probe_udp_links(&ctx_b, &mut link_b_li, &mixed_dst_b, cfg));
+  let mut done_a = None;
+  let mut done_b = None;
+  for _ in 0..32 {
+    if done_a.is_none()
+      && let Poll::Ready(res) = pa.as_mut().poll(&mut cx)
+    {
+      done_a = Some(res?);
+    }
+    if done_b.is_none()
+      && let Poll::Ready(res) = pb.as_mut().poll(&mut cx)
+    {
+      done_b = Some(res?);
+    }
+    if let (Some(ok_a), Some(ok_b)) = (&done_a, &done_b) {
+      assert_eq!(ok_a.len(), 1);
+      assert_eq!(ok_b.len(), 1);
+      return OK;
+    }
+  }
+  panic!("paired dual-stack punch did not complete")
 }

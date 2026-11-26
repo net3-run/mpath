@@ -748,3 +748,99 @@ fn qio_ephemeral_pool_single_entry_expansion_and_rebind_fixed() -> Void {
     OK
   })
 }
+
+#[test]
+fn qio_dynamic_hot_add_punched_path() -> Void {
+  Runtime::new()?.block_on(async {
+    let lo: SocketAddr = "127.0.0.1:0".parse()?;
+    let cfg = MpConfig::default();
+
+    let mut srv_li1 = QioUdpLink::bind_pool(lo, 1)?;
+    let mut cli_li1 = QioUdpLink::bind_pool(lo, 1)?;
+    let srv_link1 = srv_li1.pop().unwrap();
+    let cli_link1 = cli_li1.pop().unwrap();
+    let srv_addr1 = *srv_link1.local();
+    let cli_addr1 = *cli_link1.local();
+
+    let srv = QioMpConn::from_punched(
+      Role::Server,
+      vec![PunchedPath {
+        link: srv_link1,
+        remote: cli_addr1,
+        rtt: Duration::from_millis(1),
+      }],
+      cfg.clone(),
+    )?;
+    let cli = QioMpConn::from_punched(
+      Role::Client,
+      vec![PunchedPath {
+        link: cli_link1,
+        remote: srv_addr1,
+        rtt: Duration::from_millis(1),
+      }],
+      cfg,
+    )?;
+
+    cli.wait_established(IO_TIMEOUT).await?;
+    srv.wait_established(IO_TIMEOUT).await?;
+    assert_eq!(cli.path_delivered_li().len(), 1);
+    assert_eq!(srv.path_delivered_li().len(), 1);
+
+    let first_payload = make_payload(64 * 1024, 0x1111_2222_3333_4444);
+    let s1 = cli
+      .handle()
+      .open_stream(StreamClass::Highspeed, false)
+      .await?;
+    cli
+      .handle()
+      .send(s1, Bytes::copy_from_slice(&first_payload), true)
+      .await?;
+    let got1 = recv_single_stream(srv.handle(), first_payload.len()).await?;
+    assert_eq!(got1, first_payload);
+
+    // Hot-add a second UDP 5-tuple path dynamically while the session is active.
+    let mut srv_li2 = QioUdpLink::bind_pool(lo, 1)?;
+    let mut cli_li2 = QioUdpLink::bind_pool(lo, 1)?;
+    let srv_link2 = srv_li2.pop().unwrap();
+    let cli_link2 = cli_li2.pop().unwrap();
+    let srv_addr2 = *srv_link2.local();
+    let cli_addr2 = *cli_link2.local();
+
+    let srv_id2 = srv.add_punched_path(PunchedPath {
+      link: srv_link2,
+      remote: cli_addr2,
+      rtt: Duration::from_millis(1),
+    })?;
+    let cli_adder = cli.path_adder();
+    assert!(cli_adder.is_alive());
+    let cli_id2 = cli_adder.add_punched_path(PunchedPath {
+      link: cli_link2,
+      remote: srv_addr2,
+      rtt: Duration::from_millis(1),
+    })?;
+    assert_eq!(srv_id2, 1);
+    assert_eq!(cli_id2, 1);
+    assert_eq!(cli.path_delivered_li().len(), 2);
+    assert_eq!(srv.path_delivered_li().len(), 2);
+    assert_eq!(cli.local_addr_li().len(), 2);
+
+    let second_payload = make_payload(256 * 1024, 0x5555_6666_7777_8888);
+    let s2 = cli
+      .handle()
+      .open_stream(StreamClass::Highspeed, false)
+      .await?;
+    for chunk in second_payload.chunks(32 * 1024) {
+      cli
+        .handle()
+        .send(s2, Bytes::copy_from_slice(chunk), false)
+        .await?;
+    }
+    cli.handle().send(s2, Bytes::new(), true).await?;
+    let got2 = recv_single_stream(srv.handle(), second_payload.len()).await?;
+    assert_eq!(got2, second_payload);
+
+    let _ = cli.handle().close().await;
+    srv.handle().close().await?;
+    OK
+  })
+}

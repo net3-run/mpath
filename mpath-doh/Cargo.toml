@@ -1,0 +1,36 @@
+[package]
+name = "mpath-doh"
+description = "qio-based multi-source RFC 8484 DoH resolver with bootstrap IP pinning, hedged racing, and DNS poisoning filtering."
+keywords = ["doh", "dns", "qio", "hedged-racing", "multipath"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+fastrand = "2.5.0"
+ihash.workspace = true
+log = "0.4.35"
+qio = { version = "0.1.0", path = "../../../io/qio/qio", default-features = false, features = [
+  "req",
+  "dns",
+  "tls",
+  "udp",
+  "tcp",
+  "sync",
+  "chan"
+] }
+smallvec = "1.16.6"
+thiserror = "2.0.21"
+webpki-root-certs = "1.0.12"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+aok = "0.1.18"
+ctor = "1.0.14"
+log_init = "0.1.40"
+qio = { path = "../../../io/qio/qio", features = ["mock", "macro"] }

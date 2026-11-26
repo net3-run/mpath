@@ -1,7 +1,7 @@
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   collections::VecDeque,
-  env, fs,
+  env, fs, mem,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket},
   path::{Component, Path as FsPath, PathBuf},
   rc::Rc,
@@ -10,7 +10,6 @@ use std::{
 
 use autozstd::Level;
 use blake3::Hash as Blake3Hash;
-use ihash::hash64;
 use mpath_cc::CongestionMode;
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, decode_vec_bounded,
@@ -20,12 +19,16 @@ use mpath_core::Role;
 use mpath_ctl::{ControlChannel, ControlMsg, decode_payload, encode_payload_vec};
 use mpath_link::{LinkAddr, LinkId};
 use mpath_nat::NatType;
-use mpath_punch::{
-  Candidate, ConePuncher, CtlPunchSignal, Either, GlareRole, PunchContext, PunchCoordinator,
-  PunchHost, PunchMethod, PunchProfile, PunchedPath, Result as PunchResult, SymPuncher, TcpPuncher,
-  select2,
+use mpath_pubip::{
+  BUILTIN_STUN_V4_LI, BUILTIN_STUN_V6_LI, HedgedCfg, PubIpCfg, PubIpService, PubIpSnapshot,
+  current as current_pubip, is_public_ipv4, is_public_ipv6, reflect_udp_socket,
+  scan_local_iface_li,
 };
-use mpath_qio::{QioLink, QioMpConn, QioPunchHost, QioUdpLink, SlabPage, TcpLink};
+use mpath_punch::{
+  Candidate, CtlPunchSignal, DualStackProfile, Either, NoopSignal, PunchContext, PunchProfile,
+  PunchedPath, UdpProbeCfg, build_family_dst_li, exchange_dual_profile, probe_udp_links, select2,
+};
+use mpath_qio::{QioLink, QioMpConn, QioMpPathAdder, QioPunchHost, QioUdpLink, TcpLink};
 use qio::{
   buf::{ReadRentExt, WriteRentExt},
   net::current_net_core,
@@ -274,106 +277,540 @@ fn punch_session_token(secret: &[u8; 32]) -> u64 {
   ])
 }
 
-struct BootstrapPunchHost {
-  inner: QioPunchHost,
-  prebound: RefCell<VecDeque<QioLink>>,
+fn push_cand(li: &mut Vec<Candidate>, addr: LinkAddr, priority: u32, reflexive: bool) {
+  if addr.port_hint == 0 {
+    return;
+  }
+  if let Some(old) = li.iter_mut().find(|c| c.addr == addr) {
+    if priority > old.priority {
+      old.priority = priority;
+      old.reflexive = reflexive;
+    }
+    return;
+  }
+  li.push(Candidate {
+    addr,
+    priority,
+    reflexive,
+  });
 }
 
-impl BootstrapPunchHost {
-  fn new(prebound_udp_li: Vec<QioUdpLink>) -> Self {
-    Self {
-      inner: QioPunchHost::new(),
-      prebound: RefCell::new(prebound_udp_li.into_iter().map(QioLink::Udp).collect()),
-    }
-  }
+fn local_port_li(link_li: &[QioUdpLink]) -> Vec<u16> {
+  link_li
+    .iter()
+    .filter_map(|l| {
+      l.local()
+        .to_socket_addr()
+        .ok()
+        .map(|sa| sa.port())
+        .filter(|&p| p != 0)
+    })
+    .collect()
 }
 
-impl PunchHost for BootstrapPunchHost {
-  type Buf = SlabPage;
-  type Link = QioLink;
+fn bind_dual_udp_pool(
+  tcp_only: bool,
+  port_cnt: usize,
+  loopback_ip: Option<IpAddr>,
+) -> Result<(Vec<QioUdpLink>, Vec<QioUdpLink>)> {
+  if tcp_only {
+    return Ok((Vec::new(), Vec::new()));
+  }
+  if let Some(ip) = loopback_ip.filter(|ip| ip.is_loopback()) {
+    let pool = QioUdpLink::bind_pool(SocketAddr::new(ip, 0), port_cnt)?;
+    return if ip.is_ipv6() {
+      Ok((Vec::new(), pool))
+    } else {
+      Ok((pool, Vec::new()))
+    };
+  }
+  let v4 = QioUdpLink::bind_pool(
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+    port_cnt,
+  )
+  .unwrap_or_default();
+  let v6 = QioUdpLink::bind_pool(
+    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    port_cnt,
+  )
+  .unwrap_or_default();
+  Ok((v4, v6))
+}
 
-  fn alloc_buf(&self) -> SlabPage {
-    self.inner.alloc_buf()
+async fn reflect_pool_stun(
+  link_li: Vec<QioUdpLink>,
+  stun_li: Vec<SocketAddr>,
+  wait: Duration,
+) -> (Vec<QioUdpLink>, Vec<SocketAddr>) {
+  let cnt = link_li.len();
+  if cnt == 0 || stun_li.is_empty() {
+    return (link_li, Vec::new());
+  }
+  let stun_rc = Rc::new(stun_li);
+  let out = Rc::new(RefCell::new(Vec::with_capacity(cnt)));
+  let done = Rc::new(RefCell::new(0usize));
+  let notify = Rc::new(Notify::new());
+
+  for (idx, link) in link_li.into_iter().enumerate() {
+    let stun_c = Rc::clone(&stun_rc);
+    let out_c = Rc::clone(&out);
+    let done_c = Rc::clone(&done);
+    let wake_c = Rc::clone(&notify);
+    spawn_local(async move {
+      let mapped = reflect_udp_socket(link.sock(), &stun_c, wait).await.ok();
+      out_c.borrow_mut().push((idx, link, mapped));
+      *done_c.borrow_mut() += 1;
+      wake_c.notify_one();
+    })
+    .detach();
   }
 
-  fn recycle_buf(&self, buf: SlabPage) {
-    self.inner.recycle_buf(buf);
+  while *done.borrow() < cnt {
+    notify.notified().await;
   }
 
-  async fn bind_udp(&self, local: &LinkAddr) -> PunchResult<Self::Link> {
-    if let Some(link) = self.prebound.borrow_mut().pop_front() {
-      return Ok(link);
-    }
-    self.inner.bind_udp(local).await
-  }
-
-  async fn bind_udp_pool(&self, local: &LinkAddr, cnt: usize) -> PunchResult<Vec<Self::Link>> {
-    let mut out = Vec::with_capacity(cnt);
+  let mut item_li: Vec<(usize, QioUdpLink, Option<SocketAddr>)> =
+    out.borrow_mut().drain(..).collect();
+  item_li.sort_by_key(|(idx, ..)| *idx);
+  let mut restored = Vec::with_capacity(cnt);
+  let mut mapped_li = Vec::new();
+  for (_, link, mapped) in item_li {
+    restored.push(link);
+    if let Some(sa) = mapped
+      && sa.port() != 0
     {
-      let mut q = self.prebound.borrow_mut();
-      while out.len() < cnt {
-        let Some(link) = q.pop_front() else {
-          break;
-        };
-        out.push(link);
+      mapped_li.push(sa);
+    }
+  }
+  (restored, mapped_li)
+}
+
+async fn fast_pubip_snapshot() -> PubIpSnapshot {
+  if let Some(snap) = current_pubip()
+    && (snap.v4.is_some() || snap.v6.is_some())
+  {
+    return snap;
+  }
+  let fast_cfg = PubIpCfg {
+    probe_timeout: Duration::from_millis(1200),
+    enable_mirror_cold_start: false,
+    raced_cfg: HedgedCfg {
+      total_timeout: Duration::from_millis(1000),
+      attempt_timeout: Duration::from_millis(650),
+      ..HedgedCfg::default()
+    },
+    ..PubIpCfg::default()
+  };
+  PubIpService::new(fast_cfg).probe_once().await
+}
+
+struct PreparedDualPunch {
+  local_prof: DualStackProfile,
+  v4_li: Vec<QioUdpLink>,
+  v6_li: Vec<QioUdpLink>,
+}
+
+fn build_loopback_profile(link_li: &[QioUdpLink], nonce: u64) -> Option<PunchProfile> {
+  if link_li.is_empty() {
+    return None;
+  }
+  let mut cand_li = Vec::with_capacity(link_li.len());
+  for link in link_li {
+    push_cand(&mut cand_li, *link.local(), 100, false);
+  }
+  Some(PunchProfile::new(NatType::FullCone, 0, nonce, cand_li))
+}
+
+async fn prepare_dual_stack_punch(
+  v4_li: Vec<QioUdpLink>,
+  v6_li: Vec<QioUdpLink>,
+  nonce: u64,
+  peer_ip_hint: Option<IpAddr>,
+) -> PreparedDualPunch {
+  if peer_ip_hint.is_some_and(|ip| ip.is_loopback()) {
+    let local_prof = DualStackProfile {
+      v4: build_loopback_profile(&v4_li, nonce),
+      v6: build_loopback_profile(&v6_li, nonce),
+    };
+    return PreparedDualPunch {
+      local_prof,
+      v4_li,
+      v6_li,
+    };
+  }
+
+  let snap_slot = Rc::new(RefCell::new(None));
+  let v4_slot = Rc::new(RefCell::new(None));
+  let v6_slot = Rc::new(RefCell::new(None));
+  let remaining = Rc::new(RefCell::new(3u8));
+  let notify = Rc::new(Notify::new());
+
+  {
+    let slot = Rc::clone(&snap_slot);
+    let rem = Rc::clone(&remaining);
+    let wake = Rc::clone(&notify);
+    spawn_local(async move {
+      let s = fast_pubip_snapshot().await;
+      *slot.borrow_mut() = Some(s);
+      *rem.borrow_mut() -= 1;
+      wake.notify_one();
+    })
+    .detach();
+  }
+  {
+    let slot = Rc::clone(&v4_slot);
+    let rem = Rc::clone(&remaining);
+    let wake = Rc::clone(&notify);
+    let stun4: Vec<SocketAddr> = BUILTIN_STUN_V4_LI.iter().map(|s| s.addr).take(4).collect();
+    spawn_local(async move {
+      let res = reflect_pool_stun(v4_li, stun4, Duration::from_millis(450)).await;
+      *slot.borrow_mut() = Some(res);
+      *rem.borrow_mut() -= 1;
+      wake.notify_one();
+    })
+    .detach();
+  }
+  {
+    let slot = Rc::clone(&v6_slot);
+    let rem = Rc::clone(&remaining);
+    let wake = Rc::clone(&notify);
+    let stun6: Vec<SocketAddr> = BUILTIN_STUN_V6_LI.iter().map(|s| s.addr).take(4).collect();
+    spawn_local(async move {
+      let res = reflect_pool_stun(v6_li, stun6, Duration::from_millis(450)).await;
+      *slot.borrow_mut() = Some(res);
+      *rem.borrow_mut() -= 1;
+      wake.notify_one();
+    })
+    .detach();
+  }
+
+  while *remaining.borrow() > 0 {
+    notify.notified().await;
+  }
+
+  let snap = snap_slot.borrow_mut().take().unwrap_or_default();
+  let (v4_li, stun_v4_mapped) = v4_slot.borrow_mut().take().unwrap_or_default();
+  let (v6_li, stun_v6_mapped) = v6_slot.borrow_mut().take().unwrap_or_default();
+  let local_net = scan_local_iface_li();
+  let hint_ip = peer_ip_hint.and_then(discover_local_ip);
+
+  let v4_port_li = local_port_li(&v4_li);
+  let v4_prof = if v4_li.is_empty() {
+    None
+  } else {
+    let mut cand_li = Vec::new();
+    for sa in stun_v4_mapped {
+      push_cand(&mut cand_li, LinkAddr::from_socket_addr(sa), 120, true);
+    }
+    if let Some(pub4) = snap.v4
+      && is_public_ipv4(pub4)
+    {
+      for &port in &v4_port_li {
+        push_cand(
+          &mut cand_li,
+          LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V4(pub4), port)),
+          110,
+          true,
+        );
       }
     }
-    if out.len() < cnt {
-      let extra = self.inner.bind_udp_pool(local, cnt - out.len()).await?;
-      out.extend(extra);
+    for &pub4 in &local_net.public_v4_li {
+      for &port in &v4_port_li {
+        push_cand(
+          &mut cand_li,
+          LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V4(pub4), port)),
+          100,
+          false,
+        );
+      }
     }
-    Ok(out)
-  }
+    if let Some(IpAddr::V4(h4)) = hint_ip {
+      for &port in &v4_port_li {
+        push_cand(
+          &mut cand_li,
+          LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V4(h4), port)),
+          60,
+          false,
+        );
+      }
+    }
+    let nat = if snap.nat_v4 == NatType::Unknown {
+      NatType::PortRestricted
+    } else {
+      snap.nat_v4
+    };
+    Some(PunchProfile::new(nat, snap.stride_v4, nonce, cand_li))
+  };
 
-  async fn tcp_sim_open(
-    &self,
-    local: &LinkAddr,
-    remote: &LinkAddr,
-    dur: Duration,
-  ) -> PunchResult<Self::Link> {
-    self.inner.tcp_sim_open(local, remote, dur).await
-  }
+  let v6_port_li = local_port_li(&v6_li);
+  let v6_prof = if v6_li.is_empty() {
+    None
+  } else {
+    let mut cand_li = Vec::new();
+    for sa in stun_v6_mapped {
+      push_cand(&mut cand_li, LinkAddr::from_socket_addr(sa), 130, true);
+    }
+    if let Some(pub6) = snap.v6
+      && is_public_ipv6(pub6)
+    {
+      for &port in &v6_port_li {
+        push_cand(
+          &mut cand_li,
+          LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V6(pub6), port)),
+          125,
+          true,
+        );
+      }
+    }
+    for &pub6 in &local_net.public_v6_li {
+      for &port in &v6_port_li {
+        push_cand(
+          &mut cand_li,
+          LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V6(pub6), port)),
+          120,
+          false,
+        );
+      }
+    }
+    if let Some(IpAddr::V6(h6)) = hint_ip {
+      for &port in &v6_port_li {
+        push_cand(
+          &mut cand_li,
+          LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V6(h6), port)),
+          60,
+          false,
+        );
+      }
+    }
+    let nat = if snap.nat_v6 == NatType::Unknown {
+      if !local_net.public_v6_li.is_empty() {
+        NatType::OpenInternet
+      } else {
+        NatType::PortRestricted
+      }
+    } else {
+      snap.nat_v6
+    };
+    Some(PunchProfile::new(nat, 0, nonce, cand_li))
+  };
 
-  async fn sleep(&self, dur: Duration) {
-    self.inner.sleep(dur).await;
-  }
-
-  fn now(&self) -> Instant {
-    self.inner.now()
+  PreparedDualPunch {
+    local_prof: DualStackProfile {
+      v4: v4_prof,
+      v6: v6_prof,
+    },
+    v4_li,
+    v6_li,
   }
 }
 
-async fn run_punch_method(
-  coord: &PunchCoordinator,
-  peer_key: u64,
-  role: GlareRole,
-  method: PunchMethod,
-  port_cnt: usize,
-  ctx: &PunchContext<'_, BootstrapPunchHost, CtlPunchSignal<'_, impl ControlChannel>>,
-) -> Result<Vec<PunchedPath<QioLink>>> {
-  let out = match method {
-    PunchMethod::Direct | PunchMethod::Cone => {
-      let puncher = ConePuncher {
-        port_cnt: port_cnt.max(1),
-        ..Default::default()
+struct DualPunchState {
+  ready_li: Vec<PunchedPath<QioLink>>,
+  pending_cnt: u8,
+  adder: Option<QioMpPathAdder<QioLink>>,
+}
+
+struct DualPunchRace {
+  state: Rc<RefCell<DualPunchState>>,
+  stop: Rc<AbortSource>,
+  attached: Cell<bool>,
+}
+
+impl Drop for DualPunchRace {
+  fn drop(&mut self) {
+    if !self.attached.get() {
+      self.stop.abort();
+    }
+  }
+}
+
+impl DualPunchRace {
+  fn attach_conn(&self, conn: &QioMpConn<QioLink>) {
+    self.attached.set(true);
+    let adder = conn.path_adder();
+    let late = {
+      let mut st = self.state.borrow_mut();
+      st.adder = Some(adder);
+      mem::take(&mut st.ready_li)
+    };
+    if !late.is_empty() {
+      let _ = conn.add_punched_path_li(late);
+    }
+  }
+
+  fn abort(&self) {
+    self.stop.abort();
+  }
+}
+
+fn spawn_family_punch_lane(
+  link_li: Vec<QioUdpLink>,
+  local_prof: PunchProfile,
+  remote_prof: PunchProfile,
+  session_token: u64,
+  state: Rc<RefCell<DualPunchState>>,
+  notify: Rc<Notify>,
+  stop: Rc<AbortSource>,
+) {
+  spawn_local(async move {
+    let (dst_li, ping_per_tick) = build_family_dst_li(&local_prof, &remote_prof, 256, 32);
+    if !dst_li.is_empty() && !link_li.is_empty() {
+      let host = QioPunchHost::new();
+      let signal = NoopSignal;
+      let pctx = PunchContext::new(
+        &host,
+        &signal,
+        session_token,
+        &local_prof,
+        &remote_prof,
+        DEFAULT_PUNCH_TIMEOUT,
+      );
+      let mut qlink_li: Vec<QioLink> = link_li.into_iter().map(QioLink::Udp).collect();
+      let cfg = UdpProbeCfg {
+        target_cnt: qlink_li.len().clamp(1, 4),
+        burst_interval: Duration::from_millis(25),
+        partial_grace: Duration::from_millis(150),
+        ping_per_tick,
       };
-      coord.run_strategy(peer_key, role, ctx, &puncher).await?
+      if let Either::Right(Ok(found)) = select2(
+        stop.aborted(),
+        probe_udp_links(&pctx, &mut qlink_li, &dst_li, cfg),
+      )
+      .await
+      {
+        let adder_opt = state.borrow().adder.clone();
+        if let Some(adder) = adder_opt {
+          let _ = adder.add_punched_path_li(found);
+        } else if !stop.is_aborted() {
+          state.borrow_mut().ready_li.extend(found);
+        }
+      }
     }
-    PunchMethod::SymToCone => {
-      let puncher = SymPuncher::sym_to_cone();
-      coord.run_strategy(peer_key, role, ctx, &puncher).await?
+    {
+      let mut st = state.borrow_mut();
+      st.pending_cnt = st.pending_cnt.saturating_sub(1);
     }
-    PunchMethod::BothEasySym => {
-      let puncher = SymPuncher::both_easy_sym();
-      coord.run_strategy(peer_key, role, ctx, &puncher).await?
+    notify.notify_one();
+  })
+  .detach();
+}
+
+async fn race_dual_stack_udp(
+  prep: PreparedDualPunch,
+  remote_prof: DualStackProfile,
+  session_token: u64,
+) -> (Option<Vec<PunchedPath<QioLink>>>, DualPunchRace) {
+  let state = Rc::new(RefCell::new(DualPunchState {
+    ready_li: Vec::new(),
+    pending_cnt: 0,
+    adder: None,
+  }));
+  let notify = Rc::new(Notify::new());
+  let stop = Rc::new(AbortSource::new());
+
+  if !prep.v4_li.is_empty()
+    && let (Some(lv4), Some(rv4)) = (prep.local_prof.v4, remote_prof.v4)
+    && !rv4.candidate_li.is_empty()
+  {
+    state.borrow_mut().pending_cnt += 1;
+    spawn_family_punch_lane(
+      prep.v4_li,
+      lv4,
+      rv4,
+      session_token,
+      Rc::clone(&state),
+      Rc::clone(&notify),
+      Rc::clone(&stop),
+    );
+  }
+  if !prep.v6_li.is_empty()
+    && let (Some(lv6), Some(rv6)) = (prep.local_prof.v6, remote_prof.v6)
+    && !rv6.candidate_li.is_empty()
+  {
+    state.borrow_mut().pending_cnt += 1;
+    spawn_family_punch_lane(
+      prep.v6_li,
+      lv6,
+      rv6,
+      session_token,
+      Rc::clone(&state),
+      Rc::clone(&notify),
+      Rc::clone(&stop),
+    );
+  }
+
+  loop {
+    {
+      let st = state.borrow();
+      if !st.ready_li.is_empty() || st.pending_cnt == 0 {
+        break;
+      }
     }
-    PunchMethod::TcpSimOpen => {
-      let puncher = TcpPuncher::default();
-      coord.run_strategy(peer_key, role, ctx, &puncher).await?
+    notify.notified().await;
+  }
+
+  let initial = {
+    let mut st = state.borrow_mut();
+    if st.ready_li.is_empty() {
+      None
+    } else {
+      Some(mem::take(&mut st.ready_li))
     }
-    PunchMethod::RelayOnly => return Err(Error::Timeout),
   };
-  Ok(out)
+  (
+    initial,
+    DualPunchRace {
+      state,
+      stop,
+      attached: Cell::new(false),
+    },
+  )
+}
+
+async fn run_dual_udp_negotiation<C: ControlChannel>(
+  ctl: &C,
+  prep: PreparedDualPunch,
+  client_hint: Option<(IpAddr, &[u16])>,
+  secret: &[u8; 32],
+  io_timeout: Duration,
+) -> Result<(Option<Vec<PunchedPath<QioLink>>>, Option<DualPunchRace>)> {
+  let signal = CtlPunchSignal::new(ctl);
+  let mut remote_prof = timeout(
+    io_timeout,
+    exchange_dual_profile(&signal, &prep.local_prof, 1),
+  )
+  .await
+  .map_err(|_| Error::Timeout)??;
+
+  if let Some((rip, port_li)) = client_hint {
+    let target_prof = match rip {
+      IpAddr::V4(_) => remote_prof.v4.get_or_insert_with(|| {
+        PunchProfile::new(NatType::FullCone, 0, SERVER_GLARE_NONCE, Vec::new())
+      }),
+      IpAddr::V6(_) => remote_prof.v6.get_or_insert_with(|| {
+        PunchProfile::new(NatType::FullCone, 0, SERVER_GLARE_NONCE, Vec::new())
+      }),
+    };
+    for &port in port_li {
+      if port != 0 {
+        push_cand(
+          &mut target_prof.candidate_li,
+          LinkAddr::from_socket_addr(SocketAddr::new(rip, port)),
+          90,
+          true,
+        );
+      }
+    }
+  }
+
+  let (found, race) = race_dual_stack_udp(prep, remote_prof, punch_session_token(secret)).await;
+  let use_tcp = exchange_carrier_ready(ctl, found.is_none(), io_timeout).await?;
+  if !use_tcp && let Some(initial) = found {
+    Ok((Some(initial), Some(race)))
+  } else {
+    race.abort();
+    Ok((None, None))
+  }
 }
 
 async fn recv_ctl_kind<C: ControlChannel>(
@@ -554,83 +991,21 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
 
   let port_cnt = usize::from(req.port_cnt).clamp(1, MAX_UDP_PORT_CNT);
   let tcp_cnt = usize::from(req.tcp_conn_cnt).clamp(1, MAX_TCP_CONN_CNT);
-  let mut path_li: Option<Vec<PunchedPath<QioLink>>> = None;
-
-  if !req.tcp_only {
-    let bind_sa: SocketAddr = match peer_ip {
-      Some(ip) if ip.is_loopback() => SocketAddr::new(ip, 0),
-      Some(IpAddr::V6(_)) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-      _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-    };
-    let udp_li = QioUdpLink::bind_pool(bind_sa, port_cnt)?;
-    let local_ip_hint = peer_ip.and_then(discover_local_ip);
-    let mut local_cand_li = Vec::with_capacity(udp_li.len());
-    for link in &udp_li {
-      if let Ok(mut sa) = link.local().to_socket_addr()
-        && sa.port() != 0
-      {
-        if sa.ip().is_unspecified()
-          && let Some(lip) = local_ip_hint
-        {
-          sa.set_ip(lip);
-        }
-        local_cand_li.push(Candidate {
-          addr: LinkAddr::from_socket_addr(sa),
-          priority: 100,
-          reflexive: false,
-        });
-      }
-    }
-    let mut remote_cand_li = Vec::new();
-    if let Some(rip) = peer_ip {
-      for &port in &ack.udp_port_li {
-        if port != 0 {
-          remote_cand_li.push(Candidate {
-            addr: LinkAddr::from_socket_addr(SocketAddr::new(rip, port)),
-            priority: 100,
-            reflexive: true,
-          });
-        }
-      }
-    }
-
-    let local_prof = PunchProfile::new(NatType::FullCone, 0, CLIENT_GLARE_NONCE, local_cand_li);
-    let hint_remote = PunchProfile::new(NatType::FullCone, 0, SERVER_GLARE_NONCE, remote_cand_li);
-    let signal = CtlPunchSignal::new(ctl);
-    let host = BootstrapPunchHost::new(udp_li);
-    let coord = PunchCoordinator::new();
-    let peer_key = hash64(ctl.remote_endpoint().addr.as_slice());
-
-    let punch_res = async {
-      let (mut remote_prof, method, role) =
-        PunchCoordinator::negotiate(&signal, &local_prof, 1).await?;
-      remote_prof.candidate_li.retain(|c| c.addr.port_hint != 0);
-      for c in hint_remote.candidate_li {
-        if !remote_prof
-          .candidate_li
-          .iter()
-          .any(|old| old.addr == c.addr)
-        {
-          remote_prof.candidate_li.push(c);
-        }
-      }
-      let pctx = PunchContext::new(
-        &host,
-        &signal,
-        punch_session_token(&req.secret),
-        &local_prof,
-        &remote_prof,
-        DEFAULT_PUNCH_TIMEOUT,
-      );
-      run_punch_method(&coord, peer_key, role, method, port_cnt, &pctx).await
-    }
-    .await;
-
-    let use_tcp = exchange_carrier_ready(ctl, punch_res.is_err(), cfg.io_timeout).await?;
-    if !use_tcp && let Ok(found) = punch_res {
-      path_li = Some(found);
-    }
-  }
+  let (path_li, punch_race) = if req.tcp_only {
+    (None, None)
+  } else {
+    let hint_ip = peer_ip.or(req.peer_visible_ip);
+    let (v4_li, v6_li) = bind_dual_udp_pool(false, port_cnt, hint_ip)?;
+    let prep = prepare_dual_stack_punch(v4_li, v6_li, CLIENT_GLARE_NONCE, hint_ip).await;
+    run_dual_udp_negotiation(
+      ctl,
+      prep,
+      peer_ip.map(|ip| (ip, ack.udp_port_li.as_slice())),
+      &req.secret,
+      cfg.io_timeout,
+    )
+    .await?
+  };
 
   let final_path_li = match path_li {
     Some(found) => found,
@@ -740,6 +1115,9 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
   apply_setup_req(&mut cfg, &req)?;
 
   let conn = QioMpConn::from_punched(Role::Client, final_path_li, cfg.mp.clone())?;
+  if let Some(race) = punch_race {
+    race.attach_conn(&conn);
+  }
   let auth = StandaloneSecretAuth::from_raw_secret(req.secret, b"msync-client");
   run_client_conn(conn, cfg, auth).await
 }
@@ -796,28 +1174,20 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
     _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
   };
 
-  let udp_li = if req.tcp_only {
-    Vec::new()
-  } else {
-    QioUdpLink::bind_pool(bind_sa, base_cfg.port_cnt)?
+  let (udp_v4_li, udp_v6_li) =
+    bind_dual_udp_pool(req.tcp_only, base_cfg.port_cnt, req.peer_visible_ip)?;
+  let udp_port_li: Vec<u16> = match req.peer_visible_ip {
+    Some(IpAddr::V6(_)) if !udp_v6_li.is_empty() => local_port_li(&udp_v6_li),
+    _ if !udp_v4_li.is_empty() => local_port_li(&udp_v4_li),
+    _ => local_port_li(&udp_v6_li),
   };
-  let udp_port_li: Vec<u16> = udp_li
-    .iter()
-    .filter_map(|l| {
-      l.local()
-        .to_socket_addr()
-        .ok()
-        .map(|sa| sa.port())
-        .filter(|&p| p != 0)
-    })
-    .collect();
   let tcp_listener = TcpListener::bind(current_net_core(), bind_sa)?;
   let tcp_port = tcp_listener.local_addr()?.port();
 
   let ack = SyncSetupAck {
     ok: true,
     err_msg: String::new(),
-    udp_port_li: udp_port_li.clone(),
+    udp_port_li,
     tcp_port,
   };
   let ack_bytes = encode_payload_vec(&ack)?;
@@ -829,46 +1199,46 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
     ))
     .await?;
 
-  let mut path_li: Option<Vec<PunchedPath<QioLink>>> = None;
-
-  if !req.tcp_only {
-    let mut local_cand_li = Vec::new();
+  let (path_li, punch_race) = if req.tcp_only {
+    (None, None)
+  } else {
+    let mut prep = prepare_dual_stack_punch(
+      udp_v4_li,
+      udp_v6_li,
+      SERVER_GLARE_NONCE,
+      req.peer_visible_ip,
+    )
+    .await;
     if let Some(vis_ip) = req.peer_visible_ip {
-      for &port in &udp_port_li {
-        local_cand_li.push(Candidate {
-          addr: LinkAddr::from_socket_addr(SocketAddr::new(vis_ip, port)),
-          priority: 100,
-          reflexive: true,
-        });
+      match vis_ip {
+        IpAddr::V4(_) => {
+          if let Some(ref mut p4) = prep.local_prof.v4 {
+            for port in local_port_li(&prep.v4_li) {
+              push_cand(
+                &mut p4.candidate_li,
+                LinkAddr::from_socket_addr(SocketAddr::new(vis_ip, port)),
+                90,
+                true,
+              );
+            }
+          }
+        }
+        IpAddr::V6(_) => {
+          if let Some(ref mut p6) = prep.local_prof.v6 {
+            for port in local_port_li(&prep.v6_li) {
+              push_cand(
+                &mut p6.candidate_li,
+                LinkAddr::from_socket_addr(SocketAddr::new(vis_ip, port)),
+                90,
+                true,
+              );
+            }
+          }
+        }
       }
     }
-
-    let local_prof = PunchProfile::new(NatType::FullCone, 0, SERVER_GLARE_NONCE, local_cand_li);
-    let signal = CtlPunchSignal::new(ctl);
-    let host = BootstrapPunchHost::new(udp_li);
-    let coord = PunchCoordinator::new();
-    let peer_key = hash64(ctl.remote_endpoint().addr.as_slice());
-
-    let punch_res = async {
-      let (remote_prof, method, role) =
-        PunchCoordinator::negotiate(&signal, &local_prof, 1).await?;
-      let pctx = PunchContext::new(
-        &host,
-        &signal,
-        punch_session_token(&req.secret),
-        &local_prof,
-        &remote_prof,
-        DEFAULT_PUNCH_TIMEOUT,
-      );
-      run_punch_method(&coord, peer_key, role, method, base_cfg.port_cnt, &pctx).await
-    }
-    .await;
-
-    let use_tcp = exchange_carrier_ready(ctl, punch_res.is_err(), base_cfg.io_timeout).await?;
-    if !use_tcp && let Ok(found) = punch_res {
-      path_li = Some(found);
-    }
-  }
+    run_dual_udp_negotiation(ctl, prep, None, &req.secret, base_cfg.io_timeout).await?
+  };
 
   let final_path_li = match path_li {
     Some(found) => found,
@@ -985,6 +1355,9 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
   };
 
   let conn = QioMpConn::from_punched(Role::Server, final_path_li, base_cfg.mp.clone())?;
+  if let Some(race) = punch_race {
+    race.attach_conn(&conn);
+  }
   let auth = StandaloneSecretAuth::from_raw_secret(req.secret, b"msync-server");
   serve_conn(conn, base_cfg, auth).await
 }

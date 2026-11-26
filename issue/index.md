@@ -35,6 +35,7 @@
 | `002` | 操作系统随机固定端口池与 UDP/TCP 解耦并发                              | Done (`12a7a93`) | [002](./done/002_random_fixed_port_and_udp_tcp_concurrency.md)          |
 | `003` | 全工作区 `clippy.toml` 零原子/零锁门禁与奥卡姆剃刀 Crate 合并          | Done             | [003](./done/003_clippy_zero_atomic_and_occam_crate_consolidation.md)   |
 | `004` | `mpath-core`/`mpath-qio` 热路径 $O(1)$ 数据结构与零拷贝 `qio_buf` 重构 | Done             | [004](./done/004_mpath_core_hotpath_o1_structures_and_zero_copy_qio.md) |
+| `011` | 双栈公网 IP 发现、多源 DoH、BT IPv6 DHT 冷启动与并发热加打洞           | Done             | [011](./done/011_pubip_doh_dualstack_punch.md)                          |
 
 ### 待办 (`todo/`)
 
