@@ -1,5 +1,6 @@
 mod ack;
 mod flight;
+mod pmtud;
 mod recv;
 
 use std::{
@@ -14,6 +15,8 @@ pub use flight::FlightRing;
 use mpath_cc::{Congestion, CongestionMode, MSS_BYTE};
 use mpath_codec::Writer;
 use mpath_link::{LinkAddr, LinkCaps};
+use pmtud::FULL_SIZE_SLACK;
+pub use pmtud::PmtudState;
 pub use recv::RecvBitmap;
 
 use crate::{
@@ -284,7 +287,8 @@ pub struct LinkPath {
   pub remote: LinkAddr,
   pub slot: u8,
   pub state: PathState,
-  /// Usable datagram budget (payload), probed upwards from `mtu_base`.
+  /// Usable datagram size including the fixed header, starting from the
+  /// configured base or the caller's hint and probed upward by PMTUD.
   pub mtu: u16,
   pub seq: u32,
   /// Underlying link delivers ordered reliable frames (`LinkCaps::RELIABLE_STREAM`),
@@ -303,15 +307,16 @@ pub struct LinkPath {
   /// `(delivered, stamp)` of the previous ack, for delivery-rate deltas.
   pub ack_stamp: Option<(u64, Instant)>,
   pub rcv: PathRecv,
-  pub probe_token: u64,
-  pub probe_at: Option<Instant>,
-  pub probe_try_cnt: u8,
+  /// Probe-driven path-MTU climb and blackhole fallback.
+  pub pmtud: PmtudState,
   /// Last attempt timestamp for exponential-backoff `Probe -> Active` wakeups.
   pub activate_at: Option<Instant>,
   /// Count of lightweight reactivation pings issued while still in `Probe`.
   pub activate_try_cnt: u8,
   /// Sender-side RACK reorder count and freshest confirmed transmission metadata.
   pub(crate) reordered_cnt: u8,
+  /// When the RACK reorder count last grew, so a healed path re-tightens its guard.
+  pub(crate) reorder_at: Option<Instant>,
   pub(crate) highest_acked_seq: Option<u32>,
   pub(crate) latest_acked_at: Option<Instant>,
 }
@@ -367,12 +372,11 @@ impl LinkPath {
       delivered: 0,
       ack_stamp: None,
       rcv: PathRecv::default(),
-      probe_token: 0,
-      probe_at: None,
-      probe_try_cnt: 0,
+      pmtud: PmtudState::new(mtu, now),
       activate_at: None,
       activate_try_cnt: 0,
       reordered_cnt: 0,
+      reorder_at: None,
       highest_acked_seq: None,
       latest_acked_at: None,
     }
@@ -443,41 +447,105 @@ impl LinkPath {
     self.flight.remove(seq)
   }
 
-  /// True when `sent` may be declared lost by SACK/SNACK gaps. Fresh monotonic
-  /// sequence numbers trigger immediately (0.5-RTT SNACK) while no reordering
-  /// has been seen; once reordering occurs on this path, RACK waits `reo_wnd`
-  /// behind `latest_acked_at` before declaring loss. Same-path repairs reusing
-  /// an older `orig_seq` wait one RTT plus jitter so stale ACKs cannot thrash.
+  /// True when `size` is close enough to the current path budget to count as a
+  /// full-size datagram, the only datagrams an MTU blackhole can swallow.
   #[must_use]
-  pub fn is_loss_eligible(&self, sent: &SentPacket, now: Instant) -> bool {
+  #[inline]
+  pub fn is_full_size(&self, size: u16) -> bool {
+    size >= self.mtu.saturating_sub(FULL_SIZE_SLACK)
+  }
+
+  /// Applies one full-size loss event to PMTUD; `true` when the path shed to
+  /// the overlay floor ([`crate::config::MTU_MIN`]).
+  pub fn note_blackhole(&mut self, now: Instant, ceiling: u16) -> bool {
+    if !self.pmtud.on_blackhole(now, ceiling) {
+      return false;
+    }
+    self.mtu = self.pmtud.lo();
+    true
+  }
+
+  /// Clock-driven blackhole check for a path that went quiet after large
+  /// datagrams started dying; `true` when the path shed to the overlay floor.
+  pub fn poll_blackhole(&mut self, now: Instant, ceiling: u16) -> bool {
+    if !self.pmtud.poll_blackhole(now, ceiling) {
+      return false;
+    }
+    self.mtu = self.pmtud.lo();
+    true
+  }
+
+  /// RACK reorder window: grows with the observed reorder count so a genuinely
+  /// reordering path is not flooded with spurious repairs, and stays bounded so
+  /// a real hole is still repaired within a few RTTs.
+  #[must_use]
+  fn reo_wnd(&self) -> Duration {
+    let min_rtt = self.sensor.min_rtt().unwrap_or(Duration::ZERO);
+    let var = self.sensor.rttvar().saturating_mul(2);
+    if min_rtt.is_zero() {
+      return var.max(Duration::from_millis(20));
+    }
+    let steps = u32::from(self.reordered_cnt.clamp(1, 4));
+    (min_rtt / 4 * steps)
+      .max(var)
+      .clamp(Duration::from_millis(5), Duration::from_millis(100))
+  }
+
+  /// RACK dual-threshold time gate: the datagram is older than the newest
+  /// confirmed one by a full reorder window, or older than SRTT plus that
+  /// window on the wall clock (protecting when ACK progress stalls).
+  #[must_use]
+  fn rack_time_ok(&self, sent: &SentPacket, now: Instant, reo_wnd: Duration) -> bool {
+    let srtt = self.sensor.srtt().max(Duration::from_millis(20));
+    let by_newest = self
+      .latest_acked_at
+      .is_some_and(|at| at.saturating_duration_since(sent.at) >= reo_wnd);
+    let by_wall = now.saturating_duration_since(sent.at) >= srtt.saturating_add(reo_wnd);
+    by_newest || by_wall
+  }
+
+  #[must_use]
+  fn reuse_guard(&self, sent: &SentPacket, now: Instant) -> bool {
+    let guard = self
+      .sensor
+      .srtt()
+      .max(Duration::from_millis(20))
+      .saturating_add((self.sensor.rttvar() * 2).max(Duration::from_millis(10)));
+    now.saturating_duration_since(sent.at) >= guard
+  }
+
+  /// True when `sent` may be declared lost by sender-side gap scanning.
+  ///
+  /// Fresh monotonic sequence numbers trigger immediately (0.5-RTT SNACK)
+  /// while no reordering has been seen. Once reordering occurs, loss needs both
+  /// RACK thresholds: at least `REORDER_PKT + reordered_cnt` later packets were
+  /// confirmed *and* the datagram is a reorder window older than the newest
+  /// confirmation, so a merely late burst is never retransmitted. Same-path
+  /// repairs reusing an older `orig_seq` wait one RTT plus jitter so stale ACKs
+  /// cannot thrash.
+  #[must_use]
+  pub fn is_loss_eligible(&self, seq: u32, sent: &SentPacket, now: Instant) -> bool {
     if sent.is_seq_reused() {
-      let guard = self
-        .sensor
-        .srtt()
-        .max(Duration::from_millis(20))
-        .saturating_add((self.sensor.rttvar() * 2).max(Duration::from_millis(10)));
-      return now.saturating_duration_since(sent.at) >= guard;
+      return self.reuse_guard(sent, now);
     }
     if self.reordered_cnt < 2 {
       return true;
     }
-    let min_rtt = self.sensor.min_rtt().unwrap_or(Duration::ZERO);
-    let reo_wnd = if min_rtt.is_zero() {
-      Duration::from_millis(20)
-    } else {
-      (min_rtt / 4)
-        .max(self.sensor.rttvar() * 2)
-        .clamp(Duration::from_millis(5), Duration::from_millis(50))
-    };
-    let pkt_time_ok = self
-      .latest_acked_at
-      .is_some_and(|t| t.saturating_duration_since(sent.at) >= reo_wnd);
-    let wall_guard = self
-      .sensor
-      .srtt()
-      .max(Duration::from_millis(20))
-      .saturating_add(reo_wnd);
-    pkt_time_ok || now.saturating_duration_since(sent.at) >= wall_guard
+    let gap = self
+      .highest_acked_seq
+      .map_or(0, |highest| highest.wrapping_sub(seq));
+    let pkt_ok = gap >= REORDER_PKT + u32::from(self.reordered_cnt);
+    pkt_ok && self.rack_time_ok(sent, now, self.reo_wnd())
+  }
+
+  /// Peer-driven variant for explicit SNACK/NACK holes: the receiver already
+  /// observed a gap, so only the RACK time gate guards against late reordering.
+  #[must_use]
+  pub fn is_nack_eligible(&self, sent: &SentPacket, now: Instant) -> bool {
+    if sent.is_seq_reused() {
+      return self.reuse_guard(sent, now);
+    }
+    self.reordered_cnt < 2 || self.rack_time_ok(sent, now, self.reo_wnd())
   }
 
   /// Expected delivery time (ECF + loss penalty) in microseconds for `payload_byte`.

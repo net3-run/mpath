@@ -3,16 +3,17 @@ use std::time::{Duration, Instant};
 use super::{
   HighspeedState,
   filter::{
-    BW_SLOT_SPAN_MIN, CRUISE_GAIN_PPM, DRAIN_GAIN_PPM, HsPhase, LADR_REPEAT_LOSS_MIN_PPM,
-    LADR_REPEAT_THRESH, LADR_TRIM_PPM, LT_BW_SAFETY_DEN, LT_BW_SAFETY_NUM, LT_CLEAN_BASE_MAX_PPM,
-    LT_CLIFF_DELTA_PPM, LT_CLIFF_LOSS_PPM, LT_COOLDOWN_SPAN, LT_HALF_SPAN_CEIL, LT_HALF_SPAN_FLOOR,
-    LT_LIVE_MIN_BYTE, LT_LIVE_SPAN_FLOOR, LT_LOCK_MIN_ROUNDS, LT_LOCK_MIN_SPAN, LT_MIN_BYTE,
-    LT_RAMP_BASE_MAX_PPM, LT_RAMP_CLIFF_PPM, LT_RAMP_DELTA_PPM, LT_REFINE_LOSS_PPM,
-    LT_SAMPLE_SPAN_FLOOR, LT_SETTLE_FLOOR, LT_VERIFY_FAIL_PPM, STORM_LOSS_DELTA_PPM,
-    VIVACE_GRAD_THRESH_PPM, VIVACE_QUEUE_FLOOR,
+    BW_SLOT_SPAN_MIN, CRUISE_GAIN_PPM, DRAIN_GAIN_PPM, HsPhase, INFLIGHT_LO_RECOVER_DIV,
+    LADR_REPEAT_LOSS_MIN_PPM, LADR_REPEAT_THRESH, LADR_TRIM_PPM, LT_BW_SAFETY_DEN,
+    LT_BW_SAFETY_NUM, LT_CLEAN_BASE_MAX_PPM, LT_CLIFF_DELTA_PPM, LT_CLIFF_LOSS_PPM,
+    LT_COOLDOWN_SPAN, LT_HALF_SPAN_CEIL, LT_HALF_SPAN_FLOOR, LT_LIVE_MIN_BYTE, LT_LIVE_SPAN_FLOOR,
+    LT_LOCK_MIN_ROUNDS, LT_LOCK_MIN_SPAN, LT_MIN_BYTE, LT_PROBE_STEP_MAX, LT_RAMP_BASE_MAX_PPM,
+    LT_RAMP_CLIFF_PPM, LT_RAMP_DELTA_PPM, LT_REFINE_LOSS_PPM, LT_SAMPLE_SPAN_FLOOR,
+    LT_SETTLE_FLOOR, LT_VERIFY_FAIL_PPM, RANDOM_LOSS_CAP_PPM, RANDOM_LOSS_GAIN_MAX,
+    RANDOM_LOSS_QUEUE_MAX, STORM_LOSS_DELTA_PPM, VIVACE_GRAD_THRESH_PPM, VIVACE_QUEUE_FLOOR,
   },
 };
-use crate::{AckSample, CoreState, byte_per_sec, deadline, micro, mul_div};
+use crate::{AckSample, CoreState, MSS_BYTE, byte_per_sec, deadline, micro, mul_div};
 
 impl HighspeedState {
   #[inline]
@@ -120,6 +121,17 @@ impl HighspeedState {
       }
     } else {
       let mut base_bw = eff_bw.max(min_floor);
+      if !self.lt_is_locked
+        && self.random_loss_ppm > 0
+        && core.queue_delay() < RANDOM_LOSS_QUEUE_MAX
+      {
+        // Random loss is repaired, not absorbed: inject `bw / (1 - loss)` so the
+        // delivered rate stays at the measured bandwidth, bounded to +25% so a
+        // transient miscount never doubles the offered load.
+        let loss = u64::from(self.random_loss_ppm.min(RANDOM_LOSS_CAP_PPM));
+        let factor = mul_div(1_000_000, 1_000_000, 1_000_000 - loss).min(RANDOM_LOSS_GAIN_MAX);
+        base_bw = mul_div(base_bw, factor, 1_000_000);
+      }
       let min_rtt = core.min_rtt();
       if self.phase != HsPhase::ProbeRtt && !min_rtt.is_zero() {
         let cwnd_cap = mul_div(byte_per_sec(core.cwnd, min_rtt), 5, 4).max(min_floor);
@@ -130,6 +142,27 @@ impl HighspeedState {
       } else {
         core.pace_from_cwnd(gain);
       }
+    }
+  }
+
+  /// Relaxes a loss-trimmed `inflight_lo` on a loss-free round so a single
+  /// congestion event cannot ratchet the rate down for the rest of the flow.
+  pub(super) fn recover_inflight_lo(&mut self, core: &CoreState) {
+    if self.inflight_lo == u64::MAX || core.loss_ppm >= core.tuning.loss_thresh_ppm {
+      return;
+    }
+    let floor = core.cfg.min_cwnd.max(1);
+    let ceiling = self.inflight_with_headroom(core);
+    if ceiling == u64::MAX {
+      self.inflight_lo = u64::MAX;
+      return;
+    }
+    let step = (self.inflight_lo / INFLIGHT_LO_RECOVER_DIV).max(MSS_BYTE);
+    self.inflight_lo = self.inflight_lo.saturating_add(step);
+    if self.inflight_lo >= ceiling {
+      self.inflight_lo = u64::MAX;
+    } else {
+      self.inflight_lo = self.inflight_lo.max(floor);
     }
   }
 
@@ -191,8 +224,12 @@ impl HighspeedState {
       && q_delay >= VIVACE_QUEUE_FLOOR
       && q_delay > min_rtt / 3
       && self.queue_grad_ppm > VIVACE_GRAD_THRESH_PPM;
-    let loss_jump =
-      self.loss_delta_ppm >= STORM_LOSS_DELTA_PPM && core.loss_ppm >= core.tuning.loss_thresh_ppm;
+    // A loss slope jump only means congestion while the queue is building;
+    // queue-free loss is random and must never trim the rate.
+    let queue_rising = !min_rtt.is_zero() && q_delay >= RANDOM_LOSS_QUEUE_MAX;
+    let loss_jump = queue_rising
+      && self.loss_delta_ppm >= STORM_LOSS_DELTA_PPM
+      && core.loss_ppm >= core.tuning.loss_thresh_ppm;
     let repeat_burst =
       self.repeat_loss_cnt >= LADR_REPEAT_THRESH && core.loss_ppm >= LADR_REPEAT_LOSS_MIN_PPM;
     if !queue_spike && !loss_jump && !repeat_burst {
@@ -414,46 +451,65 @@ impl HighspeedState {
         if restored > 0 {
           self.bw = self.bw_win.record(restored, slot_span, now);
         }
-        self.inflight_hi = self.inflight_hi.max(self.pre_lt_inflight_hi);
-        let resume_startup = self.pre_lt_phase == HsPhase::Startup;
-        self.lt_is_locked = false;
-        self.lt_bw = 0;
-        self.pre_lt_bw = 0;
-        self.pre_lt_inflight_hi = u64::MAX;
-        self.pre_lt_phase = HsPhase::Startup;
-        self.lt_lock_rounds = 0;
-        self.lt_lock_refines = 0;
-        self.lt_settle_until = now;
-        self.lt_interval_start = None;
-        self.lt_interval_base = 0;
-        self.lt_prev_start = None;
-        self.lt_prev_base = 0;
-        self.lt_sustained_bw = 0;
-        self.lt_cooldown_until = deadline(now, LT_COOLDOWN_SPAN);
-        if resume_startup {
-          self.set_phase(core, HsPhase::Startup);
-        }
-        self.update_pacing(core);
+        self.release_lock(core, now, false);
         return;
       }
     }
     if self.lt_lock_rounds >= LT_LOCK_MIN_ROUNDS
       && now.saturating_duration_since(self.lt_lock_stamp) >= LT_LOCK_MIN_SPAN
     {
-      self.lt_is_locked = false;
-      self.lt_bw = 0;
-      self.pre_lt_bw = 0;
-      self.pre_lt_inflight_hi = u64::MAX;
-      self.pre_lt_phase = HsPhase::Startup;
-      self.lt_lock_rounds = 0;
-      self.lt_lock_refines = 0;
-      self.lt_settle_until = now;
-      self.lt_interval_start = None;
-      self.lt_interval_base = 0;
-      self.lt_prev_start = None;
-      self.lt_prev_base = 0;
-      self.lt_sustained_bw = 0;
-      self.update_pacing(core);
+      // The lock held long enough to be a policer rather than congestion:
+      // unlock and climb one controlled step so a lifted policer is found.
+      self.release_lock(core, now, true);
     }
+  }
+
+  /// Releases the policer lock.
+  ///
+  /// With `probe` the delivered-rate model is re-armed at `lt_bw * lt_probe_mul`
+  /// (doubling per unlock, capped at 8x and at the pre-lock rate) and the
+  /// controller re-enters up-probing, so a token bucket that was lifted or
+  /// re-shaped climbs 10M -> 20M -> 40M -> 100M across cycles instead of staying
+  /// pinned at the stale cap. Without `probe` the lock was a false positive and
+  /// the pre-lock rate resumes.
+  fn release_lock(&mut self, core: &mut CoreState, now: Instant, probe: bool) {
+    let base = self.lt_bw.max(self.bw);
+    let pre_phase = self.pre_lt_phase;
+    let pre_hi = self.pre_lt_inflight_hi;
+    let target = self.pre_lt_bw.max(base);
+    self.lt_is_locked = false;
+    self.lt_bw = 0;
+    self.lt_lock_rounds = 0;
+    self.lt_lock_refines = 0;
+    self.lt_settle_until = now;
+    self.lt_interval_start = None;
+    self.lt_interval_base = 0;
+    self.lt_prev_start = None;
+    self.lt_prev_base = 0;
+    self.lt_sustained_bw = 0;
+    self.lt_cooldown_until = deadline(now, LT_COOLDOWN_SPAN);
+    self.pre_lt_bw = 0;
+    self.pre_lt_inflight_hi = u64::MAX;
+    self.pre_lt_phase = HsPhase::Startup;
+    // A policer-era window cap must not survive the unlock.
+    self.inflight_hi = self.inflight_hi.max(pre_hi);
+    if probe {
+      let mul = u64::from(self.lt_probe_mul.clamp(1, LT_PROBE_STEP_MAX));
+      let step = mul_div(base.max(1), mul, 1).min(target.max(base).max(1));
+      let slot_span = core.srtt.max(BW_SLOT_SPAN_MIN);
+      self.bw = self.bw_win.record(step, slot_span, now);
+      self.lt_probe_mul = self.lt_probe_mul.saturating_mul(2).min(LT_PROBE_STEP_MAX);
+      if pre_phase == HsPhase::Startup {
+        self.set_phase(core, HsPhase::Startup);
+      } else {
+        self.start_probe_up(core);
+      }
+    } else {
+      self.lt_probe_mul = 1;
+      if pre_phase == HsPhase::Startup {
+        self.set_phase(core, HsPhase::Startup);
+      }
+    }
+    self.update_pacing(core);
   }
 }

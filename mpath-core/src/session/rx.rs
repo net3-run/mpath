@@ -3,10 +3,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use mpath_codec::Reader;
 
-use super::{
-  rx_seq::{on_ack, on_skip_seq, record_seq},
-  tx::PROBE_DONE,
-};
+use super::rx_seq::{on_ack, on_skip_seq, record_seq};
 use crate::{
   error::{Error, Result},
   path::{LinkPath, PathState},
@@ -339,24 +336,14 @@ fn on_data(session: &mut MpSession, path_id: usize, data: DataFrame, now: Instan
   session.maybe_announce_wnd();
 }
 
-/// Confirms an MTU/path probe. Token `0` is a lightweight reactivation probe.
-fn on_probe_ack(session: &mut MpSession, path_id: usize, token: u64, _now: Instant) {
-  let want = session
-    .cfg
-    .mtu_clamped(session.cfg.mtu_max)
-    .min(session.peer_mtu());
+/// Confirms one PMTUD probe. Token `0` is a lightweight reactivation probe the
+/// generic path activation already handled, so it confirms no size.
+fn on_probe_ack(session: &mut MpSession, path_id: usize, token: u64, now: Instant) {
   let Some(path) = session.path_li.get_mut(path_id) else {
     return;
   };
-  if token != 0 && path.probe_token == token {
-    if want > path.mtu {
-      path.mtu = want;
-    }
-    // One successful climb per path; retries stop here.
-    path.probe_at = None;
-    path.probe_try_cnt = PROBE_DONE;
-    path.probe_token = 0;
-    path.state = PathState::Active;
+  if let Some(size) = path.pmtud.on_ack(token, now) {
+    path.mtu = size;
   }
 }
 

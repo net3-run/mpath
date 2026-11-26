@@ -1,6 +1,6 @@
 //! Synchronized TCP simultaneous-open hole-punching strategy.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mpath_codec::{
   Decode, Encode, Reader, Result as CodecResult, Writer, decode_vec_bounded, encode_slice,
@@ -9,8 +9,8 @@ use mpath_ctl::NS_PUNCH_TCP;
 use mpath_link::{AsyncLink, LinkAddr, LinkKind, OwnedBuf};
 
 use crate::{
-  Either, Error, PunchContext, PunchHost, PunchMethod, PunchPacket, PunchSignal, PunchStrategy,
-  PunchedPath, Result, push_unique_addr, recv_ctl_decode, select2, send_ctl_encode,
+  Either, Error, PunchContext, PunchHost, PunchMethod, PunchPacket, PunchProbeKind, PunchSignal,
+  PunchStrategy, PunchedPath, Result, push_unique_addr, recv_ctl_decode, select2, send_ctl_encode,
 };
 
 /// Initiator TCP simultaneous-open sync (`0x0400`).
@@ -19,6 +19,12 @@ pub const MSG_TCP_SYN: u16 = 0x0400;
 pub const MSG_TCP_GO: u16 = 0x0401;
 
 const MAX_TCP_ADDR: usize = 8;
+/// Per-attempt cap mirroring EasyTier's 3 s simultaneous-open connect window.
+const TCP_CONNECT_TIMEOUT_MAX: Duration = Duration::from_secs(3);
+/// Lower bound of the randomised micro-backoff between connect attempts.
+const TCP_BACKOFF_MIN_MS: u64 = 10;
+/// Upper bound of the randomised micro-backoff between connect attempts.
+const TCP_BACKOFF_MAX_MS: u64 = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TcpSync {
@@ -148,6 +154,68 @@ impl TcpPuncher {
     li
   }
 
+  /// Connects to one candidate and confirms the session token with a
+  /// `Ping`/`Pong` exchange, answering a peer `Ping` so both simultaneous-open
+  /// directions are verified.
+  async fn verify_link<H, S>(
+    &self,
+    ctx: &PunchContext<'_, H, S>,
+    link: H::Link,
+    remote: LinkAddr,
+    start: Instant,
+    deadline: Instant,
+  ) -> Result<PunchedPath<H::Link>>
+  where
+    H: PunchHost,
+    S: PunchSignal,
+  {
+    let ping = PunchPacket::ping(ctx.session_token, ctx.local.nonce, 1);
+    let mut buf = ctx.host.alloc_buf();
+    if let Err(err) = ctx.fill_probe_buf(&mut buf, &ping) {
+      ctx.host.recycle_buf(buf);
+      return Err(err);
+    }
+    let (res, buf) = link.send_to(&remote, buf).await;
+    if let Err(err) = res {
+      ctx.host.recycle_buf(buf);
+      return Err(Error::Link(err));
+    }
+
+    let wait = self
+      .verify_timeout
+      .min(deadline.saturating_duration_since(ctx.host.now()));
+    match select2(link.recv_from(buf), ctx.host.sleep(wait)).await {
+      Either::Left((Ok((len, src)), rbuf)) => {
+        let matched = ctx.match_probe(&rbuf.as_slice()[..len], None);
+        let Some(pkt) = matched else {
+          ctx.host.recycle_buf(rbuf);
+          return Err(Error::PacketMagic);
+        };
+        // A peer `Ping` is answered to prove the reverse direction opened too.
+        if pkt.kind == PunchProbeKind::Ping {
+          let mut pong_buf = ctx.host.alloc_buf();
+          if ctx
+            .fill_probe_buf(&mut pong_buf, &pkt.pong(ctx.local.nonce))
+            .is_ok()
+          {
+            let (_, returned) = link.send_to(&src, pong_buf).await;
+            ctx.host.recycle_buf(returned);
+          } else {
+            ctx.host.recycle_buf(pong_buf);
+          }
+        }
+        ctx.host.recycle_buf(rbuf);
+        let rtt = ctx.host.now().saturating_duration_since(start);
+        Ok(PunchedPath { link, remote, rtt })
+      }
+      Either::Left((Err(err), rbuf)) => {
+        ctx.host.recycle_buf(rbuf);
+        Err(Error::Link(err))
+      }
+      Either::Right(()) => Err(Error::Timeout),
+    }
+  }
+
   async fn connect_and_verify<H, S>(
     &self,
     ctx: &PunchContext<'_, H, S>,
@@ -162,47 +230,33 @@ impl TcpPuncher {
       return Err(Error::NoCandidate);
     }
     let start = ctx.host.now();
-    let per_try = ctx.timeout / u32::try_from(self.retry_cnt.max(1)).unwrap_or(1);
+    let deadline = start + ctx.timeout;
+    let mut attempt = 0usize;
 
-    let mut connected: Option<(H::Link, LinkAddr)> = None;
-    for attempt in 0..self.retry_cnt.max(1) {
+    loop {
+      let now = ctx.host.now();
+      if now >= deadline {
+        return Err(Error::Timeout);
+      }
       let target = remote_li[attempt % remote_li.len()];
-      if let Ok(link) = ctx.host.tcp_sim_open(&local_bind, &target, per_try).await {
-        connected = Some((link, target));
-        break;
+      let budget = TCP_CONNECT_TIMEOUT_MAX.min(deadline.saturating_duration_since(now));
+      if let Ok(link) = ctx.host.tcp_sim_open(&local_bind, &target, budget).await
+        && let Ok(path) = self.verify_link(ctx, link, target, start, deadline).await
+      {
+        return Ok(vec![path]);
       }
-      ctx.host.sleep(Duration::from_millis(20)).await;
-    }
 
-    let Some((link, remote)) = connected else {
-      return Err(Error::Timeout);
-    };
-
-    // Exchange 32-byte PunchPacket over TCP stream to verify session token match.
-    let ping = PunchPacket::ping(ctx.session_token, ctx.local.nonce, 1);
-    let mut buf = ctx.host.alloc_buf();
-    ctx.fill_probe_buf(&mut buf, &ping)?;
-    let (res, rx_buf) = link.send_to(&remote, buf).await;
-    if let Err(err) = res {
-      ctx.host.recycle_buf(rx_buf);
-      return Err(Error::Link(err));
-    }
-
-    match select2(link.recv_from(rx_buf), ctx.host.sleep(self.verify_timeout)).await {
-      Either::Left((Ok((len, _)), rbuf)) => {
-        let matched = ctx.match_probe(&rbuf.as_slice()[..len], None).is_some();
-        ctx.host.recycle_buf(rbuf);
-        if matched {
-          let rtt = ctx.host.now().saturating_duration_since(start);
-          return Ok(vec![PunchedPath { link, remote, rtt }]);
-        }
-        Err(Error::PacketMagic)
+      attempt = attempt.wrapping_add(1);
+      if self.retry_cnt != 0 && attempt >= self.retry_cnt {
+        return Err(Error::Timeout);
       }
-      Either::Left((Err(err), rbuf)) => {
-        ctx.host.recycle_buf(rbuf);
-        Err(Error::Link(err))
+      // EasyTier randomises the retry gap so two peers do not retry in lockstep.
+      let jitter = Duration::from_millis(fastrand::u64(TCP_BACKOFF_MIN_MS..=TCP_BACKOFF_MAX_MS));
+      let wait = jitter.min(deadline.saturating_duration_since(ctx.host.now()));
+      if wait.is_zero() {
+        return Err(Error::Timeout);
       }
-      Either::Right(()) => Err(Error::Timeout),
+      ctx.host.sleep(wait).await;
     }
   }
 }

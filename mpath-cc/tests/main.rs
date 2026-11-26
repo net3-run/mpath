@@ -1408,3 +1408,133 @@ fn highspeed_bw_filter_survives_cruise_under_25pct_loss() -> Void {
   );
   OK
 }
+
+/// Steady random loss on a queue-free path costs goodput, not window: the
+/// controller compensates the delivered rate instead of halving the window.
+#[test]
+fn highspeed_random_loss_compensates_pacing_rate() -> Void {
+  let cfg = CongestionConfig {
+    initial_cwnd: 120_000,
+    ..Default::default()
+  };
+  let t0 = Instant::now();
+  let mut cc = Congestion::new(CongestionMode::Highspeed, cfg, t0);
+  let rtt = Duration::from_millis(200);
+  let mut delivered = 0u64;
+  let mut pkt = 1u64;
+  // ~15% loss (3 x 1200 B lost per 17 x 1200 B acked) with a flat RTT.
+  for round in 0..40u64 {
+    let now = t0 + Duration::from_millis(round * 200);
+    for l in 0..3u64 {
+      cc.on_loss_detail(
+        LossSample {
+          now: now + Duration::from_millis(l),
+          pkt_num: pkt,
+          lost_byte: 1_200,
+          persistent: false,
+        },
+        false,
+      );
+      pkt += 1;
+    }
+    for a in 0..17u64 {
+      let at = now + Duration::from_millis(10 + a * 10);
+      delivered += 1_200;
+      cc.on_sent_at(1_200, at);
+      cc.on_ack_with(
+        ack_of(at, pkt, rtt, Duration::ZERO, delivered, 1_200),
+        None,
+        false,
+      );
+      pkt += 1;
+    }
+  }
+  // Delivered rate is 17 * 1200 B / 200 ms = 102 KiB/s. Random loss must leave
+  // the window intact and inject the retransmission overhead on the wire.
+  assert!(
+    cc.cwnd() >= cfg.initial_cwnd / 2,
+    "random loss collapsed the window: {}",
+    cc.cwnd()
+  );
+  assert!(
+    cc.pacing_rate() > 102_000,
+    "pacing did not compensate random loss: {}",
+    cc.pacing_rate()
+  );
+  assert!(cc.pacing_rate() <= 160_000);
+  OK
+}
+
+/// An ISP trTCM policer lock must not pin the rate forever: while the policer
+/// is active the periodic probe is hammered back, and once it lifts the lock is
+/// released and the rate climbs back toward the pre-policer bandwidth.
+#[test]
+fn highspeed_policer_lock_reprobes_after_unlock() -> Void {
+  let cfg = CongestionConfig {
+    initial_cwnd: 400_000,
+    ..Default::default()
+  };
+  let t0 = Instant::now();
+  let mut cc = Congestion::new(CongestionMode::Highspeed, cfg, t0);
+  let rtt = Duration::from_millis(100);
+  let mut delivered = 0u64;
+  let mut pkt = 1u64;
+  // 100 Mbps (12.5 MB/s) clean, then a 10 Mbps (1.25 MB/s) trTCM policer, then
+  // the policer lifts. `offered` is what the pacer injects per 100 ms round.
+  let mut min_locked = u64::MAX;
+  for round in 0..72u64 {
+    let cap = match round {
+      0..12 => 12_500_000u64,
+      12..48 => 1_250_000,
+      _ => 12_500_000,
+    };
+    let now = t0 + Duration::from_millis(round * 100);
+    let offered = (cc.pacing_rate() / 10).clamp(12_000, 1_250_000);
+    let acked = offered.min(cap / 10);
+    let lost = offered - acked;
+    cc.on_sent_at(offered, now);
+    for i in 0..10u64 {
+      let at = now + Duration::from_millis(i * 10);
+      let ack_byte = acked / 10;
+      if ack_byte > 0 {
+        delivered += ack_byte;
+        cc.on_ack_with(
+          ack_of(at, pkt, rtt, Duration::ZERO, delivered, ack_byte as u32),
+          None,
+          false,
+        );
+        pkt += 1;
+      }
+      let lost_byte = lost / 10;
+      if lost_byte > 0 {
+        cc.on_loss_detail(
+          LossSample {
+            now: at + Duration::from_millis(1),
+            pkt_num: pkt,
+            lost_byte: lost_byte as u32,
+            persistent: false,
+          },
+          false,
+        );
+        pkt += 1;
+      }
+    }
+    if (24..48).contains(&round) {
+      min_locked = min_locked.min(cc.pacing_rate());
+    }
+  }
+  assert!(
+    min_locked <= 2_500_000,
+    "policer never locked near 10 Mbps: min={min_locked} B/s"
+  );
+  let final_rate = cc.pacing_rate();
+  assert!(
+    final_rate > min_locked.saturating_mul(2),
+    "unlock never re-probed upward: locked={min_locked} now={final_rate}"
+  );
+  assert!(
+    final_rate >= 4_000_000,
+    "rate stayed near the stale policer cap: {final_rate} B/s"
+  );
+  OK
+}

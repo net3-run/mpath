@@ -42,11 +42,26 @@ impl QioUdpLink {
     let local = sock.local_addr().map_err(io::Error::from)?;
     let local_link = LinkAddr::from_socket_addr(local);
     let gso_ok = sock.gso_max_seg() > 1;
-    let caps = if gso_ok {
-      LinkCaps::GSO
-    } else {
-      LinkCaps::NONE
-    };
+    // `qio` exposes `set_gro`, but kernel coalescing folds several datagrams
+    // into one buffer while `AsyncLink` publishes only `(len, src)` and drops
+    // `UdpPktMeta::gso_seg`; the RX path could neither split nor size the
+    // aggregate, so GRO must stay off until the link surface carries segment
+    // metadata (or the driver migrates to `UdpRecvBatch`).
+    let mut caps = LinkCaps::NONE;
+    if cfg!(unix) {
+      // `recvmmsg` / `sendmmsg` back the `try_recv_mmsg` / `try_send_mmsg` paths.
+      caps |= LinkCaps::BATCH_SEND | LinkCaps::BATCH_RECV;
+    }
+    if local.is_ipv6() {
+      caps |= LinkCaps::IPV6;
+    }
+    // A successful TOS write proves this socket can carry ECN marking.
+    if sock.set_tos_ecn(0).is_ok() {
+      caps |= LinkCaps::ECN;
+    }
+    if gso_ok {
+      caps |= LinkCaps::GSO;
+    }
     let meta = LinkMeta {
       id,
       kind: local_link.kind,
@@ -60,6 +75,16 @@ impl QioUdpLink {
       meta,
       gso_ok: Cell::new(gso_ok),
     })
+  }
+
+  /// Overrides the advertised path MTU (for example a conservative `1200`
+  /// for overlay/Tailscale pools); a zero `mtu` keeps the detected hint.
+  #[must_use]
+  pub fn with_mtu(mut self, mtu: u16) -> Self {
+    if mtu > 0 {
+      self.meta.mtu = mtu;
+    }
+    self
   }
 
   /// Binds one tuned socket with explicit [`LinkId`] (must run inside a `qio` runtime).

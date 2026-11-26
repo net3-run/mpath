@@ -69,7 +69,7 @@ pub enum SyncFrame {
     chunk_index: u32,
     offset: u64,
     raw_len: u32,
-    chunk_digest: [u8; 32],
+    chunk_digest: [u8; 16],
     comp_type: u8,
     payload: Bytes,
   },

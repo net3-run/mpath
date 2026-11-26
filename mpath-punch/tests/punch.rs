@@ -21,7 +21,7 @@ use mpath_link::{
 use mpath_nat::NatType;
 use mpath_punch::{
   Candidate, CtlPunchSignal, DualStackProfile, Error, GlareRole, NoopSignal, PUNCH_PKT_LEN,
-  PunchBackoff, PunchBlacklist, PunchContext, PunchCoordinator, PunchHost, PunchMethod,
+  PunchBackoff, PunchBlacklist, PunchContext, PunchCoordinator, PunchHost, PunchLane, PunchMethod,
   PunchPacket, PunchProbeKind, PunchProfile, PunchStrategy, PunchedPath, SymPunchLock, UdpProbeCfg,
   build_family_dst_li, exchange_dual_profile, probe_udp_links, resolve_glare, same_ip_family,
   select_punch_method,
@@ -591,18 +591,33 @@ fn dual_stack_profile_codec_and_concurrent_split() -> Void {
     }],
   );
 
+  assert_eq!(PunchLane::PublicV4.family(), mpath_punch::DualFamily::V4);
+  assert_eq!(PunchLane::PublicV6.family(), mpath_punch::DualFamily::V6);
+  assert!(PunchLane::PrivateV4.is_private());
+  assert!(!PunchLane::PublicV6.is_private());
+
   for dual in [
     DualStackProfile {
       v4: Some(prof_v4.clone()),
       v6: Some(prof_v6.clone()),
+      private_v4: Some(prof_v4.clone()),
+      private_v6: Some(prof_v6.clone()),
     },
     DualStackProfile {
       v4: Some(prof_v4.clone()),
       v6: None,
+      ..Default::default()
     },
     DualStackProfile {
       v4: None,
       v6: Some(prof_v6.clone()),
+      ..Default::default()
+    },
+    DualStackProfile {
+      v4: Some(prof_v4.clone()),
+      v6: Some(prof_v6.clone()),
+      private_v4: None,
+      private_v6: Some(prof_v6.clone()),
     },
     DualStackProfile::default(),
   ] {
@@ -628,10 +643,11 @@ fn dual_stack_profile_codec_and_concurrent_split() -> Void {
     }],
   );
   let (sym_dst_li, sym_tick) = build_family_dst_li(&easy_local, &easy_remote, 16, 4);
-  assert_eq!(sym_tick, 4);
+  assert_eq!(sym_tick, 1);
+  assert_eq!(sym_dst_li.len(), 1);
   let mut expected_stride = v4_b;
-  expected_stride.port_hint = 40005;
-  assert!(sym_dst_li.contains(&expected_stride));
+  expected_stride.port_hint = 40002 + mpath_punch::DST_PORT_OFFSET;
+  assert_eq!(sym_dst_li[0], expected_stride);
 
   let cone_local = PunchProfile::new(NatType::PortRestricted, 0, 2, Vec::new());
   let (spray_li, spray_tick) = build_family_dst_li(&cone_local, &easy_remote, 32, 4);
@@ -660,6 +676,8 @@ fn dual_stack_profile_codec_and_concurrent_split() -> Void {
   let local_dual = DualStackProfile {
     v4: Some(prof_v4.clone()),
     v6: Some(prof_v6.clone()),
+    private_v4: Some(prof_v4.clone()),
+    private_v6: Some(prof_v6.clone()),
   };
   let remote_dual = DualStackProfile {
     v4: Some(PunchProfile::new(
@@ -673,6 +691,17 @@ fn dual_stack_profile_codec_and_concurrent_split() -> Void {
       }],
     )),
     v6: None,
+    private_v4: None,
+    private_v6: Some(PunchProfile::new(
+      NatType::OpenInternet,
+      0,
+      1,
+      vec![Candidate {
+        addr: v6_b,
+        priority: 110,
+        reflexive: false,
+      }],
+    )),
   };
   let sig_a = CtlPunchSignal::new(&chan_a);
   let sig_b = CtlPunchSignal::new(&chan_b);

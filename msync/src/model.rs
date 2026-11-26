@@ -498,7 +498,11 @@ impl<'de> Decode<'de> for Entry {
   }
 }
 
-/// Domain-separated 256-bit entry fingerprint supporting commutative XOR folding.
+/// Domain-separated 256-bit content fingerprint supporting commutative XOR folding.
+///
+/// Only `(path, payload_len, payload_digest)` participate: peer-local
+/// `subspace` and wall-clock timestamps diverge by design and must never
+/// perturb the RBSR summary of otherwise identical trees.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct EntryFingerprint([u8; 32]);
 
@@ -509,7 +513,6 @@ impl EntryFingerprint {
   pub fn of(entry: &Entry) -> Self {
     let mut scratch = [0u8; varint::MAX_LEN];
     let mut deriver = KeyDeriver::new(DOMAIN_ENTRY_FP);
-    deriver.update(entry.subspace.as_bytes());
     let depth_n = varint::encode(entry.path.depth() as u64, &mut scratch).unwrap_or(0);
     deriver.update(&scratch[..depth_n]);
     for comp in entry.path.component_li() {
@@ -518,7 +521,6 @@ impl EntryFingerprint {
       deriver.update(&scratch[..len_n]);
       deriver.update(text.as_bytes());
     }
-    deriver.update(&entry.timestamp.as_u64().to_be_bytes());
     deriver.update(&entry.payload_len.to_be_bytes());
     deriver.update(entry.payload_digest.as_bytes());
     Self(deriver.finalize())

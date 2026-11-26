@@ -78,6 +78,12 @@ fn loopback_addr() -> SocketAddr {
   "127.0.0.1:0".parse().expect("valid loopback")
 }
 
+fn mtime_ns(path: &Path) -> aok::Result<u64> {
+  let modified = fs::metadata(path)?.modified()?;
+  let since = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+  Ok(u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
+}
+
 async fn run_one_pull(srv_dir: &Path, cli_dir: &Path) -> aok::Result<(SyncStats, SyncStats)> {
   let mut srv_cfg = SyncConfig::new(srv_dir.to_path_buf());
   srv_cfg.pin_cpu = false;
@@ -284,6 +290,55 @@ fn scenario_5_incremental_mid_file_insert() -> Void {
     assert!(
       second_cli.wire_bytes < (base_len as u64) * 15 / 100,
       "expected < 15% wire_bytes across mid-file insert, got {}",
+      second_cli.wire_bytes
+    );
+    OK
+  })
+}
+
+/// Scenario 6: An unchanged second pull must write back the source mtime (so the
+/// next `ChunkCache` lookup hits) and reconcile the whole tree in a single RBSR
+/// round with zero payload frames.
+#[test]
+fn scenario_6_unchanged_secondary_pull_hits_cache() -> Void {
+  Runtime::new()?.block_on(async {
+    let srv_dir = TempDir::new("s6-srv")?;
+    let cli_dir = TempDir::new("s6-cli")?;
+
+    fs::create_dir_all(srv_dir.path().join("nested"))?;
+    fs::write(srv_dir.path().join("nested/alpha.txt"), b"alpha-body")?;
+    fs::write(srv_dir.path().join("beta.txt"), b"beta-body")?;
+    let large = make_tar_like_payload(512 * 1024);
+    fs::write(srv_dir.path().join("large.bin"), &large)?;
+
+    let (_, first_cli) = run_one_pull(srv_dir.path(), cli_dir.path()).await?;
+    assert!(first_cli.wire_bytes > 0);
+    assert_eq!(
+      mtime_ns(&cli_dir.path().join("large.bin"))?,
+      mtime_ns(&srv_dir.path().join("large.bin"))?,
+      "received large file must inherit the source mtime"
+    );
+    assert_eq!(
+      mtime_ns(&cli_dir.path().join("beta.txt"))?,
+      mtime_ns(&srv_dir.path().join("beta.txt"))?,
+      "received small file must inherit the source mtime"
+    );
+
+    let (srv_second, second_cli) = run_one_pull(srv_dir.path(), cli_dir.path()).await?;
+    assert_eq!(second_cli.total_files, 3);
+    assert_eq!(second_cli.root_digest, srv_second.root_digest);
+    assert_eq!(
+      second_cli.data_frame_cnt, 0,
+      "unchanged tree must send no chunks"
+    );
+    assert_eq!(
+      second_cli.pack_frame_cnt, 0,
+      "unchanged tree must send no packs"
+    );
+    assert_eq!(second_cli.reused_bytes, 0);
+    assert!(
+      second_cli.wire_bytes < 16 * 1024,
+      "unchanged second pull should only exchange control frames, got {} bytes",
       second_cli.wire_bytes
     );
     OK

@@ -40,57 +40,6 @@ impl IgnoreFilter {
     })
   }
 
-  /// Preloads `.gitignore` matchers on a compute worker so subsequent
-  /// [`Self::is_ignored`] calls on Core 0 perform zero filesystem I/O.
-  pub fn preload_gitignore(&mut self, subdir: Option<&WillowPath>) {
-    let mut gi_map = HashMap::new();
-    if !self.cfg.respect_gitignore {
-      self.gi_cache = Some(gi_map);
-      return;
-    }
-    load_gi_into_map(&self.root, "", &mut gi_map);
-    if let Some(prefix) = subdir
-      && !prefix.is_empty()
-    {
-      let mut cur = self.root.clone();
-      let mut rel = String::new();
-      for comp in prefix.component_li() {
-        cur.push(comp.as_str());
-        if !rel.is_empty() {
-          rel.push('/');
-        }
-        rel.push_str(comp.as_str());
-        load_gi_into_map(&cur, &rel, &mut gi_map);
-      }
-    }
-    let walk_root = scoped_walk_root(&self.root, subdir);
-    if walk_root.exists() {
-      let mut builder = WalkBuilder::new(&walk_root);
-      builder
-        .hidden(false)
-        .parents(false)
-        .ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .require_git(false)
-        .git_ignore(false)
-        .filter_entry(|e| !is_reserved_os(e.file_name()));
-      for item in builder.build().flatten() {
-        if item.file_name() == OsStr::new(".gitignore")
-          && item.file_type().is_some_and(|ft| ft.is_file())
-          && let Some(dir) = item.path().parent()
-          && let Ok(rel_dir) = dir.strip_prefix(&self.root)
-        {
-          let key = rel_path_string(rel_dir).unwrap_or_default();
-          gi_map
-            .entry(key)
-            .or_insert_with(|| Gitignore::new(item.path()).0);
-        }
-      }
-    }
-    self.gi_cache = Some(gi_map);
-  }
-
   /// Checks whether a canonical relative path (forward slashes) should be ignored.
   #[must_use]
   pub fn is_ignored(&self, rel: &str, is_dir: bool) -> bool {
@@ -158,10 +107,31 @@ impl IgnoreFilter {
     false
   }
 
-  /// Walks `root` (or `root/<subdir>` when scoped) and returns sorted files.
-  pub fn walk(&self, subdir: Option<&WillowPath>) -> Result<Vec<ScannedFile>> {
+  /// Single-pass scan: walks `root` (or `root/<subdir>`) once, returning sorted
+  /// files while simultaneously loading every encountered `.gitignore` matcher
+  /// so later [`Self::is_ignored`] calls need zero filesystem I/O.
+  pub fn scan(&mut self, subdir: Option<&WillowPath>) -> Result<Vec<ScannedFile>> {
     let walk_root = scoped_walk_root(&self.root, subdir);
+    let mut gi_map = HashMap::new();
+    if self.cfg.respect_gitignore {
+      load_gi_into_map(&self.root, "", &mut gi_map);
+      if let Some(prefix) = subdir
+        && !prefix.is_empty()
+      {
+        let mut cur = self.root.clone();
+        let mut rel = String::new();
+        for comp in prefix.component_li() {
+          cur.push(comp.as_str());
+          if !rel.is_empty() {
+            rel.push('/');
+          }
+          rel.push_str(comp.as_str());
+          load_gi_into_map(&cur, &rel, &mut gi_map);
+        }
+      }
+    }
     if !walk_root.exists() {
+      self.gi_cache = Some(gi_map);
       return Ok(Vec::new());
     }
 
@@ -230,6 +200,16 @@ impl IgnoreFilter {
       if !ft.is_file() {
         continue;
       }
+      if self.cfg.respect_gitignore
+        && entry.file_name() == OsStr::new(".gitignore")
+        && let Some(dir) = entry.path().parent()
+        && let Ok(rel_dir) = dir.strip_prefix(&self.root)
+      {
+        let key = rel_path_string(rel_dir).unwrap_or_default();
+        gi_map
+          .entry(key)
+          .or_insert_with(|| Gitignore::new(entry.path()).0);
+      }
       let abs_path = entry.path().to_path_buf();
       let Ok(rel) = abs_path.strip_prefix(&self.root) else {
         continue;
@@ -265,6 +245,7 @@ impl IgnoreFilter {
       });
     }
     out.sort_by(|a, b| a.willow_path.cmp(&b.willow_path));
+    self.gi_cache = Some(gi_map);
     Ok(out)
   }
 }

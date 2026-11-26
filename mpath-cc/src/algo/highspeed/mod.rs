@@ -40,6 +40,9 @@ pub(crate) struct HighspeedState {
   repeat_loss_cnt: u32,
   queue_grad_ppm: i32,
   loss_delta_ppm: i32,
+  /// Loss classified as random this round: the path lost packets while its
+  /// queue stayed flat, so the rate is compensated instead of cut.
+  random_loss_ppm: u32,
   lt_interval_start: Option<Instant>,
   lt_interval_base: u64,
   lt_prev_start: Option<Instant>,
@@ -59,6 +62,8 @@ pub(crate) struct HighspeedState {
   lt_lock_acked: u64,
   lt_lock_lost: u64,
   lt_cooldown_until: Instant,
+  /// Escalating multiplier of the periodic policer-unlock probe (`1, 2, 4...`).
+  lt_probe_mul: u32,
 }
 
 impl HighspeedState {
@@ -94,6 +99,7 @@ impl HighspeedState {
       repeat_loss_cnt: 0,
       queue_grad_ppm: 0,
       loss_delta_ppm: 0,
+      random_loss_ppm: 0,
       lt_interval_start: None,
       lt_interval_base: 0,
       lt_prev_start: None,
@@ -113,6 +119,7 @@ impl HighspeedState {
       lt_lock_acked: 0,
       lt_lock_lost: 0,
       lt_cooldown_until: now,
+      lt_probe_mul: 1,
     }
   }
 
@@ -164,6 +171,7 @@ impl HighspeedState {
       } else {
         self.maybe_lock_policer(core, now);
       }
+      self.recover_inflight_lo(core);
       self.maybe_trim_ladr_vivace(core, now);
       self.repeat_loss_cnt = 0;
     }
@@ -242,6 +250,7 @@ impl HighspeedState {
     self.repeat_loss_cnt = 0;
     self.queue_grad_ppm = 0;
     self.loss_delta_ppm = 0;
+    self.random_loss_ppm = 0;
     self.lt_interval_start = None;
     self.lt_interval_base = 0;
     self.lt_prev_start = None;
@@ -261,6 +270,7 @@ impl HighspeedState {
     self.lt_lock_acked = 0;
     self.lt_lock_lost = 0;
     self.lt_cooldown_until = now;
+    self.lt_probe_mul = 1;
     self.extra.reset();
     core.restart_pacing(now);
     self.update_pacing(core);

@@ -6,6 +6,7 @@ import {
   ERR_TIMEOUT,
   fileSha256,
   hostMust,
+  hostProcKill,
   hostRun,
   rsyncDaemonStart,
   rsyncDaemonStop,
@@ -43,16 +44,12 @@ const jsonLastParse = (txt) => {
       tele = jsonLastParse(out)
       await Bun.sleep(150)
     } catch (err) {
-      if (Array.isArray(err) && err[0] === ERR_TIMEOUT) {
-        await hostRun(
-          cli_host,
-          'pkill -f ' + shQuote(pkill_pat) + ' 2>/dev/null || true',
-          15000
-        ).catch(() => {})
-      }
       const srv_log = await logRead(srv_host, work_root + '/srv.log')
       throw Array.isArray(err) ? [...err, srv_log] : [ERR_EXEC, label, String(err), srv_log]
     } finally {
+      // Always reclaim the client push/pull and the remote server, including
+      // timeout and exec-error paths.
+      await hostProcKill(cli_host, pkill_pat)
       await serveStop(srv_host, work_root)
     }
     return { wall_s, ...tele }
@@ -204,6 +201,8 @@ const jsonLastParse = (txt) => {
         throw Array.isArray(err) ? [...err, daemon_log] : [ERR_EXEC, label, String(err), daemon_log]
       }
       throw err
+    } finally {
+      await hostProcKill(src_host, '[r]sync.*' + sub_dir)
     }
     return { wall_s: Number(((performance.now() - t0) / 1000).toFixed(3)), timeout_s: null }
   },
@@ -387,6 +386,10 @@ const jsonLastParse = (txt) => {
         )
       }
     } finally {
+      // Reclaim both ends on success, failure and timeout before another pair
+      // is scheduled onto either host.
+      await hostProcKill(src_host, work_root + '/bin/[m]sync push')
+      await hostProcKill(dst_host, work_root + '/bin/[m]sync serve')
       if (!use_ssh_rsync) {
         await rsyncDaemonStop(dst_host, work_root)
       }

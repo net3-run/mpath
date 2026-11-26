@@ -103,11 +103,13 @@ impl ComputePool {
           }
           let mut compressor = Compressor::with_policy(fixed_level, compress_disabled);
           let mut small_buf = Vec::with_capacity(SMALL_FILE_MAX);
+          let mut chunk_buf = Vec::new();
           while let Ok(job) = rx.recv() {
             let output = execute_task(
               job.task,
               &mut compressor,
               &mut small_buf,
+              &mut chunk_buf,
               job.speed_bps,
               job.fast_only,
             );

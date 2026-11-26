@@ -16,7 +16,7 @@ use crate::{
   model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
   pipeline::{
     ComputeOutput, ComputeTask, async_read_file_batch, async_read_slice_file,
-    async_write_atomic_batch, is_valid_sync_rel,
+    async_write_atomic_batch, is_valid_sync_rel, set_file_mtime,
   },
   proto::SyncFrame,
   slab::PackBatchEntry,
@@ -288,7 +288,8 @@ impl TransferCtx {
     write_rel: String,
     meta: &PackBatchEntry,
     subspace_fallback: SubspaceId,
-  ) {
+  ) -> Result<()> {
+    let fs_path = rel_to_fs_path(&self.root, &write_rel)?;
     let catalog_entry = if let Some(remote) = self.remote_meta_map.get(lookup_path) {
       let mut cloned = remote.clone();
       cloned.lengthy.entry.path = write_path;
@@ -317,6 +318,8 @@ impl TransferCtx {
         chunk_li: empty_chunk_li(),
       },
     );
+    set_file_mtime(&fs_path, meta.mtime_ns)?;
+    Ok(())
   }
 
   /// Validates one decoded `PackBatchEntry` against expected paths and metadata.
@@ -407,7 +410,7 @@ impl TransferCtx {
         entry_meta.rel_path.clone(),
         entry_meta,
         subspace_fallback,
-      );
+      )?;
       applied_li.push(willow_path);
     }
     Ok(PackApply::Applied(applied_li))

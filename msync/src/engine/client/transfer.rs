@@ -136,7 +136,21 @@ pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
   let mut decompress_inflight: HashSet<u64> = HashSet::new();
   while !pending_small_pull_set.is_empty() || !ctx.active_dl_map.is_empty() {
     ctx.sync_net_speed(conn);
-    let mut frame_li = ctx.recv_frame_batch(handle, cfg.io_timeout).await?;
+    // Poll the wire first; when it is momentarily idle keep consuming one
+    // completed decompress/write at a time instead of draining the whole
+    // pipeline at batch boundaries.
+    let mut frame_li = ctx.try_recv_frame_batch(handle)?;
+    if frame_li.is_empty() {
+      if decompress_inflight.is_empty() {
+        frame_li = ctx.recv_frame_batch(handle, cfg.io_timeout).await?;
+      } else {
+        let keep_cnt = decompress_inflight.len() - 1;
+        let _ = ctx
+          .drain_decompress_jobs(&mut decompress_inflight, keep_cnt)
+          .await?;
+        continue;
+      }
+    }
     let mut idx = 0usize;
     while idx < frame_li.len() {
       let (_, frame) = mem::replace(
@@ -196,7 +210,7 @@ pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
           .await?;
           for (orig_path, write_willow, write_rel, meta) in commit_li {
             pending_small_pull_set.remove(&orig_path);
-            ctx.record_packed_entry(&orig_path, write_willow, write_rel, &meta, local_subspace);
+            ctx.record_packed_entry(&orig_path, write_willow, write_rel, &meta, local_subspace)?;
           }
         }
         SyncFrame::DataFrame {
@@ -232,9 +246,6 @@ pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
         }
       }
     }
-    let _ = ctx
-      .drain_decompress_jobs(&mut decompress_inflight, 0)
-      .await?;
   }
 
   for (_orig, conflict_rel) in mem::take(&mut plan.conflict_extra_push) {

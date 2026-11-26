@@ -139,6 +139,11 @@ pub(crate) struct RtxJob {
   /// Original wire seq; reused on the home path so the receiver's cumulative
   /// `una` can close over the hole.
   pub orig_seq: u32,
+  /// Force a fresh wire seq, used by fragments split from an oversized packet.
+  pub fresh_seq: bool,
+  /// Retire `(home, orig_seq)` on the receiver with a `SkipSeq`; only the first
+  /// fragment of a split packet carries it.
+  pub retire_orig: bool,
 }
 
 /// Receive-rate measurement window.

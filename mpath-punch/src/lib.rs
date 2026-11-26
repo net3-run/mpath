@@ -21,7 +21,7 @@ pub use coord::{
   send_ctl_encode,
 };
 pub use dual::{
-  DualFamily, DualStackProfile, MSG_DUAL_PROFILE, NoopSignal, build_family_dst_li,
+  DualFamily, DualStackProfile, MSG_DUAL_PROFILE, NoopSignal, PunchLane, build_family_dst_li,
   exchange_dual_profile,
 };
 pub use error::{Error, Result};
@@ -30,5 +30,8 @@ pub use packet::{PUNCH_MAGIC, PUNCH_PKT_LEN, PunchPacket, PunchProbeKind};
 pub use policy::{PunchMethod, UdpNatClass, select_punch_method};
 pub use probe::{UdpProbeCfg, probe_udp_links, same_ip_family};
 pub use profile::{Candidate, MAX_CANDIDATE_CNT, MSG_PUNCH_PROFILE, PunchProfile};
-pub use sym::{MSG_SYM_ACK, MSG_SYM_SYN, SymPuncher};
+pub use sym::{
+  BOTH_EASY_SYM_SOCKET_CNT, DST_PORT_OFFSET, MSG_SYM_ACK, MSG_SYM_SYN, PortSpray, SPRAY_PORT_CNT,
+  SYM_SOCKET_CNT, SymPuncher,
+};
 pub use tcp::{MSG_TCP_GO, MSG_TCP_SYN, TcpPuncher};

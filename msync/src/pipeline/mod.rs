@@ -9,7 +9,7 @@ pub(crate) use fs_io::{
   async_prepare_part_with_reuse, async_read_file, async_read_file_batch, async_read_optional,
   async_read_slice_file, async_remove_optional, async_rename_part, async_save_state_file,
   async_sync_part, async_write_atomic, async_write_atomic_batch, async_write_chunk,
-  is_valid_sync_rel,
+  is_valid_sync_rel, set_file_mtime,
 };
 pub use pool::ComputePool;
 use qio::{
@@ -70,7 +70,7 @@ pub enum ComputeTask {
     path: WillowPath,
     chunk_index: u32,
     offset: u64,
-    digest: [u8; 32],
+    digest: [u8; 16],
     raw: Vec<u8>,
   },
   DecompressChunk {
@@ -79,7 +79,7 @@ pub enum ComputeTask {
     path: WillowPath,
     chunk_index: u32,
     offset: u64,
-    expected_digest: [u8; 32],
+    expected_digest: [u8; 16],
     comp_type: u8,
     payload: Bytes,
   },
@@ -106,11 +106,6 @@ pub enum ComputeTask {
     comp_type: u8,
     payload: Bytes,
   },
-  VerifyFileRoot {
-    job_id: u64,
-    path: PathBuf,
-    expected_root: PayloadDigest,
-  },
 }
 
 /// Result returned from a compute worker back to the Core 0 reactor.
@@ -131,7 +126,7 @@ pub enum ComputeOutput {
     chunk_index: u32,
     offset: u64,
     raw_len: u32,
-    digest: [u8; 32],
+    digest: [u8; 16],
     comp_type: u8,
     payload: Bytes,
   },
@@ -164,10 +159,6 @@ pub enum ComputeOutput {
     batch_id: u32,
     result: Result<Vec<(PackBatchEntry, Bytes)>>,
   },
-  VerifyFileRoot {
-    job_id: u64,
-    result: Result<()>,
-  },
 }
 
 impl ComputeOutput {
@@ -182,8 +173,7 @@ impl ComputeOutput {
       | Self::CompressBlob { job_id, .. }
       | Self::DecompressBlob { job_id, .. }
       | Self::PackSmallBatch { job_id, .. }
-      | Self::UnpackSmallBatch { job_id, .. }
-      | Self::VerifyFileRoot { job_id, .. } => *job_id,
+      | Self::UnpackSmallBatch { job_id, .. } => *job_id,
     }
   }
 }

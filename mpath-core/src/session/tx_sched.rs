@@ -39,10 +39,25 @@ pub(crate) fn activate_backoff(try_cnt: u8) -> Duration {
     .min(ACTIVATE_CAP)
 }
 
-/// Best active path for `class`: seeding rotates through fresh paths, then
-/// selects the pacing-open path with minimum loss-penalized [`LinkPath::eta_us`].
-/// Ordered streams apply a BLEST HoL guard so slow high-RTT paths cannot stall
-/// the receiver reorder buffer while a healthy faster path is only momentarily full.
+/// RTT skew, in ppm over the fastest lane, at which a lane is HoL-blocking.
+const HOL_SKEW_PPM: u128 = 500_000;
+/// Completion lag in microseconds below which a slower lane is still useful.
+const HOL_LAG_US: u64 = 20_000;
+/// Ceiling on bytes parked behind a blocking lane before the scheduler waits.
+const HOL_CAP_BYTE: u64 = 2 * 1024 * 1024;
+/// Loss rate above which a lane is too unreliable to count as healthy.
+const HEALTHY_LOSS_PPM: u32 = 400_000;
+
+/// Best active path for `class`. Seeding first rotates through fresh paths so
+/// every lane produces an RTT and rate sample; afterwards the pacing-open path
+/// with the minimum loss-penalized [`LinkPath::eta_us`] wins (ECF: earliest
+/// completion first, so a 10 ms LAN lane outranks a 100 ms public one).
+///
+/// Ordered streams add a BLEST head-of-line guard: when the chosen lane is
+/// much slower than the fastest healthy lane, the ordered stream may only ride
+/// it while the bytes that would queue behind it fit the receiver's reorder
+/// budget. Otherwise the scheduler waits for the fast lane instead of parking
+/// a slow fragment in front of everything that follows it.
 pub(crate) fn best_path(
   session: &mut MpSession,
   class: StreamClass,
@@ -56,39 +71,44 @@ pub(crate) fn best_path(
     .saturating_sub(HEADER_LEN + DATA_HEAD_LEN + 1 + INLINE_SKIP_LEN);
   let seeding = session.seed_xmit_cnt < SEED_XMIT_MAX;
   let ordered = !seeding && class != StreamClass::Control && session.next_stream_ordered(class);
-  let mut best = None;
-  let mut best_eta = u64::MAX;
-  let mut fastest_blocker: Option<(usize, u64, u64)> = None;
+  let need_u64 = u64::try_from(need).unwrap_or(u64::MAX);
+  let mut best: Option<(usize, u64)> = None;
+  let mut fastest: Option<(usize, u64, u64)> = None;
+  let mut fastest_srtt = Duration::MAX;
   for off in 0..path_cnt {
     let i = (rr + off) % path_cnt;
-    let (active, decision, ctl_ok, eta, fast_bw, healthy_blocker) = {
+    let (active, decision, ctl_ok, eta, bw, srtt, healthy) = {
       let path = &session.path_li[i];
       let cc = path.lane_of(class);
       let decision = cc.decision(now);
       let max_need = u64::try_from(DATA_HEAD_LEN + payload_budget).unwrap_or(u64::MAX);
       let ctl_ok = class != StreamClass::Control || path.ctl_afford(max_need);
-      let eta = path.eta_us(class, need, now);
+      let srtt = path.sensor.srtt();
       let stale = path
         .oldest_entry()
         .is_some_and(|(_, s)| now.saturating_duration_since(s.at) >= cc.pto());
-      let blocker = !path.sensor.srtt().is_zero() && !stale && cc.snapshot().loss_ppm < 400_000;
+      let healthy = !srtt.is_zero() && !stale && cc.snapshot().loss_ppm < HEALTHY_LOSS_PPM;
       (
         path.state == PathState::Active,
         decision,
         ctl_ok,
-        eta,
+        path.eta_us(class, need, now),
         path.sensor.bw_bps(),
-        blocker,
+        srtt,
+        healthy,
       )
     };
     if !active || !ctl_ok {
       continue;
     }
-    if ordered && healthy_blocker && fastest_blocker.is_none_or(|(_, fe, _)| eta < fe) {
-      fastest_blocker = Some((i, eta, fast_bw));
+    if healthy {
+      if fastest.is_none_or(|(_, fe, _)| eta < fe) {
+        fastest = Some((i, eta, bw));
+      }
+      fastest_srtt = fastest_srtt.min(srtt);
     }
     let headroom = decision.cwnd.saturating_sub(decision.inflight);
-    if !decision.can_send || headroom < u64::try_from(need).unwrap_or(u64::MAX) {
+    if !decision.can_send || headroom < need_u64 {
       continue;
     }
     let mss_floor = u64::try_from(payload_budget).unwrap_or(u64::MAX);
@@ -100,33 +120,43 @@ pub(crate) fn best_path(
       session.rr_path = (i + 1) % path_cnt;
       return Some(i);
     }
-    if best.is_none() || eta < best_eta {
-      best = Some(i);
-      best_eta = eta;
+    if best.is_none_or(|(_, be)| eta < be) {
+      best = Some((i, eta));
     }
   }
+  let Some((chosen, chosen_eta)) = best else {
+    if path_cnt > 0 {
+      session.rr_path = (rr + 1) % path_cnt;
+    }
+    return None;
+  };
   if ordered
-    && let Some(b) = best
-    && let Some((fi, fe, fast_bw)) = fastest_blocker
-    && b != fi
+    && let Some((fast_id, fast_eta, fast_bw)) = fastest
+    && chosen != fast_id
     && fast_bw > 0
-    && best_eta > fe.saturating_mul(2)
-    && best_eta.saturating_sub(fe) > 20_000
   {
-    let queued = session.pending_tx_byte(class);
-    let avail_wnd = session.peer_wnd.saturating_sub(session.peer_wnd_used);
-    let blest_cap = (avail_wnd / 4 * 3).min(2 * 1024 * 1024);
-    let hol_bytes = (u128::from(fast_bw).saturating_mul(u128::from(best_eta).saturating_mul(2))
-      / 1_000_000)
-      .min(u128::from(queued));
-    if hol_bytes > u128::from(blest_cap) {
-      return None;
+    let chosen_srtt = session.path_li[chosen].sensor.srtt();
+    let skewed = !fastest_srtt.is_zero()
+      && u128::from(chosen_srtt.as_micros() as u64) * 1_000_000
+        >= u128::from(fastest_srtt.as_micros() as u64) * (1_000_000 + HOL_SKEW_PPM);
+    let lagging =
+      chosen_eta > fast_eta.saturating_mul(2) && chosen_eta.saturating_sub(fast_eta) > HOL_LAG_US;
+    if skewed || lagging {
+      let queued = session.pending_tx_byte(class);
+      let avail_wnd = session.peer_wnd.saturating_sub(session.peer_wnd_used);
+      let cap = (avail_wnd / 4 * 3).min(HOL_CAP_BYTE);
+      // Bytes the fast lane would deliver while the slow fragment is in flight.
+      let hol_byte = (u128::from(fast_bw)
+        .saturating_mul(u128::from(chosen_eta.saturating_sub(fast_eta)))
+        / 1_000_000)
+        .min(u128::from(queued));
+      if hol_byte > u128::from(cap) {
+        return None;
+      }
     }
   }
-  if path_cnt > 0 {
-    session.rr_path = best.map_or((rr + 1) % path_cnt, |b| (b + 1) % path_cnt);
-  }
-  best
+  session.rr_path = (chosen + 1) % path_cnt;
+  Some(chosen)
 }
 
 fn path_fits(path: &LinkPath, peer_mtu: usize, need: usize) -> bool {
@@ -405,10 +435,10 @@ pub(crate) fn next_timer(session: &MpSession, now: Instant) -> Option<Instant> {
         None => push!(now),
       }
     }
-    if path.probe_try_cnt < super::tx::PROBE_TRY_MAX
-      && let Some(at) = path.probe_at
+    if path.state == PathState::Active
+      && let Some(at) = path.pmtud.next_at()
     {
-      push!(at + super::tx::PROBE_RETRY);
+      push!(at);
     }
   }
   for class in [

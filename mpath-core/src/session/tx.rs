@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::{
   tx_data::{collect_pto, flush_data, flush_rtx},
@@ -12,12 +12,6 @@ use crate::{
   wire::{AckFrame, Frame, HEADER_LEN, PacketKind, PathProbe, SkipSeq},
 };
 
-/// Probe retry spacing.
-pub(crate) const PROBE_RETRY: Duration = Duration::from_secs(1);
-/// Probe attempts before settling on the base MTU.
-pub(crate) const PROBE_TRY_MAX: u8 = 3;
-/// Probe-try sentinel marking a finished or exhausted climb.
-pub(crate) const PROBE_DONE: u8 = u8::MAX;
 /// Inline path stack capacity before overflowing to heap.
 const BUDGET_INLINE_CAP: usize = 32;
 
@@ -304,55 +298,66 @@ fn flush_activate<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: I
   }
 }
 
-/// MTU probes on active paths, budget-bounded.
+/// One padded `PathProbe` climb step per active path, driven by the per-path
+/// PMTUD binary search.
 fn flush_probe<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Instant) {
-  if !session.is_active() || session.cfg.mtu_max <= session.cfg.mtu_base {
+  if !session.is_active() {
     return;
   }
+  let ceiling = session
+    .cfg
+    .mtu_clamped(session.cfg.mtu_max)
+    .min(session.peer_mtu());
+  // tag + token + pad_len = 11 bytes on top of the fixed header.
+  let head = HEADER_LEN + 11;
   for path_id in 0..session.path_li.len() {
     if txo.blocked() {
       return;
     }
-    let expired = session.path_li.get(path_id).is_some_and(|p| {
-      p.probe_try_cnt >= PROBE_TRY_MAX
-        && p.probe_try_cnt != PROBE_DONE
-        && p.probe_at.is_some_and(|at| now >= at + PROBE_RETRY)
-    });
-    if expired {
-      let path = &mut session.path_li[path_id];
-      path.probe_at = None;
-      path.probe_try_cnt = PROBE_DONE;
-      continue;
+    // A blackholed path eventually goes quiet, so the fallback is also checked
+    // on the clock rather than only when another large loss is reported.
+    if let Some(path) = session.path_li.get_mut(path_id)
+      && path.state == PathState::Active
+    {
+      path.poll_blackhole(now, ceiling);
     }
-    let start = {
-      let Some(path) = session.path_li.get(path_id) else {
-        continue;
-      };
-      path.state == PathState::Active
-        && path.probe_try_cnt < PROBE_TRY_MAX
-        && path.probe_at.is_none_or(|at| now >= at + PROBE_RETRY)
+    let target = match session.path_li.get_mut(path_id) {
+      Some(path) if path.state == PathState::Active => path.pmtud.poll(now, ceiling),
+      _ => None,
     };
-    if !start {
+    let Some(size) = target else {
+      continue;
+    };
+    // A target below the probe frame cannot prove anything about the path.
+    if usize::from(size) <= head {
+      if let Some(path) = session.path_li.get_mut(path_id) {
+        path.pmtud.abort();
+      }
       continue;
     }
     let token = match fresh_token() {
       Ok(token) => token,
-      Err(_) => continue,
+      Err(_) => {
+        if let Some(path) = session.path_li.get_mut(path_id) {
+          path.pmtud.abort();
+        }
+        continue;
+      }
     };
-    // tag + token + pad_len = 11 bytes on top of the fixed header.
-    let head = HEADER_LEN + 11;
-    let pad = usize::from(session.cfg.mtu_max.min(session.peer_mtu())).saturating_sub(head);
+    let pad = usize::from(size) - head;
     let frame_li = [Frame::PathProbe(PathProbe {
       token,
-      pad_len: pad.min(u16::MAX as usize) as u16,
+      pad_len: u16::try_from(pad).unwrap_or(u16::MAX),
     })];
     if !session.send_control_packet(path_id, PacketKind::PathProbe, &frame_li, now, Some(txo)) {
+      if let Some(path) = session.path_li.get_mut(path_id) {
+        // Backpressure must not spend a probe attempt.
+        path.pmtud.abort();
+      }
       return;
     }
     if let Some(path) = session.path_li.get_mut(path_id) {
-      path.probe_token = token;
-      path.probe_at = Some(now);
-      path.probe_try_cnt += 1;
+      path.pmtud.on_sent(size, token, now);
     }
   }
 }

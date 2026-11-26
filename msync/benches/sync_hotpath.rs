@@ -16,7 +16,7 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use msync::{
   AreaSlice, CatalogEntry, Compressor, Entry, PACK_BATCH_MAX, PackBatch, Path, PayloadDigest,
   ReconciliationIndex, ReconciliationRange, StreamFrameMux, SubspaceId, SyncCatalog, SyncFrame,
-  Timestamp, empty_chunk_li, encode_wire_frame,
+  Timestamp, chunk_digest, empty_chunk_li, encode_wire_frame,
 };
 
 const ITEM_CNT: usize = 128;
@@ -78,7 +78,7 @@ fn bench_mux(c: &mut Criterion) {
     chunk_index: 0,
     offset: 0,
     raw_len: u32::try_from(MUX_PAYLOAD_BYTE).expect("fits u32"),
-    chunk_digest: PayloadDigest::hash(&payload).to_digest(),
+    chunk_digest: chunk_digest(&payload),
     comp_type: u8::from(Type::Raw),
     payload: Bytes::from(payload),
   };

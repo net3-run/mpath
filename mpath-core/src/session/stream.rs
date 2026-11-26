@@ -1,4 +1,7 @@
-use std::{result::Result as StdResult, time::Instant};
+use std::{
+  result::Result as StdResult,
+  time::{Duration, Instant},
+};
 
 use bytes::Bytes;
 use mpath_link::{LinkAddr, LinkCaps};
@@ -51,11 +54,32 @@ impl MpSession {
     caps: LinkCaps,
     now: Instant,
   ) -> Result<usize> {
+    self.add_path_with_meta(link_idx, remote, caps, self.cfg.mtu_base, now)
+  }
+
+  /// Registers a path with a datagram-size hint.
+  ///
+  /// A non-zero `mtu_hint` caps the initial budget at `min(mtu_base, hint)` so a
+  /// 1200-byte overlay (Tailscale, WireGuard, 1280-MTU tunnels) never starts by
+  /// blackholing full-size packets; the PMTUD climb still probes upward. A zero
+  /// hint keeps the configured base budget.
+  pub fn add_path_with_meta(
+    &mut self,
+    link_idx: u16,
+    remote: LinkAddr,
+    caps: LinkCaps,
+    mtu_hint: u16,
+    now: Instant,
+  ) -> Result<usize> {
     if self.path_li.len() >= self.cfg.path_max {
       return Err(Error::NoPath);
     }
     let slot = self.path_li.len().min(254) as u8;
-    let mtu = self.cfg.mtu_clamped(self.cfg.mtu_base);
+    let mtu = if mtu_hint > 0 {
+      self.cfg.mtu_clamped(self.cfg.mtu_base.min(mtu_hint))
+    } else {
+      self.cfg.mtu_clamped(self.cfg.mtu_base)
+    };
     self.register_peer_addr(remote);
     self.path_li.push(LinkPath::new(
       link_idx, remote, slot, mtu, caps, &self.cfg, now,
@@ -78,6 +102,18 @@ impl MpSession {
   #[must_use]
   pub fn path_delivered(&self, path_id: usize) -> u64 {
     self.path_li.get(path_id).map_or(0, |p| p.delivered)
+  }
+
+  /// Current datagram-size budget (including the fixed header) of `path_id`.
+  #[must_use]
+  pub fn path_mtu(&self, path_id: usize) -> Option<u16> {
+    self.path_li.get(path_id).map(|p| p.mtu)
+  }
+
+  /// Smoothed RTT currently measured on `path_id`.
+  #[must_use]
+  pub fn path_srtt(&self, path_id: usize) -> Option<Duration> {
+    self.path_li.get(path_id).map(|p| p.sensor.srtt())
   }
 
   /// Total accepted data payload bytes received on `path_id`.

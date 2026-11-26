@@ -6,6 +6,7 @@ use crate::{
   PunchMethod, PunchProfile, PunchSignal,
   error::{Error, Result},
   push_unique_addr, select_punch_method,
+  sym::{DST_PORT_OFFSET, PortSpray},
 };
 
 /// Control message carrying simultaneous IPv4 and IPv6 [`PunchProfile`] advertisements.
@@ -18,11 +19,40 @@ pub enum DualFamily {
   V6,
 }
 
-/// Simultaneous IPv4 and IPv6 hole-punch profiles exchanged once prior to racing both stacks.
+/// One of the four independent punch lanes raced by [`build_family_dst_li`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PunchLane {
+  PublicV4,
+  PublicV6,
+  PrivateV4,
+  PrivateV6,
+}
+
+impl PunchLane {
+  /// Address family carried by this lane.
+  #[must_use]
+  pub const fn family(self) -> DualFamily {
+    match self {
+      Self::PublicV4 | Self::PrivateV4 => DualFamily::V4,
+      Self::PublicV6 | Self::PrivateV6 => DualFamily::V6,
+    }
+  }
+
+  /// True for LAN/private lanes that are only useful on a shared link.
+  #[must_use]
+  pub const fn is_private(self) -> bool {
+    matches!(self, Self::PrivateV4 | Self::PrivateV6)
+  }
+}
+
+/// Simultaneous public/private IPv4 and IPv6 hole-punch profiles exchanged once
+/// prior to racing all four lanes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DualStackProfile {
   pub v4: Option<PunchProfile>,
   pub v6: Option<PunchProfile>,
+  pub private_v4: Option<PunchProfile>,
+  pub private_v6: Option<PunchProfile>,
 }
 
 fn encode_opt_profile(w: &mut Writer<'_>, prof: Option<&PunchProfile>) -> CodecResult<()> {
@@ -46,7 +76,9 @@ fn decode_opt_profile(r: &mut Reader<'_>) -> CodecResult<Option<PunchProfile>> {
 impl Encode for DualStackProfile {
   fn encode(&self, w: &mut Writer<'_>) -> CodecResult<()> {
     encode_opt_profile(w, self.v4.as_ref())?;
-    encode_opt_profile(w, self.v6.as_ref())
+    encode_opt_profile(w, self.v6.as_ref())?;
+    encode_opt_profile(w, self.private_v4.as_ref())?;
+    encode_opt_profile(w, self.private_v6.as_ref())
   }
 }
 
@@ -54,7 +86,14 @@ impl<'de> Decode<'de> for DualStackProfile {
   fn decode(r: &mut Reader<'_>) -> CodecResult<Self> {
     let v4 = decode_opt_profile(r)?;
     let v6 = decode_opt_profile(r)?;
-    Ok(Self { v4, v6 })
+    let private_v4 = decode_opt_profile(r)?;
+    let private_v6 = decode_opt_profile(r)?;
+    Ok(Self {
+      v4,
+      v6,
+      private_v4,
+      private_v6,
+    })
   }
 }
 
@@ -96,12 +135,15 @@ pub async fn exchange_dual_profile<S: PunchSignal>(
 
 /// Derives prioritized target endpoints `(dst_li, ping_per_tick)` for one address family
 /// purely from exchanged [`PunchProfile`] metadata, enabling zero-signaling dual-stack racing.
+///
+/// `_stride_window` is retained for callers that still size their own prediction
+/// window; `BothEasySym` now uses the EasyTier single-port offset instead.
 #[must_use]
 pub fn build_family_dst_li(
   local: &PunchProfile,
   remote: &PunchProfile,
   spray_cnt: usize,
-  stride_window: u16,
+  _stride_window: u16,
 ) -> (Vec<LinkAddr>, usize) {
   let mut dst_li = Vec::new();
   for cand in &remote.candidate_li {
@@ -116,25 +158,21 @@ pub fn build_family_dst_li(
   let method = select_punch_method(local.nat, remote.nat);
   match method {
     PunchMethod::BothEasySym => {
+      // Many-to-one: every socket of the peer's 25-socket array aims at this
+      // single predicted port, so no socket advances its own NAT counter.
       let step = i32::from(if remote.stride != 0 { remote.stride } else { 1 });
       if let Some(&base) = dst_li.first() {
         let base_port = i32::from(base.port_hint);
-        let mut push_port = |port_i32: i32| {
-          if (1024..=i32::from(u16::MAX)).contains(&port_i32) {
-            let mut c = base;
-            c.port_hint = port_i32 as u16;
-            push_unique_addr(&mut dst_li, c);
-          }
-        };
-        push_port(base_port + step);
-        push_port(base_port);
-        for k in 1..=i32::from(stride_window) {
-          push_port(base_port + k * step);
-          push_port(base_port + k * step - 1);
-          push_port(base_port + k * step + 1);
+        let mut target = base_port + step.signum() * i32::from(DST_PORT_OFFSET);
+        if !(1024..=i32::from(u16::MAX)).contains(&target) {
+          target = base_port;
         }
+        let mut c = base;
+        c.port_hint = u16::try_from(target).unwrap_or(base.port_hint);
+        dst_li.clear();
+        dst_li.push(c);
       }
-      (dst_li, 4)
+      (dst_li, 1)
     }
     PunchMethod::SymToCone if !local.nat.is_symmetric() && remote.nat.is_symmetric() => {
       let template = remote
@@ -145,7 +183,7 @@ pub fn build_family_dst_li(
         .map(|c| c.addr);
       if let Some(tpl) = template {
         let base = i32::from(tpl.port_hint);
-        for delta in 1..=160i32 {
+        for delta in 1..=50i32 {
           for signed in [base + delta, base - delta] {
             if (1024..=i32::from(u16::MAX)).contains(&signed) {
               let mut p = tpl;
@@ -154,13 +192,14 @@ pub fn build_family_dst_li(
             }
           }
         }
+        let mut spray = PortSpray::new(local.nonce ^ remote.nonce ^ u64::from(tpl.port_hint));
         for _ in 0..spray_cnt {
           let mut p = tpl;
-          p.port_hint = fastrand::u16(1024..=u16::MAX);
+          p.port_hint = spray.next_port();
           push_unique_addr(&mut dst_li, p);
         }
       }
-      (dst_li, 32)
+      (dst_li, spray_cnt.max(1))
     }
     _ => {
       let tick = dst_li.len().clamp(1, 8);

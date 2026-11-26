@@ -45,6 +45,17 @@ pub(crate) const STORM_LOSS_DELTA_PPM: i32 = 150_000;
 pub(crate) const LADR_REPEAT_THRESH: u32 = 4;
 pub(crate) const LADR_REPEAT_LOSS_MIN_PPM: u32 = 100_000;
 pub(crate) const LADR_TRIM_PPM: u64 = 900_000;
+/// Queue delay below which a round counts as queue-free: loss there is random
+/// (wireless, cross-ocean, ISP policer burst), not congestion.
+pub(crate) const RANDOM_LOSS_QUEUE_MAX: Duration = Duration::from_millis(10);
+/// Ceiling on the random-loss pacing compensation factor, in ppm (`1.25x`).
+pub(crate) const RANDOM_LOSS_GAIN_MAX: u64 = 1_250_000;
+/// Loss share above which compensation saturates (40%).
+pub(crate) const RANDOM_LOSS_CAP_PPM: u32 = 400_000;
+/// Per-round growth divisor applied to a loss-trimmed `inflight_lo`.
+pub(crate) const INFLIGHT_LO_RECOVER_DIV: u64 = 8;
+/// Largest multiplier the periodic policer-unlock probe climbs to.
+pub(crate) const LT_PROBE_STEP_MAX: u32 = 8;
 
 #[inline]
 pub(crate) fn bw_grew(full_bw: u64, bw: u64) -> bool {

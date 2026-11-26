@@ -17,8 +17,8 @@ use crate::{
   space::willow_to_rel_path,
 };
 
-const RBSR_LEAF_MAX: u64 = 64;
-const RBSR_BRANCH_FACTOR: NonZeroU8 = match NonZeroU8::new(4) {
+const RBSR_LEAF_MAX: u64 = 256;
+const RBSR_BRANCH_FACTOR: NonZeroU8 = match NonZeroU8::new(16) {
   Some(k) => k,
   None => NonZeroU8::MIN,
 };

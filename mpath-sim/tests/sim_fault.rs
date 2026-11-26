@@ -514,3 +514,87 @@ fn cross_pacific_policed_lossy_wan() -> Void {
   );
   OK
 }
+
+#[test]
+fn heterogeneous_public_wan_overlay_1280_multipath() -> Void {
+  let world = SimWorld::new(0x0020_2617);
+  let base = LinkProfile::default();
+  let n_a = world.add_node(NatType::OpenInternet, Ipv4Addr::new(198, 51, 100, 81), base);
+  let n_b = world.add_node(NatType::OpenInternet, Ipv4Addr::new(198, 51, 100, 82), base);
+
+  let cli_port_li = [49000u16, 49001, 49002, 49003];
+  let srv_port_li = [49100u16, 49101, 49102, 49103];
+  let mut cli_link_li = Vec::with_capacity(4);
+  let mut srv_link_li = Vec::with_capacity(4);
+  for i in 0..4 {
+    // Paths 0..2 are public WAN; paths 2..4 emulate a 1280-byte overlay.
+    let mtu = if i < 2 { 1472 } else { 1280 };
+    cli_link_li.push(world.bind_socket_with_mtu(n_a, false, cli_port_li[i], mtu)?);
+    srv_link_li.push(world.bind_socket_with_mtu(n_b, false, srv_port_li[i], mtu)?);
+  }
+
+  let public = LinkProfile {
+    prop_delay: Duration::from_millis(90),
+    jitter: Duration::from_millis(10),
+    loss_ppm: 20_000,
+    ..Default::default()
+  };
+  let overlay = LinkProfile {
+    prop_delay: Duration::from_millis(50),
+    jitter: Duration::from_millis(5),
+    loss_ppm: 5_000,
+    mtu: 1280,
+    ..Default::default()
+  };
+  for i in 0..4 {
+    let profile = if i < 2 { public } else { overlay };
+    world.set_socket_profile(&cli_link_li[i], profile);
+    world.set_socket_profile(&srv_link_li[i], profile);
+  }
+
+  let cfg = MpConfig {
+    mtu_base: 1200,
+    mtu_max: 1280,
+    ..Default::default()
+  };
+  let t0 = world.now();
+  let mut cli = MpSession::new(Role::Client, cfg.clone(), cli_port_li.to_vec(), t0)?;
+  let srv = MpSession::new(Role::Server, cfg, srv_port_li.to_vec(), t0)?;
+  for (i, &port) in srv_port_li.iter().enumerate() {
+    let addr = world.node_pub_addr(n_b, LinkKind::UdpV4, port);
+    cli.add_path_with_caps(i as u16, addr, LinkCaps::NONE, t0)?;
+  }
+  let mut pair = SimPair {
+    cli,
+    srv,
+    cli_link_li,
+    srv_link_li,
+  };
+
+  let payload = make_payload(4 * 1024 * 1024, 0x2026_1710);
+  let elapsed = run_pair_transfer(
+    &world,
+    &mut pair,
+    &payload,
+    Duration::from_secs(40),
+    usize::MAX,
+    |_, _, _| {},
+  )?;
+  let delivered_li: Vec<u64> = (0..pair.cli.path_cnt())
+    .map(|id| pair.cli.path_delivered(id))
+    .collect();
+  let drop_mtu = world.node_stat(n_a).drop_mtu;
+  eprintln!(
+    "[sim] heterogeneous_public_wan_overlay_1280_multipath: elapsed={elapsed:?} delivered={delivered_li:?} drop_mtu={drop_mtu}"
+  );
+  assert!(
+    delivered_li.iter().filter(|&&byte| byte > 0).count() >= 3,
+    "aggregation used too few paths: {delivered_li:?}"
+  );
+  assert!(
+    delivered_li[2] > 0 && delivered_li[3] > 0,
+    "1280-byte overlay paths carried no data: {delivered_li:?}"
+  );
+  assert_eq!(drop_mtu, 0, "session emitted datagrams above the 1280 MTU");
+  OK
+}

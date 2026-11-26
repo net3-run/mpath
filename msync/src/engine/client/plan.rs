@@ -12,7 +12,9 @@ use crate::{
     common::{TransferCtx, now_ns, random_nonce},
   },
   model::{AreaSlice, Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
-  pipeline::{async_read_file, async_remove_optional, async_write_atomic, is_valid_sync_rel},
+  pipeline::{
+    async_read_file, async_remove_optional, async_write_atomic, is_valid_sync_rel, set_file_mtime,
+  },
   proto::{SyncEntryMeta, SyncMode},
   space::{ConflictOutcome, SyncScope, rel_to_fs_path, resolve_entry, willow_to_rel_path},
 };
@@ -277,6 +279,8 @@ async fn apply_or_queue_remote_pull(
   }
   if remote.lengthy.entry.payload_len == 0 {
     async_write_atomic(&ctx.root, rel, Bytes::new(), random_nonce()?).await?;
+    let fs_path = rel_to_fs_path(&ctx.root, rel)?;
+    set_file_mtime(&fs_path, remote.lengthy.entry.timestamp.as_u64())?;
     let mut complete = remote.clone();
     complete.lengthy.set_available(0);
     ctx.catalog.put(complete);

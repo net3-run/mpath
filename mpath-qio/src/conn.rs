@@ -260,6 +260,7 @@ fn spawn_built<L: AsyncLink<SlabPage> + 'static>(
     inbox: RefCell::new(Vec::new()),
     pool: LocalSlabPool::new(SLAB_PREALLOC),
     tx_bucket_li: RefCell::new(Vec::new()),
+    tx_busy: RefCell::new(vec![false; link_li.len()]),
     pending_send: RefCell::new(VecDeque::new()),
     rx_arena: RefCell::new(BytesMut::with_capacity(RX_ARENA_CAP)),
     stop: AbortSource::new(),

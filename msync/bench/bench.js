@@ -1,6 +1,7 @@
 #!/usr/bin/env -S bun
 import confLoad from './confLoad.js'
 import corpusEnsure from './corpusBuild.js'
+import cleanAll from './clean.js'
 import { schedRun } from './pairSched.js'
 import { pairRun, pullCheck, smoothCheck } from './pairBench.js'
 import { chartBuild } from './chartSvg.js'
@@ -52,9 +53,14 @@ const benchAll = async (conf, corpus) => {
 }
 
 if (import.meta.main) {
-  const conf = await confLoad(),
-    corpus = await corpusEnsure(conf)
-  await benchAll(conf, corpus)
+  const conf = await confLoad()
+  try {
+    await cleanAll(conf)
+    const corpus = await corpusEnsure(conf)
+    await benchAll(conf, corpus)
+  } finally {
+    await cleanAll(conf)
+  }
 }
 
 export default benchAll

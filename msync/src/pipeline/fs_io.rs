@@ -1,6 +1,8 @@
 use std::{
+  fs::OpenOptions,
   io::ErrorKind,
   path::{Path as FsPath, PathBuf},
+  time::{Duration, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -318,6 +320,21 @@ pub async fn async_remove_optional(path: &FsPath) -> Result<()> {
     Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
     Err(err) => Err(err.into()),
   }
+}
+
+/// Writes the peer's modification time onto a freshly received file so the next
+/// scan observes the exact `(mtime_ns, size)` key recorded in `ChunkCache`,
+/// turning every unchanged subsequent sync into a cache hit.
+pub fn set_file_mtime(path: &FsPath, mtime_ns: u64) -> Result<()> {
+  if mtime_ns == 0 {
+    return Ok(());
+  }
+  let Some(modified) = UNIX_EPOCH.checked_add(Duration::from_nanos(mtime_ns)) else {
+    return Ok(());
+  };
+  let file = OpenOptions::new().write(true).open(path)?;
+  file.set_modified(modified)?;
+  Ok(())
 }
 
 /// Checks if a relative path is valid and not reserved before applying locally.

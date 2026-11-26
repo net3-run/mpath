@@ -818,3 +818,55 @@ fn udp_blocked_fallback_to_tcp_reliable_stream() -> Void {
   assert_eq!(cli.stats().retransmit_pkt_cnt, 0);
   OK
 }
+
+#[test]
+fn lossy_jittered_tcp_carrier_completes() -> Void {
+  let world = SimWorld::new(0x0020_2616);
+  let profile = LinkProfile {
+    prop_delay: Duration::from_millis(40),
+    jitter: Duration::from_millis(8),
+    loss_ppm: 40_000,
+    tcp_rto: Duration::from_millis(80),
+    ..Default::default()
+  };
+  let n_a = world.add_node(
+    NatType::OpenInternet,
+    Ipv4Addr::new(198, 51, 100, 71),
+    profile,
+  );
+  let n_b = world.add_node(
+    NatType::OpenInternet,
+    Ipv4Addr::new(198, 51, 100, 72),
+    profile,
+  );
+
+  let tcp_a = world.bind_socket(n_a, true, 48010)?;
+  let tcp_b = world.bind_socket(n_b, true, 48011)?;
+  let tcp_dst = world.node_pub_addr(n_b, LinkKind::TcpV4, 48011);
+
+  let cfg = MpConfig::default();
+  let t0 = world.now();
+  let mut cli = MpSession::new(Role::Client, cfg.clone(), vec![48010], t0)?;
+  let mut srv = MpSession::new(Role::Server, cfg, vec![48011], t0)?;
+  cli.add_path_with_caps(0, tcp_dst, tcp_a.meta().caps, t0)?;
+
+  let payload = make_payload(256 * 1024, 0x2026_160F);
+  let elapsed = establish_and_transfer(
+    &world,
+    &mut cli,
+    &mut srv,
+    &[tcp_a],
+    &[tcp_b],
+    &payload,
+    Duration::from_secs(40),
+  )?;
+  let tcp_rto = world.node_stat(n_a).tcp_rto;
+  eprintln!("[sim] lossy_jittered_tcp_carrier: elapsed={elapsed:?} tcp_rto={tcp_rto}");
+  assert!(tcp_rto > 0, "lossy TCP carrier never retransmitted");
+  assert_eq!(
+    cli.stats().retransmit_pkt_cnt,
+    0,
+    "reliable carrier leaked packet-level retransmits"
+  );
+  OK
+}

@@ -337,8 +337,10 @@ impl MpSession {
         return false;
       };
       let seq = if eliciting { path.seq } else { 0 };
+      // A probe datagram is padded up to the discovery ceiling, so its buffer
+      // must cover that ceiling rather than the verified path budget.
       let mtu = if kind == PacketKind::PathProbe {
-        peer_mtu.max(path.mtu)
+        self.cfg.mtu_clamped(self.cfg.mtu_max).min(peer_mtu)
       } else {
         path.mtu
       };

@@ -2,8 +2,11 @@ import { basename } from 'path'
 
 const CLEAN_KEEP = 0,
   CLEAN_WIPE = 1,
+  CLEAN_MARK = 'CLEAN_OK',
+  CLEAN_TMP_GLOB = '/tmp/msync-bench-*',
   ERR_EXEC = 1,
   ERR_HASH = 2,
+  ERR_CLEAN = 4,
   ERR_TIMEOUT = 6,
   RSYNC_SSH = 0,
   RSYNC_DAEMON = 1,
@@ -174,6 +177,9 @@ const CLEAN_KEEP = 0,
       log_file = work_root + '/srv.log',
       script = [
         ...pidStopLines(pid_file),
+        'pkill -f ' +
+          shQuote(work_root + '/bin/[m]sync serve') +
+          ' 2>/dev/null || true',
         'rm -f ' + shQuote(pid_file) + ' ' + shQuote(log_file)
       ].join('\n')
     await hostRun(host, script, 15000)
@@ -242,6 +248,48 @@ const CLEAN_KEEP = 0,
       ].join('\n')
     await hostRun(host, script, 15000)
   },
+  hostProcKill = async (host, pattern, timeout_ms = 15000) =>
+    hostRun(host, 'pkill -f ' + shQuote(pattern) + ' 2>/dev/null || true', timeout_ms)
+      .catch(() => [0, '', '']),
+  hostClean = async (host, work_root) => {
+    const { id } = host,
+      bin_pat = work_root + '/bin/[m]sync',
+      rs_pat = '[r]sync.*rsyncd\\.conf',
+      script = [
+        'pkill -f ' + shQuote(bin_pat) + ' 2>/dev/null || true',
+        'pkill -f ' + shQuote(rs_pat) + ' 2>/dev/null || true',
+        'kill $(cat ' + shQuote(work_root + '/rsyncd.pid') + ' 2>/dev/null) 2>/dev/null || true',
+        'i=0',
+        'while [ "$i" -lt 30 ]; do',
+        '  if ! pgrep -f ' +
+          shQuote(bin_pat) +
+          ' >/dev/null && ! pgrep -f ' +
+          shQuote(rs_pat) +
+          ' >/dev/null; then',
+        '    break',
+        '  fi',
+        '  sleep 0.1',
+        '  i=$((i + 1))',
+        'done',
+        'rm -rf ' + shQuote(work_root) + ' ' + CLEAN_TMP_GLOB + ' 2>/dev/null || true',
+        'test ! -e ' +
+          shQuote(work_root) +
+          ' && ! pgrep -f ' +
+          shQuote(bin_pat) +
+          ' >/dev/null && ! pgrep -f ' +
+          shQuote(rs_pat) +
+          ' >/dev/null && echo ' +
+          CLEAN_MARK
+      ].join('\n')
+    const [rc, out] = await hostRun(host, script, 30000)
+    if (rc !== 0 || out !== CLEAN_MARK) {
+      throw [ERR_CLEAN, id, out]
+    }
+    console.log('[clean] ' + id + ' ' + CLEAN_MARK)
+  },
+  benchCleanAll = async (host_li, work_root) => {
+    await Promise.all(host_li.map((host) => hostClean(host, work_root)))
+  },
   shaAssert = (label, expected, actual) => {
     if (expected !== actual) {
       throw [ERR_HASH, label, expected, actual]
@@ -251,13 +299,18 @@ const CLEAN_KEEP = 0,
 export {
   CLEAN_KEEP,
   CLEAN_WIPE,
+  CLEAN_MARK,
+  ERR_CLEAN,
   ERR_EXEC,
   ERR_HASH,
   ERR_TIMEOUT,
   RSYNC_DAEMON,
   RSYNC_SSH,
+  benchCleanAll,
   fileSha256,
+  hostClean,
   hostMust,
+  hostProcKill,
   hostRun,
   rsyncDaemonStart,
   rsyncDaemonStop,

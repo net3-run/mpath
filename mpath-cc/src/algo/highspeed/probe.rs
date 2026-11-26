@@ -5,7 +5,7 @@ use super::{
   filter::{
     BW_SAMPLE_MIN_CEIL, BW_SAMPLE_MIN_FLOOR, BW_SLOT_SPAN_MIN, FULL_BW_STEP_MAX, HsPhase,
     IDLE_INTERVAL, LT_SETTLE_FLOOR, MIN_RTT_WINDOW, PROBE_RTT_SPAN, PROBE_UP_STEP_CAP, PROBE_WAIT,
-    STARTUP_QUEUE_LOSS_PPM, UP_SPAN_MAX, VIVACE_QUEUE_FLOOR, bw_grew,
+    RANDOM_LOSS_QUEUE_MAX, STARTUP_QUEUE_LOSS_PPM, UP_SPAN_MAX, VIVACE_QUEUE_FLOOR, bw_grew,
   },
 };
 use crate::{
@@ -37,6 +37,10 @@ impl HighspeedState {
         0
       };
       self.loss_delta_ppm = (i64::from(core.loss_ppm) - i64::from(self.prev_round_loss_ppm)) as i32;
+      // Loss observed without a rising queue is random: retransmission repairs
+      // it, and only the delivery rate (not the window) pays for it.
+      let queue_free = core.queue_delay() < RANDOM_LOSS_QUEUE_MAX && self.queue_grad_ppm <= 0;
+      self.random_loss_ppm = if queue_free { core.loss_ppm } else { 0 };
       self.prev_round_srtt_us = cur_srtt_us;
       self.prev_round_loss_ppm = core.loss_ppm;
     }
@@ -249,7 +253,7 @@ impl HighspeedState {
     }
   }
 
-  fn start_probe_up(&mut self, core: &CoreState) {
+  pub(super) fn start_probe_up(&mut self, core: &CoreState) {
     self.full_bw = self.effective_bw();
     let quota = 1u64 << u32::from(self.probe_up_step.min(PROBE_UP_STEP_CAP));
     self.probe_up_cnt = (core.cwnd / quota).max(1);
