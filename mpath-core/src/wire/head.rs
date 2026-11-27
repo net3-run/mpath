@@ -32,6 +32,7 @@ pub enum PacketKind {
   Ping = 8,
   Close = 9,
   ObservedAddr = 11,
+  Datagram = 12,
 }
 
 impl PacketKind {
@@ -49,6 +50,7 @@ impl PacketKind {
       8 => Some(Self::Ping),
       9 => Some(Self::Close),
       11 => Some(Self::ObservedAddr),
+      12 => Some(Self::Datagram),
       _ => None,
     }
   }

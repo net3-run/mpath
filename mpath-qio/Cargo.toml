@@ -19,13 +19,16 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 bytes = "1.12.2"
 ihash.workspace = true
-libc = "0.2.191"
 mpath-cc = { version = "0.1.0", path = "../mpath-cc" }
 mpath-core = { version = "0.1.0", path = "../mpath-core" }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
+mpath-obfs = { version = "0.1.0", path = "../mpath-obfs" }
 mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
 qio = { workspace = true, features = ["chan", "sync", "tcp", "udp"] }
 thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
 
 [dev-dependencies]
 aok = "0.1"

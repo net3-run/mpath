@@ -1,0 +1,669 @@
+use std::{
+  cell::RefCell,
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket},
+  rc::Rc,
+  time::{Duration, Instant},
+};
+
+use mpath_link::LinkAddr;
+use mpath_nat::NatType;
+use mpath_pubip::{
+  BUILTIN_STUN_V4_LI, BUILTIN_STUN_V6_LI, HedgedCfg, LocalNetInfo, PubIpCfg, PubIpService,
+  PubIpSnapshot, current as current_pubip, is_public_ip, is_public_ipv4, is_public_ipv6,
+  reflect_udp_socket, scan_local_iface_li,
+};
+use mpath_punch::{Candidate, DualStackProfile, PunchProfile};
+use mpath_qio::QioUdpLink;
+use qio::{spawn_local, sync::Notify};
+
+use crate::Result;
+
+/// Initial MTU hint used on private/overlay lanes so Tunnel overhead stays safe.
+pub const OVERLAY_INITIAL_MTU: u16 = 1200;
+
+/// Four bound UDP link pools spanning public v4/v6 and private/overlay v4/v6.
+pub struct BoundUdpPool {
+  pub pub_v4_li: Vec<QioUdpLink>,
+  pub pub_v6_li: Vec<QioUdpLink>,
+  pub priv_v4_li: Vec<QioUdpLink>,
+  pub priv_v6_li: Vec<QioUdpLink>,
+}
+
+/// Prepared local candidates alongside bound UDP sockets ready for NAT punching.
+pub struct PreparedDualPunch {
+  pub local_prof: DualStackProfile,
+  pub pub_v4_li: Vec<QioUdpLink>,
+  pub pub_v6_li: Vec<QioUdpLink>,
+  pub priv_v4_li: Vec<QioUdpLink>,
+  pub priv_v6_li: Vec<QioUdpLink>,
+}
+
+/// Cached STUN and local-interface view reused across shared daemon sessions (<0.1ms setup).
+pub struct SharedBootPool {
+  udp_v4_port_li: Vec<u16>,
+  udp_v6_port_li: Vec<u16>,
+  priv_v4_port_li: Vec<u16>,
+  priv_v6_port_li: Vec<u16>,
+  tcp_port: u16,
+  snap: PubIpSnapshot,
+  local_net: LocalNetInfo,
+  refreshed_at: Instant,
+}
+
+impl SharedBootPool {
+  /// Initializes cached public/local interface metadata from pre-bound shared ports.
+  pub async fn new(
+    udp_v4_port_li: Vec<u16>,
+    udp_v6_port_li: Vec<u16>,
+    priv_v4_port_li: Vec<u16>,
+    priv_v6_port_li: Vec<u16>,
+    tcp_port: u16,
+  ) -> Self {
+    let snap = fast_pubip_snapshot().await;
+    let local_net = scan_local_iface_li();
+    Self {
+      udp_v4_port_li,
+      udp_v6_port_li,
+      priv_v4_port_li,
+      priv_v6_port_li,
+      tcp_port,
+      snap,
+      local_net,
+      refreshed_at: Instant::now(),
+    }
+  }
+
+  /// Creates an instance from pre-seeded snapshot (useful for deterministic unit tests).
+  #[must_use]
+  pub fn from_parts(
+    udp_v4_port_li: Vec<u16>,
+    udp_v6_port_li: Vec<u16>,
+    priv_v4_port_li: Vec<u16>,
+    priv_v6_port_li: Vec<u16>,
+    tcp_port: u16,
+    snap: PubIpSnapshot,
+    local_net: LocalNetInfo,
+  ) -> Self {
+    Self {
+      udp_v4_port_li,
+      udp_v6_port_li,
+      priv_v4_port_li,
+      priv_v6_port_li,
+      tcp_port,
+      snap,
+      local_net,
+      refreshed_at: Instant::now(),
+    }
+  }
+
+  #[must_use]
+  pub const fn tcp_port(&self) -> u16 {
+    self.tcp_port
+  }
+
+  /// Refreshes cached public IP and interface info if stale past `max_age`.
+  pub async fn refresh_if_stale(&mut self, max_age: Duration) {
+    if Instant::now().saturating_duration_since(self.refreshed_at) < max_age {
+      return;
+    }
+    self.snap = fast_pubip_snapshot().await;
+    self.local_net = scan_local_iface_li();
+    self.refreshed_at = Instant::now();
+  }
+
+  /// Builds a dual-stack server [`DualStackProfile`] immediately without cold STUN delay.
+  #[must_use]
+  pub fn build_profile(&self, nonce: u64, peer_visible_ip: Option<IpAddr>) -> DualStackProfile {
+    if let Some(vis_ip) = peer_visible_ip
+      && vis_ip.is_loopback()
+    {
+      let (v4, v6) = match vis_ip {
+        IpAddr::V4(_) => {
+          let mut cand_li = Vec::new();
+          push_ip_ports(&mut cand_li, vis_ip, &self.udp_v4_port_li, 120, false);
+          (
+            (!cand_li.is_empty()).then(|| PunchProfile::new(NatType::FullCone, 0, nonce, cand_li)),
+            None,
+          )
+        }
+        IpAddr::V6(_) => {
+          let mut cand_li = Vec::new();
+          push_ip_ports(&mut cand_li, vis_ip, &self.udp_v6_port_li, 120, false);
+          (
+            None,
+            (!cand_li.is_empty()).then(|| PunchProfile::new(NatType::FullCone, 0, nonce, cand_li)),
+          )
+        }
+      };
+      return DualStackProfile {
+        v4,
+        v6,
+        private_v4: None,
+        private_v6: None,
+      };
+    }
+
+    let hint_ip = peer_visible_ip.and_then(discover_local_ip);
+    let mut prof = build_dual_profile_from_ports(
+      &self.udp_v4_port_li,
+      &self.udp_v6_port_li,
+      &self.priv_v4_port_li,
+      &self.priv_v6_port_li,
+      &[],
+      &[],
+      &self.snap,
+      &self.local_net,
+      hint_ip,
+      nonce,
+    );
+    if let Some(vis_ip) = peer_visible_ip {
+      if is_public_ip(vis_ip) || vis_ip.is_loopback() {
+        match vis_ip {
+          IpAddr::V4(_) => {
+            inject_hint_into_profile(&mut prof.v4, vis_ip, &self.udp_v4_port_li, nonce, 100, true)
+          }
+          IpAddr::V6(_) => {
+            inject_hint_into_profile(&mut prof.v6, vis_ip, &self.udp_v6_port_li, nonce, 100, true)
+          }
+        }
+      } else {
+        match vis_ip {
+          IpAddr::V4(_) => inject_hint_into_profile(
+            &mut prof.private_v4,
+            vis_ip,
+            &self.priv_v4_port_li,
+            nonce,
+            100,
+            false,
+          ),
+          IpAddr::V6(_) => inject_hint_into_profile(
+            &mut prof.private_v6,
+            vis_ip,
+            &self.priv_v6_port_li,
+            nonce,
+            100,
+            false,
+          ),
+        }
+      }
+    }
+    prof
+  }
+}
+
+/// Discovers the OS routing-chosen local source IP for reaching `remote_ip`.
+#[must_use]
+pub fn discover_local_ip(remote_ip: IpAddr) -> Option<IpAddr> {
+  let bind = if remote_ip.is_ipv6() {
+    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+  } else {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+  };
+  let sock = StdUdpSocket::bind(bind).ok()?;
+  sock.connect(SocketAddr::new(remote_ip, 9)).ok()?;
+  let ip = sock.local_addr().ok()?.ip();
+  (!ip.is_unspecified()).then_some(ip)
+}
+
+/// Inserts or upgrades a [`Candidate`] in `li`, deduplicating by address.
+pub fn push_cand(li: &mut Vec<Candidate>, addr: LinkAddr, priority: u32, reflexive: bool) {
+  if addr.port_hint == 0 {
+    return;
+  }
+  if let Some(old) = li.iter_mut().find(|c| c.addr == addr) {
+    if priority > old.priority {
+      old.priority = priority;
+      old.reflexive = reflexive;
+    }
+    return;
+  }
+  li.push(Candidate {
+    addr,
+    priority,
+    reflexive,
+  });
+}
+
+/// Extracts non-zero bound UDP ports from `link_li`.
+#[must_use]
+pub fn local_port_li(link_li: &[QioUdpLink]) -> Vec<u16> {
+  link_li
+    .iter()
+    .filter_map(|l| {
+      l.local()
+        .to_socket_addr()
+        .ok()
+        .map(|sa| sa.port())
+        .filter(|&p| p != 0)
+    })
+    .collect()
+}
+
+/// Appends `(ip, port)` candidates for every port in `port_li`.
+pub fn push_ip_ports(
+  cand_li: &mut Vec<Candidate>,
+  ip: IpAddr,
+  port_li: &[u16],
+  priority: u32,
+  reflexive: bool,
+) {
+  for &port in port_li {
+    push_cand(
+      cand_li,
+      LinkAddr::from_socket_addr(SocketAddr::new(ip, port)),
+      priority,
+      reflexive,
+    );
+  }
+}
+
+/// Inserts `(ip, port_li)` hint candidates into an optional [`PunchProfile`].
+pub fn inject_hint_into_profile(
+  prof: &mut Option<PunchProfile>,
+  ip: IpAddr,
+  port_li: &[u16],
+  nonce: u64,
+  priority: u32,
+  reflexive: bool,
+) {
+  if port_li.is_empty() {
+    return;
+  }
+  let target =
+    prof.get_or_insert_with(|| PunchProfile::new(NatType::FullCone, 0, nonce, Vec::new()));
+  push_ip_ports(&mut target.candidate_li, ip, port_li, priority, reflexive);
+}
+
+/// Best-effort bind of `cnt` UDP sockets on `ip` with optional MTU override.
+#[must_use]
+pub fn bind_pool_best_effort(ip: IpAddr, cnt: usize, mtu_hint: u16) -> Vec<QioUdpLink> {
+  if cnt == 0 {
+    return Vec::new();
+  }
+  let li = QioUdpLink::bind_pool(SocketAddr::new(ip, 0), cnt).unwrap_or_default();
+  if mtu_hint > 0 {
+    li.into_iter().map(|link| link.with_mtu(mtu_hint)).collect()
+  } else {
+    li
+  }
+}
+
+/// Binds public v4/v6 and private/overlay v4/v6 UDP socket pools (or single loopback pool).
+pub fn bind_multi_lane_udp_pool(
+  tcp_only: bool,
+  port_cnt: usize,
+  loopback_ip: Option<IpAddr>,
+) -> Result<BoundUdpPool> {
+  if tcp_only {
+    return Ok(BoundUdpPool {
+      pub_v4_li: Vec::new(),
+      pub_v6_li: Vec::new(),
+      priv_v4_li: Vec::new(),
+      priv_v6_li: Vec::new(),
+    });
+  }
+  if let Some(ip) = loopback_ip.filter(|ip| ip.is_loopback()) {
+    let pool = QioUdpLink::bind_pool(SocketAddr::new(ip, 0), port_cnt)?;
+    return if ip.is_ipv6() {
+      Ok(BoundUdpPool {
+        pub_v4_li: Vec::new(),
+        pub_v6_li: pool,
+        priv_v4_li: Vec::new(),
+        priv_v6_li: Vec::new(),
+      })
+    } else {
+      Ok(BoundUdpPool {
+        pub_v4_li: pool,
+        pub_v6_li: Vec::new(),
+        priv_v4_li: Vec::new(),
+        priv_v6_li: Vec::new(),
+      })
+    };
+  }
+  let priv_cnt = port_cnt.min(2);
+  Ok(BoundUdpPool {
+    pub_v4_li: bind_pool_best_effort(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port_cnt, 0),
+    pub_v6_li: bind_pool_best_effort(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port_cnt, 0),
+    priv_v4_li: bind_pool_best_effort(
+      IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+      priv_cnt,
+      OVERLAY_INITIAL_MTU,
+    ),
+    priv_v6_li: bind_pool_best_effort(
+      IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+      priv_cnt,
+      OVERLAY_INITIAL_MTU,
+    ),
+  })
+}
+
+/// Reflects all sockets in `link_li` concurrently against public STUN responders.
+pub async fn reflect_pool_stun(
+  link_li: Vec<QioUdpLink>,
+  stun_li: Vec<SocketAddr>,
+  wait: Duration,
+) -> (Vec<QioUdpLink>, Vec<SocketAddr>) {
+  let cnt = link_li.len();
+  if cnt == 0 || stun_li.is_empty() {
+    return (link_li, Vec::new());
+  }
+  let stun_rc = Rc::new(stun_li);
+  let out = Rc::new(RefCell::new(Vec::with_capacity(cnt)));
+  let done = Rc::new(RefCell::new(0usize));
+  let notify = Rc::new(Notify::new());
+
+  for (idx, link) in link_li.into_iter().enumerate() {
+    let stun_c = Rc::clone(&stun_rc);
+    let out_c = Rc::clone(&out);
+    let done_c = Rc::clone(&done);
+    let wake_c = Rc::clone(&notify);
+    spawn_local(async move {
+      let mapped = reflect_udp_socket(link.sock(), &stun_c, wait).await.ok();
+      out_c.borrow_mut().push((idx, link, mapped));
+      *done_c.borrow_mut() += 1;
+      wake_c.notify_one();
+    })
+    .detach();
+  }
+
+  while *done.borrow() < cnt {
+    notify.notified().await;
+  }
+
+  let mut item_li: Vec<(usize, QioUdpLink, Option<SocketAddr>)> =
+    out.borrow_mut().drain(..).collect();
+  item_li.sort_by_key(|(idx, ..)| *idx);
+  let mut restored = Vec::with_capacity(cnt);
+  let mut mapped_li = Vec::new();
+  for (_, link, mapped) in item_li {
+    restored.push(link);
+    if let Some(sa) = mapped
+      && sa.port() != 0
+    {
+      mapped_li.push(sa);
+    }
+  }
+  (restored, mapped_li)
+}
+
+/// Obtains a fast public IP snapshot (reusing global cache if already populated).
+pub async fn fast_pubip_snapshot() -> PubIpSnapshot {
+  if let Some(snap) = current_pubip()
+    && (snap.v4.is_some() || snap.v6.is_some())
+  {
+    return snap;
+  }
+  let fast_cfg = PubIpCfg {
+    probe_timeout: Duration::from_millis(1200),
+    enable_mirror_cold_start: false,
+    raced_cfg: HedgedCfg {
+      total_timeout: Duration::from_millis(1000),
+      attempt_timeout: Duration::from_millis(650),
+      ..HedgedCfg::default()
+    },
+    ..PubIpCfg::default()
+  };
+  PubIpService::new(fast_cfg).probe_once().await
+}
+
+#[must_use]
+pub fn build_loopback_profile(link_li: &[QioUdpLink], nonce: u64) -> Option<PunchProfile> {
+  if link_li.is_empty() {
+    return None;
+  }
+  let mut cand_li = Vec::with_capacity(link_li.len());
+  for link in link_li {
+    push_cand(&mut cand_li, *link.local(), 100, false);
+  }
+  Some(PunchProfile::new(NatType::FullCone, 0, nonce, cand_li))
+}
+
+#[must_use]
+pub fn build_private_v4_profile_ports(
+  port_li: &[u16],
+  overlay_v4_li: &[Ipv4Addr],
+  lan_v4_li: &[Ipv4Addr],
+  hint_ip: Option<IpAddr>,
+  nonce: u64,
+) -> Option<PunchProfile> {
+  if port_li.is_empty() {
+    return None;
+  }
+  let mut cand_li = Vec::new();
+  for &ip in overlay_v4_li {
+    push_ip_ports(&mut cand_li, IpAddr::V4(ip), port_li, 110, false);
+  }
+  for &ip in lan_v4_li {
+    push_ip_ports(&mut cand_li, IpAddr::V4(ip), port_li, 90, false);
+  }
+  if let Some(IpAddr::V4(h4)) = hint_ip
+    && !is_public_ipv4(h4)
+    && !h4.is_loopback()
+  {
+    push_ip_ports(&mut cand_li, IpAddr::V4(h4), port_li, 100, false);
+  }
+  if cand_li.is_empty() {
+    None
+  } else {
+    Some(PunchProfile::new(NatType::FullCone, 0, nonce, cand_li))
+  }
+}
+
+#[must_use]
+pub fn build_private_v6_profile_ports(
+  port_li: &[u16],
+  overlay_v6_li: &[Ipv6Addr],
+  hint_ip: Option<IpAddr>,
+  nonce: u64,
+) -> Option<PunchProfile> {
+  if port_li.is_empty() {
+    return None;
+  }
+  let mut cand_li = Vec::new();
+  for &ip in overlay_v6_li {
+    push_ip_ports(&mut cand_li, IpAddr::V6(ip), port_li, 115, false);
+  }
+  if let Some(IpAddr::V6(h6)) = hint_ip
+    && !is_public_ipv6(h6)
+    && !h6.is_loopback()
+  {
+    push_ip_ports(&mut cand_li, IpAddr::V6(h6), port_li, 100, false);
+  }
+  if cand_li.is_empty() {
+    None
+  } else {
+    Some(PunchProfile::new(NatType::FullCone, 0, nonce, cand_li))
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dual_profile_from_ports(
+  v4_port_li: &[u16],
+  v6_port_li: &[u16],
+  priv_v4_port_li: &[u16],
+  priv_v6_port_li: &[u16],
+  stun_v4_mapped: &[SocketAddr],
+  stun_v6_mapped: &[SocketAddr],
+  snap: &PubIpSnapshot,
+  local_net: &LocalNetInfo,
+  hint_ip: Option<IpAddr>,
+  nonce: u64,
+) -> DualStackProfile {
+  let v4_prof = if v4_port_li.is_empty() {
+    None
+  } else {
+    let mut cand_li = Vec::new();
+    for &sa in stun_v4_mapped {
+      push_cand(&mut cand_li, LinkAddr::from_socket_addr(sa), 120, true);
+    }
+    if let Some(pub4) = snap.v4
+      && is_public_ipv4(pub4)
+    {
+      push_ip_ports(&mut cand_li, IpAddr::V4(pub4), v4_port_li, 110, true);
+    }
+    for &pub4 in &local_net.public_v4_li {
+      push_ip_ports(&mut cand_li, IpAddr::V4(pub4), v4_port_li, 100, false);
+    }
+    if let Some(IpAddr::V4(h4)) = hint_ip
+      && is_public_ipv4(h4)
+    {
+      push_ip_ports(&mut cand_li, IpAddr::V4(h4), v4_port_li, 60, false);
+    }
+    let nat = if snap.nat_v4 == NatType::Unknown {
+      NatType::PortRestricted
+    } else {
+      snap.nat_v4
+    };
+    Some(PunchProfile::new(nat, snap.stride_v4, nonce, cand_li))
+  };
+
+  let v6_prof = if v6_port_li.is_empty() {
+    None
+  } else {
+    let mut cand_li = Vec::new();
+    for &sa in stun_v6_mapped {
+      push_cand(&mut cand_li, LinkAddr::from_socket_addr(sa), 130, true);
+    }
+    if let Some(pub6) = snap.v6
+      && is_public_ipv6(pub6)
+    {
+      push_ip_ports(&mut cand_li, IpAddr::V6(pub6), v6_port_li, 125, true);
+    }
+    for &pub6 in &local_net.public_v6_li {
+      push_ip_ports(&mut cand_li, IpAddr::V6(pub6), v6_port_li, 120, false);
+    }
+    if let Some(IpAddr::V6(h6)) = hint_ip
+      && is_public_ipv6(h6)
+    {
+      push_ip_ports(&mut cand_li, IpAddr::V6(h6), v6_port_li, 60, false);
+    }
+    let nat = if snap.nat_v6 == NatType::Unknown {
+      if !local_net.public_v6_li.is_empty() {
+        NatType::OpenInternet
+      } else {
+        NatType::PortRestricted
+      }
+    } else {
+      snap.nat_v6
+    };
+    Some(PunchProfile::new(nat, 0, nonce, cand_li))
+  };
+
+  let private_v4 = build_private_v4_profile_ports(
+    priv_v4_port_li,
+    &local_net.overlay_v4_li,
+    &local_net.lan_v4_li,
+    hint_ip,
+    nonce,
+  );
+  let private_v6 =
+    build_private_v6_profile_ports(priv_v6_port_li, &local_net.overlay_v6_li, hint_ip, nonce);
+
+  DualStackProfile {
+    v4: v4_prof,
+    v6: v6_prof,
+    private_v4,
+    private_v6,
+  }
+}
+
+/// Discovers public/private UDP candidates across all four lanes concurrently.
+pub async fn prepare_dual_stack_punch(
+  pool: BoundUdpPool,
+  nonce: u64,
+  peer_ip_hint: Option<IpAddr>,
+) -> PreparedDualPunch {
+  if peer_ip_hint.is_some_and(|ip| ip.is_loopback()) {
+    let local_prof = DualStackProfile {
+      v4: build_loopback_profile(&pool.pub_v4_li, nonce),
+      v6: build_loopback_profile(&pool.pub_v6_li, nonce),
+      private_v4: None,
+      private_v6: None,
+    };
+    return PreparedDualPunch {
+      local_prof,
+      pub_v4_li: pool.pub_v4_li,
+      pub_v6_li: pool.pub_v6_li,
+      priv_v4_li: pool.priv_v4_li,
+      priv_v6_li: pool.priv_v6_li,
+    };
+  }
+
+  let snap_slot = Rc::new(RefCell::new(None));
+  let v4_slot = Rc::new(RefCell::new(None));
+  let v6_slot = Rc::new(RefCell::new(None));
+  let remaining = Rc::new(RefCell::new(3u8));
+  let notify = Rc::new(Notify::new());
+
+  {
+    let slot = Rc::clone(&snap_slot);
+    let rem = Rc::clone(&remaining);
+    let wake = Rc::clone(&notify);
+    spawn_local(async move {
+      let s = fast_pubip_snapshot().await;
+      *slot.borrow_mut() = Some(s);
+      *rem.borrow_mut() -= 1;
+      wake.notify_one();
+    })
+    .detach();
+  }
+  {
+    let slot = Rc::clone(&v4_slot);
+    let rem = Rc::clone(&remaining);
+    let wake = Rc::clone(&notify);
+    let pub_v4_li = pool.pub_v4_li;
+    let stun4: Vec<SocketAddr> = BUILTIN_STUN_V4_LI.iter().map(|s| s.addr).take(4).collect();
+    spawn_local(async move {
+      let res = reflect_pool_stun(pub_v4_li, stun4, Duration::from_millis(450)).await;
+      *slot.borrow_mut() = Some(res);
+      *rem.borrow_mut() -= 1;
+      wake.notify_one();
+    })
+    .detach();
+  }
+  {
+    let slot = Rc::clone(&v6_slot);
+    let rem = Rc::clone(&remaining);
+    let wake = Rc::clone(&notify);
+    let pub_v6_li = pool.pub_v6_li;
+    let stun6: Vec<SocketAddr> = BUILTIN_STUN_V6_LI.iter().map(|s| s.addr).take(4).collect();
+    spawn_local(async move {
+      let res = reflect_pool_stun(pub_v6_li, stun6, Duration::from_millis(450)).await;
+      *slot.borrow_mut() = Some(res);
+      *rem.borrow_mut() -= 1;
+      wake.notify_one();
+    })
+    .detach();
+  }
+
+  while *remaining.borrow() > 0 {
+    notify.notified().await;
+  }
+
+  let snap = snap_slot.borrow_mut().take().unwrap_or_default();
+  let (pub_v4_li, stun_v4_mapped) = v4_slot.borrow_mut().take().unwrap_or_default();
+  let (pub_v6_li, stun_v6_mapped) = v6_slot.borrow_mut().take().unwrap_or_default();
+  let local_net = scan_local_iface_li();
+  let hint_ip = peer_ip_hint.and_then(discover_local_ip);
+
+  let local_prof = build_dual_profile_from_ports(
+    &local_port_li(&pub_v4_li),
+    &local_port_li(&pub_v6_li),
+    &local_port_li(&pool.priv_v4_li),
+    &local_port_li(&pool.priv_v6_li),
+    &stun_v4_mapped,
+    &stun_v6_mapped,
+    &snap,
+    &local_net,
+    hint_ip,
+    nonce,
+  );
+
+  PreparedDualPunch {
+    local_prof,
+    pub_v4_li,
+    pub_v6_li,
+    priv_v4_li: pool.priv_v4_li,
+    priv_v6_li: pool.priv_v6_li,
+  }
+}

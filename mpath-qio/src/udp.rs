@@ -1,7 +1,7 @@
 use std::{
   cell::Cell,
   io::{self, ErrorKind},
-  net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdp},
+  net::{Ipv4Addr, SocketAddr},
 };
 
 use ihash::{HashSet, HashSetExt};
@@ -12,7 +12,7 @@ use mpath_link::{
 };
 use qio::{
   net::{NetCore, SockOpt, current_net_core},
-  udp::{BATCH_CAP, UdpPktMeta, UdpRecvBatch, UdpSock},
+  udp::{BATCH_CAP, UdpPktMeta, UdpSock},
 };
 
 use super::slab::SlabPage;
@@ -34,8 +34,6 @@ pub struct QioUdpLink {
   meta: LinkMeta,
   /// GSO was probed once at construction and latched off after a hard failure.
   gso_ok: Cell<bool>,
-  /// Linux `UDP_GRO` was enabled at construction; RX allocates 64 KiB batches.
-  gro_ok: bool,
 }
 
 impl QioUdpLink {
@@ -85,7 +83,6 @@ impl QioUdpLink {
       sock,
       meta,
       gso_ok: Cell::new(gso_ok),
-      gro_ok,
     })
   }
 
@@ -180,14 +177,6 @@ impl QioUdpLink {
   #[must_use]
   pub const fn sock(&self) -> &UdpSock {
     &self.sock
-  }
-
-  /// Wraps an already-bound `std::net::UdpSocket` (e.g. handed off from hole
-  /// punching) into a [`QioUdpLink`] without reopening its file descriptor.
-  pub fn from_std_with_id(std_sock: StdUdp, id: LinkId) -> Result<Self> {
-    let sock = UdpSock::from_std_with_cfg(current_net_core(), std_sock, &tuned_opt())
-      .map_err(io::Error::from)?;
-    Self::from_sock(sock, id)
   }
 
   /// Sets the IPv4 TTL or IPv6 unicast hop limit for outbound datagrams (`1..=255`).
@@ -285,37 +274,15 @@ impl AsyncLink<SlabPage> for QioUdpLink {
   }
 
   async fn recv_meta_from(&self, mut buf: SlabPage) -> (LinkResult<RxMeta>, SlabPage) {
-    if !self.gro_ok {
-      let (res, ret) = self.recv_from(buf).await;
-      return (
-        res.map(|(len, src)| RxMeta {
-          len,
-          src,
-          gso_seg: 0,
-          ecn: 0,
-        }),
-        ret,
-      );
-    }
     buf.prepare_for_rx();
-    let batch = UdpRecvBatch::with_buf_li(vec![buf]);
-    let (res, batch) = self.sock.recv_batch(batch).await;
-    let pkt_meta = batch.pkt(0).map(|(_, meta)| *meta);
-    let page = batch
-      .into_buf_li()
-      .pop()
-      .expect("single-slot batch preserves buffer");
+    let (res, page) = self.sock.recv_meta_from(buf).await;
     let out = match res {
-      Ok(cnt) if cnt > 0 => match pkt_meta {
-        Some(meta) => Ok(RxMeta {
-          len: meta.len,
-          src: LinkAddr::from_socket_addr(meta.addr),
-          gso_seg: meta.gso_seg,
-          ecn: meta.ecn,
-        }),
-        None => Err(LinkError::Io(io::Error::from(ErrorKind::UnexpectedEof))),
-      },
-      Ok(_) => Err(LinkError::Io(io::Error::from(ErrorKind::WouldBlock))),
+      Ok(meta) => Ok(RxMeta {
+        len: meta.len,
+        src: LinkAddr::from_socket_addr(meta.addr),
+        gso_seg: meta.gso_seg,
+        ecn: meta.ecn,
+      }),
       Err(err) => Err(link_io(err)),
     };
     (out, page)

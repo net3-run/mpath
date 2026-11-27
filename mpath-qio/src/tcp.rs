@@ -2,7 +2,7 @@
 //! `qio::tcp::TcpStream` with `LinkCaps::RELIABLE_STREAM`.
 
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   io::{Error as IoError, ErrorKind},
   net::SocketAddr,
   result::Result as StdResult,
@@ -15,7 +15,7 @@ use mpath_link::{
 };
 use mpath_punch::{Either, select2};
 use qio::{
-  buf::{IoBuf, IoBufMut, IoBufMutExt, IoPair, ReadRentExt, WriteRentExt},
+  buf::{AsyncReadRent, IoBuf, IoBufMut, IoPair, LocalBufMut, WriteRentExt},
   net::{Domain, SockOpt, current_net_core},
   tcp::{OwnedReadHalf, OwnedWriteHalf, TcpListener as QioTcpListener, TcpSock, TcpStream},
   time::{sleep, timeout},
@@ -23,6 +23,7 @@ use qio::{
 use thiserror::Error as ThisError;
 
 const TCP_MTU_HINT: u16 = 1460;
+const TCP_RX_BUF_CAP: usize = 16 * 1024;
 /// Lower bound of the simultaneous-open connect retry gap.
 const SIM_RETRY_MIN_MS: u64 = 30;
 /// Retry gap step.
@@ -59,8 +60,11 @@ pub struct TcpLink {
   meta: LinkMeta,
   /// Reused length prefix of the send direction, so steady-state sends allocate nothing.
   hdr_tx: RefCell<Option<Box<[u8; 2]>>>,
-  /// Reused length prefix of the receive direction, so steady-state receives allocate nothing.
-  hdr_rx: RefCell<Option<Box<[u8; 2]>>>,
+  /// Buffered RX stream read-ahead so packed TCP frames avoid per-header syscalls.
+  rx_buf: RefCell<Vec<u8>>,
+  rx_off: Cell<usize>,
+  rx_closed: Cell<bool>,
+  rx_scratch: RefCell<Option<LocalBufMut>>,
 }
 
 impl TcpLink {
@@ -86,7 +90,10 @@ impl TcpLink {
       remote,
       meta,
       hdr_tx: RefCell::new(None),
-      hdr_rx: RefCell::new(None),
+      rx_buf: RefCell::new(Vec::with_capacity(TCP_RX_BUF_CAP)),
+      rx_off: Cell::new(0),
+      rx_closed: Cell::new(false),
+      rx_scratch: RefCell::new(Some(LocalBufMut::with_cap(TCP_RX_BUF_CAP))),
     })
   }
 
@@ -204,45 +211,86 @@ where
   }
 
   async fn recv_from(&self, mut buf: B) -> (LinkResult<(usize, LinkAddr)>, B) {
+    if self.rx_closed.get() {
+      return (Err(LinkError::Closed), buf);
+    }
     let mut rd = &self.rd;
-    let hdr = self
-      .hdr_rx
-      .borrow_mut()
-      .take()
-      .unwrap_or_else(|| Box::new([0u8; 2]));
-    let (res, hdr) = rd.read_exact(hdr).await;
-    if let Err(err) = res {
-      *self.hdr_rx.borrow_mut() = Some(hdr);
-      return (Err(closed_or_io(err)), buf);
+    loop {
+      let frame_res = {
+        let mut rx_buf = self.rx_buf.borrow_mut();
+        let off = self.rx_off.get();
+        let avail = rx_buf.len().saturating_sub(off);
+        if avail >= 2 {
+          let frame_len = usize::from(u16::from_be_bytes([rx_buf[off], rx_buf[off + 1]]));
+          if frame_len == 0 {
+            self.rx_closed.set(true);
+            Some(Err(LinkError::Io(IoError::new(
+              ErrorKind::InvalidData,
+              "zero-length TCP frame",
+            ))))
+          } else if avail >= 2 + frame_len {
+            OwnedBuf::clear(&mut buf);
+            if !buf.ensure_cap(frame_len) {
+              self.rx_closed.set(true);
+              Some(Err(LinkError::MsgTooLarge {
+                max: buf.capacity(),
+                got: frame_len,
+              }))
+            } else {
+              buf.copy_from(&rx_buf[off + 2..off + 2 + frame_len]);
+              let next_off = off + 2 + frame_len;
+              if next_off >= rx_buf.len() {
+                rx_buf.clear();
+                self.rx_off.set(0);
+              } else {
+                self.rx_off.set(next_off);
+              }
+              Some(Ok((frame_len, self.remote)))
+            }
+          } else {
+            None
+          }
+        } else {
+          None
+        }
+      };
+      if let Some(res) = frame_res {
+        return (res, buf);
+      }
+      let off = self.rx_off.get();
+      if off > 0 {
+        let mut rx_buf = self.rx_buf.borrow_mut();
+        let avail = rx_buf.len().saturating_sub(off);
+        rx_buf.copy_within(off.., 0);
+        rx_buf.truncate(avail);
+        self.rx_off.set(0);
+      }
+
+      let chunk = self
+        .rx_scratch
+        .borrow_mut()
+        .take()
+        .unwrap_or_else(|| LocalBufMut::with_cap(TCP_RX_BUF_CAP));
+      let (res, chunk) = AsyncReadRent::read(&mut rd, chunk).await;
+      let read_res = match res {
+        Ok(0) => {
+          self.rx_closed.set(true);
+          Err(LinkError::Closed)
+        }
+        Ok(n) => {
+          self
+            .rx_buf
+            .borrow_mut()
+            .extend_from_slice(&chunk.as_slice()[..n]);
+          Ok(())
+        }
+        Err(err) => Err(closed_or_io(err)),
+      };
+      *self.rx_scratch.borrow_mut() = Some(chunk);
+      if let Err(err) = read_res {
+        return (Err(err), buf);
+      }
     }
-    let frame_len = usize::from(u16::from_be_bytes(*hdr));
-    *self.hdr_rx.borrow_mut() = Some(hdr);
-    OwnedBuf::clear(&mut buf);
-    if frame_len == 0 {
-      return (
-        Err(LinkError::Io(IoError::new(
-          ErrorKind::InvalidData,
-          "zero-length TCP frame",
-        ))),
-        buf,
-      );
-    }
-    if !buf.ensure_cap(frame_len) {
-      return (
-        Err(LinkError::MsgTooLarge {
-          max: buf.capacity(),
-          got: frame_len,
-        }),
-        buf,
-      );
-    }
-    let slice = buf.slice_mut(0..frame_len);
-    let (res, slice) = rd.read_exact(slice).await;
-    let buf = slice.into_inner();
-    if let Err(err) = res {
-      return (Err(closed_or_io(err)), buf);
-    }
-    (Ok((frame_len, self.remote)), buf)
   }
 }
 

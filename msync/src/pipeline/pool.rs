@@ -5,7 +5,7 @@ use std::{
 };
 
 use autozstd::Level;
-use ihash::HashSet;
+use ihash::{HashMap, HashMapExt, HashSet};
 use qio::{
   PlatPlatform,
   chan::{AsyncRx, AsyncTx, MTx, mpsc, spsc},
@@ -49,7 +49,8 @@ struct WorkerSlot {
 pub struct ComputePool {
   worker_li: Vec<WorkerSlot>,
   done_rx: Option<DoneRx>,
-  pending: VecDeque<ComputeOutput>,
+  pending: HashMap<u64, ComputeOutput>,
+  pending_order: VecDeque<u64>,
   net_speed_bps: Cell<u64>,
   total_in_flight: Cell<usize>,
   next_job_id: u64,
@@ -128,7 +129,8 @@ impl ComputePool {
     Ok(Self {
       worker_li,
       done_rx: Some(done_rx),
-      pending: VecDeque::new(),
+      pending: HashMap::with_capacity(done_cap.min(256)),
+      pending_order: VecDeque::with_capacity(done_cap.min(256)),
       net_speed_bps: Cell::new(DEFAULT_NET_SPEED_BPS),
       total_in_flight: Cell::new(0),
       next_job_id: 1,
@@ -208,10 +210,22 @@ impl ComputePool {
     Some(out)
   }
 
+  fn prune_pending_order(&mut self) {
+    if self.pending.is_empty() {
+      self.pending_order.clear();
+    } else if self.pending_order.len() > self.pending.len().saturating_mul(2).saturating_add(64) {
+      self
+        .pending_order
+        .retain(|id| self.pending.contains_key(id));
+    }
+  }
+
   /// Receives the next completed compute output asynchronously, draining buffered outputs first.
   pub async fn recv(&mut self) -> Result<ComputeOutput> {
-    if let Some(out) = self.pending.pop_front() {
-      return Ok(out);
+    while let Some(id) = self.pending_order.pop_front() {
+      if let Some(out) = self.pending.remove(&id) {
+        return Ok(out);
+      }
     }
     self.recv_from_workers().await
   }
@@ -219,45 +233,58 @@ impl ComputePool {
   /// Receives the completed output matching `job_id`, buffering out-of-order
   /// outputs in `pending` so no compute result is ever dropped.
   pub async fn recv_job(&mut self, job_id: u64) -> Result<ComputeOutput> {
-    if let Some(pos) = self.pending.iter().position(|out| out.job_id() == job_id)
-      && let Some(out) = self.pending.remove(pos)
-    {
+    if let Some(out) = self.pending.remove(&job_id) {
+      self.prune_pending_order();
       return Ok(out);
     }
     loop {
       let out = self.recv_from_workers().await?;
-      if out.job_id() == job_id {
+      let id = out.job_id();
+      if id == job_id {
         return Ok(out);
       }
-      self.pending.push_back(out);
+      self.pending_order.push_back(id);
+      self.pending.insert(id, out);
     }
   }
 
   /// Receives the next completed output whose `job_id` belongs to `job_set`,
   /// buffering non-matching outputs in `pending`.
   pub async fn recv_any_in(&mut self, job_set: &HashSet<u64>) -> Result<ComputeOutput> {
-    if let Some(pos) = self
-      .pending
-      .iter()
-      .position(|out| job_set.contains(&out.job_id()))
-      && let Some(out) = self.pending.remove(pos)
-    {
-      return Ok(out);
+    if !self.pending.is_empty() && !job_set.is_empty() {
+      let hit_id = if self.pending.len() <= job_set.len() {
+        self.pending.keys().find(|id| job_set.contains(id)).copied()
+      } else {
+        job_set
+          .iter()
+          .find(|id| self.pending.contains_key(id))
+          .copied()
+      };
+      if let Some(id) = hit_id
+        && let Some(out) = self.pending.remove(&id)
+      {
+        self.prune_pending_order();
+        return Ok(out);
+      }
     }
     loop {
       let out = self.recv_from_workers().await?;
-      if job_set.contains(&out.job_id()) {
+      let id = out.job_id();
+      if job_set.contains(&id) {
         return Ok(out);
       }
-      self.pending.push_back(out);
+      self.pending_order.push_back(id);
+      self.pending.insert(id, out);
     }
   }
 
   /// Non-blocking poll for a completed compute output.
   #[must_use]
   pub fn try_recv(&mut self) -> Option<ComputeOutput> {
-    if let Some(out) = self.pending.pop_front() {
-      return Some(out);
+    while let Some(id) = self.pending_order.pop_front() {
+      if let Some(out) = self.pending.remove(&id) {
+        return Some(out);
+      }
     }
     self.try_recv_from_workers()
   }

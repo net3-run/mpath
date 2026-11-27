@@ -1,6 +1,6 @@
 use std::{
   array,
-  cell::{Cell, RefCell},
+  cell::{Cell, RefCell, RefMut},
   collections::VecDeque,
   future::Future,
   io::ErrorKind,
@@ -33,7 +33,7 @@ use qio::{
 };
 
 use super::{
-  shard::{CmdRx, ShardCmd, SigRx},
+  shard::{CmdRx, DgramTx, ShardCmd, SigRx},
   slab::{LocalSlabPool, SlabPage},
 };
 
@@ -55,6 +55,8 @@ pub(super) const RX_ARENA_CAP: usize = 256 * 1024;
 const RX_DRAIN_MAX: usize = 64;
 /// Batch size for non-blocking `recvmmsg` / `sendmmsg` calls (matches `qio_udp::BATCH_CAP`).
 const RX_MMSG_BATCH: usize = 64;
+/// Bounded `recvmmsg` batch when `UDP_GRO` uses 64 KiB pages (8 * 64 KiB = 512 KiB per socket).
+const GRO_MMSG_BATCH: usize = 8;
 const TX_MMSG_BATCH: usize = 64;
 /// Max UDP segments packed into a single Linux `UDP_SEGMENT` GSO send.
 const GSO_SEG_MAX: usize = 44;
@@ -82,7 +84,7 @@ enum TxProgress {
 
 struct SlabTxSink<'a> {
   pool: &'a LocalSlabPool,
-  bucket_li: &'a mut Vec<VecDeque<SlabPage>>,
+  bucket_li: RefMut<'a, Vec<VecDeque<SlabPage>>>,
   staged: Option<SlabPage>,
   did_tx: bool,
 }
@@ -119,9 +121,10 @@ impl TxSink for SlabTxSink<'_> {
 /// True only when a socket error means the link/fd is permanently dead;
 /// transient ICMP errors (`ECONNREFUSED`, `EMSGSIZE`, `EHOSTUNREACH`,
 /// `EAGAIN`, `EINTR`) must never tear down an RX loop.
-fn is_fatal_rx_err(err: &LinkError) -> bool {
+fn is_fatal_rx_err(err: &LinkError, is_reliable: bool) -> bool {
   match err {
     LinkError::Closed => true,
+    LinkError::MsgTooLarge { .. } if is_reliable => true,
     LinkError::Io(io_err) => {
       #[cfg(unix)]
       let bad_fd = io_err.raw_os_error() == Some(EBADF);
@@ -180,6 +183,7 @@ pub(crate) struct InPkt {
 pub(crate) struct ConnView {
   pub state: Cell<u8>,
   pub conv: Cell<u32>,
+  pub last_recv_at: Cell<Instant>,
   pub stats: RefCell<SessionStats>,
   pub state_notify: Notify,
 }
@@ -189,6 +193,7 @@ impl ConnView {
     Self {
       state: Cell::new(0),
       conv: Cell::new(0),
+      last_recv_at: Cell::new(Instant::now()),
       stats: RefCell::new(SessionStats::default()),
       state_notify: Notify::new(),
     }
@@ -196,6 +201,7 @@ impl ConnView {
 
   pub fn publish(&self, session: &MpSession) {
     self.conv.set(session.conv());
+    self.last_recv_at.set(session.last_recv_at());
     let next_state = match session.state() {
       SessionState::Handshaking => 0,
       SessionState::Active => 1,
@@ -266,6 +272,7 @@ pub(crate) struct Core<L: AsyncLink<SlabPage>> {
   /// Held `Chunk` when `chunk_tx` is temporarily full; retried next round.
   pub pending_chunk: RefCell<Option<Chunk>>,
   pub chunk_tx: super::shard::ChunkTx,
+  pub dgram_tx: DgramTx,
   pub cmd_rx: CmdRx,
   pub local_notify: Notify,
   pub view: Rc<ConnView>,
@@ -409,6 +416,9 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
               .push_back((stream, returned, fin));
             return;
           }
+        }
+        Ok(ShardCmd::SendDgram(data)) => {
+          let _ = self.session.borrow_mut().queue_datagram(data);
         }
         Ok(ShardCmd::SetClass { stream, class }) => {
           let _ = self.session.borrow_mut().set_stream_class(stream, class);
@@ -779,12 +789,25 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
     .detach();
   }
 
+  /// Forwards delivered unreliable datagrams without blocking the driver.
+  fn deliver_dgram_li(&self) {
+    loop {
+      let Some(dgram) = self.session.borrow_mut().poll_datagram() else {
+        return;
+      };
+      if self.dgram_tx.try_send(dgram).is_err() {
+        return;
+      }
+    }
+  }
+
   /// One driver round; returns `(alive, emitted_any)`.
   fn drive(&self, core: &Rc<Self>, now: Instant) -> (bool, bool) {
     // Process incoming ACKs/window updates first to free send window before pumping commands.
     self.drain_inbox(now);
     self.apply_cmd_li(now);
     self.expand(now);
+    self.deliver_dgram_li();
     self.deliver_chunk_li();
     // Close only after queued writes flush/ack or once the disconnect grace window expires.
     if let Some(deadline) = self.disconnected_deadline.get()
@@ -794,31 +817,17 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
     {
       self.session.borrow_mut().close(CloseReason::Normal, now);
     }
-    // Encode datagrams directly into pooled slab pages via `TxSink`.
-    let mut fresh_li: Vec<VecDeque<SlabPage>> = Vec::new();
+    // Encode datagrams directly into `tx_bucket_li` pooled slab pages via `TxSink`.
     let did_tx = {
       let mut sink = SlabTxSink {
         pool: &self.pool,
-        bucket_li: &mut fresh_li,
+        bucket_li: self.tx_bucket_li.borrow_mut(),
         staged: None,
         did_tx: false,
       };
       self.session.borrow_mut().poll_transmit_into(now, &mut sink);
       sink.did_tx
     };
-    if did_tx {
-      // Append behind any pages a detached TX task has not collected yet, so
-      // per-path wire order survives a path that is currently backpressured.
-      let mut bucket_li = self.tx_bucket_li.borrow_mut();
-      if bucket_li.len() < fresh_li.len() {
-        bucket_li.resize_with(fresh_li.len(), VecDeque::new);
-      }
-      for (path_id, mut queue) in fresh_li.into_iter().enumerate() {
-        if !queue.is_empty() {
-          bucket_li[path_id].append(&mut queue);
-        }
-      }
-    }
     if did_tx {
       self.dispatch_tx(core);
     }
@@ -924,6 +933,11 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       return;
     };
     let use_gro = link.meta().caps.contains(LinkCaps::GRO);
+    let mmsg_batch = if use_gro {
+      GRO_MMSG_BATCH
+    } else {
+      RX_MMSG_BATCH
+    };
     let rx_mtu_cap = usize::from(link.meta().mtu).saturating_add(64);
     let alloc_rx_page = || {
       if use_gro {
@@ -941,7 +955,7 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       }
     };
     let mut use_mmsg = true;
-    let mut rx_batch_page: Vec<SlabPage> = Vec::with_capacity(RX_MMSG_BATCH);
+    let mut rx_batch_page: Vec<SlabPage> = Vec::with_capacity(mmsg_batch);
     let mut out_arr = [RxMeta {
       len: 0,
       src: LinkAddr::unspec(LinkKind::UdpV4),
@@ -970,7 +984,8 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         Ok(meta) => meta,
         Err(err) => {
           core.pool.put(page);
-          if core.stop.is_aborted() || is_fatal_rx_err(&err) {
+          let is_reliable = link.meta().caps.contains(LinkCaps::RELIABLE_STREAM);
+          if core.stop.is_aborted() || is_fatal_rx_err(&err, is_reliable) {
             break;
           }
           let retry_now = matches!(
@@ -1000,7 +1015,7 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       let mut drained = 0usize;
       if use_mmsg {
         while drained < RX_DRAIN_MAX {
-          let need = (RX_DRAIN_MAX - drained).min(RX_MMSG_BATCH);
+          let need = (RX_DRAIN_MAX - drained).min(mmsg_batch);
           while rx_batch_page.len() < need {
             let mut batch_page = alloc_rx_page();
             batch_page.prepare_for_rx();

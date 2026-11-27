@@ -237,16 +237,33 @@ pub fn decode_vec_bounded<'de, T: Decode<'de>>(
   Ok(out)
 }
 
-/// Encodes `val` into a freshly allocated `Vec<u8>`, growing on `BufferFull`.
-pub fn encode_to_vec<T: Encode>(val: &T, init_cap: usize) -> Result<Vec<u8>> {
+/// Encodes via [`Writer`] directly into uninitialized `Vec<u8>` capacity without zero-filling.
+pub fn encode_vec_uninit<F>(cap: usize, f: F) -> Result<Vec<u8>>
+where
+  F: FnOnce(&mut Writer<'_>) -> Result<()>,
+{
+  let mut buf = Vec::with_capacity(cap);
+  let mut w = Writer::from_uninit(buf.spare_capacity_mut());
+  f(&mut w)?;
+  let len = w.position();
+  // SAFETY: `Writer` initializes `0..len` before returning `position() == len <= cap`.
+  unsafe { buf.set_len(len) };
+  Ok(buf)
+}
+
+fn encode_growing<F>(init_cap: usize, mut encode_fn: F) -> Result<Vec<u8>>
+where
+  F: FnMut(&mut Writer<'_>) -> Result<()>,
+{
   let mut cap = init_cap.clamp(64, ENCODE_CAP_MAX);
   loop {
-    let mut buf = vec![0u8; cap];
-    let mut w = Writer::new(&mut buf);
-    match val.encode(&mut w) {
+    let mut buf = Vec::with_capacity(cap);
+    let mut w = Writer::from_uninit(buf.spare_capacity_mut());
+    match encode_fn(&mut w) {
       Ok(()) => {
         let len = w.position();
-        buf.truncate(len);
+        // SAFETY: `Writer` initialized `0..len` and `len <= cap`.
+        unsafe { buf.set_len(len) };
         return Ok(buf);
       }
       Err(Error::BufferFull) if cap < ENCODE_CAP_MAX && w.is_overflow() => {
@@ -257,25 +274,18 @@ pub fn encode_to_vec<T: Encode>(val: &T, init_cap: usize) -> Result<Vec<u8>> {
   }
 }
 
+/// Encodes `val` into a freshly allocated `Vec<u8>`, growing on `BufferFull`.
+pub fn encode_to_vec<T: Encode>(val: &T, init_cap: usize) -> Result<Vec<u8>> {
+  encode_growing(init_cap, |w| val.encode(w))
+}
+
 /// Encodes `[u32_be payload_len | val]` directly into one buffer with zero extra copy.
 pub fn encode_u32_framed<T: Encode>(val: &T, init_cap: usize) -> Result<Vec<u8>> {
-  let mut cap = init_cap.saturating_add(4).clamp(64, ENCODE_CAP_MAX);
-  loop {
-    let mut buf = vec![0u8; cap];
-    let mut w = Writer::new(&mut buf);
+  encode_growing(init_cap.saturating_add(4), |w| {
     w.reserve(4)?;
-    match val.encode(&mut w) {
-      Ok(()) => {
-        let total = w.position();
-        let body_len = u32::try_from(total - 4).map_err(|_| Error::BufferFull)?;
-        w.fill_u32_be(0, body_len)?;
-        buf.truncate(total);
-        return Ok(buf);
-      }
-      Err(Error::BufferFull) if cap < ENCODE_CAP_MAX && w.is_overflow() => {
-        cap = cap.saturating_mul(2).min(ENCODE_CAP_MAX);
-      }
-      Err(err) => return Err(err),
-    }
-  }
+    val.encode(w)?;
+    let total = w.position();
+    let body_len = u32::try_from(total - 4).map_err(|_| Error::BufferFull)?;
+    w.fill_u32_be(0, body_len)
+  })
 }

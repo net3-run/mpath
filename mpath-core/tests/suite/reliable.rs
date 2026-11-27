@@ -91,3 +91,41 @@ fn reliable_stream_bypasses_pto_and_completes_cleanly() -> Void {
   assert_eq!(cli.stats().retransmit_pkt_cnt, 0);
   OK
 }
+
+#[test]
+fn set_congestion_mode_smooth_switches_foreground_and_inherited_paths() -> Void {
+  let now = Instant::now();
+  let cfg = MpConfig::default();
+  let mut sess = MpSession::new(Role::Client, cfg, vec![52001, 52002], now)?;
+  let mut udp0 = LinkAddr::unspec(LinkKind::UdpV4);
+  udp0.ip[12..16].copy_from_slice(&[198, 51, 100, 1]);
+  udp0.port_hint = 53001;
+  sess.add_path_with_caps(0, udp0, LinkCaps::NONE, now)?;
+  assert_eq!(
+    sess.debug_lane_mode(0),
+    Some((CongestionMode::Highspeed, CongestionMode::Smooth))
+  );
+
+  sess.set_congestion_mode(CongestionMode::Smooth, now);
+  assert_eq!(
+    sess.debug_lane_mode(0),
+    Some((CongestionMode::Smooth, CongestionMode::Smooth))
+  );
+
+  // Later expanded UDP paths must inherit the session congestion override.
+  let mut udp1 = udp0;
+  udp1.port_hint = 53002;
+  sess.add_path_with_caps(1, udp1, LinkCaps::NONE, now)?;
+  assert_eq!(
+    sess.debug_lane_mode(1),
+    Some((CongestionMode::Smooth, CongestionMode::Smooth))
+  );
+
+  // Reliable stream paths keep Fixed on both lanes.
+  sess.add_path_with_caps(2, tcp_addr(53003), LinkCaps::RELIABLE_STREAM, now)?;
+  assert_eq!(
+    sess.debug_lane_mode(2),
+    Some((CongestionMode::Fixed, CongestionMode::Fixed))
+  );
+  OK
+}

@@ -3,6 +3,7 @@ use std::{io, net::AddrParseError, path::PathBuf, result};
 use autozstd::Error as AutozstdError;
 use getrandom::Error as RandError;
 use ignore::Error as IgnoreError;
+use mpath_boot::Error as BootError;
 use mpath_codec::Error as CodecError;
 use mpath_core::Error as MpError;
 use mpath_ctl::Error as CtlError;
@@ -35,6 +36,9 @@ pub enum Error {
 
   #[error(transparent)]
   Tcp(#[from] TcpError),
+
+  #[error(transparent)]
+  Boot(#[from] BootError),
 
   #[cfg(feature = "cli")]
   #[error(transparent)]

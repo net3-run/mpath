@@ -230,16 +230,6 @@ async fn run_client_mode<A: SyncAuth + 'static>(
   client::run_client_conn(conn, cfg, auth).await
 }
 
-/// Runs [`serve_sync`] inside a Core-0-pinned `qio` I/O runtime.
-pub fn serve_sync_blocking<A: SyncAuth + 'static>(
-  listen_addr: SocketAddr,
-  cfg: SyncConfig,
-  auth: A,
-) -> Result<SyncStats> {
-  let rt = build_io_runtime(cfg.pin_cpu)?;
-  rt.block_on(serve_sync(listen_addr, cfg, auth))
-}
-
 /// Runs [`run_push`] inside a Core-0-pinned `qio` I/O runtime.
 pub fn run_push_blocking<A: SyncAuth + 'static>(
   peer_addr_li: Vec<LinkAddr>,

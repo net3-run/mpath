@@ -7,6 +7,8 @@ use qio::chan::{AsyncRx, MAsyncTx, MTx, OneshotTx, Rx, mpsc, oneshot};
 pub(crate) enum ShardCmd {
   /// Queue one message on a stream.
   Send { stream: u32, data: Bytes, fin: bool },
+  /// Queue one unreliable low-latency datagram.
+  SendDgram(Bytes),
   /// Hot-switch a stream's congestion lane.
   SetClass { stream: u32, class: StreamClass },
   /// Switch the congestion engine family.
@@ -25,37 +27,59 @@ pub(crate) type CmdTx = MAsyncTx<mpsc::Ring<ShardCmd>>;
 pub(crate) type CmdRx = Rx<mpsc::Ring<ShardCmd>>;
 pub(crate) type ChunkTx = MTx<mpsc::Ring<Chunk>>;
 pub(crate) type ChunkRx = AsyncRx<mpsc::Ring<Chunk>>;
+pub(crate) type DgramTx = MTx<mpsc::Ring<Bytes>>;
+pub(crate) type DgramRx = AsyncRx<mpsc::Ring<Bytes>>;
 /// Driver wakeup signal from cross-core shard callers.
 pub(crate) type SigTx = MTx<mpsc::Ring<()>>;
 pub(crate) type SigRx = AsyncRx<mpsc::Ring<()>>;
 
-/// Handle handed to worker tasks: sends `Bytes` chunks and lane-switch
-/// commands by value with hard backpressure and receives delivered chunks.
+/// Handle handed to worker tasks: sends `Bytes` chunks, unreliable datagrams,
+/// and lane-switch commands by value with hard backpressure and receives delivered data.
 pub struct MpShardHandle {
   cmd_tx: CmdTx,
   chunk_rx: ChunkRx,
+  dgram_rx: DgramRx,
   sig_tx: SigTx,
 }
 
 const SHARD_CMD_CAP: usize = 256;
 const SHARD_CHUNK_CAP: usize = 2048;
+const SHARD_DGRAM_CAP: usize = 256;
 /// Refill watermark that wakes the driver after the application drains half.
 const SHARD_CHUNK_WAKE_LOW: usize = SHARD_CHUNK_CAP / 2;
 
-pub(crate) fn shard_pair_full() -> (CmdTx, CmdRx, ChunkTx, ChunkRx, SigTx, SigRx) {
+pub(crate) fn shard_pair_full() -> (
+  CmdTx,
+  CmdRx,
+  ChunkTx,
+  ChunkRx,
+  DgramTx,
+  DgramRx,
+  SigTx,
+  SigRx,
+) {
   let (cmd_tx, cmd_rx) = mpsc::bounded_async_block(SHARD_CMD_CAP);
   let (chunk_tx, chunk_rx) = mpsc::bounded_block_async(SHARD_CHUNK_CAP);
+  let (dgram_tx, dgram_rx) = mpsc::bounded_block_async(SHARD_DGRAM_CAP);
   let (sig_tx, sig_rx) = mpsc::bounded_block_async(1);
-  (cmd_tx, cmd_rx, chunk_tx, chunk_rx, sig_tx, sig_rx)
+  (
+    cmd_tx, cmd_rx, chunk_tx, chunk_rx, dgram_tx, dgram_rx, sig_tx, sig_rx,
+  )
 }
 
 impl MpShardHandle {
   /// Assembles the handle from reactor-side channel ends.
   #[must_use]
-  pub(crate) fn from_parts(cmd_tx: CmdTx, chunk_rx: ChunkRx, sig_tx: SigTx) -> Self {
+  pub(crate) fn from_parts(
+    cmd_tx: CmdTx,
+    chunk_rx: ChunkRx,
+    dgram_rx: DgramRx,
+    sig_tx: SigTx,
+  ) -> Self {
     Self {
       cmd_tx,
       chunk_rx,
+      dgram_rx,
       sig_tx,
     }
   }
@@ -162,5 +186,36 @@ impl MpShardHandle {
       self.maybe_wake_rx();
     }
     chunk
+  }
+
+  /// Queues one unreliable low-latency datagram; drops oldest in session core if full.
+  pub async fn send_datagram(&self, data: Bytes) -> Result<()> {
+    self
+      .cmd_tx
+      .send(ShardCmd::SendDgram(data))
+      .await
+      .map_err(|_| Error::Closed(CloseReason::Normal))?;
+    self.wake();
+    Ok(())
+  }
+
+  /// Non-blocking unreliable datagram send.
+  pub fn try_send_datagram(&self, data: Bytes) -> Result<()> {
+    self
+      .cmd_tx
+      .try_send(ShardCmd::SendDgram(data))
+      .map_err(|_| Error::WindowFull)?;
+    self.wake();
+    Ok(())
+  }
+
+  /// Receives one delivered unreliable datagram; `None` once the session closed.
+  pub async fn recv_datagram(&self) -> Option<Bytes> {
+    self.dgram_rx.recv().await.ok()
+  }
+
+  /// Non-blocking unreliable datagram receive.
+  pub fn try_recv_datagram(&self) -> Option<Bytes> {
+    self.dgram_rx.try_recv().ok()
   }
 }

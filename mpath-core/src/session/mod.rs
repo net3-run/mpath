@@ -12,7 +12,7 @@ use mpath_link::LinkAddr;
 use crate::{
   class::StreamClass,
   config::MpConfig,
-  error::Result,
+  error::{Error, Result},
   path::{INLINE_SKIP_LEN, LinkPath, PathState, SentBody},
   stream::{Chunk, Stream},
   wire::{
@@ -106,6 +106,10 @@ pub struct MpSession {
   pub(crate) pending_ctl: VecDeque<(usize, PacketKind, Vec<Frame>)>,
   /// Reliable `SkipSeq` retirements flushed in batched `Ack+SkipSeq` packets.
   pub(crate) pending_skip: VecDeque<SkipSeq>,
+  /// Unreliable low-latency application datagrams waiting to transmit (bounded; drops oldest).
+  pub(crate) pending_dgram: VecDeque<Bytes>,
+  /// Unreliable application datagrams delivered by the receive path.
+  ready_dgram: VecDeque<Bytes>,
   /// Application chunks delivered by the receive path.
   ready: VecDeque<Chunk>,
   scratch: Vec<u8>,
@@ -129,6 +133,8 @@ pub struct MpSession {
   pub(crate) handshake_flight_live: bool,
   /// Peer-port expansion already consumed by the driver.
   expanded: bool,
+  /// Optional session-wide congestion mode override applied to non-reliable paths.
+  cc_mode: Option<CongestionMode>,
 }
 
 /// One pending cross-path reinjection.
@@ -157,6 +163,10 @@ const WND_ANNOUNCE_STEP: u64 = 1024 * 1024;
 const PENDING_CTL_CAP: usize = 64;
 /// Cap on reliable wire-seq retirements awaiting batched transmission.
 const PENDING_SKIP_CAP: usize = 8_192;
+/// Cap on queued outbound unreliable datagrams (drops oldest when full).
+const PENDING_DGRAM_CAP: usize = 64;
+/// Cap on buffered inbound unreliable datagrams.
+const READY_DGRAM_CAP: usize = 256;
 /// Refresh cadence of sack updates while holes stay open.
 pub(crate) const SACK_REFRESH: Duration = Duration::from_millis(80);
 /// Initial slow-start packets per path ACKed immediately (`every = 1`).
@@ -208,6 +218,8 @@ impl MpSession {
       rtx_li: VecDeque::new(),
       pending_ctl: VecDeque::new(),
       pending_skip: VecDeque::new(),
+      pending_dgram: VecDeque::new(),
+      ready_dgram: VecDeque::new(),
       ready: VecDeque::new(),
       scratch: Vec::new(),
       rate_byte: 0,
@@ -225,6 +237,7 @@ impl MpSession {
       close_flush: false,
       handshake_flight_live: false,
       expanded: false,
+      cc_mode: None,
       cfg,
     })
   }
@@ -494,12 +507,17 @@ impl MpSession {
     };
   }
 
-  fn drain_flight_to_rtx(&mut self, path_id: usize) {
+  fn drain_flight_to_rtx(&mut self, path_id: usize, now: Instant) {
     let Some(path) = self.path_li.get_mut(path_id) else {
       return;
     };
+    let slot = path.slot;
     let mut flight = mem::take(&mut path.flight);
     flight.drain_non_handshake(|seq, sent| {
+      if sent.is_unreliable() {
+        self.queue_skip(SkipSeq { slot, seq }, now);
+        return;
+      }
       if sent.kind == PacketKind::Data {
         self.credit_wnd(u64::from(sent.size));
       }
@@ -534,7 +552,7 @@ impl MpSession {
     path.activate_try_cnt = 0;
     path.activate_at = Some(now);
     path.pto_backoff = 0;
-    self.drain_flight_to_rtx(path_id);
+    self.drain_flight_to_rtx(path_id, now);
   }
 
   /// Closes `path_id` cleanly while preserving `path_li` indices, draining all
@@ -551,7 +569,7 @@ impl MpSession {
     path.probe_token = 0;
     path.lane[0].on_timeout(now);
     path.lane[1].on_timeout(now);
-    self.drain_flight_to_rtx(path_id);
+    self.drain_flight_to_rtx(path_id, now);
   }
 
   /// Finds an existing path to migrate onto `src` when the peer's NAT mapping
@@ -700,6 +718,58 @@ impl MpSession {
     self.path_li.iter().map(|p| p.sensor.bw_bps()).sum()
   }
 
+  /// Timestamp of the last accepted datagram received on this session.
+  #[must_use]
+  #[inline]
+  pub const fn last_recv_at(&self) -> Instant {
+    self.last_recv
+  }
+
+  /// Largest application datagram payload currently fitting the tightest live path.
+  #[must_use]
+  pub fn max_datagram_payload(&self) -> usize {
+    let min_mtu = self
+      .path_li
+      .iter()
+      .filter(|p| p.state.is_live())
+      .map(|p| usize::from(p.mtu).min(usize::from(self.peer_mtu)))
+      .min()
+      .unwrap_or_else(|| usize::from(self.cfg.mtu_clamped(self.cfg.mtu_base)));
+    min_mtu.saturating_sub(HEADER_LEN + 3)
+  }
+
+  /// Queues an unreliable low-latency datagram; drops the oldest queued entry if full.
+  pub fn queue_datagram(&mut self, data: Bytes) -> Result<()> {
+    if self.is_closed() {
+      return Err(Error::Closed(self.close_reason()));
+    }
+    if u16::try_from(data.len()).is_err() {
+      return Err(Error::Frame);
+    }
+    if self.pending_dgram.len() >= PENDING_DGRAM_CAP {
+      self.pending_dgram.pop_front();
+    }
+    self.pending_dgram.push_back(data);
+    Ok(())
+  }
+
+  /// Pops the next delivered unreliable datagram, if any.
+  pub fn poll_datagram(&mut self) -> Option<Bytes> {
+    self.ready_dgram.pop_front()
+  }
+
+  pub(crate) fn push_ready_dgram(&mut self, data: Bytes) {
+    if self.ready_dgram.len() >= READY_DGRAM_CAP {
+      self.ready_dgram.pop_front();
+    }
+    self.ready_dgram.push_back(data);
+  }
+
+  /// Updates an active path's remote endpoint directly (e.g. after client IP roaming).
+  pub fn update_path_remote(&mut self, path_id: usize, new_remote: LinkAddr, now: Instant) {
+    self.rebind_path(path_id, new_remote, now);
+  }
+
   /// Applies one incoming datagram received on `path_id`.
   pub fn on_datagram(&mut self, path_id: usize, data: &[u8], now: Instant) -> Result<usize> {
     rx::on_datagram(self, path_id, data, None, now)
@@ -739,16 +809,16 @@ impl MpSession {
     tx_sched::next_timer(self, now)
   }
 
-  /// Switches the congestion engine family of both lanes on every path.
-  /// Non-`Smooth` modes apply to the foreground lane, `Smooth` to the
-  /// background lane.
+  /// Switches the congestion engine family of every non-reliable path and
+  /// remembers the override for paths added later.
   pub fn set_congestion_mode(&mut self, mode: CongestionMode, now: Instant) {
-    let lane_idx = usize::from(mode == CongestionMode::Smooth);
+    self.cc_mode = Some(mode);
     for path in &mut self.path_li {
       if path.reliable {
         continue;
       }
-      path.lane[lane_idx].switch_mode(mode, now);
+      path.lane[0].switch_mode(mode, now);
+      path.lane[1].switch_mode(mode, now);
     }
   }
 

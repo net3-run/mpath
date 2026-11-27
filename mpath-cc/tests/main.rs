@@ -1538,3 +1538,122 @@ fn highspeed_policer_lock_reprobes_after_unlock() -> Void {
   );
   OK
 }
+
+#[test]
+fn highspeed_shallow_policer_exits_startup_and_guards_loss_spike_boost() -> Void {
+  let cfg = CongestionConfig {
+    initial_cwnd: 400_000,
+    ..Default::default()
+  };
+  let t0 = Instant::now();
+  let mut cc = Congestion::new(CongestionMode::Highspeed, cfg, t0);
+  let base_rtt = Duration::from_millis(80);
+  let mut delivered = 0u64;
+  let mut pkt = 1u64;
+
+  // Establish a baseline clean Startup RTT at 10 MB/s (100 ms per round, zero queue delay).
+  for round in 0..3u64 {
+    let at = t0 + Duration::from_millis(round * 100);
+    cc.on_sent_at(1_000_000, at);
+    for _ in 0..80 {
+      delivered += 12_500;
+      cc.on_ack_with(
+        ack_of(at, pkt, base_rtt, Duration::ZERO, delivered, 12_500),
+        None,
+        false,
+      );
+      pkt += 1;
+    }
+  }
+  assert_eq!(cc.snapshot().state, CongestionState::SlowStart);
+
+  // Trigger shallow-buffer policer cliff (>=20% loss without queue growth): must leave SlowStart.
+  let spike_at = t0 + Duration::from_millis(400);
+  cc.on_sent_at(200_000, spike_at);
+  for i in 0..10u64 {
+    delivered += 12_000;
+    cc.on_ack_with(
+      ack_of(
+        spike_at + Duration::from_millis(i * 10),
+        pkt,
+        base_rtt,
+        Duration::ZERO,
+        delivered,
+        12_000,
+      ),
+      None,
+      false,
+    );
+    pkt += 1;
+    cc.on_loss_detail(
+      LossSample {
+        now: spike_at + Duration::from_millis(i * 10 + 1),
+        pkt_num: pkt,
+        lost_byte: 8_000,
+        persistent: false,
+      },
+      true,
+    );
+    pkt += 1;
+  }
+  assert_ne!(
+    cc.snapshot().state,
+    CongestionState::SlowStart,
+    "shallow-queue policer cliff must exit Startup"
+  );
+  // Loss-spike pacing rate must not inflate above measured pre-spike delivery due to random-loss boost.
+  let rate_before = cc.pacing_rate();
+  assert!(
+    rate_before <= 16_000_000,
+    "unexpected random-loss amplification on loss spike: {rate_before}"
+  );
+
+  // Now verify `release_lock` respects `pre_lt_bw` by running a brief higher-baseline lock/unlock cycle.
+  let mut cc2 = Congestion::new(CongestionMode::Highspeed, cfg, t0);
+  let mut del2 = 0u64;
+  let mut pkt2 = 1u64;
+  for round in 0..60u64 {
+    let cap = match round {
+      0..8 => 10_000_000u64,
+      8..42 => 2_000_000,
+      _ => 10_000_000,
+    };
+    let now = t0 + Duration::from_millis(round * 100);
+    let offered = (cc2.pacing_rate() / 10).clamp(24_000, 1_500_000);
+    let acked = offered.min(cap / 10);
+    let lost = offered - acked;
+    cc2.on_sent_at(offered, now);
+    for i in 0..10u64 {
+      let at = now + Duration::from_millis(i * 10);
+      let ab = acked / 10;
+      if ab > 0 {
+        del2 += ab;
+        cc2.on_ack_with(
+          ack_of(at, pkt2, base_rtt, Duration::ZERO, del2, ab as u32),
+          None,
+          false,
+        );
+        pkt2 += 1;
+      }
+      let lb = lost / 10;
+      if lb > 0 {
+        cc2.on_loss_detail(
+          LossSample {
+            now: at + Duration::from_millis(1),
+            pkt_num: pkt2,
+            lost_byte: lb as u32,
+            persistent: false,
+          },
+          false,
+        );
+        pkt2 += 1;
+      }
+    }
+  }
+  assert!(
+    cc2.pacing_rate() >= 4_000_000,
+    "post-unlock rate failed to recover toward pre-lock baseline: {}",
+    cc2.pacing_rate()
+  );
+  OK
+}

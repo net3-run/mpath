@@ -10,14 +10,11 @@ use std::{
 };
 
 use aok::{OK, Void};
-use mpath_doh::{
-  DohCfg, DohError, DohProvider, DohQType, DohReply, DohResolver, DohScheme, decode_dns_reply,
-  encode_dns_query, is_sane_dns_ip,
-};
+use mpath_doh::{DohCfg, DohError, DohProvider, DohResolver, DohScheme, is_sane_dns_ip};
 use qio::{
   Runtime,
   buf::{AsyncReadRent, LocalBuf, LocalBufMut, WriteRentExt},
-  dns::MAX_PKT_LEN,
+  dns::{DnsReply, MAX_PKT_LEN, QType, TxtReply, decode_reply, decode_txt_li, encode_query},
   net::NetCore,
   spawn_local,
   sync::AbortSource,
@@ -33,7 +30,7 @@ fn _log_init() {
 #[test]
 fn wire_query_encode_decode_a_aaaa_txt() -> Void {
   let mut buf = [0u8; MAX_PKT_LEN];
-  let n = encode_dns_query(&mut buf, "dht.libtorrent.org.", DohQType::Aaaa)?;
+  let n = encode_query(&mut buf, 0, "dht.libtorrent.org.", QType::Aaaa)?;
   assert!(n > 17);
   // Header ID must be 0 per RFC 8484 Section 4.1.
   assert_eq!(&buf[..2], &[0, 0]);
@@ -51,12 +48,12 @@ fn wire_query_encode_decode_a_aaaa_txt() -> Void {
   let expected_v6: Ipv6Addr = "2a02:752:0:18::128".parse()?;
   resp.extend_from_slice(&expected_v6.octets());
 
-  let reply: DohReply = decode_dns_reply(&resp, DohQType::Aaaa)?;
+  let reply: DnsReply = decode_reply(&resp, 0, QType::Aaaa)?;
   assert_eq!(reply.min_ttl, 120);
   assert_eq!(reply.addr_li.as_slice(), &[IpAddr::V6(expected_v6)]);
 
   // Craft a TXT response.
-  let tn = encode_dns_query(&mut buf, "stun.easytier.cn", DohQType::Txt)?;
+  let tn = encode_query(&mut buf, 0, "stun.easytier.cn", QType::Txt)?;
   let mut tresp = Vec::from(&buf[..tn]);
   tresp[2] = 0x81;
   tresp[3] = 0x80;
@@ -70,7 +67,7 @@ fn wire_query_encode_decode_a_aaaa_txt() -> Void {
   tresp.push(u8::try_from(txt.len())?);
   tresp.extend_from_slice(txt);
 
-  let treply = decode_dns_reply(&tresp, DohQType::Txt)?;
+  let treply: TxtReply = decode_txt_li(&tresp, 0)?;
   assert_eq!(treply.txt_li, vec!["211.159.178.231:8489".to_owned()]);
   OK
 }

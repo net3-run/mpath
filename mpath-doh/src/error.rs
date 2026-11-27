@@ -36,4 +36,17 @@ pub enum DohError {
   Io(#[from] IoError),
 }
 
+impl DohError {
+  pub(crate) fn from_dns(err: DnsError) -> Self {
+    match err {
+      DnsError::InvalidName => Self::InvalidName,
+      DnsError::PointerLoop => Self::PointerLoop,
+      DnsError::NxDomain => Self::NxDomain,
+      DnsError::MalformedPkt => Self::MalformedWire,
+      DnsError::ServerFail => Self::ServerFail(2),
+      other => Self::Dns(other),
+    }
+  }
+}
+
 pub type Result<T> = StdResult<T, DohError>;

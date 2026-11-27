@@ -10,11 +10,9 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-fastrand = "2.5.0"
 ihash.workspace = true
 log = "0.4.35"
 qio = { workspace = true, features = ["req", "dns", "tls", "udp", "tcp", "sync", "chan"] }
-smallvec = "1.16.6"
 thiserror = "2.0.21"
 webpki-root-certs = "1.0.12"
 

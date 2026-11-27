@@ -27,8 +27,6 @@ pub use client::{SshClient, SshExecChannel};
 pub use config::{
   RemoteSpec, SshConfigRule, SshTarget, load_ssh_config, parse_remote_spec, parse_ssh_config,
 };
-pub use ctl::{
-  CTL_PRELUDE, SshControlBootstrap, SshControlChannel, StdioControlChannel, shell_quote,
-};
+pub use ctl::{CTL_PRELUDE, SshControlChannel, StdioControlChannel, shell_quote};
 pub use error::{Error, Result};
 pub use known_hosts::{HostKeyPolicy, verify_known_host};

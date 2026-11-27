@@ -368,6 +368,7 @@ impl HighspeedState {
     self.pre_lt_phase = self.phase;
     self.bw = locked;
     self.lt_is_locked = true;
+    self.random_loss_ppm = 0;
     self.lt_bw = locked;
     self.lt_lock_stamp = now;
     self.lt_verify_stamp = now;
@@ -473,11 +474,13 @@ impl HighspeedState {
   /// pinned at the stale cap. Without `probe` the lock was a false positive and
   /// the pre-lock rate resumes.
   fn release_lock(&mut self, core: &mut CoreState, now: Instant, probe: bool) {
+    let pre_bw = self.pre_lt_bw;
     let base = self.lt_bw.max(self.bw);
     let pre_phase = self.pre_lt_phase;
     let pre_hi = self.pre_lt_inflight_hi;
-    let target = self.pre_lt_bw.max(base);
+    let target = pre_bw.max(base);
     self.lt_is_locked = false;
+    self.random_loss_ppm = 0;
     self.lt_bw = 0;
     self.lt_lock_rounds = 0;
     self.lt_lock_refines = 0;
@@ -496,16 +499,16 @@ impl HighspeedState {
     let mul = u64::from(self.lt_probe_mul.clamp(1, LT_PROBE_STEP_MAX));
     if probe {
       let raw_step = mul_div(base.max(1), mul, 1);
-      // Only clamp to `pre_lt_bw` when the flow actually had a higher baseline
+      // Only clamp to `pre_bw` when the flow actually had a higher baseline
       // before locking; links that started under a policer can probe beyond it.
-      let step = if self.pre_lt_bw > mul_div(base.max(1), 5, 4) {
-        raw_step.min(target.max(base).max(1))
+      let step = if pre_bw > mul_div(base.max(1), 5, 4) {
+        raw_step.min(target.max(1))
       } else {
         raw_step
       };
       let slot_span = core.srtt.max(BW_SLOT_SPAN_MIN);
       self.bw = self.bw_win.record(step, slot_span, now);
-      self.lt_probe_mul = if step >= target && self.pre_lt_bw > base {
+      self.lt_probe_mul = if step >= target && pre_bw > base {
         1
       } else {
         let next = self.lt_probe_mul.saturating_mul(2);

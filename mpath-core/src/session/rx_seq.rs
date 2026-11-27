@@ -149,9 +149,20 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
     for skip in batch.retired {
       session.queue_skip(skip, now);
     }
-    // Locally proven holes go straight into the reinject queue.
+    // Locally proven holes go straight into the reinject queue (unreliable datagrams skip RTX).
     let mut data_lost = false;
+    let acked_slot = session.path_li.get(acked_path_id).map_or(0, |p| p.slot);
     for (seq, sent) in batch.lost.drain(..) {
+      if sent.is_unreliable() {
+        session.queue_skip(
+          SkipSeq {
+            slot: acked_slot,
+            seq,
+          },
+          now,
+        );
+        continue;
+      }
       if sent.kind == PacketKind::Data
         && let Some(path) = session.path_li.get_mut(acked_path_id)
       {
@@ -183,6 +194,7 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
   if !reliable {
     // Explicit 64-bit SNACK gap bitmap + trailing NACK list: fastest loss signal.
     let mut nack_data_lost = false;
+    let acked_slot = session.path_li.get(acked_path_id).map_or(0, |p| p.slot);
     for seq in ack
       .iter_gap()
       .chain(ack.nack_li.iter().take(usize::from(ack.nack_cnt)).copied())
@@ -197,6 +209,16 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
       else {
         continue;
       };
+      if sent.is_unreliable() {
+        session.queue_skip(
+          SkipSeq {
+            slot: acked_slot,
+            seq,
+          },
+          now,
+        );
+        continue;
+      }
       if sent.kind == PacketKind::Data {
         session.credit_wnd(u64::from(sent.size));
         if let Some(path) = session.path_li.get_mut(acked_path_id) {

@@ -1,0 +1,72 @@
+use std::{hint::black_box, time::Instant};
+
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use uuh_term::{PredictMode, PredictionEngine, Screen, VtParser, diff_screen, render_ansi};
+
+fn build_mixed_ansi_sample() -> Vec<u8> {
+  let mut out = Vec::with_capacity(256 * 1024);
+  for i in 0..4000u32 {
+    out.extend_from_slice(
+      format!("\x1b[38;2;120;200;255m[{i:05}]\x1b[0m status=ok 中文日志 payload=0xdeadbeef\r\n")
+        .as_bytes(),
+    );
+  }
+  out
+}
+
+fn bench_term(c: &mut Criterion) {
+  let sample = build_mixed_ansi_sample();
+
+  let mut parse_grp = c.benchmark_group("vt_parse");
+  parse_grp.throughput(Throughput::Bytes(sample.len() as u64));
+  parse_grp.bench_function("mixed_ansi_utf8_200x60", |b| {
+    let mut parser = VtParser::new();
+    let mut screen = Screen::new(200, 60);
+    let mut reply = Vec::new();
+    b.iter(|| {
+      reply.clear();
+      parser.feed(black_box(&sample), &mut screen, &mut reply);
+      black_box(screen.gen_ctr);
+    });
+  });
+  parse_grp.finish();
+
+  let mut parser = VtParser::new();
+  let mut s1 = Screen::new(200, 60);
+  let mut s2 = Screen::new(200, 60);
+  let mut reply = Vec::new();
+  parser.feed(&sample[..4096], &mut s1, &mut reply);
+  parser.feed(&sample[..8192], &mut s2, &mut reply);
+
+  let mut frame_grp = c.benchmark_group("diff_and_render");
+  frame_grp.bench_function("diff_200x60", |b| {
+    b.iter(|| black_box(diff_screen(Some(&s1), &s2)));
+  });
+  frame_grp.bench_function("render_ansi_200x60", |b| {
+    let mut out = Vec::with_capacity(4096);
+    b.iter(|| {
+      out.clear();
+      render_ansi(Some(&s1), &s2, &mut out);
+      black_box(out.len());
+    });
+  });
+  frame_grp.finish();
+
+  let mut pred_grp = c.benchmark_group("predict");
+  pred_grp.bench_function("on_user_key", |b| {
+    let mut pred = PredictionEngine::new(PredictMode::Always);
+    let now = Instant::now();
+    let mut seq = 1u64;
+    b.iter(|| {
+      seq = seq.wrapping_add(1);
+      if seq % 32 == 0 {
+        pred.reset();
+      }
+      pred.on_user_bytes(b"a", &s2, seq, now);
+    });
+  });
+  pred_grp.finish();
+}
+
+criterion_group!(benches, bench_term);
+criterion_main!(benches);

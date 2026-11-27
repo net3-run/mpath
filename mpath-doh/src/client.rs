@@ -13,8 +13,11 @@ use ihash::{HashMap, HashMapExt};
 use log::debug;
 use qio::{
   buf::LocalBuf,
-  dns::{AddrList, DnsCache, DnsCfg, MAX_PKT_LEN, QueryKey, Resolver},
-  net::NetCore,
+  dns::{
+    AddrList, DnsCache, DnsCfg, MAX_PKT_LEN, QType, QueryKey, Resolver, decode_reply,
+    decode_txt_li, encode_query,
+  },
+  net::try_current_net_core,
   req::{AlpnPolicy, Client},
   spawn_local,
   sync::{AbortSource, Notify},
@@ -27,7 +30,6 @@ use crate::{
   bootstrap::{DEFAULT_PROVIDER_LI, DohProviderSpec, DohScheme},
   error::{DohError, Result},
   filter::filter_addr_li,
-  wire::{DohQType, DohReply, decode_dns_reply, encode_dns_query},
 };
 
 const CONTENT_TYPE_DNS: &str = "application/dns-message";
@@ -147,6 +149,14 @@ struct TxtCacheEntry {
   expire_ns: u64,
 }
 
+/// Decoded DoH wire answer (shared representation for `A`, `AAAA`, and `TXT`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DohReply {
+  pub min_ttl: u32,
+  pub addr_li: AddrList,
+  pub txt_li: Vec<String>,
+}
+
 /// Snapshot summary of one DoH provider's adaptive latency state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderStat {
@@ -229,7 +239,8 @@ impl DohCore {
       .with_host_map(host_map)
       .with_timeout(self.cfg.attempt_timeout)
       .with_attempt_cnt(1);
-    let resolver = Resolver::new(NetCore::new(Rc::clone(&driver)), dns_cfg);
+    let net = try_current_net_core().ok_or(DohError::NoRuntime)?;
+    let resolver = Resolver::new(net, dns_cfg);
     let mut builder = Client::builder(driver)
       .with_timeout(self.cfg.attempt_timeout)
       .with_max_redirect(0)
@@ -329,12 +340,12 @@ impl DohResolver {
 
   /// Resolves `host` for IPv4 `A` records.
   pub async fn resolve_a(&self, host: &str) -> Result<AddrList> {
-    self.resolve_addr(host, DohQType::A).await
+    self.resolve_addr(host, QType::A).await
   }
 
   /// Resolves `host` for IPv6 `AAAA` records.
   pub async fn resolve_aaaa(&self, host: &str) -> Result<AddrList> {
-    self.resolve_addr(host, DohQType::Aaaa).await
+    self.resolve_addr(host, QType::Aaaa).await
   }
 
   /// Concurrently resolves `AAAA` and `A` records over DoH, returning `(v6, v4)`
@@ -346,8 +357,8 @@ impl DohResolver {
     let notify = Rc::new(Notify::new());
 
     for (slot, qtype) in [
-      (Rc::clone(&v6_res), DohQType::Aaaa),
-      (Rc::clone(&v4_res), DohQType::A),
+      (Rc::clone(&v6_res), QType::Aaaa),
+      (Rc::clone(&v4_res), QType::A),
     ] {
       let core = Rc::clone(&self.core);
       let name = host.to_owned();
@@ -388,7 +399,7 @@ impl DohResolver {
     {
       return Ok(hit.txt_li.clone());
     }
-    let reply = self.query_raced(&key, DohQType::Txt).await?;
+    let reply = self.query_raced(&key, QType::Txt).await?;
     if reply.txt_li.is_empty() {
       return Err(DohError::EmptyAnswer);
     }
@@ -424,9 +435,8 @@ impl DohResolver {
       .collect()
   }
 
-  async fn resolve_addr(&self, host: &str, qtype: DohQType) -> Result<AddrList> {
-    let dns_qt = qtype.to_qtype().ok_or(DohError::InvalidName)?;
-    let key = QueryKey::new(host, dns_qt)?;
+  async fn resolve_addr(&self, host: &str, qtype: QType) -> Result<AddrList> {
+    let key = QueryKey::new(host, qtype)?;
     if let Some(hit) = self.core.addr_cache.get(&key) {
       return Ok(hit);
     }
@@ -443,9 +453,10 @@ impl DohResolver {
     Ok(reply.addr_li)
   }
 
-  async fn query_raced(&self, host: &str, qtype: DohQType) -> Result<DohReply> {
+  async fn query_raced(&self, host: &str, qtype: QType) -> Result<DohReply> {
     let mut pkt_buf = [0u8; MAX_PKT_LEN];
-    let pkt_len = encode_dns_query(&mut pkt_buf, host, qtype)?;
+    // RFC 8484 Section 4.1 mandates DNS header ID 0 for HTTP/cache friendliness.
+    let pkt_len = encode_query(&mut pkt_buf, 0, host, qtype).map_err(DohError::from_dns)?;
     let pkt_bytes: Rc<[u8]> = Rc::from(&pkt_buf[..pkt_len]);
     let host_rc: Rc<str> = Rc::from(host);
 
@@ -577,7 +588,7 @@ async fn run_single_doh(
   client: &Client,
   url: &str,
   host: &str,
-  qtype: DohQType,
+  qtype: QType,
   wire_req: &[u8],
   stop: &AbortSource,
 ) -> Result<DohReply> {
@@ -597,8 +608,22 @@ async fn run_single_doh(
       return Err(DohError::HttpStatus(status));
     }
     let body = resp.into_buf().await?;
-    let mut reply = decode_dns_reply(body.as_slice(), qtype)?;
-    if matches!(qtype, DohQType::A | DohQType::Aaaa) {
+    let mut reply = if qtype == QType::Txt {
+      let txt = decode_txt_li(body.as_slice(), 0).map_err(DohError::from_dns)?;
+      DohReply {
+        min_ttl: txt.min_ttl,
+        addr_li: AddrList::new(),
+        txt_li: txt.txt_li,
+      }
+    } else {
+      let dns = decode_reply(body.as_slice(), 0, qtype).map_err(DohError::from_dns)?;
+      DohReply {
+        min_ttl: dns.min_ttl,
+        addr_li: dns.addr_li,
+        txt_li: Vec::new(),
+      }
+    };
+    if matches!(qtype, QType::A | QType::Aaaa) {
       let had_any = !reply.addr_li.is_empty();
       reply.addr_li = filter_addr_li(host, reply.addr_li);
       if reply.addr_li.is_empty() {

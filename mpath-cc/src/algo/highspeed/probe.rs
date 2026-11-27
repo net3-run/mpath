@@ -4,8 +4,10 @@ use super::{
   HighspeedState,
   filter::{
     BW_SAMPLE_MIN_CEIL, BW_SAMPLE_MIN_FLOOR, BW_SLOT_SPAN_MIN, FULL_BW_STEP_MAX, HsPhase,
-    IDLE_INTERVAL, LT_SETTLE_FLOOR, MIN_RTT_WINDOW, PROBE_RTT_SPAN, PROBE_UP_STEP_CAP, PROBE_WAIT,
-    RANDOM_LOSS_QUEUE_MAX, STARTUP_QUEUE_LOSS_PPM, UP_SPAN_MAX, VIVACE_QUEUE_FLOOR, bw_grew,
+    IDLE_INTERVAL, LT_MIN_BYTE, LT_SETTLE_FLOOR, MIN_RTT_WINDOW, PROBE_RTT_SPAN, PROBE_UP_STEP_CAP,
+    PROBE_WAIT, RANDOM_LOSS_MAX_PPM, RANDOM_LOSS_QUEUE_MAX, RANDOM_LOSS_REPEAT_MAX,
+    RANDOM_LOSS_SPIKE_DELTA_PPM, STARTUP_POLICER_LOSS_PPM, STARTUP_QUEUE_LOSS_PPM,
+    STORM_LOSS_DELTA_PPM, UP_SPAN_MAX, VIVACE_QUEUE_FLOOR, bw_grew,
   },
 };
 use crate::{
@@ -37,10 +39,20 @@ impl HighspeedState {
         0
       };
       self.loss_delta_ppm = (i64::from(core.loss_ppm) - i64::from(self.prev_round_loss_ppm)) as i32;
-      // Loss observed without a rising queue is random: retransmission repairs
-      // it, and only the delivery rate (not the window) pays for it.
+      // Steady low/moderate loss without a rising queue is random: retransmission
+      // repairs it and pacing compensates it. Spikes, repeat bursts, extreme loss,
+      // or an active/cooldown policer lock must never self-amplify via speed boost.
       let queue_free = core.queue_delay() < RANDOM_LOSS_QUEUE_MAX && self.queue_grad_ppm <= 0;
-      self.random_loss_ppm = if queue_free { core.loss_ppm } else { 0 };
+      let policer_safe = !self.lt_is_locked
+        && now >= self.lt_cooldown_until
+        && core.loss_ppm <= RANDOM_LOSS_MAX_PPM
+        && self.loss_delta_ppm < RANDOM_LOSS_SPIKE_DELTA_PPM
+        && self.repeat_loss_cnt < RANDOM_LOSS_REPEAT_MAX;
+      self.random_loss_ppm = if queue_free && policer_safe {
+        core.loss_ppm
+      } else {
+        0
+      };
       self.prev_round_srtt_us = cur_srtt_us;
       self.prev_round_loss_ppm = core.loss_ppm;
     }
@@ -130,14 +142,17 @@ impl HighspeedState {
     if self.phase != HsPhase::Startup || app_limited || bw == 0 || !self.round_start {
       return;
     }
-    let (win_ppm, _) = core.round_loss();
+    let (win_ppm, win_total) = core.round_loss();
     let min_rtt = core.min_rtt();
     let q_delay = core.queue_delay();
     let queue_buildup_loss = !min_rtt.is_zero()
       && q_delay >= VIVACE_QUEUE_FLOOR
       && q_delay > min_rtt / 2
       && win_ppm >= STARTUP_QUEUE_LOSS_PPM;
-    if queue_buildup_loss {
+    let policer_cliff_loss = win_total >= LT_MIN_BYTE
+      && win_ppm >= STARTUP_POLICER_LOSS_PPM
+      && (self.loss_delta_ppm >= STORM_LOSS_DELTA_PPM || !bw_grew(self.full_bw, bw));
+    if queue_buildup_loss || policer_cliff_loss {
       self.enter_drain(core, now);
       return;
     }

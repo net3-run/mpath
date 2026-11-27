@@ -1,10 +1,7 @@
 use std::{
   cell::RefCell,
-  future::poll_fn,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-  pin::pin,
   rc::Rc,
-  task::Poll,
   time::{Duration, Instant},
 };
 
@@ -441,16 +438,8 @@ pub async fn probe_stun_batch(server_li: &[SocketAddr], wait_dur: Duration) -> V
     let wake = Rc::clone(&notify);
     let st = Rc::clone(&stop);
     spawn_local(async move {
-      let mut pfut = pin!(probe_stun_ephemeral(srv, wait_dur));
-      let mut pstop = pin!(st.aborted());
-      let res = poll_fn(|cx| {
-        if pstop.as_mut().poll(cx).is_ready() {
-          return Poll::Ready(Err(Error::Cancelled));
-        }
-        pfut.as_mut().poll(cx)
-      })
-      .await;
-      if let Ok(sample) = res {
+      let res = crate::race_abort(&st, probe_stun_ephemeral(srv, wait_dur)).await;
+      if let Some(Ok(sample)) = res {
         out_c.borrow_mut().push(sample);
       }
       *done_c.borrow_mut() += 1;

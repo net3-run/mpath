@@ -15,7 +15,7 @@ use mpath_codec::{
 use crate::{
   Error, Result,
   ignore::STATE_DIR,
-  model::{PayloadDigest, decode_vec, encode_vec, payload_root, verify_tree},
+  model::{PayloadDigest, decode_vec, encode_vec, payload_root},
 };
 
 /// Minimum FastCDC chunk size (16 KiB).
@@ -164,18 +164,18 @@ impl ChunkCache {
         + varint::encoded_len(idx.chunk_li.len() as u64)
         + idx.chunk_li.len() * 28;
     }
-    let mut buf = vec![0u8; cap];
-    let mut w = Writer::new(&mut buf);
-    let _ = w.buf(&CACHE_MAGIC);
-    let _ = w.u8(CACHE_VERSION);
-    let _ = w.varint(cnt as u64);
-    for (path, idx) in &self.entry_map {
-      let _ = path.encode(&mut w);
-      let _ = idx.encode(&mut w);
-    }
-    let pos = w.position();
-    buf.truncate(pos);
-    buf
+    let res = mpath_codec::encode_vec_uninit(cap, |w| {
+      w.buf(&CACHE_MAGIC)?;
+      w.u8(CACHE_VERSION)?;
+      w.varint(cnt as u64)?;
+      for (path, idx) in &self.entry_map {
+        path.encode(w)?;
+        idx.encode(w)?;
+      }
+      Ok(())
+    });
+    debug_assert!(res.is_ok(), "ChunkCache::to_bytes exceeded reserved cap");
+    res.unwrap_or_default()
   }
 
   /// Deserializes a cache buffer, returning an empty cache on version mismatch.
@@ -342,11 +342,6 @@ pub fn chunk_file_streaming(path: &FsPath) -> Result<(PayloadDigest, Vec<ChunkMe
   let mut small_buf = Vec::new();
   let mut chunk_buf = Vec::new();
   chunk_file_streaming_with_buf(path, &mut small_buf, &mut chunk_buf)
-}
-
-/// Verifies an in-memory buffer against its expected Willow BLAKE3 root.
-pub fn verify_bytes_root(data: &[u8], expect: PayloadDigest) -> Result<()> {
-  verify_tree(data, expect)
 }
 
 /// Verifies a single chunk payload against its expected fast block digest.

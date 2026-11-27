@@ -9,10 +9,8 @@ mod bootstrap;
 mod client;
 mod error;
 mod filter;
-mod wire;
 
 pub use bootstrap::{DEFAULT_PROVIDER_LI, DohProviderSpec, DohScheme};
-pub use client::{DohCfg, DohProvider, DohResolver, ProviderStat, default_resolver};
+pub use client::{DohCfg, DohProvider, DohReply, DohResolver, ProviderStat, default_resolver};
 pub use error::{DohError, Result};
 pub use filter::{filter_addr_li, is_sane_dns_ip};
-pub use wire::{DohQType, DohReply, decode_dns_reply, encode_dns_query};

@@ -49,6 +49,7 @@ const PKT_TAIL_CLONE: u8 = 1 << 0;
 const PKT_HANDSHAKE: u8 = 1 << 1;
 const PKT_SEQ_REUSED: u8 = 1 << 2;
 const PKT_DEADLINE_CLONED: u8 = 1 << 3;
+const PKT_UNRELIABLE: u8 = 1 << 4;
 
 /// Lifecycle of one `(link, remote)` pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,6 +252,13 @@ impl SentPacket {
 
   #[must_use]
   #[inline]
+  pub const fn with_unreliable(mut self) -> Self {
+    self.flags |= PKT_UNRELIABLE;
+    self
+  }
+
+  #[must_use]
+  #[inline]
   pub const fn is_tail_clone(&self) -> bool {
     (self.flags & PKT_TAIL_CLONE) != 0
   }
@@ -259,6 +267,12 @@ impl SentPacket {
   #[inline]
   pub const fn is_handshake(&self) -> bool {
     (self.flags & PKT_HANDSHAKE) != 0
+  }
+
+  #[must_use]
+  #[inline]
+  pub const fn is_unreliable(&self) -> bool {
+    (self.flags & PKT_UNRELIABLE) != 0
   }
 
   #[must_use]

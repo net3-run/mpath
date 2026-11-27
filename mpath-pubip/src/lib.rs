@@ -2,6 +2,13 @@
 //! Mainline DHT (BEP 32 / BEP 42) + China mirror cold-start, and cross-platform
 //! OS network change monitoring over `qio`.
 
+use std::{
+  future::{Future, poll_fn},
+  pin::pin,
+  task::Poll,
+};
+
+use qio::sync::AbortSource;
 mod addr;
 mod builtin;
 mod dht;
@@ -47,3 +54,19 @@ pub use stun::{
   NatProbeResult, StunSample, classify_nat, probe_stun_batch, probe_stun_ephemeral,
   probe_stun_once, reflect_tcp_socket, reflect_udp_socket,
 };
+
+/// Races `fut` against an [`AbortSource`], returning `None` when cancelled.
+pub(crate) async fn race_abort<F: Future>(stop: &AbortSource, fut: F) -> Option<F::Output> {
+  if stop.is_aborted() {
+    return None;
+  }
+  let mut pfut = pin!(fut);
+  let mut pstop = pin!(stop.aborted());
+  poll_fn(|cx| {
+    if pstop.as_mut().poll(cx).is_ready() {
+      return Poll::Ready(None);
+    }
+    pfut.as_mut().poll(cx).map(Some)
+  })
+  .await
+}

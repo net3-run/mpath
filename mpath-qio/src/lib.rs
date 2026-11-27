@@ -7,6 +7,7 @@
 
 mod conn;
 mod driver;
+mod mux;
 mod punch;
 mod shard;
 mod slab;
@@ -14,6 +15,7 @@ mod tcp;
 mod udp;
 
 pub use conn::{QioMpConn, QioMpListener, QioMpPathAdder};
+pub use mux::{MuxSessionHandle, QioMpMux, dial_mux_tcp};
 pub use punch::{QioLink, QioPunchHost};
 pub use shard::MpShardHandle;
 pub use slab::{LocalSlabPool, SLAB_CAP, SlabPage};

@@ -309,15 +309,15 @@ impl SshTarget {
     if identity_li.is_empty()
       && let Some(home) = home_dir()
     {
-      for default_name in [".ssh/id_ed25519", ".ssh/id_ecdsa", ".ssh/id_rsa"] {
-        let p = home.join(default_name);
+      for default_name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+        let p = home.join(".ssh").join(default_name);
         if p.exists() {
           identity_li.push(p);
         }
       }
     }
 
-    let known_hosts_path = home_dir().map(|h| h.join(".ssh/known_hosts"));
+    let known_hosts_path = home_dir().map(|h| h.join(".ssh").join("known_hosts"));
     let default_user = env::var("USER")
       .or_else(|_| env::var("USERNAME"))
       .unwrap_or_else(|_| "root".to_string());
@@ -346,7 +346,12 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
-  if let Some(rest) = raw.strip_prefix("~/")
+  if raw == "~"
+    && let Some(home) = home_dir()
+  {
+    return home;
+  }
+  if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
     && let Some(home) = home_dir()
   {
     return home.join(rest);

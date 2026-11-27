@@ -1,0 +1,57 @@
+[package]
+name = "uuh"
+description = "Cross-platform multipath weak-network SSH-bootstrapped terminal & command runner over mpath and qio."
+keywords = ["terminal", "mosh", "ssh", "multipath", "qio"]
+categories = ["command-line-utilities", "network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+bytes = "1.12.2"
+clap_args = { version = "0.1.9", features = ["macro"] }
+ihash.workspace = true
+log = "0.4.35"
+log_init = "0.1.40"
+mpath-boot = { version = "0.1.0", path = "../mpath-boot" }
+mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
+mpath-core = { version = "0.1.0", path = "../mpath-core" }
+mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
+mpath-link = { version = "0.1.0", path = "../mpath-link" }
+mpath-obfs = { version = "0.1.0", path = "../mpath-obfs" }
+mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
+mpath-qio = { version = "0.1.0", path = "../mpath-qio" }
+mpath-ssh = { version = "0.1.0", path = "../mpath-ssh" }
+qio = { workspace = true, features = ["chan", "sync", "tcp", "udp", "tty", "uds", "signal", "ext"] }
+qio_trait = { version = "0.1.0", path = "../../../io/qio/qio_trait", features = ["std"] }
+rusty_alloc-api = "2.6.0"
+thiserror = "2.0.21"
+uuid = { version = "1.29.3", features = ["v4"] }
+uuh-term = { version = "0.1.0", path = "../uuh-term" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+aok = "0.1.18"
+ctor = "1.0.14"
+sha2 = "0.10"
+signature = "2.2"
+ssh-encoding = { version = "0.2.0", features = ["base64"] }
+ssh-key = { version = "0.6.7", features = ["ed25519"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_Pipes",
+  "Win32_System_Threading"
+] }

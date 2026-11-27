@@ -1,5 +1,6 @@
 import { resolve } from 'path'
 import write from '@3-/write'
+import { svgUrlExtract, textReadQuiet } from '@i18n.site/rs.action/util/benchMd.js'
 import { scenarioLabelMap } from './scenario.js'
 
 const ERR_S3_PUT = 5,
@@ -237,12 +238,29 @@ const ERR_S3_PUT = 5,
     await res.body?.cancel()
     return pub_url
   },
-  chartBuild = async (conf, pair_res_li, s3_file_cnt = 0) => {
+  cachedUrlLoad = async (conf) => {
+    for (const md_path of [conf.overview_path, conf.readme_path]) {
+      if (!md_path) {
+        continue
+      }
+      const txt = await textReadQuiet(md_path),
+        url = txt ? svgUrlExtract(txt, conf.svg_alt) : ''
+      if (url) {
+        return url
+      }
+    }
+    return FALLBACK_SVG_URL
+  },
+  chartBuild = async (conf, pair_res_li, s3_file_cnt = 0, offline = false) => {
     const by_scenario = summaryCompute(pair_res_li, s3_file_cnt),
       svg_txt = svgRender(by_scenario, pair_res_li.length),
-      local_svg = resolve(conf.bench_dir, 'chart.svg')
+      local_svg = resolve(conf.bench_dir, 'chart.svg'),
+      cached_url = await cachedUrlLoad(conf)
     write(local_svg, svg_txt)
-    let img_url = FALLBACK_SVG_URL
+    if (offline) {
+      return [cached_url, by_scenario]
+    }
+    let img_url = cached_url
     try {
       let remote_url
       try {

@@ -1,15 +1,8 @@
-use std::{
-  net::{Ipv4Addr, SocketAddr},
-  time::{Duration, Instant},
-};
+use std::net::SocketAddr;
 
 use aok::{OK, Void};
 use mpath_codec::{Decode, Encode, Reader, Writer};
-use mpath_nat::{
-  Error, NatClassifier, NatPmpExtAddrResp, NatPmpMapReq, NatPmpMapResp, NatProbeInput, NatType,
-  PortMapLease, PortMapProto, StunReq, StunResp, encode_natpmp_ext_addr_req,
-  encode_upnp_add_port_mapping, parse_upnp_ext_ip,
-};
+use mpath_nat::{Error, NatClassifier, NatProbeInput, NatType, StunReq, StunResp};
 
 #[ctor::ctor(unsafe)]
 fn _log_init() {
@@ -217,44 +210,5 @@ fn nat_classifier_identifies_all_variants() -> Void {
     NatType::decode(&mut Reader::new(&buf[..len]))?,
     NatType::SymmetricEasyInc
   );
-  OK
-}
-
-#[test]
-fn port_map_codecs_and_lease_renewal_work() -> Void {
-  assert_eq!(encode_natpmp_ext_addr_req(), [0, 0]);
-  let ext_resp = NatPmpExtAddrResp::decode_from(&[0, 128, 0, 0, 0, 0, 0, 10, 203, 0, 113, 7])?;
-  assert_eq!(ext_resp.ext_ip, Ipv4Addr::new(203, 0, 113, 7));
-
-  let req = NatPmpMapReq {
-    is_tcp: false,
-    internal_port: 5001,
-    external_port: 5001,
-    lifetime_sec: 3600,
-  };
-  let mut buf = [0u8; 16];
-  assert_eq!(req.encode_to(&mut buf)?, 12);
-
-  let map_resp = NatPmpMapResp::decode_from(&[
-    0, 129, 0, 0, 0, 0, 0, 20, 0x13, 0x89, 0x13, 0x89, 0, 0, 0x0E, 0x10,
-  ])?;
-  assert!(!map_resp.is_tcp);
-  assert_eq!(map_resp.external_port, 5001);
-  assert_eq!(map_resp.lifetime_sec, 3600);
-
-  let soap = encode_upnp_add_port_mapping("UDP", 5001, "192.168.1.9", 5001, 3600);
-  assert!(soap.contains("AddPortMapping"));
-  let xml =
-    b"<s:Envelope><NewExternalIPAddress> 198.51.100.88 </NewExternalIPAddress></s:Envelope>";
-  assert_eq!(parse_upnp_ext_ip(xml)?, Ipv4Addr::new(198, 51, 100, 88));
-
-  let t0 = Instant::now();
-  let mut lease = PortMapLease::new(PortMapProto::NatPmp, 5001, t0);
-  assert!(lease.needs_renew(t0));
-  lease.on_mapped(5001, 120, t0);
-  assert!(!lease.needs_renew(t0 + Duration::from_secs(59)));
-  assert!(lease.needs_renew(t0 + Duration::from_secs(60)));
-  lease.mark_expired();
-  assert!(lease.needs_renew(t0 + Duration::from_secs(10)));
   OK
 }

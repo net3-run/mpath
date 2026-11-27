@@ -6,9 +6,11 @@ use std::{
   time::{Duration, Instant},
 };
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use ihash::{HashMap, HashMapExt};
-use mpath_core::{Error, MpConfig, MpSession, Result, Role, SessionStats, wire::CloseReason};
+use mpath_core::{
+  Chunk, Error, MpConfig, MpSession, Result, Role, SessionStats, StreamClass, wire::CloseReason,
+};
 use mpath_link::{AsyncLink, LinkAddr};
 use mpath_punch::PunchedPath;
 use qio::{
@@ -227,6 +229,59 @@ impl<L: AsyncLink<SlabPage> + 'static> QioMpConn<L> {
   pub fn stats(&self) -> SessionStats {
     *self.view.stats.borrow()
   }
+
+  /// Timestamp of the last authenticated inbound packet processed by the driver.
+  #[must_use]
+  pub fn last_recv_at(&self) -> Instant {
+    self.view.last_recv_at.get()
+  }
+
+  /// Smallest smoothed RTT published across live paths.
+  #[must_use]
+  pub fn srtt(&self) -> Duration {
+    self.view.stats.borrow().srtt
+  }
+
+  /// Sends one unreliable low-latency datagram.
+  pub async fn send_datagram(&self, data: Bytes) -> Result<()> {
+    self.handle.send_datagram(data).await
+  }
+
+  /// Non-blocking unreliable datagram send.
+  pub fn try_send_datagram(&self, data: Bytes) -> Result<()> {
+    self.handle.try_send_datagram(data)
+  }
+
+  /// Receives the next delivered unreliable datagram.
+  pub async fn recv_datagram(&self) -> Option<Bytes> {
+    self.handle.recv_datagram().await
+  }
+
+  /// Non-blocking unreliable datagram receive.
+  pub fn try_recv_datagram(&self) -> Option<Bytes> {
+    self.handle.try_recv_datagram()
+  }
+
+  /// Opens one ordered/unordered stream.
+  pub async fn open_stream(&self, class: StreamClass, ordered: bool) -> Result<u32> {
+    self.handle.open_stream(class, ordered).await
+  }
+
+  /// Sends stream bytes.
+  pub async fn send(&self, stream: u32, data: Bytes, fin: bool) -> Result<()> {
+    self.handle.send(stream, data, fin).await
+  }
+
+  /// Receives next stream chunk.
+  pub async fn recv(&self) -> Option<Chunk> {
+    self.handle.recv().await
+  }
+
+  /// Gracefully closes the connection.
+  pub async fn close(&self) -> Result<()> {
+    let _ = CloseReason::Normal;
+    self.handle.close().await
+  }
 }
 
 fn collect_local_port_li<'a, L: AsyncLink<SlabPage> + 'a>(
@@ -250,7 +305,7 @@ fn spawn_built<L: AsyncLink<SlabPage> + 'static>(
   link_li: Vec<L>,
   bind_li: Vec<(usize, LinkAddr)>,
 ) -> (Rc<Core<L>>, QioMpConn<L>) {
-  let (cmd_tx, cmd_rx, chunk_tx, chunk_rx, sig_tx, sig_rx) = shard_pair_full();
+  let (cmd_tx, cmd_rx, chunk_tx, chunk_rx, dgram_tx, dgram_rx, sig_tx, sig_rx) = shard_pair_full();
   let view = Rc::new(ConnView::new());
   let now = Instant::now();
   let mut path_map = HashMap::with_capacity(bind_li.len());
@@ -278,12 +333,13 @@ fn spawn_built<L: AsyncLink<SlabPage> + 'static>(
     path_map: RefCell::new(path_map),
     pending_chunk: RefCell::new(None),
     chunk_tx,
+    dgram_tx,
     cmd_rx,
     local_notify: Notify::new(),
     view: Rc::clone(&view),
   });
   spawn_task_li(core.clone(), sig_rx);
-  let handle = MpShardHandle::from_parts(cmd_tx, chunk_rx, sig_tx);
+  let handle = MpShardHandle::from_parts(cmd_tx, chunk_rx, dgram_rx, sig_tx);
   let conn = QioMpConn {
     handle,
     view,

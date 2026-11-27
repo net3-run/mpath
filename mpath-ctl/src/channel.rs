@@ -9,11 +9,3 @@ pub trait ControlChannel {
   fn recv(&self) -> impl Future<Output = Result<ControlMsg>>;
   fn close(&self) -> impl Future<Output = Result<()>>;
 }
-
-/// Pluggable control-plane transport factory (direct, relay, overlay mesh).
-pub trait ControlBootstrap {
-  type Channel: ControlChannel;
-
-  fn connect(&self, peer: &PeerEndpoint) -> impl Future<Output = Result<Self::Channel>>;
-  fn accept(&self) -> impl Future<Output = Result<Self::Channel>>;
-}

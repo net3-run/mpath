@@ -8,7 +8,7 @@ use crate::time::{read_micro, write_micro};
 pub const MSS_BYTE: u64 = 1_200;
 
 /// Default burst cap for one pacing window.
-pub const DEFAULT_BURST_BYTE_MAX: u32 = 32 * 1024;
+pub const DEFAULT_BURST_BYTE_MAX: u32 = 64 * 1024;
 
 const DEFAULT_INITIAL_CWND: u64 = 10 * MSS_BYTE;
 const DEFAULT_MIN_CWND: u64 = 2 * MSS_BYTE;

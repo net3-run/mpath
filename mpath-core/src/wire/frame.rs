@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use mpath_codec::{Decode, Encode, Reader, Writer};
 use mpath_link::LinkAddr;
 
@@ -13,7 +14,7 @@ use crate::{
 };
 
 /// Largest frame tag; guards against accidental protocol drift.
-pub const FRAME_TAG_MAX: u8 = 11;
+pub const FRAME_TAG_MAX: u8 = 12;
 
 /// One protocol frame. Frames combine freely inside a single datagram:
 /// control and data piggyback to cut per-packet overhead.
@@ -36,6 +37,8 @@ pub enum Frame {
   Close(CloseReason),
   /// Server-observed reflexive client address for direct external-IP discovery.
   ObservedAddr(LinkAddr),
+  /// Unreliable low-latency application datagram (acked for RTT/loss, never retransmitted).
+  Datagram(Bytes),
 }
 
 impl Frame {
@@ -53,6 +56,7 @@ impl Frame {
       Self::SkipSeq(_) => 10,
       Self::Close(_) => 9,
       Self::ObservedAddr(_) => 11,
+      Self::Datagram(_) => 12,
     }
   }
 
@@ -93,6 +97,12 @@ impl Frame {
         addr.encode(w)?;
         Ok(())
       }
+      Self::Datagram(payload) => {
+        let len = u16::try_from(payload.len()).map_err(|_| Error::Frame)?;
+        w.u16_be(len)?;
+        w.buf(payload)?;
+        Ok(())
+      }
     }
   }
 
@@ -131,6 +141,10 @@ impl Frame {
       }
       10 => Self::SkipSeq(SkipSeq::decode(r)?),
       11 => Self::ObservedAddr(LinkAddr::decode(r)?),
+      12 => {
+        let len = usize::from(r.u16_be()?);
+        Self::Datagram(Bytes::copy_from_slice(r.take(len)?))
+      }
       _ => return Err(Error::Frame),
     })
   }

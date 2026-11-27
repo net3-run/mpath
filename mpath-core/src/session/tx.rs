@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use super::{
-  tx_data::{collect_deadline_reinject, collect_pto, flush_data, flush_rtx},
+  tx_data::{collect_deadline_reinject, collect_pto, flush_data, flush_dgram, flush_rtx},
   tx_sched::{ACTIVATE_TRY_MAX, ack_ready_now, activate_backoff, best_ack_path, best_path},
 };
 use crate::{
@@ -152,7 +152,11 @@ pub(crate) fn poll_transmit<S: TxSink>(
   collect_pto(session, now);
   collect_deadline_reinject(session, now);
   flush_rtx(session, &mut txo, now, &mut budget);
+  flush_dgram(session, &mut txo, now, &mut budget);
   flush_data(session, &mut txo, now, &mut budget);
+  if !session.pending_skip.is_empty() {
+    flush_pending_skip(session, &mut txo, now);
+  }
   txo.cnt
 }
 

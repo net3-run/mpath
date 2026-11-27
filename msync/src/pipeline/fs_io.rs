@@ -1,18 +1,13 @@
-#[cfg(unix)]
-use std::fs::File as StdFile;
-#[cfg(not(unix))]
-use std::fs::OpenOptions;
 use std::{
   io::ErrorKind,
   path::{Path as FsPath, PathBuf},
-  time::{Duration, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
 use ihash::HashSet;
 use qio::{
   buf::{ByteBuf, IoBufMutExt},
-  fs::{File, OpenOpt, create_dir_all, read as fs_read, remove_file, rename},
+  fs::{File, OpenOpt, create_dir_all, read as fs_read, remove_file, rename, set_time},
   spawn_local,
 };
 
@@ -325,21 +320,14 @@ pub async fn async_remove_optional(path: &FsPath) -> Result<()> {
   }
 }
 
-/// Writes the peer's modification time onto a freshly received file so the next
-/// scan observes the exact `(mtime_ns, size)` key recorded in `ChunkCache`,
-/// turning every unchanged subsequent sync into a cache hit.
-pub fn set_file_mtime(path: &FsPath, mtime_ns: u64) -> Result<()> {
+/// Writes the peer's modification time asynchronously via `qio::fs::set_time`
+/// so the next scan hits `(mtime_ns, size)` in `ChunkCache`.
+pub async fn set_file_mtime(path: &FsPath, mtime_ns: u64) -> Result<()> {
   if mtime_ns == 0 {
     return Ok(());
   }
-  let Some(modified) = UNIX_EPOCH.checked_add(Duration::from_nanos(mtime_ns)) else {
-    return Ok(());
-  };
-  #[cfg(unix)]
-  let file = StdFile::open(path)?;
-  #[cfg(not(unix))]
-  let file = OpenOptions::new().write(true).open(path)?;
-  file.set_modified(modified)?;
+  let ns = i64::try_from(mtime_ns).unwrap_or(i64::MAX);
+  set_time(path, None, Some(ns)).await?;
   Ok(())
 }
 

@@ -1,0 +1,131 @@
+use uuh::Error;
+#[global_allocator]
+static ALLOC: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
+
+use std::process::exit;
+
+use log::{LevelFilter, set_max_level};
+use mpath_ssh::SshAuthConfig;
+use qio::Runtime;
+use rusty_alloc_api::RustyAlloc;
+use uuh::{
+  cli::{CliMode, build_cli, parse_matches},
+  client::{DirectClientOpt, SshClientOpt, run_direct_client, run_ssh_client},
+  daemon::{DaemonCfg, run_daemon},
+  ipc::default_sock_path,
+  serve_session::run_serve_session_stdio,
+};
+
+fn main() {
+  log_init::init();
+  exit(run());
+}
+
+fn run() -> i32 {
+  let Some(matched) = clap_args::parse!(build_cli) else {
+    return 0;
+  };
+  let mode = match parse_matches(&matched) {
+    Ok(m) => m,
+    Err(err) => {
+      eprintln!("uuh: {err}");
+      return 2;
+    }
+  };
+
+  let res = match mode {
+    CliMode::Daemon {
+      sock,
+      port_cnt,
+      daemon_idle_sec,
+      heartbeat_sec: _,
+    } => {
+      let sock_path = default_sock_path(sock.as_deref());
+      Runtime::new()
+        .map_err(Error::from)
+        .and_then(|rt| {
+          rt.block_on(run_daemon(
+            DaemonCfg {
+              sock_path,
+              port_cnt,
+              daemon_idle_sec,
+              loopback_ip: None,
+            },
+            None,
+          ))
+        })
+        .map(|()| 0)
+    }
+    CliMode::ServeSession {
+      sock,
+      port_cnt,
+      daemon_idle_sec,
+    } => {
+      // Stdout is reserved for MPCTL1 binary frames.
+      set_max_level(LevelFilter::Off);
+      run_serve_session_stdio(sock, port_cnt, daemon_idle_sec).map(|()| 0)
+    }
+    CliMode::Direct {
+      addr,
+      uuid,
+      tcp_only,
+      port_cnt,
+      timeout_sec: _,
+      predict,
+      force_tty,
+      disable_tty,
+      cmd_li,
+    } => run_direct_client(DirectClientOpt {
+      addr,
+      uuid,
+      tcp_only,
+      port_cnt,
+      predict,
+      force_tty,
+      disable_tty,
+      cmd_li,
+    }),
+    CliMode::Ssh {
+      user,
+      host,
+      ssh_port,
+      identity_opt,
+      host_key_policy,
+      remote_bin,
+      port_cnt,
+      tcp_only,
+      timeout_sec,
+      daemon_idle_sec,
+      predict,
+      sock,
+      force_tty,
+      disable_tty,
+      cmd_li,
+    } => run_ssh_client(SshClientOpt {
+      user,
+      host,
+      ssh_port,
+      identity_opt,
+      host_key_policy,
+      auth_cfg: SshAuthConfig::default(),
+      remote_bin,
+      sock,
+      daemon_idle_sec,
+      port_cnt,
+      tcp_only,
+      timeout_sec,
+      predict,
+      force_tty,
+      disable_tty,
+      cmd_li,
+    }),
+  };
+
+  match res {
+    Ok(code) => code,
+    Err(err) => {
+      eprintln!("uuh: {err}");
+      1
+    }
+  }
+}

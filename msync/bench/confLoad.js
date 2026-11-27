@@ -7,6 +7,7 @@ const BENCH_DIR = import.meta.dirname,
   DEFAULT_CONF_PATH = resolve(BENCH_DIR, 'server.nt'),
   REASON_OUTBOUND_BLOCKED = 1,
   REASON_INBOUND_CLOSED = 2,
+  REASON_RSYNC_CLOSED = 3,
   asBool = (val) => val === '1' || val === 'true',
   asList = (val) => (Array.isArray(val) ? val : []),
   asNum = (val, fallback) => {
@@ -19,6 +20,7 @@ const BENCH_DIR = import.meta.dirname,
     ip: raw.ip ?? '',
     arch: raw.arch ?? '',
     target: raw.target ?? '',
+    build_mode: raw.build_mode ?? '',
     work_root: raw.work_root || default_work_root,
     bin_path: resolve(REPO_ROOT, raw.bin ?? 'target/release/msync'),
     inbound_udp: asBool(raw.inbound_udp),
@@ -27,13 +29,32 @@ const BENCH_DIR = import.meta.dirname,
     outbound_block: new Set(asList(raw.outbound_block)),
     ssh_direct: new Set(asList(raw.ssh_direct))
   }),
+  pairBlockedReason = (src, dst) => {
+    const { id: dst_id, inbound_udp, inbound_rsync } = dst
+    if (!inbound_udp) {
+      return REASON_INBOUND_CLOSED
+    }
+    if (src.outbound_block.has(dst_id)) {
+      return REASON_OUTBOUND_BLOCKED
+    }
+    if (!inbound_rsync && !src.ssh_direct.has(dst_id)) {
+      return REASON_RSYNC_CLOSED
+    }
+    return 0
+  },
   pairListBuild = (host_li, host_map) => {
-    const pair_li = []
+    const pair_li = [],
+      blocked_li = []
     for (const src of host_li) {
-      const { id: src_id, outbound_block, ssh_direct } = src
+      const { id: src_id, ssh_direct } = src
       for (const dst of host_li) {
-        const { id: dst_id, inbound_udp } = dst
-        if (src_id === dst_id || !inbound_udp || outbound_block.has(dst_id)) {
+        const { id: dst_id } = dst
+        if (src_id === dst_id) {
+          continue
+        }
+        const reason = pairBlockedReason(src, dst)
+        if (reason) {
+          blocked_li.push({ src: src_id, dst: dst_id, reason })
           continue
         }
         pair_li.push({
@@ -45,18 +66,7 @@ const BENCH_DIR = import.meta.dirname,
     }
     return {
       pair_li,
-      blocked_li: host_li.flatMap(({ id: src_id, outbound_block }) =>
-        host_li
-          .filter(
-            ({ id: dst_id, inbound_udp }) =>
-              src_id !== dst_id && (!inbound_udp || outbound_block.has(dst_id))
-          )
-          .map(({ id: dst_id, inbound_udp }) => ({
-            src: src_id,
-            dst: dst_id,
-            reason: inbound_udp ? REASON_OUTBOUND_BLOCKED : REASON_INBOUND_CLOSED
-          }))
-      ),
+      blocked_li,
       host_map
     }
   },
@@ -82,6 +92,8 @@ const BENCH_DIR = import.meta.dirname,
       rsync_timeout_ms: asNum(raw.rsync_timeout_ms, 30000),
       svg_alt: raw.svg_alt ?? 'msync 多主机公网传输性能对比',
       readme_path: resolve(REPO_ROOT, raw.readme_rel ?? 'msync/i18n/zh/README.md'),
+      overview_path: resolve(REPO_ROOT, raw.overview_rel ?? 'msync/i18n/zh/bench/overview.md'),
+      detail_path: resolve(REPO_ROOT, raw.detail_rel ?? 'msync/i18n/zh/bench/detail.md'),
       host_li,
       host_map,
       pair_li,

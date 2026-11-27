@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use mpath_cc::MSS_BYTE;
 
 use super::{
@@ -67,6 +68,11 @@ pub(crate) fn collect_pto(session: &mut MpSession, now: Instant) {
       else {
         continue;
       };
+      if sent.is_unreliable() {
+        let slot = session.path_li.get(path_id).map_or(0, |p| p.slot);
+        session.queue_skip(SkipSeq { slot, seq: victim }, now);
+        continue;
+      }
       if sent.kind == PacketKind::Data {
         session.credit_wnd(u64::from(sent.size));
         if let Some(path) = session.path_li.get_mut(path_id) {
@@ -470,6 +476,106 @@ pub(crate) fn flush_rtx<S: TxSink>(
   }
 }
 
+/// Unreliable low-latency application datagrams: preempts stream traffic and
+/// never retransmits on loss.
+pub(crate) fn flush_dgram<S: TxSink>(
+  session: &mut MpSession,
+  txo: &mut TxOut<S>,
+  now: Instant,
+  budget: &mut LaneBudget,
+) {
+  if !session.is_active() {
+    return;
+  }
+  let mut ack = AckFrame::new(0, 0, 0);
+  for _ in 0..TX_PKT_MAX {
+    if txo.blocked() {
+      return;
+    }
+    let Some(data) = session.pending_dgram.front() else {
+      return;
+    };
+    let body_len = 3 + data.len();
+    let need = HEADER_LEN + body_len;
+    let Some(path_id) = best_path(session, StreamClass::Control, need, now, budget, false) else {
+      return;
+    };
+    let path_mtu = usize::from(session.path_li[path_id].mtu).min(usize::from(session.peer_mtu()));
+    if path_mtu < need {
+      session.pending_dgram.pop_front();
+      continue;
+    }
+    let Some(data) = session.pending_dgram.pop_front() else {
+      return;
+    };
+    let Ok(len_u16) = u16::try_from(data.len()) else {
+      continue;
+    };
+    let has_ack = session.path_li[path_id].rcv.ack_due && path_mtu >= need + ACK_RESERVE;
+    if has_ack {
+      build_ack_into(session, path_id, now, &mut ack);
+    }
+    let wire_cap = if has_ack {
+      (need + ACK_RESERVE).min(path_mtu)
+    } else {
+      need
+    };
+    let ts = session.ts_us(now);
+    let conv = session.conv();
+    let (seq, slot) = {
+      let path = &session.path_li[path_id];
+      (path.seq, path.slot)
+    };
+    let header = Header::new(PacketKind::Datagram, conv, seq, ts).with_slot(slot);
+    let mut encoded_ack = false;
+    let ack_has_holes = has_ack && (ack.gap_bitmap != 0 || ack.nack_cnt > 0);
+    let emitted = session
+      .emit_encoded(path_id, wire_cap, false, now, txo, |w| {
+        header.encode(w)?;
+        w.u8(PacketKind::Datagram.to_u8())?;
+        w.u16_be(len_u16)?;
+        w.buf(&data)?;
+        if has_ack {
+          let saved = w.position();
+          if w.u8(PacketKind::Ack.to_u8()).is_ok() && ack.encode(w).is_ok() {
+            encoded_ack = true;
+          } else {
+            w.rewind(saved);
+          }
+        }
+        Ok(())
+      })
+      .is_some();
+    if !emitted {
+      session.pending_dgram.push_front(data);
+      return;
+    }
+    let _ = session.path_li[path_id].next_seq();
+    if encoded_ack {
+      session.note_ack_sent(path_id, ack_has_holes, now);
+    }
+    let size = need.min(u16::MAX as usize) as u16;
+    if let Some(path) = session.path_li.get_mut(path_id) {
+      path.spend_ctl(u64::try_from(body_len).unwrap_or(0));
+      path
+        .lane_of_mut(StreamClass::Control)
+        .on_sent_at(u64::from(size), now);
+      path.track_sent(
+        seq,
+        SentPacket::new(
+          PacketKind::Datagram,
+          StreamClass::Control,
+          size,
+          SentBody::Raw(Bytes::new()),
+          now,
+          ts,
+        )
+        .with_unreliable(),
+      );
+    }
+  }
+}
+
 /// Fresh data, strict `Control > Highspeed > Smooth` priority with the
 /// anti-starvation floor for `Smooth`.
 pub(crate) fn flush_data<S: TxSink>(
@@ -559,7 +665,9 @@ fn send_lane<S: TxSink>(
     .max(data_body_len);
   let wire_cap = HEADER_LEN + (data_body_len + ACK_RESERVE).min(mtu_body_cap);
   let mut ack = AckFrame::new(0, 0, 0);
-  let has_ack = session.path_li[path_id].rcv.ack_due;
+  // Keep full-MTU packets uniform while more queued data remains so GSO trains stay coalesced.
+  let has_ack = session.path_li[path_id].rcv.ack_due
+    && (payload_len < payload_budget || !session.has_pending(class));
   if has_ack {
     build_ack_into(session, path_id, now, &mut ack);
   }

@@ -1,7 +1,7 @@
 [package]
 name = "mpath-core"
 homepage.workspace = true
-description = "Standalone sans-I/O multipath multi-carrier ARQ protocol state machine and POSIX poll driver."
+description = "Standalone sans-I/O multipath multi-carrier ARQ protocol state machine."
 keywords = ["multipath", "transport", "arq", "sans-io", "networking"]
 categories = ["network-programming"]
 version.workspace = true

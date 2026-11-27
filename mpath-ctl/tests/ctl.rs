@@ -11,8 +11,8 @@ use std::{
 use aok::{OK, Void};
 use mpath_codec::{Decode, Encode, Reader, Writer};
 use mpath_ctl::{
-  ControlBootstrap, ControlChannel, ControlMsg, EndpointKind, Error, NS_CUSTOM, NS_PUNCH,
-  NS_PUNCH_CONE, NS_PUNCH_SYM, NS_PUNCH_TCP, NS_SESSION, PeerEndpoint, Result,
+  ControlChannel, ControlMsg, EndpointKind, Error, NS_CUSTOM, NS_PUNCH, NS_PUNCH_CONE,
+  NS_PUNCH_SYM, NS_PUNCH_TCP, NS_SESSION, PeerEndpoint, Result,
 };
 
 #[ctor::ctor(unsafe)]
@@ -62,34 +62,6 @@ impl ControlChannel for MemChannel {
   }
 }
 
-struct MemBootstrap {
-  accept_q: Rc<RefCell<VecDeque<MemChannel>>>,
-}
-
-impl ControlBootstrap for MemBootstrap {
-  type Channel = MemChannel;
-
-  async fn connect(&self, peer: &PeerEndpoint) -> Result<Self::Channel> {
-    let a_to_b = Rc::new(RefCell::new(VecDeque::new()));
-    let b_to_a = Rc::new(RefCell::new(VecDeque::new()));
-    let srv_side = MemChannel {
-      remote: PeerEndpoint::yggdrasil(b"node-a"),
-      tx: Rc::clone(&b_to_a),
-      rx: Rc::clone(&a_to_b),
-    };
-    self.accept_q.borrow_mut().push_back(srv_side);
-    Ok(MemChannel {
-      remote: peer.clone(),
-      tx: a_to_b,
-      rx: b_to_a,
-    })
-  }
-
-  async fn accept(&self) -> Result<Self::Channel> {
-    self.accept_q.borrow_mut().pop_front().ok_or(Error::Closed)
-  }
-}
-
 #[test]
 fn codec_and_namespaces_roundtrip() -> Void {
   for ep in [
@@ -133,13 +105,20 @@ fn codec_and_namespaces_roundtrip() -> Void {
 }
 
 #[test]
-fn mem_bootstrap_exchanges_control_msg() -> Void {
-  let bs = MemBootstrap {
-    accept_q: Rc::new(RefCell::new(VecDeque::new())),
-  };
+fn mem_channel_exchanges_control_msg() -> Void {
+  let a_to_b = Rc::new(RefCell::new(VecDeque::new()));
+  let b_to_a = Rc::new(RefCell::new(VecDeque::new()));
   let peer = PeerEndpoint::veilid(b"peer-b");
-  let cli = block_ready(bs.connect(&peer))?;
-  let srv = block_ready(bs.accept())?;
+  let cli = MemChannel {
+    remote: peer.clone(),
+    tx: Rc::clone(&a_to_b),
+    rx: Rc::clone(&b_to_a),
+  };
+  let srv = MemChannel {
+    remote: PeerEndpoint::yggdrasil(b"node-a"),
+    tx: b_to_a,
+    rx: a_to_b,
+  };
 
   assert_eq!(cli.remote_endpoint(), &peer);
   let outbound = ControlMsg::new(0x0101, 7, vec![0xAA, 0xBB]);

@@ -28,6 +28,14 @@ pub(crate) const LT_HALF_SPAN_CEIL: Duration = Duration::from_millis(50);
 pub(crate) const LT_LIVE_SPAN_FLOOR: Duration = Duration::from_millis(20);
 pub(crate) const LT_LIVE_MIN_BYTE: u64 = 16 * MSS_BYTE;
 pub(crate) const STARTUP_QUEUE_LOSS_PPM: u32 = 50_000;
+/// Shallow-queue policer Startup exit threshold when loss spikes or bw stalls.
+pub(crate) const STARTUP_POLICER_LOSS_PPM: u32 = 200_000;
+/// Upper random-loss threshold above which pacing boost turns off to avoid collapse.
+pub(crate) const RANDOM_LOSS_MAX_PPM: u32 = 260_000;
+/// Round-to-round loss spike above which loss is treated as policer/congestion cliff.
+pub(crate) const RANDOM_LOSS_SPIKE_DELTA_PPM: i32 = 80_000;
+/// Consecutive loss events within one round that disable random-loss speed boost.
+pub(crate) const RANDOM_LOSS_REPEAT_MAX: u32 = 2;
 const FULL_BW_GROWTH_NUM: u64 = 5;
 const FULL_BW_GROWTH_DEN: u64 = 4;
 pub(crate) const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);

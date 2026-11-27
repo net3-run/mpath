@@ -86,7 +86,7 @@ pub(crate) async fn apply_manifest_entry_li<L: AsyncLink<SlabPage> + 'static, A:
       ctx.discard_early_data_for_path(&path);
       async_write_atomic(&ctx.root, &rel, Bytes::new(), random_nonce()?).await?;
       let fs_path = rel_to_fs_path(&ctx.root, &rel)?;
-      set_file_mtime(&fs_path, remote.lengthy.entry.timestamp.as_u64())?;
+      set_file_mtime(&fs_path, remote.lengthy.entry.timestamp.as_u64()).await?;
       let mut complete = remote.clone();
       complete.lengthy.set_available(0);
       ctx.catalog.put(complete);

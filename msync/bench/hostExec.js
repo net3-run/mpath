@@ -51,7 +51,12 @@ const CLEAN_KEEP = 0,
     }
   },
   remoteCmd = (cmd) =>
-    'printf %s ' + Buffer.from(cmd, 'utf8').toString('base64') + ' | base64 -d | sh',
+    "sh -c 'printf %s " +
+    Buffer.from(
+      'export PATH="/opt/homebrew/bin:/opt/bun/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"\n' + cmd,
+      'utf8'
+    ).toString('base64') +
+    " | (base64 -d 2>/dev/null || base64 -D) | sh'",
   hostRun = async (host, cmd, timeout_ms = 180000) => {
     const { ssh } = host,
       argv = ssh
@@ -93,20 +98,14 @@ const CLEAN_KEEP = 0,
     return out.split(/\s+/)[0]
   },
   treeSha256 = async (host, dir_path) => {
-    const py =
-        'import os,hashlib;root=' +
-        JSON.stringify(dir_path) +
-        ';h=hashlib.sha256();items=[]\n' +
-        'for r,d,fs in os.walk(root):\n' +
-        '  d[:]=sorted(x for x in d if x!=".msync")\n' +
-        '  for fn in sorted(fs):\n' +
-        '    p=os.path.join(r,fn);rel=os.path.relpath(p,root)\n' +
-        '    items.append((rel,hashlib.sha256(open(p,"rb").read()).hexdigest()))\n' +
-        'items.sort()\n' +
-        'for rel,fh in items:h.update((rel+":"+fh+"\\n").encode())\n' +
-        'print(len(items),h.hexdigest())',
-      out = await hostMust(host, 'python3 -c ' + shQuote(py))
-    return out
+    const cmd =
+      'cd ' +
+      shQuote(dir_path) +
+      ' && tmp=$(mktemp) && find . -path "*/.msync" -prune -o -type f -print | sed "s|^\\./||" | LC_ALL=C sort > "$tmp"' +
+      ' && cnt=$(wc -l < "$tmp" | tr -d " ")' +
+      ' && h=$(while IFS= read -r rel; do fh=$( (command -v sha256sum >/dev/null && sha256sum "$rel" || shasum -a 256 "$rel") | awk \'{print $1}\'); printf "%s:%s\\n" "$rel" "$fh"; done < "$tmp" | (command -v sha256sum >/dev/null && sha256sum || shasum -a 256) | awk \'{print $1}\')' +
+      ' && rm -f "$tmp" && printf "%s %s\\n" "$cnt" "$h"'
+    return hostMust(host, cmd)
   },
   pidStopLines = (pid_file) => [
     'pid=$(cat ' + shQuote(pid_file) + ' 2>/dev/null || true)',
@@ -178,9 +177,7 @@ const CLEAN_KEEP = 0,
       log_file = work_root + '/srv.log',
       script = [
         ...pidStopLines(pid_file),
-        'pkill -f ' +
-          shQuote(work_root + '/bin/[m]sync serve') +
-          ' 2>/dev/null || true',
+        'pkill -f ' + shQuote(work_root + '/bin/[m]sync serve') + ' 2>/dev/null || true',
         'rm -f ' + shQuote(pid_file) + ' ' + shQuote(log_file)
       ].join('\n')
     await hostRun(host, script, 15000)
@@ -250,8 +247,11 @@ const CLEAN_KEEP = 0,
     await hostRun(host, script, 15000)
   },
   hostProcKill = async (host, pattern, timeout_ms = 15000) =>
-    hostRun(host, 'pkill -f ' + shQuote(pattern) + ' 2>/dev/null || true', timeout_ms)
-      .catch(() => [0, '', '']),
+    hostRun(host, 'pkill -f ' + shQuote(pattern) + ' 2>/dev/null || true', timeout_ms).catch(() => [
+      0,
+      '',
+      ''
+    ]),
   hostClean = async (host, fallback_work_root) => {
     const { id, ssh } = host,
       work_root = host.work_root || fallback_work_root,
@@ -324,5 +324,6 @@ export {
   serveStop,
   shQuote,
   shaAssert,
+  spawnProc,
   treeSha256
 }

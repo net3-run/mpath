@@ -53,6 +53,18 @@ impl MpSession {
     )
   }
 
+  /// Debug: congestion modes of `(lane[0], lane[1])` on `path_id`.
+  #[must_use]
+  pub fn debug_lane_mode(
+    &self,
+    path_id: usize,
+  ) -> Option<(mpath_cc::CongestionMode, mpath_cc::CongestionMode)> {
+    self
+      .path_li
+      .get(path_id)
+      .map(|p| (p.lane[0].mode(), p.lane[1].mode()))
+  }
+
   /// Debug: total queued reassembly blocks across all streams.
   #[must_use]
   pub fn debug_block_cnt(&self) -> usize {

@@ -6,7 +6,7 @@ use std::{
 };
 
 use ihash::{HashMap, HashMapExt, HashSet};
-use mpath_codec::{Decode, Encode, Error as CodecError, Reader, Writer, varint};
+use mpath_codec::{Decode, Encode, Error as CodecError, Reader, varint};
 
 use crate::{
   Error, Result,
@@ -30,15 +30,6 @@ pub struct SyncScope {
 }
 
 impl SyncScope {
-  /// Full scope across all subspaces, paths, and timestamps.
-  #[must_use]
-  pub fn full() -> Self {
-    Self {
-      area: Area::full(),
-      interest: PrivateInterest::new(None, Path::root()),
-    }
-  }
-
   /// Scope restricted to `path_prefix` (and optional `subspace`).
   #[must_use]
   pub fn for_prefix(path_prefix: Path, subspace: Option<SubspaceId>) -> Self {
@@ -63,12 +54,6 @@ impl SyncScope {
   #[must_use]
   pub fn includes_path(&self, path: &Path) -> bool {
     self.area.path_prefix.is_prefix_of(path)
-  }
-
-  /// True when `entry` satisfies all 3D area bounds and interest filter.
-  #[must_use]
-  pub fn includes_entry(&self, entry: &Entry) -> bool {
-    self.area.contains_entry(entry) && self.interest.includes_entry(entry)
   }
 }
 
@@ -122,18 +107,18 @@ impl BaselineMap {
     for path in self.digest_map.keys() {
       cap += varint::encoded_len(path.len() as u64) + path.len() + size_of::<PayloadDigest>();
     }
-    let mut buf = vec![0u8; cap];
-    let mut w = Writer::new(&mut buf);
-    let _ = w.buf(&BASELINE_MAGIC);
-    let _ = w.u8(BASELINE_VERSION);
-    let _ = w.varint(self.digest_map.len() as u64);
-    for (path, digest) in &self.digest_map {
-      let _ = path.encode(&mut w);
-      let _ = digest.encode(&mut w);
-    }
-    let pos = w.position();
-    buf.truncate(pos);
-    buf
+    let res = mpath_codec::encode_vec_uninit(cap, |w| {
+      w.buf(&BASELINE_MAGIC)?;
+      w.u8(BASELINE_VERSION)?;
+      w.varint(self.digest_map.len() as u64)?;
+      for (path, digest) in &self.digest_map {
+        path.encode(w)?;
+        digest.encode(w)?;
+      }
+      Ok(())
+    });
+    debug_assert!(res.is_ok(), "BaselineMap::to_bytes exceeded reserved cap");
+    res.unwrap_or_default()
   }
 
   /// Deserializes a baseline map from raw bytes.

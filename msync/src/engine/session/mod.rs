@@ -102,7 +102,7 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
     if entry.lengthy.entry.payload_len == 0 {
       async_write_atomic(&self.cfg.root, &rel, Bytes::new(), random_nonce()?).await?;
       let fs_path = rel_to_fs_path(&self.cfg.root, &rel)?;
-      set_file_mtime(&fs_path, entry.lengthy.entry.timestamp.as_u64())?;
+      set_file_mtime(&fs_path, entry.lengthy.entry.timestamp.as_u64()).await?;
       self.ctx.catalog.set_available(path, 0);
       self
         .ctx

@@ -1,9 +1,8 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-//! Decoupled control-plane bootstrap and messaging abstractions.
+//! Decoupled control-plane messaging abstractions.
 //!
-//! Overlay or relay providers (Yggdrasil, Mycelium, Veilid, TCP/WebSocket
-//! relays) implement [`ControlBootstrap`] and [`ControlChannel`], passing
+//! Overlay or relay providers implement [`ControlChannel`], passing
 //! [`ControlMsg`] envelopes without knowing NAT, punching, or data-plane types.
 
 mod channel;
@@ -11,7 +10,7 @@ mod endpoint;
 mod error;
 mod msg;
 
-pub use channel::{ControlBootstrap, ControlChannel};
+pub use channel::ControlChannel;
 pub use endpoint::{EndpointKind, MAX_ENDPOINT_LEN, PeerEndpoint};
 pub use error::{Error, Result};
 pub use msg::{

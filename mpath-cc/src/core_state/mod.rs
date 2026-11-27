@@ -98,7 +98,7 @@ impl CoreState {
 
   /// Storage capacity of the pacing token bucket, scaled smoothly to 2 ms at
   /// `pacing_rate` (floored at 4 MSS for GSO efficiency) so shallow ISP buckets
-  /// are never slammed by full 32 KiB cold bursts.
+  /// are never slammed by full `DEFAULT_BURST_BYTE_MAX` cold bursts.
   #[must_use]
   #[inline]
   pub fn bucket_cap(&self) -> u64 {

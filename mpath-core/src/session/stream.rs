@@ -96,6 +96,12 @@ impl MpSession {
     };
     self.register_peer_addr(remote);
     let mut path = LinkPath::new(link_idx, remote, slot, mtu, caps, &self.cfg, now);
+    if !path.reliable
+      && let Some(mode) = self.cc_mode
+    {
+      path.lane[0].switch_mode(mode, now);
+      path.lane[1].switch_mode(mode, now);
+    }
     path.validated = self.role == super::Role::Client;
     self.path_li.push(path);
     Ok(self.path_li.len() - 1)

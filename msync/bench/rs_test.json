@@ -1,0 +1,52 @@
+{
+  "generated_at": "2026-11-27",
+  "host_li": [
+    {
+      "host": "local",
+      "platform": "Arch Linux x86_64",
+      "builder": "local",
+      "qio": "PASS",
+      "mpath": "PASS"
+    },
+    { "host": "m2", "platform": "macOS arm64", "builder": "m2", "qio": "PASS", "mpath": "PASS" },
+    { "host": "n1", "platform": "Ubuntu arm64", "builder": "n1", "qio": "PASS", "mpath": "PASS" },
+    { "host": "c1", "platform": "NixOS x86_64", "builder": "c1", "qio": "PASS", "mpath": "PASS" },
+    { "host": "c2", "platform": "NixOS x86_64", "builder": "c2", "qio": "PASS", "mpath": "PASS" },
+    { "host": "c3", "platform": "NixOS x86_64", "builder": "c3", "qio": "PASS", "mpath": "PASS" },
+    {
+      "host": "sea",
+      "platform": "Ubuntu x86_64",
+      "builder": "local",
+      "qio": "PASS",
+      "mpath": "PASS"
+    },
+    {
+      "host": "s1",
+      "platform": "NixOS x86_64",
+      "builder": "local",
+      "qio": "PASS",
+      "mpath": "PASS"
+    },
+    {
+      "host": "winyx",
+      "platform": "Windows x86_64",
+      "builder": "winyx",
+      "qio": "PASS",
+      "mpath": "PASS"
+    },
+    {
+      "host": "warm",
+      "platform": "Windows arm64",
+      "builder": "local",
+      "qio": "PASS",
+      "mpath": "PASS"
+    },
+    {
+      "host": "6t",
+      "platform": "NixOS arm64 (Android)",
+      "builder": "local",
+      "qio": "PASS",
+      "mpath": "PASS"
+    }
+  ]
+}

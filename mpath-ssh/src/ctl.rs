@@ -5,10 +5,7 @@ use std::{
 };
 
 use mpath_codec::{decode_exact, encode_u32_framed};
-use mpath_ctl::{
-  ControlBootstrap, ControlChannel, ControlMsg, Error as MpathCtlError, MAX_MSG_PAYLOAD,
-  PeerEndpoint,
-};
+use mpath_ctl::{ControlChannel, ControlMsg, MAX_MSG_PAYLOAD, PeerEndpoint};
 use qio::{
   chan::{AsyncRx, MAsyncTx, mpsc},
   sync::Mutex,
@@ -16,9 +13,7 @@ use qio::{
 
 use crate::{
   Error, Result,
-  auth::SshAuthConfig,
-  client::{SshClient, SshExecChannel, SshExecReader, SshExecWriter},
-  config::SshTarget,
+  client::{SshExecChannel, SshExecReader, SshExecWriter},
   error::to_ctl_err,
 };
 
@@ -183,52 +178,6 @@ impl ControlChannel for SshControlChannel {
     let mut guard = self.tx.lock().await;
     let _ = guard.send_eof().await;
     guard.close().await.map_err(to_ctl_err)
-  }
-}
-
-/// [`ControlBootstrap`] spawning a remote `exec` command over pure-Rust `qio` SSH.
-pub struct SshControlBootstrap {
-  pub target: SshTarget,
-  pub auth: SshAuthConfig,
-  pub remote_bin: String,
-  pub remote_cmd: String,
-}
-
-impl SshControlBootstrap {
-  #[must_use]
-  pub fn new(
-    target: SshTarget,
-    auth: SshAuthConfig,
-    remote_bin: String,
-    remote_cmd: String,
-  ) -> Self {
-    Self {
-      target,
-      auth,
-      remote_bin,
-      remote_cmd,
-    }
-  }
-}
-
-impl ControlBootstrap for SshControlBootstrap {
-  type Channel = SshControlChannel;
-
-  async fn connect(&self, peer: &PeerEndpoint) -> mpath_ctl::Result<Self::Channel> {
-    let client = SshClient::connect(&self.target, &self.auth)
-      .await
-      .map_err(to_ctl_err)?;
-    let chan = client.exec(&self.remote_cmd).await.map_err(to_ctl_err)?;
-    SshControlChannel::handshake(chan, peer.clone(), self.remote_bin.clone())
-      .await
-      .map_err(to_ctl_err)
-  }
-
-  async fn accept(&self) -> mpath_ctl::Result<Self::Channel> {
-    Err(MpathCtlError::Io(io::Error::new(
-      io::ErrorKind::Unsupported,
-      "ssh control bootstrap only supports outbound dial",
-    )))
   }
 }
 

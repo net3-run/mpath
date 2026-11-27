@@ -1,0 +1,29 @@
+[package]
+name = "mpath-obfs"
+description = "Zero-encryption ihash packet obfuscation and O(1) session demultiplexing for mpath."
+keywords = ["obfuscation", "ihash", "mpath", "networking", "demux"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+ihash.workspace = true
+mpath-link = { version = "0.1.0", path = "../mpath-link" }
+thiserror = "2.0.21"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+aes-gcm = "0.11.1"
+aok = "0.1.18"
+criterion = { version = "0.8.2", default-features = false }
+ctor = "1.0.14"
+log_init = "0.1.40"
+
+[[bench]]
+name = "obfs_hotpath"
+harness = false

@@ -1,4 +1,4 @@
-use std::mem::MaybeUninit;
+use std::{mem::MaybeUninit, ptr};
 
 use mpath_link::OwnedBuf;
 use qio::buf::{BufPool, IoBuf, IoBufMut, PoolCfg, PooledBuf, SetLen, SizeClass};
@@ -32,11 +32,12 @@ impl SlabPage {
       "SlabPage copy_from ({n}) exceeds capacity ({cap})"
     );
     let uninit = IoBufMut::as_uninit(&mut self.buf);
-    for (dst, &byte) in uninit[..n].iter_mut().zip(src) {
-      dst.write(byte);
+    // SAFETY: `n <= cap <= uninit.len()` was asserted above; `src` is valid for
+    // `n` bytes and cannot overlap the heap/arena buffer inside `self.buf`.
+    unsafe {
+      ptr::copy_nonoverlapping(src.as_ptr(), uninit.as_mut_ptr().cast::<u8>(), n);
+      self.buf.set_len(n);
     }
-    // SAFETY: all `n` bytes in `0..n` were initialized above before updating `len`.
-    unsafe { self.buf.set_len(n) };
   }
 
   /// Clamps initialized bytes to `len` when `len < self.len()`.
@@ -209,12 +210,12 @@ impl OwnedBuf for SlabPage {
     );
     let uninit = IoBufMut::as_uninit(&mut self.buf);
     uninit.copy_within(0..old_len, p_len);
-    for (dst, &byte) in uninit[..p_len].iter_mut().zip(prefix) {
-      dst.write(byte);
+    // SAFETY: `p_len + old_len <= self.capacity() == uninit.len()` was asserted
+    // above, `prefix` does not overlap `self.buf`, and `p_len..new_len` was shifted above.
+    unsafe {
+      ptr::copy_nonoverlapping(prefix.as_ptr(), uninit.as_mut_ptr().cast::<u8>(), p_len);
+      self.buf.set_len(new_len);
     }
-    // SAFETY: `0..p_len` was just written and `p_len..new_len` holds the shifted
-    // initialized prefix, so `0..new_len` is completely initialized.
-    unsafe { self.buf.set_len(new_len) };
   }
 }
 

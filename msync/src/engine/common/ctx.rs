@@ -379,7 +379,7 @@ impl TransferCtx {
       let _ = async_remove_optional(part_path).await;
       return Err(err);
     }
-    set_file_mtime(target_path, mtime_ns)
+    set_file_mtime(target_path, mtime_ns).await
   }
 
   /// Prepares a staging file for a large-file download using `DeltaPlan`,

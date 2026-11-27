@@ -20,7 +20,7 @@ use crate::{
   },
   proto::SyncFrame,
   slab::PackBatchEntry,
-  space::{rel_to_fs_path, rel_to_fs_path_cached, willow_to_rel_path},
+  space::{rel_to_fs_path_cached, willow_to_rel_path},
 };
 
 struct PendingSmallFile {
@@ -51,7 +51,7 @@ impl TransferCtx {
   ) -> Result<()> {
     let handle = conn.handle();
     let rel = willow_to_rel_path(&entry.lengthy.entry.path);
-    let fs_path = rel_to_fs_path(&self.root, &rel)?;
+    let fs_path = rel_to_fs_path_cached(&self.root, &rel, &mut self.verified_dir_set)?;
     let file = OpenOpt::new().read(true).open(&fs_path).await?;
     let max_inflight = 16usize;
     let mut inflight: HashSet<u64> = HashSet::with_capacity(max_inflight);
@@ -281,7 +281,7 @@ impl TransferCtx {
     result
   }
 
-  pub(crate) fn record_packed_entry(
+  pub(crate) async fn record_packed_entry(
     &mut self,
     lookup_path: &WillowPath,
     write_path: WillowPath,
@@ -289,7 +289,7 @@ impl TransferCtx {
     meta: &PackBatchEntry,
     subspace_fallback: SubspaceId,
   ) -> Result<()> {
-    let fs_path = rel_to_fs_path(&self.root, &write_rel)?;
+    let fs_path = rel_to_fs_path_cached(&self.root, &write_rel, &mut self.verified_dir_set)?;
     let catalog_entry = if let Some(remote) = self.remote_meta_map.get(lookup_path) {
       let mut cloned = remote.clone();
       cloned.lengthy.entry.path = write_path;
@@ -318,7 +318,7 @@ impl TransferCtx {
         chunk_li: empty_chunk_li(),
       },
     );
-    set_file_mtime(&fs_path, meta.mtime_ns)?;
+    set_file_mtime(&fs_path, meta.mtime_ns).await?;
     Ok(())
   }
 
@@ -404,13 +404,15 @@ impl TransferCtx {
 
     let mut applied_li = Vec::with_capacity(meta_li.len());
     for (entry_meta, willow_path) in meta_li {
-      self.record_packed_entry(
-        &willow_path,
-        willow_path.clone(),
-        entry_meta.rel_path.clone(),
-        entry_meta,
-        subspace_fallback,
-      )?;
+      self
+        .record_packed_entry(
+          &willow_path,
+          willow_path.clone(),
+          entry_meta.rel_path.clone(),
+          entry_meta,
+          subspace_fallback,
+        )
+        .await?;
       applied_li.push(willow_path);
     }
     Ok(PackApply::Applied(applied_li))

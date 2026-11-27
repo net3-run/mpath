@@ -13,8 +13,6 @@ use crate::{
   model::{PayloadDigest, decode_bytes, decode_vec, encode_bytes, encode_vec},
 };
 
-/// Target size for consolidated small-file super-slabs (256 KiB).
-pub const PACK_BATCH_TARGET: usize = 256 * 1024;
 /// Maximum encoded size for a single `PackBatch` super-slab (512 KiB).
 pub const PACK_BATCH_MAX: usize = 512 * 1024;
 /// Maximum decompressed frame limit for safety (16 MiB).
@@ -105,12 +103,9 @@ impl PackBatch {
   /// Serializes the batch into a single contiguous byte vector.
   #[must_use]
   pub fn to_bytes(&self) -> Vec<u8> {
-    let mut buf = vec![0u8; self.encoded_len()];
-    let mut w = Writer::new(&mut buf);
-    let _ = self.encode(&mut w);
-    let pos = w.position();
-    buf.truncate(pos);
-    buf
+    let res = mpath_codec::encode_vec_uninit(self.encoded_len(), |w| self.encode(w));
+    debug_assert!(res.is_ok(), "PackBatch::to_bytes exceeded encoded_len()");
+    res.unwrap_or_default()
   }
 
   /// Parses a batch from raw uncompressed bytes.
@@ -188,27 +183,26 @@ impl PackBatch {
       + meta_len
       + varint::encoded_len(body_len as u64)
       + body_len;
-    let mut buf = vec![0u8; total_len];
-    let mut w = Writer::new(&mut buf);
-    w.u8(PACK_BATCH_VERSION)?;
-    w.varint(item_li.len() as u64)?;
-    let mut offset = 0usize;
-    for (rel_path, mtime_ns, digest, data) in item_li {
-      let len = u32::try_from(data.len()).map_err(|_| Error::PackBatchOverflow)?;
-      let start = u32::try_from(offset).map_err(|_| Error::PackBatchOverflow)?;
-      rel_path.encode(&mut w)?;
-      w.u64_be(*mtime_ns)?;
-      digest.encode(&mut w)?;
-      w.u32_be(start)?;
-      w.u32_be(len)?;
-      offset += data.len();
-    }
-    w.varint(body_len as u64)?;
-    for (_, _, _, data) in item_li {
-      w.buf(data)?;
-    }
-    let pos = w.position();
-    buf.truncate(pos);
+    let buf = mpath_codec::encode_vec_uninit(total_len, |w| {
+      w.u8(PACK_BATCH_VERSION)?;
+      w.varint(item_li.len() as u64)?;
+      let mut offset = 0usize;
+      for (rel_path, mtime_ns, digest, data) in item_li {
+        let len = u32::try_from(data.len()).map_err(|_| CodecError::BufferFull)?;
+        let start = u32::try_from(offset).map_err(|_| CodecError::BufferFull)?;
+        rel_path.encode(w)?;
+        w.u64_be(*mtime_ns)?;
+        digest.encode(w)?;
+        w.u32_be(start)?;
+        w.u32_be(len)?;
+        offset += data.len();
+      }
+      w.varint(body_len as u64)?;
+      for (_, _, _, data) in item_li {
+        w.buf(data)?;
+      }
+      Ok(())
+    })?;
     Ok(buf)
   }
 }

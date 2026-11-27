@@ -1,3 +1,5 @@
+use std::mem::MaybeUninit;
+
 use crate::{Error, Result};
 
 /// Maximum encoded byte width of a 64-bit unsigned varint.
@@ -11,7 +13,7 @@ pub const fn encoded_len(value: u64) -> usize {
   bit_len.div_ceil(7)
 }
 
-/// Writes a canonical unsigned LEB128 varint and returns bytes written.
+/// Writes a canonical unsigned LEB128 varint into `out` and returns bytes written.
 #[inline]
 pub fn encode(value: u64, out: &mut [u8]) -> Result<usize> {
   let need = encoded_len(value);
@@ -26,6 +28,24 @@ pub fn encode(value: u64, out: &mut [u8]) -> Result<usize> {
     pos += 1;
   }
   out[pos] = rest as u8;
+  Ok(pos + 1)
+}
+
+/// Writes a canonical unsigned LEB128 varint into uninitialized memory without zeroing first.
+#[inline]
+pub fn encode_uninit(value: u64, out: &mut [MaybeUninit<u8>]) -> Result<usize> {
+  let need = encoded_len(value);
+  if out.len() < need {
+    return Err(Error::BufferFull);
+  }
+  let mut rest = value;
+  let mut pos = 0;
+  while rest >= 0x80 {
+    out[pos].write((rest as u8) | 0x80);
+    rest >>= 7;
+    pos += 1;
+  }
+  out[pos].write(rest as u8);
   Ok(pos + 1)
 }
 

@@ -210,7 +210,9 @@ pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
           .await?;
           for (orig_path, write_willow, write_rel, meta) in commit_li {
             pending_small_pull_set.remove(&orig_path);
-            ctx.record_packed_entry(&orig_path, write_willow, write_rel, &meta, local_subspace)?;
+            ctx
+              .record_packed_entry(&orig_path, write_willow, write_rel, &meta, local_subspace)
+              .await?;
           }
         }
         SyncFrame::DataFrame {

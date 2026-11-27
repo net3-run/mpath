@@ -1,8 +1,10 @@
+use std::{mem::MaybeUninit, ptr, slice};
+
 use crate::{Error, Result, varint};
 
 /// Cursor over a mutable output buffer with zero-copy reservation and backfill helpers.
 pub struct Writer<'a> {
-  buf: &'a mut [u8],
+  buf: &'a mut [MaybeUninit<u8>],
   pos: usize,
   overflow: bool,
 }
@@ -11,6 +13,22 @@ impl<'a> Writer<'a> {
   #[must_use]
   #[inline]
   pub fn new(buf: &'a mut [u8]) -> Self {
+    let len = buf.len();
+    // SAFETY: `[u8]` and `[MaybeUninit<u8>]` have identical memory layout, and `Writer`
+    // only ever writes initialized bytes through `&mut [MaybeUninit<u8>]`.
+    let uninit =
+      unsafe { slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<MaybeUninit<u8>>(), len) };
+    Self {
+      buf: uninit,
+      pos: 0,
+      overflow: false,
+    }
+  }
+
+  /// Creates a cursor directly over uninitialized capacity without zero-filling first.
+  #[must_use]
+  #[inline]
+  pub fn from_uninit(buf: &'a mut [MaybeUninit<u8>]) -> Self {
     Self {
       buf,
       pos: 0,
@@ -49,17 +67,19 @@ impl<'a> Writer<'a> {
   #[must_use]
   #[inline]
   pub fn as_slice(&self) -> &[u8] {
-    &self.buf[..self.pos]
+    // SAFETY: every write method initializes `0..self.pos` before advancing `self.pos`.
+    unsafe { slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), self.pos) }
   }
 
   #[must_use]
   #[inline]
   pub fn finish(self) -> &'a mut [u8] {
-    &mut self.buf[..self.pos]
+    // SAFETY: every write method initializes `0..self.pos` before advancing `self.pos`.
+    unsafe { slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast::<u8>(), self.pos) }
   }
 
   #[inline]
-  fn take(&mut self, n: usize) -> Result<&mut [u8]> {
+  fn take(&mut self, n: usize) -> Result<&mut [MaybeUninit<u8>]> {
     let start = self.pos;
     let Some(end) = start.checked_add(n) else {
       self.overflow = true;
@@ -76,13 +96,13 @@ impl<'a> Writer<'a> {
   #[inline]
   pub fn reserve(&mut self, n: usize) -> Result<usize> {
     let start = self.pos;
-    self.take(n)?.fill(0);
+    self.take(n)?.fill(MaybeUninit::new(0));
     Ok(start)
   }
 
   #[inline]
   pub fn u8(&mut self, value: u8) -> Result<()> {
-    self.take(1)?[0] = value;
+    self.take(1)?[0].write(value);
     Ok(())
   }
 
@@ -130,40 +150,52 @@ impl<'a> Writer<'a> {
   pub fn varint(&mut self, value: u64) -> Result<()> {
     let need = varint::encoded_len(value);
     let slot = self.take(need)?;
-    varint::encode(value, slot)?;
+    varint::encode_uninit(value, slot)?;
     Ok(())
   }
 
   #[inline]
   pub fn buf(&mut self, value: &[u8]) -> Result<()> {
-    self.take(value.len())?.copy_from_slice(value);
+    let slot = self.take(value.len())?;
+    // SAFETY: `slot.len() == value.len()` and mutable borrow of `self.buf` cannot overlap `value`.
+    unsafe {
+      ptr::copy_nonoverlapping(value.as_ptr(), slot.as_mut_ptr().cast::<u8>(), value.len());
+    }
     Ok(())
   }
 
   #[must_use]
   #[inline]
   pub fn remaining_mut(&mut self) -> &mut [u8] {
-    &mut self.buf[self.pos..]
+    let rem = &mut self.buf[self.pos..];
+    rem.fill(MaybeUninit::new(0));
+    // SAFETY: every element in `rem` was initialized immediately above.
+    unsafe { slice::from_raw_parts_mut(rem.as_mut_ptr().cast::<u8>(), rem.len()) }
   }
 
   #[inline]
   pub fn advance(&mut self, n: usize) -> Result<()> {
-    self.take(n).map(|_| ())
+    self.take(n)?.fill(MaybeUninit::new(0));
+    Ok(())
+  }
+
+  #[inline]
+  fn fill_at(&mut self, at: usize, bytes: &[u8]) -> Result<()> {
+    let end = at.checked_add(bytes.len()).ok_or(Error::BufferFull)?;
+    let slot = self.buf.get_mut(at..end).ok_or(Error::BufferFull)?;
+    for (dst, &byte) in slot.iter_mut().zip(bytes) {
+      dst.write(byte);
+    }
+    Ok(())
   }
 
   #[inline]
   pub fn fill_u16_be(&mut self, at: usize, value: u16) -> Result<()> {
-    let end = at.checked_add(2).ok_or(Error::BufferFull)?;
-    let slot = self.buf.get_mut(at..end).ok_or(Error::BufferFull)?;
-    slot.copy_from_slice(&value.to_be_bytes());
-    Ok(())
+    self.fill_at(at, &value.to_be_bytes())
   }
 
   #[inline]
   pub fn fill_u32_be(&mut self, at: usize, value: u32) -> Result<()> {
-    let end = at.checked_add(4).ok_or(Error::BufferFull)?;
-    let slot = self.buf.get_mut(at..end).ok_or(Error::BufferFull)?;
-    slot.copy_from_slice(&value.to_be_bytes());
-    Ok(())
+    self.fill_at(at, &value.to_be_bytes())
   }
 }

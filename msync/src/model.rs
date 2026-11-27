@@ -82,15 +82,6 @@ pub fn payload_root(data: &[u8]) -> PayloadDigest {
   PayloadDigest::from(*blake3::hash(data).as_bytes())
 }
 
-/// Verifies `data` matches its expected root digest.
-pub fn verify_tree(data: &[u8], expect: PayloadDigest) -> Result<()> {
-  if payload_root(data) == expect {
-    Ok(())
-  } else {
-    Err(Error::DigestMismatch)
-  }
-}
-
 /// 32-byte node or workspace subspace identifier.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SubspaceId([u8; 32]);
@@ -670,15 +661,6 @@ impl PrivateInterest {
       subspace,
       path_prefix,
     }
-  }
-
-  #[must_use]
-  pub fn includes_entry(&self, entry: &Entry) -> bool {
-    let subspace_ok = match self.subspace {
-      None => true,
-      Some(sub) => entry.subspace == sub,
-    };
-    subspace_ok && self.path_prefix.is_prefix_of(&entry.path)
   }
 }
 

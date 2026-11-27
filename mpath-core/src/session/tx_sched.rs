@@ -516,7 +516,10 @@ pub(crate) fn next_timer(session: &MpSession, now: Instant) -> Option<Instant> {
       }
     }
   }
-  if session.is_active() {
+  if session.is_active() && !session.pending_dgram.is_empty() {
+    push!(now);
+  }
+  if session.is_active() && !session.cfg.idle_timeout.is_zero() {
     let idle_at = session.last_recv + session.cfg.idle_timeout;
     if idle_at > now {
       push!(idle_at);

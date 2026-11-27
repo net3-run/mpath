@@ -1,9 +1,9 @@
 //! Demonstrates parsing a remote SSH destination, resolving OpenSSH config rules,
-//! quoting remote server commands, and constructing `SshControlBootstrap`.
+//! quoting remote server commands, and preparing a target with `SshTarget`.
 
 use mpath_ssh::{
-  HostKeyPolicy, RemoteSpec, SshAuthConfig, SshControlBootstrap, SshTarget, parse_remote_spec,
-  parse_ssh_config, shell_quote,
+  HostKeyPolicy, RemoteSpec, SshAuthConfig, SshTarget, parse_remote_spec, parse_ssh_config,
+  shell_quote,
 };
 
 fn main() -> aok::Result<()> {
@@ -38,16 +38,12 @@ Host edge.example.com
   assert_eq!(target.hostname, "203.0.113.10");
   assert_eq!(target.port, 2222);
 
+  let _auth = SshAuthConfig::default();
   let remote_cmd = format!(
     "{} --server --dir {}",
     shell_quote("msync"),
     shell_quote(&path)
   );
-  let bootstrap =
-    SshControlBootstrap::new(target, SshAuthConfig::default(), "msync".into(), remote_cmd);
-  println!(
-    "target={} remote_cmd={}",
-    bootstrap.target.hostname, bootstrap.remote_cmd
-  );
+  println!("target={} remote_cmd={}", target.hostname, remote_cmd);
   aok::OK
 }

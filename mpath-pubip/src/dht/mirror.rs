@@ -1,12 +1,9 @@
 use std::{
   cell::RefCell,
-  future::poll_fn,
   io::Error as IoError,
   net::{IpAddr, SocketAddr},
-  pin::pin,
   rc::Rc,
   str::from_utf8,
-  task::Poll,
   time::{Duration, Instant},
 };
 
@@ -16,8 +13,8 @@ use mpath_doh::DohResolver;
 use qio::{
   buf::{AsyncReadRent, LocalBuf, LocalBufMut, WriteRentExt},
   dns::{AddrList, DnsCfg, Resolver},
-  net::NetCore,
-  req::{AlpnPolicy, Client},
+  net::{NetCore, try_current_net_core},
+  req::{AlpnPolicy, Client, parse_url},
   spawn_local,
   sync::{AbortSource, Notify},
   tcp::TcpStream,
@@ -96,12 +93,13 @@ pub async fn cold_start_v6_dht_node_li(doh: &DohResolver, budget: Duration) -> V
 
 fn build_client(host: &str, addr_li: AddrList, req_timeout: Duration) -> Result<Client> {
   let driver = try_current_driver().ok_or(Error::NoRuntime)?;
+  let net = try_current_net_core().ok_or(Error::NoRuntime)?;
   let mut host_map = HashMap::new();
   if !addr_li.is_empty() {
     host_map.insert(host.to_ascii_lowercase(), addr_li);
   }
   let resolver = Resolver::new(
-    NetCore::new(Rc::clone(&driver)),
+    net,
     DnsCfg::new()
       .with_host_map(host_map)
       .with_timeout(req_timeout),
@@ -125,7 +123,8 @@ async fn fetch_bytes(
   max_len: usize,
   wait: Duration,
 ) -> Result<Vec<u8>> {
-  let host = url_host(url).ok_or(Error::DhtProtocol)?;
+  let (auth, _) = parse_url(url).map_err(|_| Error::DhtProtocol)?;
+  let host = auth.host();
   let (v6, v4) = doh.resolve_dual(host).await;
   let mut addr_li = v6;
   addr_li.extend(v4);
@@ -193,9 +192,10 @@ async fn query_tracker_v6(
   info_hash: &[u8; 20],
   wait: Duration,
 ) -> Result<Vec<SocketAddr>> {
-  let Some(host) = url_host(tracker_base) else {
+  let Ok((auth, _)) = parse_url(tracker_base) else {
     return Err(Error::DhtProtocol);
   };
+  let host = auth.host();
   // Query AAAA first to prefer IPv6 tracker transport when announcing for IPv6 peers.
   let (v6, v4) = doh.resolve_dual(host).await;
   let mut addr_li = v6;
@@ -233,10 +233,9 @@ async fn harvest_bt_port_hint_li(
   peer_li: &[SocketAddr],
   budget: Duration,
 ) -> Vec<SocketAddr> {
-  let Some(driver) = try_current_driver() else {
+  let Some(core) = try_current_net_core() else {
     return Vec::new();
   };
-  let core = NetCore::new(driver);
   let out_li = Rc::new(RefCell::new(Vec::new()));
   let done_cnt = Rc::new(RefCell::new(0usize));
   let notify = Rc::new(Notify::new());
@@ -252,19 +251,9 @@ async fn harvest_bt_port_hint_li(
     let wake = Rc::clone(&notify);
     let st = Rc::clone(&stop);
     spawn_local(async move {
-      let mut pfut = pin!(timeout(per_peer, probe_single_bt_peer(c, peer, ih)));
-      let mut pstop = pin!(st.aborted());
-      let res = poll_fn(|cx| {
-        if pstop.as_mut().poll(cx).is_ready() {
-          return Poll::Ready(None);
-        }
-        match pfut.as_mut().poll(cx) {
-          Poll::Ready(Ok(Some(dht_addr))) => Poll::Ready(Some(dht_addr)),
-          Poll::Ready(_) => Poll::Ready(None),
-          Poll::Pending => Poll::Pending,
-        }
-      })
-      .await;
+      let res = crate::race_abort(&st, timeout(per_peer, probe_single_bt_peer(c, peer, ih)))
+        .await
+        .and_then(|out| out.ok().flatten());
       if let Some(dht_addr) = res {
         let mut li = out.borrow_mut();
         if !li.contains(&dht_addr) {
@@ -353,15 +342,6 @@ pub fn extract_first_torrent_url(base_url: &str, html: &[u8]) -> Option<String> 
   }
   let dir = base_url.trim_end_matches('/');
   Some(format!("{dir}/{href}"))
-}
-
-fn url_host(url: &str) -> Option<&str> {
-  let rest = url
-    .strip_prefix("https://")
-    .or_else(|| url.strip_prefix("http://"))?;
-  let auth = rest.split('/').next()?;
-  let host = auth.rsplit_once(':').map_or(auth, |(h, _)| h);
-  (!host.is_empty()).then_some(host)
 }
 
 fn percent_encode_bytes(raw: &[u8]) -> String {

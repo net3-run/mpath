@@ -1,11 +1,9 @@
 use std::{
   cell::RefCell,
   cmp::Ordering,
-  future::{Future, poll_fn},
+  future::Future,
   net::{IpAddr, Ipv4Addr},
-  pin::pin,
   rc::Rc,
-  task::Poll,
   time::{Duration, Instant},
 };
 
@@ -331,21 +329,9 @@ where
       *in_flight.borrow_mut() += 1;
       spawn_local(async move {
         let t0 = Instant::now();
-        let res = {
-          let mut pfut = pin!(timeout(attempt_budget, fut));
-          let mut pstop = pin!(task_stop.aborted());
-          poll_fn(|cx| {
-            if pstop.as_mut().poll(cx).is_ready() {
-              return Poll::Ready(None);
-            }
-            match pfut.as_mut().poll(cx) {
-              Poll::Ready(Ok(Some(v))) => Poll::Ready(Some(v)),
-              Poll::Ready(_) => Poll::Ready(None),
-              Poll::Pending => Poll::Pending,
-            }
-          })
+        let res = crate::race_abort(&task_stop, timeout(attempt_budget, fut))
           .await
-        };
+          .and_then(|out| out.ok().flatten());
         let rtt_us = (t0.elapsed().as_micros() as u32).max(1);
         if let Some(vote) = res {
           out.borrow_mut().push((idx, Some((rtt_us, vote))));
