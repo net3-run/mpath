@@ -12,6 +12,7 @@ pub mod proto;
 pub mod pty;
 pub mod restart;
 pub mod serve_session;
+pub mod status;
 mod tty;
 
 use cli::{CliMode, build_cli, parse_matches};
@@ -23,6 +24,7 @@ use log::{LevelFilter, set_max_level};
 use mpath_ssh::SshAuthConfig;
 use qio::Runtime;
 use restart::{RestartOpt, run_restart};
+use status::{StatusOpt, run_status};
 use serve_session::run_serve_session_stdio;
 
 /// Runs the `bbb` command-line entrypoint and returns the process exit code.
@@ -70,6 +72,26 @@ pub fn run_cli() -> i32 {
       set_max_level(LevelFilter::Off);
       run_serve_session_stdio(sock, port_cnt, daemon_idle_sec).map(|()| 0)
     }
+    CliMode::Status {
+      user,
+      host,
+      ssh_port,
+      identity_opt,
+      host_key_policy,
+      remote_bin,
+      sock,
+      json,
+    } => run_status(StatusOpt {
+      user,
+      host,
+      ssh_port,
+      identity_opt,
+      host_key_policy,
+      remote_bin,
+      sock,
+      json,
+    })
+    .map(|()| 0),
     CliMode::Restart {
       user,
       host,

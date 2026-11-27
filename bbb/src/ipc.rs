@@ -33,6 +33,8 @@ const TERM_GRACE: Duration = Duration::from_millis(1500);
 const KILL_GRACE: Duration = Duration::from_secs(2);
 /// Exit polling interval while waiting for a daemon to die.
 const EXIT_POLL: Duration = Duration::from_millis(50);
+/// The cmdline identity probe spawns `ps` on macOS, so run it every Nth poll only.
+const IDENTITY_POLL_DIV: u32 = 4;
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(8);
 const DAEMON_PROTO_VER: u16 = 2;
 
@@ -471,6 +473,30 @@ pub fn write_daemon_pid(sock_path: &Path) -> Result<()> {
   Ok(())
 }
 
+/// Cheap liveness probe used to prune status files of processes that died without cleanup.
+#[must_use]
+pub fn pid_alive(pid: u32) -> bool {
+  if pid == 0 {
+    return false;
+  }
+  #[cfg(unix)]
+  {
+    // SAFETY: `kill` with signal 0 only performs an existence/permission check.
+    let res = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if res == 0 {
+      return true;
+    }
+    // A live process owned by another user answers `EPERM` instead of `ESRCH`.
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+  }
+  #[cfg(windows)]
+  {
+    // Windows has no signal-0 equivalent without extra crates; rely on snapshot staleness.
+    let _ = pid;
+    true
+  }
+}
+
 /// Reads the recorded daemon pid, if any.
 #[must_use]
 pub fn read_daemon_pid(sock_path: &Path) -> Option<u32> {
@@ -653,10 +679,16 @@ fn daemon_gone(pid: u32, sock_path: &Path) -> bool {
 
 async fn daemon_wait_exit(pid: u32, sock_path: &Path, dur: Duration) -> bool {
   let deadline = Instant::now() + dur;
+  let mut tick = 0u32;
   loop {
-    if daemon_gone(pid, sock_path) {
+    if tick.is_multiple_of(IDENTITY_POLL_DIV) {
+      if daemon_gone(pid, sock_path) {
+        return true;
+      }
+    } else if !daemon_alive(pid) {
       return true;
     }
+    tick = tick.wrapping_add(1);
     if Instant::now() >= deadline {
       return false;
     }
@@ -688,6 +720,10 @@ pub async fn stop_daemon(sock_path: &Path) -> Result<Option<u32>> {
   };
   daemon_terminate(pid);
   if !daemon_wait_exit(pid, sock_path, TERM_GRACE).await {
+    if !daemon_alive(pid) {
+      purge_daemon_file(sock_path);
+      return Ok(Some(pid));
+    }
     daemon_kill(pid);
     if !daemon_wait_exit(pid, sock_path, KILL_GRACE).await {
       return Err(Error::Ipc(format!(

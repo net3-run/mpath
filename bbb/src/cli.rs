@@ -47,6 +47,16 @@ pub enum CliMode {
     disable_tty: bool,
     cmd_li: Vec<String>,
   },
+  Status {
+    user: Option<String>,
+    host: Option<String>,
+    ssh_port: Option<u16>,
+    identity_opt: Option<PathBuf>,
+    host_key_policy: HostKeyPolicy,
+    remote_bin: String,
+    sock: Option<PathBuf>,
+    json: bool,
+  },
   Restart {
     user: Option<String>,
     host: Option<String>,
@@ -93,6 +103,31 @@ pub fn build_cli(cmd: Command) -> Command {
           "timeout",
         ])
         .help("Restart the bbb daemon: local by default, or on the given [user@]host via SSH"),
+    )
+    .arg(
+      Arg::new("status")
+        .long("status")
+        .action(ArgAction::SetTrue)
+        .conflicts_with_all([
+          "daemon",
+          "serve-session",
+          "restart",
+          "direct",
+          "uuid",
+          "tty",
+          "no-tty",
+          "predict",
+          "tcp-only",
+          "timeout",
+        ])
+        .help("Show running bbb processes, sessions and path state: local, or on [user@]host"),
+    )
+    .arg(
+      Arg::new("json")
+        .long("json")
+        .action(ArgAction::SetTrue)
+        .conflicts_with_all(["daemon", "serve-session", "restart", "direct", "uuid"])
+        .help("Emit machine-readable JSON (useful with --status)"),
     )
     .arg(
       Arg::new("direct")
@@ -259,6 +294,27 @@ pub fn parse_matches(m: &ArgMatches) -> Result<CliMode> {
     .get_many::<String>("cmd")
     .map(|vals| vals.cloned().collect())
     .unwrap_or_default();
+
+  if m.get_flag("status") {
+    let target = m
+      .get_one::<String>("target")
+      .map(|raw| parse_user_host(raw))
+      .transpose()?;
+    let (user, host) = match target {
+      Some((user, host)) => (user, Some(host)),
+      None => (None, None),
+    };
+    return Ok(CliMode::Status {
+      user,
+      host,
+      ssh_port: m.get_one::<u16>("port").copied(),
+      identity_opt: m.get_one::<PathBuf>("identity").cloned(),
+      host_key_policy: parse_host_key_policy(m)?,
+      remote_bin: parse_remote_bin(m),
+      sock,
+      json: m.get_flag("json"),
+    });
+  }
 
   if m.get_flag("restart") {
     if !cmd_li.is_empty() {

@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use super::{MpSession, RATE_WIN};
-use crate::{class::StreamClass, stats::SessionStats, stream::Stream};
+use crate::{class::StreamClass, stats::{PathStat, SessionStats}, stream::Stream};
 
 impl MpSession {
   /// Debug: flight-table size, retained bytes, reinject queue length plus
@@ -69,6 +69,31 @@ impl MpSession {
   #[must_use]
   pub fn debug_block_cnt(&self) -> usize {
     self.stream_of.values().map(Stream::block_cnt).sum()
+  }
+
+  /// Appends one [`PathStat`] per registered path to `out`, reusing its capacity.
+  pub fn path_stat_into(&self, out: &mut Vec<PathStat>) {
+    out.clear();
+    out.reserve(self.path_li.len());
+    for path in &self.path_li {
+      let high = &path.lane[0];
+      let smooth = &path.lane[1];
+      out.push(PathStat {
+        link_idx: path.link_idx,
+        slot: path.slot,
+        state: path.state,
+        reliable: path.reliable,
+        ipv6: path.ipv6,
+        remote: path.remote,
+        srtt_us: path.sensor.srtt_us(),
+        loss_ppm: high.loss_ppm().max(smooth.loss_ppm()),
+        cwnd: high.cwnd().saturating_add(smooth.cwnd()),
+        inflight: high.inflight().saturating_add(smooth.inflight()),
+        delivered: path.delivered,
+        rx_byte: path.rcv.rx_byte,
+        mtu: path.mtu,
+      });
+    }
   }
 
   /// Aggregate statistics snapshot.

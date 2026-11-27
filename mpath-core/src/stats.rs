@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use crate::session::SessionState;
+use crate::{path::PathState, session::SessionState};
+use mpath_link::LinkAddr;
 
 /// Aggregate view of one session, computed on demand.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,4 +30,31 @@ pub struct SessionStats {
   pub buffered: u64,
   /// Send-side queued bytes.
   pub send_queue: u64,
+}
+
+/// Snapshot of one multipath lane, computed on demand for diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathStat {
+  /// Index of the underlying link inside the session's link table.
+  pub link_idx: u16,
+  /// Path slot announced in the packet header of this lane.
+  pub slot: u8,
+  pub state: PathState,
+  /// `true` for stream carriers (TCP), `false` for datagram carriers (UDP).
+  pub reliable: bool,
+  pub ipv6: bool,
+  pub remote: LinkAddr,
+  /// Smoothed RTT in microseconds; zero until the first sample.
+  pub srtt_us: u32,
+  /// Worst lane loss estimate, parts per million.
+  pub loss_ppm: u32,
+  /// Sum of both congestion lanes' windows in bytes.
+  pub cwnd: u64,
+  /// Sum of both congestion lanes' in-flight bytes.
+  pub inflight: u64,
+  /// Cumulative acked payload bytes.
+  pub delivered: u64,
+  /// Cumulative received payload bytes.
+  pub rx_byte: u64,
+  pub mtu: u16,
 }

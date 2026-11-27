@@ -9,9 +9,10 @@ use libc::{STDIN_FILENO, STDOUT_FILENO};
 use qio::{
   chan::{MAsyncTx, mpsc},
   rt::{PlatDriver, current_driver},
-  signal::{Signal, SignalKind},
+  signal::Signal,
   tty::{TtyDriver, TtyInfo},
 };
+use qio_trait::SignalKind;
 #[cfg(not(unix))]
 use qio::{signal::SignalSet, time::sleep};
 #[cfg(windows)]

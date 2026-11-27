@@ -14,8 +14,8 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use ihash::{HashMap, HashMapExt};
 use mpath_core::{
-  Chunk, Error, MpConfig, MpSession, Result, Role, SessionState, SessionStats, StreamClass, TxSink,
-  wire::{CloseReason, Header, PacketKind},
+  Chunk, Error, MpConfig, MpSession, PathStat, Result, Role, SessionState, SessionStats, StreamClass,
+  TxSink, wire::{CloseReason, Header, PacketKind},
 };
 use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkId, RxMeta};
 use mpath_obfs::{OBFS_HDR_LEN, ObfsKey, ObfsLink};
@@ -943,6 +943,12 @@ impl MuxSessionHandle {
       })
       .unwrap_or(0)
   }
+
+  /// Copies the per-path snapshots published by this session's driver into `out`.
+  pub fn path_stat_into(&self, out: &mut Vec<PathStat>) {
+    out.clear();
+    out.extend_from_slice(&self.view.path_stat.borrow());
+  }
 }
 
 /// Multi-session `qio` reactor multiplexing obfuscated UDP and shared TCP ports by `ObfsKey::session_id()`.
@@ -1012,8 +1018,7 @@ impl QioMpMux {
 
   /// Number of currently active registered sessions.
   #[must_use]
-  pub fn session_cnt(&self) -> usize {
-    self.inner.entry_map.borrow().len()
+  pub fn session_cnt(&self) -> usize {    self.inner.entry_map.borrow().len()
   }
 
   /// Returns `true` while `session_id` is registered and still completing handshake.
@@ -1028,6 +1033,7 @@ impl QioMpMux {
   }
 
   /// Registers a new server-side session keyed by `key.session_id()`.
+  /// Registers a fresh session; fails with [`Error::Conv`] when `session_id` is already live.
   pub fn register(&self, key: ObfsKey, cfg: MpConfig) -> Result<MuxSessionHandle> {
     let sid = key.session_id();
     if self.inner.entry_map.borrow().contains_key(&sid) {

@@ -30,7 +30,8 @@ pub use config::{
 };
 pub use delay::PathDelaySensor;
 pub use error::{Error, Result};
-pub use stats::SessionStats;
+pub use path::PathState;
+pub use stats::{PathStat, SessionStats};
 pub use stream::Chunk;
 
 mod session;

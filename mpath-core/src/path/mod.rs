@@ -94,6 +94,31 @@ impl PathState {
   pub const fn is_live(self) -> bool {
     matches!(self, Self::Active | Self::Standby)
   }
+
+  /// Stable numeric code used by status snapshots and logs.
+  #[must_use]
+  pub const fn code(self) -> u8 {
+    match self {
+      Self::Probe => 0,
+      Self::Active => 1,
+      Self::Standby => 2,
+      Self::Draining => 3,
+      Self::Closed => 4,
+    }
+  }
+
+  /// Inverse of [`PathState::code`].
+  #[must_use]
+  pub const fn from_code(code: u8) -> Option<Self> {
+    match code {
+      0 => Some(Self::Probe),
+      1 => Some(Self::Active),
+      2 => Some(Self::Standby),
+      3 => Some(Self::Draining),
+      4 => Some(Self::Closed),
+      _ => None,
+    }
+  }
 }
 
 /// Zero-copy representation of an in-flight packet body, avoiding per-packet heap

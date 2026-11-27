@@ -9,7 +9,8 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use ihash::{HashMap, HashMapExt};
 use mpath_core::{
-  Chunk, Error, MpConfig, MpSession, Result, Role, SessionStats, StreamClass, wire::CloseReason,
+  Chunk, Error, MpConfig, MpSession, PathStat, Result, Role, SessionStats, StreamClass,
+  wire::CloseReason,
 };
 use mpath_link::{AsyncLink, LinkAddr};
 use mpath_punch::PunchedPath;
@@ -282,6 +283,18 @@ impl<L: AsyncLink<SlabPage> + 'static> QioMpConn<L> {
   #[must_use]
   pub fn stats(&self) -> SessionStats {
     *self.view.stats.borrow()
+  }
+
+  /// True once the multipath handshake completed and the session is active.
+  #[must_use]
+  pub fn is_established(&self) -> bool {
+    self.view.state() == 1
+  }
+
+  /// Copies the driver-published per-path snapshots into `out`.
+  pub fn path_stat_into(&self, out: &mut Vec<PathStat>) {
+    out.clear();
+    out.extend_from_slice(&self.view.path_stat.borrow());
   }
 
   /// Timestamp of the last authenticated inbound packet processed by the driver.

@@ -38,6 +38,8 @@ rusty_alloc-api = "2.6.0"
 thiserror = "2.0.21"
 bbb-term = { version = "0.1.0", path = "../bbb-term" }
 getrandom = "0.4.3"
+qio_trait = { version = "0.1.0", path = "../../../io/qio/qio_trait" }
+jiff = "0.2.46"
 
 [lints]
 workspace = true

@@ -42,7 +42,8 @@ use qio::{
 use crate::{
   Error, Result,
   cli::resolve_session_mode,
-  ipc::SessionMode,
+  ipc::{SessionMode, default_sock_path},
+  status::{ClientKind, ClientPhase, ClientPub, PubCtx},
   proto::{
     BbbSetupAck, BbbSetupReq, BbbTcpPunchAck, BbbTcpPunchReq, ExecFrameDecoder, ExecStreamFrame,
     MSG_BBB_SETUP, MSG_BBB_SETUP_ACK, MSG_BBB_TCP_PUNCH, MSG_BBB_TCP_PUNCH_ACK, decode_vered,
@@ -97,6 +98,14 @@ pub struct DirectClientOpt {
   pub cmd_li: Vec<String>,
 }
 
+/// Classifies the negotiated session mode for status reporting.
+fn client_kind(mode: &SessionMode) -> ClientKind {
+  match mode {
+    SessionMode::Pty { .. } => ClientKind::Pty,
+    SessionMode::Exec { .. } => ClientKind::Exec,
+  }
+}
+
 /// Runs the SSH-bootstrapped `bbb` client, returning the remote exit code.
 pub fn run_ssh_client(opt: SshClientOpt) -> Result<i32> {
   let target = SshTarget::resolve(
@@ -141,7 +150,14 @@ pub fn run_ssh_client_with_target(target: &SshTarget, opt: &SshClientOpt) -> Res
 
     let (boot, srv_udp_li, tcp_sa_li) = boot_ssh_bbb_conn(target, opt, key, mode.clone()).await?;
     let (conn, _boot_race, _) = boot.into_parts();
-    run_connected_client(conn, key, mode, opt.predict, srv_udp_li, tcp_sa_li).await
+    let stat_ctx = PubCtx {
+      sock_path: default_sock_path(opt.sock.as_deref()),
+      uuid,
+      peer: opt.host.clone(),
+      kind: client_kind(&mode),
+      tcp_only: opt.tcp_only,
+    };
+    run_connected_client(conn, key, mode, opt.predict, srv_udp_li, tcp_sa_li, stat_ctx).await
   })
 }
 
@@ -451,7 +467,14 @@ pub fn run_direct_client(opt: DirectClientOpt) -> Result<i32> {
       },
     )?;
     conn.wait_established(Duration::from_secs(5)).await?;
-    run_connected_client(conn, key, mode, opt.predict, srv_udp_li, tcp_sa_li).await
+    let stat_ctx = PubCtx {
+      sock_path: default_sock_path(None),
+      uuid: opt.uuid,
+      peer: opt.addr.to_string(),
+      kind: client_kind(&mode),
+      tcp_only: opt.tcp_only,
+    };
+    run_connected_client(conn, key, mode, opt.predict, srv_udp_li, tcp_sa_li, stat_ctx).await
   })
 }
 
@@ -524,6 +547,20 @@ impl RoamTracker {
     }
   }
 
+  /// Retry counter clamped for snapshot encoding.
+  fn attempt_cnt_u16(&self) -> u16 {
+    u16::try_from(self.attempt_cnt).unwrap_or(u16::MAX)
+  }
+
+  /// Whole seconds until the next scheduled re-punch, `0` when none is pending.
+  fn retry_sec(&self) -> u32 {
+    self.next_retry_at.map_or(0, |at| {
+      let left = at.saturating_duration_since(Instant::now());
+      u32::try_from(left.as_secs().saturating_add(u64::from(left.subsec_nanos() > 0)))
+        .unwrap_or(u32::MAX)
+    })
+  }
+
   fn reset(&mut self) {
     if let Some(task) = self.active_task.take() {
       task.abort();
@@ -594,6 +631,20 @@ impl RoamTracker {
   }
 }
 
+/// Session phase for status reporting, mirroring the reconnect banner decision.
+fn session_phase(
+  conn: &QioMpConn<ObfsLink<QioLink, SlabPage>>,
+  roam: &RoamTracker,
+) -> ClientPhase {
+  if !conn.is_established() {
+    return ClientPhase::Connecting;
+  }
+  if roam.reconnecting || roam.next_retry_at.is_some() {
+    return ClientPhase::Reconnecting;
+  }
+  ClientPhase::Connected
+}
+
 async fn run_connected_client(
   conn: QioMpConn<ObfsLink<QioLink, SlabPage>>,
   key: ObfsKey,
@@ -601,6 +652,7 @@ async fn run_connected_client(
   predict_mode: PredictMode,
   srv_udp_li: Vec<LinkAddr>,
   tcp_sa_li: Vec<SocketAddr>,
+  stat_ctx: PubCtx,
 ) -> Result<i32> {
   match mode {
     SessionMode::Pty {
@@ -616,10 +668,13 @@ async fn run_connected_client(
         srv_udp_li,
         tcp_sa_li,
         !cmd_li.is_empty(),
+        stat_ctx,
       )
       .await
     }
-    SessionMode::Exec { cmd_li: _ } => run_exec_client(conn, key, srv_udp_li, tcp_sa_li).await,
+    SessionMode::Exec { cmd_li: _ } => {
+      run_exec_client(conn, key, srv_udp_li, tcp_sa_li, stat_ctx).await
+    }
   }
 }
 
@@ -747,6 +802,7 @@ async fn run_pty_client(
   srv_udp_li: Vec<LinkAddr>,
   tcp_sa_li: Vec<SocketAddr>,
   print_on_exit: bool,
+  stat_ctx: PubCtx,
 ) -> Result<i32> {
   let (col_cnt, row_cnt) = size;
   let mut raw_guard = if stdin_is_tty() {
@@ -774,6 +830,7 @@ async fn run_pty_client(
   let mut ack_pending_since: Option<Instant> = None;
   let mut unacked_frame_cnt = 0u32;
   let mut roam = RoamTracker::new(key, srv_udp_li, tcp_sa_li);
+  let mut stat_pub = ClientPub::new(stat_ctx);
   let mut last_banner_text: Option<String> = None;
   let mut ever_kbd = false;
   let mut exit_code = 0i32;
@@ -786,6 +843,7 @@ async fn run_pty_client(
   loop {
     let now = Instant::now();
     pred.update_srtt(conn.srtt());
+    stat_pub.tick(&conn, session_phase(&conn, &roam), roam.attempt_cnt_u16(), roam.retry_sec());
 
     // Heartbeat, delayed-ACK expiry, or unacknowledged keystroke retransmission keeps SSP alive.
     let ack_due = ack_pending_since.is_some_and(|s| now.saturating_duration_since(s) >= ACK_DELAY);
@@ -1080,6 +1138,7 @@ async fn run_exec_client(
   key: ObfsKey,
   srv_udp_li: Vec<LinkAddr>,
   tcp_sa_li: Vec<SocketAddr>,
+  stat_ctx: PubCtx,
 ) -> Result<i32> {
   let in_stream = conn.open_stream(StreamClass::Highspeed, true).await?;
   let (stdin_rx, stdin_task) = spawn_stdin_reader()?;
@@ -1092,11 +1151,13 @@ async fn run_exec_client(
   let mut decoder = ExecFrameDecoder::default();
   let mut last_hb = Instant::now();
   let mut roam = RoamTracker::new(key, srv_udp_li, tcp_sa_li);
+  let mut stat_pub = ClientPub::new(stat_ctx);
   let mut stdin_done = false;
   let mut exit_code = 0i32;
 
   loop {
     let now = Instant::now();
+    stat_pub.tick(&conn, session_phase(&conn, &roam), roam.attempt_cnt_u16(), roam.retry_sec());
     if now.saturating_duration_since(last_hb) >= HEARTBEAT_INTERVAL {
       last_hb = now;
       let _ = conn.try_send_datagram(Bytes::from_static(b"HB"));

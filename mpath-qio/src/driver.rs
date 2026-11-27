@@ -11,7 +11,7 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use ihash::HashMap;
 use mpath_core::{
-  Chunk, Error, MpSession, Role, SessionState, SessionStats, TxSink,
+  Chunk, Error, MpSession, PathStat, Role, SessionState, SessionStats, TxSink,
   wire::{CloseReason, Header, PacketKind},
 };
 use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, RxMeta};
@@ -115,6 +115,8 @@ pub(crate) struct ConnView {
   pub conv: Cell<u32>,
   pub last_recv_at: Cell<Instant>,
   pub stats: RefCell<SessionStats>,
+  /// Per-path snapshots refreshed together with `stats`, reusing one allocation.
+  pub path_stat: RefCell<Vec<PathStat>>,
   pub state_notify: Notify,
 }
 
@@ -125,6 +127,7 @@ impl ConnView {
       conv: Cell::new(0),
       last_recv_at: Cell::new(Instant::now()),
       stats: RefCell::new(SessionStats::default()),
+      path_stat: RefCell::new(Vec::new()),
       state_notify: Notify::new(),
     }
   }
@@ -141,6 +144,7 @@ impl ConnView {
     let stats = session.stats();
     let busy = stats.send_queue > 0 || stats.inflight > 0 || stats.buffered > 0;
     self.stats.replace(stats);
+    session.path_stat_into(&mut self.path_stat.borrow_mut());
     if next_state != 0 {
       self.state_notify.notify_waiter_li();
     }

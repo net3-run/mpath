@@ -20,6 +20,9 @@ const GLITCH_REPAIR_MIN_INTERVAL: Duration = Duration::from_millis(150);
 const GLITCH_REPAIR_CNT: u32 = 10;
 const MAX_PREDICT_CELL_CNT: usize = 256;
 const MAX_PREDICT_CURSOR_CNT: usize = 256;
+/// Matrix-style status bar: black glyphs on bright green.
+const BANNER_FG: u8 = 0;
+const BANNER_BG: u8 = 10;
 
 /// User-selectable local echo prediction policy (matches Mosh `--predict`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -567,9 +570,9 @@ impl PredictionEngine {
       && view.cols > 0
     {
       let cols = usize::from(view.cols);
-      let fg = Color::indexed(7).0;
-      let bg = Color::indexed(4).0;
-      let bar_attr = attr::BOLD;
+      let fg = Color::indexed(BANNER_FG).0;
+      let bg = Color::indexed(BANNER_BG).0;
+      let bar_attr = attr::NONE;
       let rev = view.next_gen();
       let row = view.row_mut(0);
       row.reset(Cell::blank_with(fg, bg, bar_attr), rev);

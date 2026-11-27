@@ -42,6 +42,7 @@ use crate::{
     write_daemon_pid,
   },
   proto::{ExecFrameDecoder, ExecStreamFrame},
+  status,
   pty::{PtyEvent, PtyReactor, PtySession, PtySpec},
 };
 
@@ -52,7 +53,12 @@ const DEFAULT_DGRAM_MAX: usize = 1150;
 const HANDSHAKE_WAIT_MAX: Duration = Duration::from_secs(30);
 const TCP_SIM_OPEN_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_PTY_DRAIN_BATCH: usize = 16;
+/// Pre-establish stdout/stderr budget: the peer has not opened the exec stream yet, so a chatty
+/// command must not grow the shared daemon without bound.
+const MAX_PRE_ESTABLISH_BUF: usize = 4 * 1024 * 1024;
 const IDLE_FALLBACK_TICK: Duration = Duration::from_secs(30);
+/// The daemon row changes rarely, so refresh it slowly; clients refresh once per second.
+const STATUS_PUBLISH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Startup configuration for the per-user multi-session `bbb --daemon`.
 #[derive(Clone, Debug)]
@@ -83,6 +89,9 @@ struct DaemonState {
   zero_since: Cell<Option<Instant>>,
   stop: AbortSource,
   state_notify: Notify,
+  sock_path: PathBuf,
+  start_unix: u64,
+  idle_timeout_sec: u64,
 }
 
 impl DaemonState {
@@ -90,6 +99,7 @@ impl DaemonState {
     self.active_cnt.set(self.active_cnt.get() + 1);
     self.zero_since.set(None);
     self.state_notify.notify_waiter_li();
+    self.publish_status();
   }
 
   fn dec_session(&self) {
@@ -99,6 +109,24 @@ impl DaemonState {
       self.zero_since.set(Some(Instant::now()));
     }
     self.state_notify.notify_waiter_li();
+    self.publish_status();
+  }
+
+  /// Publishes the daemon row for `bbb --status`; failures are ignored by design.
+  fn publish_status(&self) {
+    status::publish(
+      &self.sock_path,
+      status::StatBody::Daemon(status::DaemonStat {
+        pid: process::id(),
+        start_unix: self.start_unix,
+        sock_path: self.sock_path.to_string_lossy().into_owned(),
+        udp_port_li: self.mux.udp_port_li(),
+        tcp_port_li: vec![self.tcp_v4_port, self.tcp_v6_port],
+        session_cnt: u32::try_from(self.mux.session_cnt()).unwrap_or(u32::MAX),
+        active_cnt: u32::try_from(self.active_cnt.get()).unwrap_or(u32::MAX),
+        idle_timeout_sec: self.idle_timeout_sec,
+      }),
+    );
   }
 }
 
@@ -205,7 +233,11 @@ pub async fn run_daemon(
     zero_since: Cell::new(Some(Instant::now())),
     stop: AbortSource::new(),
     state_notify: Notify::new(),
+    sock_path: cfg.sock_path.clone(),
+    start_unix: status::unix_now(),
+    idle_timeout_sec: cfg.daemon_idle_sec,
   });
+  state.publish_status();
 
   if cfg.loopback_ip.is_none() {
     let st = Rc::clone(&state);
@@ -220,6 +252,19 @@ pub async fn run_daemon(
     })
     .detach();
   }
+
+  // Keep the daemon row fresh even while nothing changes in `active_cnt`.
+  let stat_state = Rc::clone(&state);
+  spawn_local(async move {
+    loop {
+      if let Either::Left(()) = select(stat_state.stop.aborted(), sleep(STATUS_PUBLISH_INTERVAL)).await
+      {
+        break;
+      }
+      stat_state.publish_status();
+    }
+  })
+  .detach();
 
   if let Some(tx) = ready_tx {
     let _ = tx.send(DaemonReadyInfo {
@@ -277,6 +322,7 @@ pub async fn run_daemon(
   let _ = accept_task.await;
   let _ = fs::remove_file(&cfg.sock_path);
   let _ = fs::remove_file(daemon_pid_path(&cfg.sock_path));
+  status::remove(&cfg.sock_path, process::id());
   Ok(())
 }
 
@@ -708,6 +754,23 @@ async fn drain_exec_peer_close(handle: &MuxSessionHandle, max_wait: Duration) {
   }
 }
 
+/// Buffers one exec frame until the peer opens its stream, dropping non-terminal frames past
+/// [`MAX_PRE_ESTABLISH_BUF`] and flagging the truncation once.
+fn push_buffered_frame(
+  buffered_li: &mut Vec<(Bytes, bool)>,
+  buffered_byte_cnt: &mut usize,
+  payload: Bytes,
+  fin: bool,
+  truncated: &mut bool,
+) {
+  if !fin && buffered_byte_cnt.saturating_add(payload.len()) > MAX_PRE_ESTABLISH_BUF {
+    *truncated = true;
+    return;
+  }
+  *buffered_byte_cnt = buffered_byte_cnt.saturating_add(payload.len());
+  buffered_li.push((payload, fin));
+}
+
 async fn run_exec_session(
   state: Rc<DaemonState>,
   handle: MuxSessionHandle,
@@ -718,6 +781,8 @@ async fn run_exec_session(
   let mut last_contact = started_at;
   let mut out_stream: Option<u32> = None;
   let mut buffered_li: Vec<(Bytes, bool)> = Vec::new();
+  let mut buffered_byte_cnt = 0usize;
+  let mut buffered_truncated = false;
   let mut rx_decoder = ExecFrameDecoder::default();
   let mut exit_code_opt: Option<i32> = None;
   let mut exec_done = false;
@@ -737,9 +802,17 @@ async fn run_exec_session(
       && let Ok(sid) = handle.open_stream(StreamClass::Highspeed, true).await
     {
       out_stream = Some(sid);
+      if buffered_truncated {
+        let notice = ExecStreamFrame::Stderr(Bytes::from_static(
+          b"bbb: output produced before the session was established was truncated\n",
+        ))
+        .encode_bytes();
+        let _ = handle.send(sid, notice, false).await;
+      }
       for (payload, fin) in buffered_li.drain(..) {
         let _ = handle.send(sid, payload, fin).await;
       }
+      buffered_byte_cnt = 0;
       if exit_code_opt.is_some() {
         drain_exec_peer_close(&handle, Duration::from_millis(3000)).await;
         break;
@@ -813,7 +886,13 @@ async fn run_exec_session(
           if let Some(sid) = out_stream {
             let _ = handle.send(sid, payload, false).await;
           } else {
-            buffered_li.push((payload, false));
+            push_buffered_frame(
+              &mut buffered_li,
+              &mut buffered_byte_cnt,
+              payload,
+              false,
+              &mut buffered_truncated,
+            );
           }
           None
         }
@@ -822,7 +901,13 @@ async fn run_exec_session(
           if let Some(sid) = out_stream {
             let _ = handle.send(sid, payload, false).await;
           } else {
-            buffered_li.push((payload, false));
+            push_buffered_frame(
+              &mut buffered_li,
+              &mut buffered_byte_cnt,
+              payload,
+              false,
+              &mut buffered_truncated,
+            );
           }
           None
         }
@@ -835,7 +920,13 @@ async fn run_exec_session(
             drain_exec_peer_close(&handle, Duration::from_millis(3000)).await;
             break;
           }
-          buffered_li.push((payload, true));
+          push_buffered_frame(
+            &mut buffered_li,
+            &mut buffered_byte_cnt,
+            payload,
+            true,
+            &mut buffered_truncated,
+          );
           None
         }
         Ok(Either::Right(Either::Left(None))) => {
@@ -848,7 +939,13 @@ async fn run_exec_session(
               drain_exec_peer_close(&handle, Duration::from_millis(3000)).await;
               break;
             }
-            buffered_li.push((payload, true));
+            push_buffered_frame(
+              &mut buffered_li,
+              &mut buffered_byte_cnt,
+              payload,
+              true,
+              &mut buffered_truncated,
+            );
           }
           None
         }
