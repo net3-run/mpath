@@ -11,6 +11,7 @@
 
 1. **将测试前后置文件与进程清理固化进 SSH 测试/评测公共模块**（`msync/bench/hostExec.js` / `msync/bench/run.js` 及跨机打洞/多机 SSH 测试入口）：
    - 任何单机或双机远端用例/基准在 **启动前** 自动清杀残余测试进程并删除残留目录，**结束或超时 `finally` 块中** 强制回收进程并清场校验，不依赖外部单独执行 `clean.js`。
+   - 为每台主机支持独立 `work_root`（`local` 使用 `/var/tmp/msync-bench` 规避 `/tmp` 配额限制，远端保持 `/tmp/msync-bench`），并探测接入 `c2`（`154.53.62.227`）。
 2. **仅对标 `rsync` 执行实机多主机 WAN 基准（不再与原版 `compio` 对比）**：
-   - 基于 `~/.config/action/host.js` 调度可达真实主机组与 `msync/bench/` 5 场景测试语料（不可压缩 `.tar.xz`、可压缩 `.tar`、1904 小文件、尾部增量 +64 KiB、中间增量 +64 KiB + 高延迟高丢包大文件/百万小文件/目录恢复场景），实测 `msync`（含新 VectorCDC/`ihash`、亚毫秒 Pacing、Aspera 风格 CC）vs `rsync -a` / `rsync -az` 的耗时、线传输量、重传率与两端 CPU 占用。
-   - 核实并更新 `msync/i18n/zh/README.md` 与 `chart.svg`（仅经确认后发布 `i18n-site` 与 `bun x mdt`）。
+   - 在前置依赖 **`014`** 与 **`008`** 合入并验证后，基于 `~/.config/action/host.js` 与 `msync/bench/server.nt` 调度可达真实主机组（`local`、`c1`、`c2`、`n1`、`sea`）与 `msync/bench/` 测试语料，实测 `msync` vs `rsync -a` / `rsync -az` 的耗时、线传输量、重传率。
+   - 更新 `msync/bench/result.json`、`msync/i18n/zh/README.md` 与 `chart.svg`（仅经确认后发布 `i18n-site` 与 `bun x mdt`）。

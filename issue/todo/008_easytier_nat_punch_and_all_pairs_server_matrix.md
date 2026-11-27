@@ -32,6 +32,9 @@
 
 ## 全服务器两两打洞实测与前后置清理
 
-- 对 `~/.config/action/host.js` 定义的所有可达服务器（包括 `local`、`m2`、`n1`、`c1`、`c2`、`sea`、`6t` 等视真实网络拓扑连通的节点）编写自动化两两打洞评测脚本。
+- **待补齐代码缺口（实读审校定位）**：
+  1. `msync/src/bootstrap.rs::spawn_family_punch_lane` 目前对所有 NAT 组合均使用默认 `port_cnt`（4）个 socket 与 `256` 端口喷射，尚未按 `select_punch_method` 在 `SymToCone` 对称端扩容至 `SYM_SOCKET_CNT`（84）socket + `SPRAY_PORT_CNT`（700）喷射、在 `BothEasySym` 扩容至 `BOTH_EASY_SYM_SOCKET_CNT`（25）socket 单目标齐射。
+  2. `mpath-pubip/src/stun.rs::reflect_tcp_socket`（RFC 5389 over TCP）与 `mpath-qio/src/tcp.rs::TcpLink::sim_open_reuse`（`SO_REUSEADDR | SO_REUSEPORT` 下 `accept` + `connect` 并发竞争）尚未接入 `bootstrap.rs` TCP 回退路径：当前 `bootstrap_client_over_ctl` / `bootstrap_server_over_ctl` 仅尝试直连 `TcpStream::connect` / `TcpListener::accept`，直连失败时未切换到 `TcpPuncher` 同时打开。
+  3. 新增 `msync probe --json` 与受控 `msync --client-stdio` 入口，使 `msync/bench/natMatrix.js` 可在 `local,c1,c2,n1,sea` 间通过 SSH stdio 管道桥接控制面 `MPCTL1`，实测 **点对点 UDP 四通道打洞与 `--tcp-only` / TCP 同时打开回退** 的真实端到端 20 组有向矩阵（`local` 使用 `/var/tmp/msync-bench-nat` 规避 `/tmp` 配额；`m2`/`6t`/`winyx`/`warm` 因交互式 Tailscale 登录/超时/Windows 在无值守矩阵中记录原因跳过）。
 - **强制固化清理逻辑到 SSH 执行框架**：每次测试开始前与结束（含异常超时）均无条件清理远端临时文件与残余测试进程，并二次校验 `CLEAN_OK`。
-- 输出详尽的**节点 NAT 类型画像 + 两两打洞成功率矩阵表**（UDP 直连 / EasySym / HardSym / IPv6 / TCP 同时打开 / 回退延迟与耗时）。
+- 输出详尽的**节点 NAT 类型画像 + 两两打洞成功率矩阵表**（UDP 打洞 / TCP 回退 / 端口与耗时）。
