@@ -295,6 +295,7 @@ fn slave_pts_path(master: RawFd) -> Result<CString> {
   if unsafe { ioctl(master, TIOCPTYGNAME as _, buf.as_mut_ptr()) } < 0 {
     return Err(Error::Io(IoError::last_os_error()));
   }
+  // SAFETY: the ioctl above filled `buf` with a NUL-terminated slave device path.
   let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
   Ok(cstr.to_owned())
 }

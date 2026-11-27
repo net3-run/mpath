@@ -48,6 +48,17 @@ pub enum CliMode {
     disable_tty: bool,
     cmd_li: Vec<String>,
   },
+  Restart {
+    user: Option<String>,
+    host: Option<String>,
+    ssh_port: Option<u16>,
+    identity_opt: Option<PathBuf>,
+    host_key_policy: HostKeyPolicy,
+    remote_bin: String,
+    sock: Option<PathBuf>,
+    port_cnt: u16,
+    daemon_idle_sec: u64,
+  },
 }
 
 /// Builds the `bbb` CLI command definition compatible with `clap_args::parse!`.
@@ -66,6 +77,23 @@ pub fn build_cli(cmd: Command) -> Command {
         .long("serve-session")
         .action(ArgAction::SetTrue)
         .help("Bootstrap one session over MPCTL1 stdin/stdout via the per-user daemon"),
+    )
+    .arg(
+      Arg::new("restart")
+        .long("restart")
+        .action(ArgAction::SetTrue)
+        .conflicts_with_all([
+          "daemon",
+          "serve-session",
+          "direct",
+          "uuid",
+          "tty",
+          "no-tty",
+          "predict",
+          "tcp-only",
+          "timeout",
+        ])
+        .help("Restart the bbb daemon: local by default, or on the given [user@]host via SSH"),
     )
     .arg(
       Arg::new("direct")
@@ -233,6 +261,33 @@ pub fn parse_matches(m: &ArgMatches) -> Result<CliMode> {
     .map(|vals| vals.cloned().collect())
     .unwrap_or_default();
 
+  if m.get_flag("restart") {
+    if !cmd_li.is_empty() {
+      return Err(Error::Cli(
+        "cannot combine --restart with a remote command".into(),
+      ));
+    }
+    let target = m
+      .get_one::<String>("target")
+      .map(|raw| parse_user_host(raw))
+      .transpose()?;
+    let (user, host) = match target {
+      Some((user, host)) => (user, Some(host)),
+      None => (None, None),
+    };
+    return Ok(CliMode::Restart {
+      user,
+      host,
+      ssh_port: m.get_one::<u16>("port").copied(),
+      identity_opt: m.get_one::<PathBuf>("identity").cloned(),
+      host_key_policy: parse_host_key_policy(m)?,
+      remote_bin: parse_remote_bin(m),
+      sock,
+      port_cnt,
+      daemon_idle_sec,
+    });
+  }
+
   if let Some(&addr) = m.get_one::<SocketAddr>("direct") {
     let hex_str = m
       .get_one::<String>("uuid")
@@ -260,12 +315,7 @@ pub fn parse_matches(m: &ArgMatches) -> Result<CliMode> {
     .get_one::<String>("target")
     .ok_or_else(|| Error::Cli("missing [user@]host target; run --help for usage".into()))?;
   let (user, host) = parse_user_host(raw_target)?;
-  let policy_raw = m
-    .get_one::<String>("ssh-host-key")
-    .map(String::as_str)
-    .unwrap_or("accept-new");
-  let host_key_policy =
-    HostKeyPolicy::parse_str(policy_raw).map_err(|e| Error::Cli(e.to_string()))?;
+  let host_key_policy = parse_host_key_policy(m)?;
 
   Ok(CliMode::Ssh {
     user,
@@ -273,10 +323,7 @@ pub fn parse_matches(m: &ArgMatches) -> Result<CliMode> {
     ssh_port: m.get_one::<u16>("port").copied(),
     identity_opt: m.get_one::<PathBuf>("identity").cloned(),
     host_key_policy,
-    remote_bin: m
-      .get_one::<String>("remote-bin")
-      .cloned()
-      .unwrap_or_else(|| "bbb".to_string()),
+    remote_bin: parse_remote_bin(m),
     port_cnt,
     tcp_only,
     timeout_sec,
@@ -308,7 +355,9 @@ pub fn resolve_session_mode(
   } else if request_tty == RequestTty::Yes {
     in_is_tty
   } else {
-    in_is_tty && out_is_tty
+    // Auto mirrors OpenSSH: a remote command keeps the plain pipe unless `-t` forces a PTY,
+    // so `bbb host ls` matches `ssh host ls` byte for byte (no color, no CRLF, no columns).
+    cmd_li.is_empty() && in_is_tty && out_is_tty
   };
   if want_pty {
     SessionMode::Pty {
@@ -359,6 +408,20 @@ fn hex_nibble(b: u8) -> Result<u8> {
     b'A'..=b'F' => Ok(b - b'A' + 10),
     _ => Err(Error::Cli("invalid hex digit in uuid".into())),
   }
+}
+
+fn parse_host_key_policy(m: &ArgMatches) -> Result<HostKeyPolicy> {
+  let raw = m
+    .get_one::<String>("ssh-host-key")
+    .map(String::as_str)
+    .unwrap_or("accept-new");
+  HostKeyPolicy::parse_str(raw).map_err(|e| Error::Cli(e.to_string()))
+}
+
+fn parse_remote_bin(m: &ArgMatches) -> String {
+  m.get_one::<String>("remote-bin")
+    .cloned()
+    .unwrap_or_else(|| "bbb".to_string())
 }
 
 fn parse_user_host(raw: &str) -> Result<(Option<String>, String)> {

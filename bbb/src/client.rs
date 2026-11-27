@@ -16,7 +16,7 @@ use mpath_boot::{
 };
 use mpath_codec::{Decode, Encode, Reader, Writer};
 use mpath_core::{MpConfig, Role, StreamClass};
-use mpath_ctl::{ControlChannel, ControlMsg, PeerEndpoint, decode_payload, encode_payload_vec};
+use mpath_ctl::{ControlChannel, ControlMsg, PeerEndpoint};
 use mpath_link::{LinkAddr, LinkId};
 use mpath_obfs::{ObfsKey, ObfsLink};
 use mpath_punch::{DualStackProfile, PunchedPath};
@@ -36,7 +36,8 @@ use crate::{
   ipc::SessionMode,
   proto::{
     BbbSetupAck, BbbSetupReq, BbbTcpPunchAck, BbbTcpPunchReq, ExecFrameDecoder, ExecStreamFrame,
-    MSG_BBB_SETUP, MSG_BBB_SETUP_ACK, MSG_BBB_TCP_PUNCH, MSG_BBB_TCP_PUNCH_ACK,
+    MSG_BBB_SETUP, MSG_BBB_SETUP_ACK, MSG_BBB_TCP_PUNCH, MSG_BBB_TCP_PUNCH_ACK, decode_vered,
+    encode_vered,
   },
   tty::{enter_raw_mode, local_tty_info, stdin_is_tty, stdout_is_tty, watch_window_resize},
 };
@@ -160,11 +161,7 @@ async fn tcp_sim_open_over_ctl(
     cand_byte_li: encode_codec(&tcp_prep.cand),
   };
   ctl
-    .send(&ControlMsg::new(
-      MSG_BBB_TCP_PUNCH,
-      2,
-      encode_payload_vec(&req)?,
-    ))
+    .send(&ControlMsg::new(MSG_BBB_TCP_PUNCH, 2, encode_vered(&req)?))
     .await?;
   let ack_msg = timeout(Duration::from_secs(6), ctl.recv())
     .await
@@ -174,7 +171,7 @@ async fn tcp_sim_open_over_ctl(
       "unexpected tcp punch acknowledgement from server".into(),
     ));
   }
-  let ack: BbbTcpPunchAck = decode_payload(&ack_msg.payload)?;
+  let ack: BbbTcpPunchAck = decode_vered(&ack_msg.payload)?;
   if !ack.ok {
     return Err(Error::Remote(ack.err_msg));
   }
@@ -293,19 +290,35 @@ pub async fn boot_ssh_bbb_conn(
     .send(&ControlMsg::new(
       MSG_BBB_SETUP,
       1,
-      encode_payload_vec(&setup_req)?,
+      encode_vered(&setup_req)?,
     ))
     .await?;
 
-  let ack_msg = timeout(Duration::from_secs(10), ctl.recv())
-    .await
-    .map_err(|_| Error::Timeout)??;
+  let ack_msg = match timeout(Duration::from_secs(10), ctl.recv()).await {
+    Ok(Ok(msg)) => msg,
+    Ok(Err(err)) => {
+      // A version-skewed remote `bbb --serve-session` dies while decoding the setup payload;
+      // surface its stderr instead of the opaque channel error.
+      let stderr = ctl.stderr_snapshot().await;
+      let stderr = stderr.trim();
+      let hint = if stderr.is_empty() {
+        String::new()
+      } else {
+        format!("; remote stderr: {stderr}")
+      };
+      return Err(Error::Remote(format!(
+        "remote bbb closed the bootstrap channel before setup ack ({err}){hint}; the remote bbb \
+         binary is likely outdated, reinstall it and retry with `bbb --restart <host>`"
+      )));
+    }
+    Err(_) => return Err(Error::Timeout),
+  };
   if ack_msg.kind != MSG_BBB_SETUP_ACK {
     return Err(Error::Cli(
       "unexpected setup acknowledgement from server".into(),
     ));
   }
-  let ack: BbbSetupAck = decode_payload(&ack_msg.payload)?;
+  let ack: BbbSetupAck = decode_vered(&ack_msg.payload)?;
   if !ack.ok {
     return Err(Error::Remote(ack.err_msg));
   }

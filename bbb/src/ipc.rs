@@ -5,7 +5,7 @@ use std::{
   fs::{self, File, OpenOptions},
   net::{IpAddr, Ipv4Addr, Ipv6Addr},
   path::{Path, PathBuf},
-  process::{Command, Stdio},
+  process::{self, Command, Stdio},
   time::{Duration, Instant},
 };
 
@@ -16,7 +16,7 @@ use mpath_codec::{
 use qio::{
   buf::{ReadRentExt, WriteRentExt},
   net::current_net_core,
-  time::sleep,
+  time::{sleep, timeout},
   uds::UnixStream,
 };
 
@@ -25,6 +25,14 @@ use crate::{Error, Result};
 const MAX_CMD_ARG_CNT: usize = 256;
 const MAX_PROF_BYTE_CNT: usize = 64 * 1024;
 const MAX_IPC_FRAME_LEN: usize = 1024 * 1024;
+/// Budget for one UDS connect + ping round trip.
+const PING_TIMEOUT: Duration = Duration::from_millis(500);
+/// Grace period between SIGTERM and SIGKILL when stopping a daemon.
+const TERM_GRACE: Duration = Duration::from_millis(1500);
+/// Grace period after SIGKILL before `--restart` reports failure.
+const KILL_GRACE: Duration = Duration::from_secs(2);
+/// Exit polling interval while waiting for a daemon to die.
+const EXIT_POLL: Duration = Duration::from_millis(50);
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(8);
 const DAEMON_PROTO_VER: u16 = 2;
 
@@ -436,4 +444,271 @@ pub async fn recv_ipc<T: for<'de> Decode<'de>>(stream: &mut UnixStream) -> Resul
   let mut r = Reader::new(&body);
   let val = T::decode(&mut r)?;
   Ok(val)
+}
+
+/// Builds the `--daemon` extra arguments shared by bootstrap and restart paths.
+#[must_use]
+pub fn daemon_extra_arg_li(port_cnt: u16, daemon_idle_sec: u64) -> [String; 4] {
+  [
+    "--ports".to_string(),
+    port_cnt.to_string(),
+    "--daemon-idle".to_string(),
+    daemon_idle_sec.to_string(),
+  ]
+}
+
+/// Derives the advisory pid file path matching `sock_path`.
+#[must_use]
+pub fn daemon_pid_path(sock_path: &Path) -> PathBuf {
+  let mut os = sock_path.as_os_str().to_os_string();
+  os.push(".pid");
+  PathBuf::from(os)
+}
+
+/// Records the daemon process id next to its socket so `bbb --restart` can find it later.
+pub fn write_daemon_pid(sock_path: &Path) -> Result<()> {
+  fs::write(daemon_pid_path(sock_path), process::id().to_string())?;
+  Ok(())
+}
+
+/// Reads the recorded daemon pid, if any.
+#[must_use]
+pub fn read_daemon_pid(sock_path: &Path) -> Option<u32> {
+  let raw = fs::read_to_string(daemon_pid_path(sock_path)).ok()?;
+  raw.trim().parse().ok()
+}
+
+/// Removes the socket and pid file of a daemon that is known to be gone.
+pub fn purge_daemon_file(sock_path: &Path) {
+  let _ = fs::remove_file(sock_path);
+  let _ = fs::remove_file(daemon_pid_path(sock_path));
+}
+
+/// Outcome of probing the daemon UDS control socket.
+enum PingProbe {
+  /// A daemon answered with its pid.
+  Alive(u32),
+  /// Nothing accepts connections on the socket (missing or stale file).
+  Unreachable,
+  /// A listener accepted but did not answer in time, i.e. a wedged daemon keeps the socket.
+  Unresponsive,
+}
+
+async fn probe_daemon(sock_path: &Path) -> PingProbe {
+  let connect = UnixStream::connect(current_net_core(), sock_path);
+  let Ok(Ok(mut stream)) = timeout(PING_TIMEOUT, connect).await else {
+    return PingProbe::Unreachable;
+  };
+  if send_ipc(&mut stream, &IpcReq::Ping).await.is_err() {
+    return PingProbe::Unresponsive;
+  }
+  match timeout(PING_TIMEOUT, recv_ipc::<IpcResp>(&mut stream)).await {
+    Ok(Ok(IpcResp::Pong { pid })) => PingProbe::Alive(pid),
+    _ => PingProbe::Unresponsive,
+  }
+}
+
+/// Asks a live daemon for its pid over the UDS control socket.
+pub async fn ping_daemon_pid(sock_path: &Path) -> Option<u32> {
+  match probe_daemon(sock_path).await {
+    PingProbe::Alive(pid) => Some(pid),
+    PingProbe::Unreachable | PingProbe::Unresponsive => None,
+  }
+}
+
+#[cfg(unix)]
+fn daemon_alive(pid: u32) -> bool {
+  // SAFETY: `kill(pid, 0)` only probes process existence and delivers no signal.
+  unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+#[cfg(unix)]
+fn daemon_signal(pid: u32, sig: libc::c_int) {
+  // SAFETY: callers re-verify `pid_is_daemon` immediately before signalling this pid.
+  unsafe {
+    libc::kill(pid as libc::pid_t, sig);
+  }
+}
+
+#[cfg(unix)]
+fn daemon_terminate(pid: u32) {
+  daemon_signal(pid, libc::SIGTERM);
+}
+
+#[cfg(unix)]
+fn daemon_kill(pid: u32) {
+  daemon_signal(pid, libc::SIGKILL);
+}
+
+#[cfg(windows)]
+fn daemon_alive(pid: u32) -> bool {
+  let want = pid.to_string();
+  Command::new("tasklist")
+    .args(["/FI", &format!("PID eq {want}"), "/FO", "CSV", "/NH"])
+    .output()
+    .is_ok_and(|out| {
+      String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+        line
+          .split(',')
+          .nth(1)
+          .is_some_and(|field| field.trim_matches('"') == want)
+      })
+    })
+}
+
+#[cfg(windows)]
+fn daemon_terminate(pid: u32) {
+  let _ = Command::new("taskkill")
+    .args(["/PID", &pid.to_string()])
+    .status();
+}
+
+#[cfg(windows)]
+fn daemon_kill(pid: u32) {
+  let _ = Command::new("taskkill")
+    .args(["/F", "/PID", &pid.to_string()])
+    .status();
+}
+
+/// True when a command line is a `bbb --daemon` bound to `sock`.
+fn cmd_is_daemon(cmd: &str, sock: &str) -> bool {
+  cmd.contains("--daemon") && cmd.contains(sock)
+}
+
+/// Verifies a recorded pid still belongs to the daemon bound to `sock_path` before signalling it.
+fn pid_is_daemon(pid: u32, sock_path: &Path) -> bool {
+  let sock = sock_path.to_string_lossy();
+  #[cfg(target_os = "linux")]
+  {
+    let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else {
+      return false;
+    };
+    cmd_is_daemon(
+      &String::from_utf8_lossy(&raw).replace('\0', " "),
+      sock.as_ref(),
+    )
+  }
+  #[cfg(all(unix, not(target_os = "linux")))]
+  {
+    let Ok(out) = Command::new("ps")
+      .args(["-p", &pid.to_string(), "-o", "command="])
+      .output()
+    else {
+      return false;
+    };
+    cmd_is_daemon(&String::from_utf8_lossy(&out.stdout), sock.as_ref())
+  }
+  #[cfg(windows)]
+  {
+    // No portable command-line probe without extra crates: only trust a pid answered by Pong.
+    let _ = (pid, sock);
+    false
+  }
+}
+
+/// Locates a daemon by scanning process command lines, covering daemons started before pid files.
+fn find_daemon_pid(sock_path: &Path) -> Option<u32> {
+  #[cfg(unix)]
+  {
+    let out = Command::new("ps")
+      .args(["-eo", "pid=,command="])
+      .output()
+      .ok()?;
+    let sock = sock_path.to_string_lossy();
+    String::from_utf8_lossy(&out.stdout)
+      .lines()
+      .find_map(|line| {
+        let line = line.trim_start();
+        let (pid, cmd) = line.split_once(' ')?;
+        if !cmd_is_daemon(cmd, sock.as_ref()) {
+          return None;
+        }
+        pid.parse().ok()
+      })
+  }
+  #[cfg(windows)]
+  {
+    let _ = sock_path;
+    None
+  }
+}
+
+/// True when the process is gone, or no longer the daemon bound to `sock_path`.
+fn daemon_gone(pid: u32, sock_path: &Path) -> bool {
+  if !daemon_alive(pid) {
+    return true;
+  }
+  #[cfg(unix)]
+  {
+    // A zombie keeps `kill(pid, 0)` succeeding but loses its cmdline.
+    !pid_is_daemon(pid, sock_path)
+  }
+  #[cfg(windows)]
+  {
+    let _ = sock_path;
+    false
+  }
+}
+
+async fn daemon_wait_exit(pid: u32, sock_path: &Path, dur: Duration) -> bool {
+  let deadline = Instant::now() + dur;
+  loop {
+    if daemon_gone(pid, sock_path) {
+      return true;
+    }
+    if Instant::now() >= deadline {
+      return false;
+    }
+    sleep(EXIT_POLL).await;
+  }
+}
+
+/// Stops the daemon that owns `sock_path`, escalating from the UDS ping to `SIGTERM`/`SIGKILL`.
+///
+/// Returns the stopped pid, or `None` when no daemon was running. Stale socket/pid files are
+/// removed only when nothing owns the socket, so a wedged daemon is never orphaned silently.
+pub async fn stop_daemon(sock_path: &Path) -> Result<Option<u32>> {
+  let probe = probe_daemon(sock_path).await;
+  let pid = match probe {
+    PingProbe::Alive(pid) => Some(pid),
+    PingProbe::Unreachable | PingProbe::Unresponsive => read_daemon_pid(sock_path)
+      .filter(|&pid| pid_is_daemon(pid, sock_path))
+      .or_else(|| find_daemon_pid(sock_path)),
+  };
+  let Some(pid) = pid.filter(|&pid| daemon_alive(pid)) else {
+    if matches!(probe, PingProbe::Unresponsive) {
+      return Err(Error::Ipc(format!(
+        "daemon on {} accepts connections but does not answer ping; kill it manually",
+        sock_path.display()
+      )));
+    }
+    purge_daemon_file(sock_path);
+    return Ok(None);
+  };
+  daemon_terminate(pid);
+  if !daemon_wait_exit(pid, sock_path, TERM_GRACE).await {
+    daemon_kill(pid);
+    if !daemon_wait_exit(pid, sock_path, KILL_GRACE).await {
+      return Err(Error::Ipc(format!(
+        "daemon {pid} did not exit after SIGKILL"
+      )));
+    }
+  }
+  // A hard-killed daemon cannot unlink its socket; a concurrently spawned one keeps it.
+  if !matches!(probe_daemon(sock_path).await, PingProbe::Alive(_)) {
+    purge_daemon_file(sock_path);
+  }
+  Ok(Some(pid))
+}
+
+/// Starts (or attaches to) the per-user daemon and returns its pid.
+pub async fn ensure_daemon_pid(sock_path: &Path, extra_arg_li: &[String]) -> Result<u32> {
+  let mut stream = ensure_daemon_connected(sock_path, extra_arg_li).await?;
+  send_ipc(&mut stream, &IpcReq::Ping).await?;
+  match recv_ipc::<IpcResp>(&mut stream).await? {
+    IpcResp::Pong { pid } => Ok(pid),
+    other => Err(Error::Ipc(format!(
+      "unexpected IPC response while reading daemon pid: {other:?}"
+    ))),
+  }
 }

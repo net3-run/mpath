@@ -45,6 +45,11 @@ pub enum Error {
   Cli(String),
   #[error("remote bootstrap error: {0}")]
   Remote(String),
+  #[error(
+    "bbb bootstrap protocol mismatch: peer v{peer_ver}, local v{local_ver}; reinstall bbb on \
+           both sides"
+  )]
+  ProtoMismatch { peer_ver: u64, local_ver: u64 },
   #[error("session closed")]
   Closed,
   #[error("operation timed out")]

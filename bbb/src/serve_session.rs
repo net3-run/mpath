@@ -1,20 +1,25 @@
 use std::{path::PathBuf, time::Duration};
 
-use mpath_ctl::{ControlChannel, ControlMsg, PeerEndpoint, decode_payload, encode_payload_vec};
+use mpath_ctl::{ControlChannel, ControlMsg, PeerEndpoint};
 use mpath_ssh::StdioControlChannel;
 use qio::{Runtime, time::timeout};
 
 use crate::{
   Error, Result,
-  ipc::{IpcReq, IpcResp, default_sock_path, ensure_daemon_connected, recv_ipc, send_ipc},
+  ipc::{
+    IpcReq, IpcResp, daemon_extra_arg_li, default_sock_path, ensure_daemon_connected, recv_ipc,
+    send_ipc,
+  },
   proto::{
     BbbSetupAck, BbbSetupReq, BbbTcpPunchAck, BbbTcpPunchReq, MSG_BBB_SETUP, MSG_BBB_SETUP_ACK,
-    MSG_BBB_TCP_PUNCH, MSG_BBB_TCP_PUNCH_ACK,
+    MSG_BBB_TCP_PUNCH, MSG_BBB_TCP_PUNCH_ACK, decode_vered, encode_vered,
   },
 };
 
 const SERVE_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
-const TCP_PUNCH_CTL_WAIT: Duration = Duration::from_secs(8);
+/// The client may spend its whole UDP-race + direct-TCP fallback budget (~13s) before it sends
+/// the simultaneous-open request, so this window must stay well above that budget.
+const TCP_PUNCH_CTL_WAIT: Duration = Duration::from_secs(30);
 
 /// Runs `bbb --serve-session` over stdio `MPCTL1`: forwards setup to the local per-user
 /// daemon, relays candidate ports back to the SSH client, optionally relays synchronized
@@ -31,15 +36,10 @@ pub async fn serve_session_over_ctl<C: ControlChannel>(
   if msg.kind != MSG_BBB_SETUP {
     return Err(Error::Cli("unexpected initial MPCTL1 message kind".into()));
   }
-  let req: BbbSetupReq = decode_payload(&msg.payload)?;
+  let req: BbbSetupReq = decode_vered(&msg.payload)?;
   let sock_path = default_sock_path(sock_override.map(PathBuf::as_path));
   let port_cnt = req.port_cnt.max(default_port_cnt).clamp(1, 8);
-  let extra_args = [
-    "--ports".to_string(),
-    port_cnt.to_string(),
-    "--daemon-idle".to_string(),
-    daemon_idle_sec.to_string(),
-  ];
+  let extra_args = daemon_extra_arg_li(port_cnt, daemon_idle_sec);
 
   let mut stream_opt = None;
   let setup_res: Result<BbbSetupAck> = async {
@@ -91,7 +91,7 @@ pub async fn serve_session_over_ctl<C: ControlChannel>(
       Err(err),
     ),
   };
-  let ack_bytes = encode_payload_vec(&ack)?;
+  let ack_bytes = encode_vered(&ack)?;
   ctl
     .send(&ControlMsg::new(MSG_BBB_SETUP_ACK, msg.req_id, ack_bytes))
     .await?;
@@ -105,7 +105,7 @@ pub async fn serve_session_over_ctl<C: ControlChannel>(
     && let Ok(Ok(next_msg)) = timeout(TCP_PUNCH_CTL_WAIT, ctl.recv()).await
     && next_msg.kind == MSG_BBB_TCP_PUNCH
   {
-    let req: BbbTcpPunchReq = decode_payload(&next_msg.payload)?;
+    let req: BbbTcpPunchReq = decode_vered(&next_msg.payload)?;
     send_ipc(
       &mut stream,
       &IpcReq::TcpPunch {
@@ -131,7 +131,7 @@ pub async fn serve_session_over_ctl<C: ControlChannel>(
         cand_byte_li: Vec::new(),
       },
     };
-    let ack_bytes = encode_payload_vec(&ack)?;
+    let ack_bytes = encode_vered(&ack)?;
     let _ = ctl
       .send(&ControlMsg::new(
         MSG_BBB_TCP_PUNCH_ACK,

@@ -2,11 +2,47 @@ use std::net::IpAddr;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use mpath_codec::{
-  Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, decode_vec_bounded,
-  encode_slice,
+  Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, decode_exact,
+  decode_vec_bounded, encode_slice, encode_to_vec,
 };
 
-use crate::ipc::{SessionMode, decode_opt_ip, encode_opt_ip};
+use crate::{
+  Error,
+  ipc::{SessionMode, decode_opt_ip, encode_opt_ip},
+};
+
+/// `MPCTL1` bootstrap wire version carried as a varint prefix on every payload.
+///
+/// Bump whenever [`BbbSetupReq`], [`BbbSetupAck`], or the punch payload layout changes so that
+/// a stale client or remote binary reports a version skew instead of a bare decode error.
+pub const PROTO_VER: u64 = 3;
+
+/// Encodes `val` behind the [`PROTO_VER`] varint used by the `MPCTL1` bootstrap.
+pub fn encode_vered<T: Encode>(val: &T) -> CodecResult<Vec<u8>> {
+  let body = encode_to_vec(val, 256)?;
+  let mut hdr = [0u8; 10];
+  let mut w = Writer::new(&mut hdr);
+  w.varint(PROTO_VER)?;
+  let hdr_len = w.position();
+  let mut out = Vec::with_capacity(hdr_len + body.len());
+  out.extend_from_slice(&hdr[..hdr_len]);
+  out.extend_from_slice(&body);
+  Ok(out)
+}
+
+/// Decodes a [`PROTO_VER`]-prefixed payload, rejecting both version skew and trailing bytes.
+pub fn decode_vered<'de, T: Decode<'de>>(payload: &'de [u8]) -> crate::Result<T> {
+  let mut r = Reader::new(payload);
+  let peer_ver = r.varint()?;
+  if peer_ver != PROTO_VER {
+    return Err(Error::ProtoMismatch {
+      peer_ver,
+      local_ver: PROTO_VER,
+    });
+  }
+  let rest = r.take_rest();
+  Ok(decode_exact(rest)?)
+}
 
 /// `MPCTL1` message id carrying initial `bbb` session setup request.
 pub const MSG_BBB_SETUP: u16 = 0x8200;

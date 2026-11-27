@@ -1223,6 +1223,7 @@ fn e2e_7_cli_ssh_style_oneshot_exec_stdout_stderr_stdin_eof_and_exit() -> Result
 #[test]
 fn e2e_8_tty_mode_roam_countdown_and_preexited_sessions() -> Result<()> {
   // 8a. RequestTty + resolve_session_mode interactive vs piped matrix.
+  // Auto follows OpenSSH: a remote command runs over the plain pipe unless `-t` is given.
   assert!(matches!(
     resolve_session_mode(
       false,
@@ -1232,6 +1233,18 @@ fn e2e_8_tty_mode_roam_countdown_and_preexited_sessions() -> Result<()> {
       true,
       (80, 24),
       vec!["/home/winix/.tmux_default".into()],
+    ),
+    SessionMode::Exec { .. }
+  ));
+  assert!(matches!(
+    resolve_session_mode(
+      false,
+      false,
+      RequestTty::Auto,
+      true,
+      true,
+      (80, 24),
+      Vec::new()
     ),
     SessionMode::Pty { .. }
   ));
