@@ -70,7 +70,7 @@
 | `032` | `mpath-core`/`mpath-cc`/`mpath-sim` 零拷贝 ACK、无死锁 FEC、ECN、真 BBRv3 与多流公平性   | Todo | [032](./todo/032_core_cc_zero_copy_ack_fec_ecn_bbrv3_and_sim_fairness.md)             |
 | `033` | `mpath-qio`/`qio` 零拷贝池化切片、时间轮、内核卸载与 `SO_REUSEPORT` cBPF 多核导流        | Todo | [033](./todo/033_qio_runtime_zero_copy_wheel_kernel_offload_and_mux_cbpf.md)          |
 | `034` | `msync` 安全闭环、扁平静态索引、单遍并行 FastCDC 与真零拷贝 `io_uring` 流水线            | Todo | [034](./todo/034_msync_sota_security_flat_catalog_single_pass_cdc_and_io_uring.md)    |
-| `035` | `bbb-term` 8B `Cell`、2+ GiB/s SIMD 解析器、字素簇保真与 SOTA SSP                        | Todo | [035](./todo/035_bbb_term_8b_cell_2gibs_simd_parser_grapheme_and_sota_ssp.md)         |
+| `035` | `bbb-term` 8B `Cell`、2+ GiB/s SIMD 解析器、字素簇保真与 SOTA SSP                        | 进行中（正确性部分已完成） | [035](./todo/035_bbb_term_8b_cell_2gibs_simd_parser_grapheme_and_sota_ssp.md)         |
 | `036` | `bbb` UDS 鉴权防提权、`pidfd` 无 TOCTOU、亚 500ms 无限漫游与全异步 Reattach              | Todo | [036](./todo/036_bbb_security_sub500ms_roaming_async_io_win_conpty_and_reattach.md)   |
 | `037` | `mpath-boot` Happy Eyeballs、NAT/PCP 穿透闭环、依赖去重与 Post-030 遗留收敛              | Todo | [037](./todo/037_boot_nat_punch_sota_happy_eyeballs_pcp_and_post030_consolidation.md) |
 | `038` | 全工作区 SOTA 基准矩阵、汇编剖析流水线与跨机实测文档收官                                 | Todo | [038](./todo/038_sota_bench_suite_profiling_pipeline_and_workspace_polish.md)         |
