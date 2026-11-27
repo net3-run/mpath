@@ -67,6 +67,15 @@
 5. **宽字符半格撕裂**：新增 `Row::repair_wide_pair()`，在 `erase_row_range`、`delete_chars`、
    `insert_chars`、`Row::resize` 后修复孤立的前导/续格。测试 `wide_glyph_boundaries_never_leave_half_cells`。
 
+### 已完成（§4 的清理与 ANSI/SSP 极简部分，已完成项）
+
+- **删除死代码约 500 行**：`CellRun`/`RowPatch`/`FrameDiff`/`diff_screen`/`apply_diff` 及其专属辅助已移除
+  （`diff.rs` 1912 → 1500 行）；测试、示例与两套 benchmark 改为压测生产实跑的
+  `encode_diff_to_vec`（新增，复用缓冲）/`decode_apply_diff`，`bbb` bench 增加 `diff_apply_us` 指标。
+  `bbb-term/src/bufencode.rs` 抽出共用的 grow-on-`BufferFull` 编码助手，SSP 与 diff 不再各写一份。
+- **帧间光标继承**：增量帧从上一帧停靠的 `prev.cursor` 起算，打字时不再先付一次 `CUP`/`CUB`。
+- **Resize 风暴合并**：拖拽窗口产生的连续 `SIGWINCH` 只保留最后一次绝对尺寸。
+
 ### 附带修复
 
 - **PTY 末尾输出丢失（真实缺陷，非测试问题）**：BSD/macOS 在最后一个 slave 关闭时会丢弃 master 上
