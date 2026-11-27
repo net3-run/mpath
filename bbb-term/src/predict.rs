@@ -556,23 +556,24 @@ impl PredictionEngine {
         let row = view.row_mut(usize::from(pred.row));
         let c = usize::from(pred.col);
         let cur_cell = row.cell_li[c];
-        let mut new_attr = cur_cell.attr & !attr::WIDE_CONT;
+        let sid = cur_cell.style_id;
+        let mut new_attr = cur_cell.attr & !(attr::WIDE_CONT | attr::WIDE | attr::HAS_GRAPHEME);
         if underline && !pred.blank {
           new_attr |= attr::UNDERLINE;
         }
         if pred.blank {
-          row.set_cell(c, Cell::blank_with(cur_cell.fg, cur_cell.bg, new_attr));
+          row.set_cell(c, Cell::blank_with(sid, new_attr));
           if pred.width == 2 && c + 1 < usize::from(cols) {
-            row.set_cell(c + 1, Cell::blank_with(cur_cell.fg, cur_cell.bg, new_attr));
+            row.set_cell(c + 1, Cell::blank_with(sid, new_attr));
           }
         } else if pred.width == 2 && c + 1 < usize::from(cols) {
-          row.set_cell(c, Cell::new(pred.ch, cur_cell.fg, cur_cell.bg, new_attr, 2));
+          row.set_cell(c, Cell::wide(pred.ch, sid, new_attr));
           row.set_cell(
             c + 1,
-            Cell::new(' ', cur_cell.fg, cur_cell.bg, new_attr | attr::WIDE_CONT, 0),
+            Cell::wide_cont(sid, new_attr),
           );
         } else {
-          row.set_cell(c, Cell::new(pred.ch, cur_cell.fg, cur_cell.bg, new_attr, 1));
+          row.set_cell(c, Cell::new(pred.ch, sid, new_attr));
         }
         row.mark_dirty(rev);
       }
@@ -595,8 +596,9 @@ impl PredictionEngine {
       let bg = Color::indexed(BANNER_BG).0;
       let bar_attr = attr::NONE;
       let rev = view.next_gen();
+      let sid = view.style_tab.intern_fg_bg(fg, bg);
       let row = view.row_mut(0);
-      row.reset(Cell::blank_with(fg, bg, bar_attr), rev);
+      row.reset(Cell::blank_with(sid, bar_attr), rev);
       let mut col = 0usize;
       for ch in banner.text.chars() {
         let w = ch.width().unwrap_or(0);
@@ -607,13 +609,13 @@ impl PredictionEngine {
           break;
         }
         if w == 2 && col + 1 < cols {
-          row.set_cell(col, Cell::new(ch, fg, bg, bar_attr, 2));
+          row.set_cell(col, Cell::wide(ch, sid, bar_attr));
           row.set_cell(
             col + 1,
-            Cell::new(' ', fg, bg, bar_attr | attr::WIDE_CONT, 0),
+            Cell::wide_cont(sid, bar_attr),
           );
         } else {
-          row.set_cell(col, Cell::new(ch, fg, bg, bar_attr, 1));
+          row.set_cell(col, Cell::new(ch, sid, bar_attr));
         }
         col += w;
       }

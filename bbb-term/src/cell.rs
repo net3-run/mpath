@@ -7,6 +7,8 @@ use std::{
 
 use ihash::hash64;
 
+use crate::grapheme::RowExtra;
+
 /// Compact 32-bit packed terminal color: default, 256-indexed, or 24-bit RGB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Color(pub u32);
@@ -60,6 +62,9 @@ impl Color {
 }
 
 /// Cell style bitflags packed into `u16`.
+///
+/// Bits `0..=11` are rendition bits, `8` is the wide-glyph continuation marker, and the four high
+/// bits carry the extra cell properties that used to live in dedicated fields.
 pub mod attr {
   pub const NONE: u16 = 0;
   pub const BOLD: u16 = 1 << 0;
@@ -75,6 +80,14 @@ pub mod attr {
   /// Bit offset for extended underline style (`CSI 4:Pm m`) in bits `9..=11`.
   pub const UL_STYLE_SHIFT: u16 = 9;
   pub const UL_STYLE_MASK: u16 = 0b111 << UL_STYLE_SHIFT;
+  /// The head cell of a 2-column wide glyph.
+  pub const WIDE: u16 = 1 << 12;
+  /// The cell carries extra grapheme scalars in `Row::extra`.
+  pub const HAS_GRAPHEME: u16 = 1 << 13;
+  /// Reserved for OSC 8 hyperlinks.
+  pub const HAS_HYPERLINK: u16 = 1 << 14;
+  /// DEC protected cell (`DECSCA`).
+  pub const PROTECTED: u16 = 1 << 15;
 
   pub const UL_NONE: u8 = 0;
   pub const UL_SINGLE: u8 = 1;
@@ -109,20 +122,20 @@ pub mod attr {
   }
 }
 
-/// Cache-line-compact terminal cell (16 bytes, 4 cells per 64-byte cache line).
+/// Cache-line-compact terminal cell (8 bytes, 8 cells per 64-byte cache line).
+///
+/// Colours live in the screen's [`StyleTable`](crate::style::StyleTable); the cell only carries
+/// `style_id`. The glyph width is derived from the `WIDE`/`WIDE_CONT` attribute bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct Cell {
-  pub fg: u32,
-  pub bg: u32,
   pub ch: char,
   pub attr: u16,
-  pub width: u8,
-  pub pad: u8,
+  pub style_id: u16,
 }
 
 const _: () = {
-  assert!(size_of::<Cell>() == 16);
+  assert!(size_of::<Cell>() == 8);
 };
 
 impl Default for Cell {
@@ -134,50 +147,89 @@ impl Default for Cell {
 
 impl Cell {
   pub const BLANK: Self = Self {
-    fg: 0,
-    bg: 0,
     ch: ' ',
     attr: 0,
-    width: 1,
-    pad: 0,
+    style_id: 0,
   };
 
   #[must_use]
   #[inline]
-  pub const fn new(ch: char, fg: u32, bg: u32, attr: u16, width: u8) -> Self {
+  pub const fn new(ch: char, style_id: u16, attr: u16) -> Self {
     Self {
-      fg,
-      bg,
       ch,
       attr,
-      width,
-      pad: 0,
+      style_id,
+    }
+  }
+
+  /// A single-column wide head cell.
+  #[must_use]
+  #[inline]
+  pub const fn wide(ch: char, style_id: u16, attr: u16) -> Self {
+    Self {
+      ch,
+      attr: (attr | attr::WIDE) & !attr::WIDE_CONT,
+      style_id,
+    }
+  }
+
+  /// The spacer cell trailing a wide head.
+  #[must_use]
+  #[inline]
+  pub const fn wide_cont(style_id: u16, attr: u16) -> Self {
+    Self {
+      ch: ' ',
+      attr: attr | attr::WIDE_CONT,
+      style_id,
     }
   }
 
   #[must_use]
   #[inline]
-  pub const fn blank_with(fg: u32, bg: u32, attr: u16) -> Self {
+  pub const fn blank_with(style_id: u16, attr: u16) -> Self {
     Self {
-      fg,
-      bg,
       ch: ' ',
-      attr: attr & !attr::WIDE_CONT,
-      width: 1,
-      pad: 0,
+      attr: attr & !(attr::WIDE_CONT | attr::WIDE | attr::HAS_GRAPHEME),
+      style_id,
     }
   }
 
+  /// Display width in columns: `0` for a wide continuation, `2` for a wide head, else `1`.
+  #[must_use]
+  #[inline]
+  pub const fn width(&self) -> u8 {
+    if (self.attr & attr::WIDE_CONT) != 0 {
+      0
+    } else if (self.attr & attr::WIDE) != 0 {
+      2
+    } else {
+      1
+    }
+  }
+
+  /// Whether the cell is the default blank cell (space, default style, no attribute bits).
   #[must_use]
   #[inline]
   pub const fn is_blank(&self) -> bool {
-    self.ch == ' ' && self.fg == 0 && self.bg == 0 && self.attr == 0
+    self.ch == ' ' && self.style_id == 0 && self.attr == 0
   }
 
   #[must_use]
   #[inline]
   pub const fn is_wide_cont(&self) -> bool {
     (self.attr & attr::WIDE_CONT) != 0
+  }
+
+  #[must_use]
+  #[inline]
+  pub const fn is_wide(&self) -> bool {
+    (self.attr & attr::WIDE) != 0
+  }
+
+  #[must_use]
+  #[inline]
+  pub const fn has_grapheme(&self) -> bool {
+    (self.attr & attr::HAS_GRAPHEME) != 0
   }
 }
 
@@ -189,7 +241,9 @@ pub struct Row {
   pub rev: u64,
   pub wrapped: bool,
   pub occ: u16,
-  fp_cache: StdCell<(u64, bool)>,
+  /// Sparse grapheme clusters; `None` for pure single-scalar rows (the common case).
+  pub extra: Option<Box<RowExtra>>,
+  fp_cache: StdCell<u64>,
 }
 
 impl PartialEq for Row {
@@ -198,6 +252,13 @@ impl PartialEq for Row {
     self.cell_li.len() == other.cell_li.len()
       && self.wrapped == other.wrapped
       && self.occ == other.occ
+      && match (&self.extra, &other.extra) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a == b,
+        // An empty cluster map is equivalent to no map at all.
+        (None, Some(b)) => b.is_empty(),
+        (Some(a), None) => a.is_empty(),
+      }
       && self.cell_li[..usize::from(self.occ)] == other.cell_li[..usize::from(other.occ)]
   }
 }
@@ -212,7 +273,8 @@ impl Row {
       rev,
       wrapped: false,
       occ: 0,
-      fp_cache: StdCell::new((0, false)),
+      extra: None,
+      fp_cache: StdCell::new(0),
     }
   }
 
@@ -226,7 +288,8 @@ impl Row {
       rev,
       wrapped: false,
       occ: cols,
-      fp_cache: StdCell::new((0, false)),
+      extra: None,
+      fp_cache: StdCell::new(0),
     }
   }
 
@@ -236,9 +299,47 @@ impl Row {
     !self.wrapped && self.occ == 0
   }
 
+  /// Whether the row carries grapheme clusters or hyperlinks in `extra`.
+  #[must_use]
+  #[inline]
+  pub fn has_extra(&self) -> bool {
+    self.extra.as_ref().is_some_and(|e| !e.is_empty())
+  }
+
+  #[must_use]
+  #[inline]
+  pub fn gr_at(&self, col: u16) -> Option<&str> {
+    self.extra.as_ref().and_then(|e| e.get(col))
+  }
+
+  /// Lazily allocates the sparse extra map.
+  pub fn extra_mut(&mut self) -> &mut RowExtra {
+    self.extra.get_or_insert_with(Default::default)
+  }
+
+  /// Appends a trailing scalar to the cluster at `col`.
+  pub fn push_gr(&mut self, col: u16, ch: char) {
+    self.extra_mut().push(col, ch);
+    self.cell_li[usize::from(col)].attr |= attr::HAS_GRAPHEME;
+  }
+
+  /// Drops the cluster at `col` and clears the cell's grapheme bit.
+  pub fn clear_gr(&mut self, col: u16) {
+    let Some(extra) = self.extra.as_mut() else {
+      return;
+    };
+    extra.clear(col);
+    if extra.is_empty() {
+      self.extra = None;
+    }
+    if let Some(cell) = self.cell_li.get_mut(usize::from(col)) {
+      cell.attr &= !attr::HAS_GRAPHEME;
+    }
+  }
+
   #[inline]
   pub fn invalidate_fp(&mut self) {
-    self.fp_cache.set((0, false));
+    self.fp_cache.set(0);
   }
 
   #[inline]
@@ -275,6 +376,8 @@ impl Row {
     self.cell_li[col] = head;
     self.cell_li[col + 1] = cont;
     self.occ = self.occ.max((col + 2) as u16);
+    self.clear_gr(col as u16);
+    self.clear_gr((col + 1) as u16);
     self.invalidate_fp();
   }
 
@@ -286,7 +389,37 @@ impl Row {
     } else if col + 1 == usize::from(self.occ) {
       self.trim_occ();
     }
+    self.clear_gr(col as u16);
     self.invalidate_fp();
+  }
+
+  /// Rewrites one cell during a bulk text run without the per-cell grapheme bookkeeping.
+  ///
+  /// Callers clear the cluster slots for the written span in one pass (`clear_gr_range`).
+  #[inline]
+  pub fn set_cell_raw(&mut self, col: usize, cell: Cell) {
+    self.cell_li[col] = cell;
+    if !cell.is_blank() && col + 1 > usize::from(self.occ) {
+      self.occ = (col + 1) as u16;
+    }
+  }
+
+  pub fn clear_gr_range(&mut self, start: usize, end: usize) {
+    if self.extra.is_none() {
+      return;
+    }
+    let len = self.cell_li.len();
+    let lo = start.min(len);
+    let hi = end.min(len);
+    for cell in &mut self.cell_li[lo..hi] {
+      cell.attr &= !attr::HAS_GRAPHEME;
+    }
+    if let Some(extra) = self.extra.as_mut() {
+      extra.clear_range(lo, hi);
+      if extra.is_empty() {
+        self.extra = None;
+      }
+    }
   }
 
   pub fn reset(&mut self, fill: Cell, rev: u64) {
@@ -299,6 +432,7 @@ impl Row {
       self.occ = self.cell_li.len() as u16;
     }
     self.wrapped = false;
+    self.extra = None;
     self.mark_dirty(rev);
   }
 
@@ -309,6 +443,12 @@ impl Row {
       self.occ = self.occ.min(cols);
       self.repair_wide_pair(Cell::BLANK);
       self.trim_occ();
+      if let Some(extra) = self.extra.as_mut() {
+        extra.truncate(cols);
+        if extra.is_empty() {
+          self.extra = None;
+        }
+      }
       self.mark_dirty(rev);
     }
   }
@@ -324,7 +464,7 @@ impl Row {
     // the scan is skipped entirely instead of costing O(cols) per erase.
     if !self.cell_li[..occupied]
       .iter()
-      .any(|c| c.width == 2 || c.is_wide_cont())
+      .any(|c| c.width() == 2 || c.is_wide_cont())
     {
       return;
     }
@@ -333,13 +473,15 @@ impl Row {
     while c < cols {
       let cell = self.cell_li[c];
       if cell.is_wide_cont() {
-        if c == 0 || self.cell_li[c - 1].width != 2 {
+        if c == 0 || self.cell_li[c - 1].width() != 2 {
           self.cell_li[c] = blank;
+          self.clear_gr(c as u16);
         }
         c += 1;
-      } else if cell.width == 2 {
+      } else if cell.width() == 2 {
         if c + 1 >= cols || !self.cell_li[c + 1].is_wide_cont() {
           self.cell_li[c] = blank;
+          self.clear_gr(c as u16);
           // Only this cell is repaired; the next one may be a fresh lead that needs its own check.
           c += 1;
         } else {
@@ -354,23 +496,31 @@ impl Row {
   /// Lazily computes and caches a 64-bit content fingerprint over `cell_li[..occ]`.
   #[must_use]
   pub fn fingerprint(&self) -> u64 {
-    let (cached, valid) = self.fp_cache.get();
-    if valid {
+    let cached = self.fp_cache.get();
+    if cached != 0 {
       return cached;
     }
     let occ = usize::from(self.occ).min(self.cell_li.len());
-    let fp = if occ == 0 && !self.wrapped {
+    let fp = if occ == 0 && !self.wrapped && !self.has_extra() {
       0
     } else {
       let slice = &self.cell_li[..occ];
-      // SAFETY: `Cell` is `#[repr(C)]` with `size_of::<Cell>() == 16` and no padding holes.
+      // SAFETY: `Cell` is `#[repr(C)]`, `size_of::<Cell>() == 8`, and all fields are initialized
+      // with no padding holes.
       let raw =
         unsafe { slice::from_raw_parts(slice.as_ptr().cast::<u8>(), occ * size_of::<Cell>()) };
-      hash64(raw)
+      let mut fp = hash64(raw)
         ^ (u64::from(self.wrapped) << 63)
-        ^ u64::from(self.occ).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(self.occ).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+      if let Some(extra) = &self.extra {
+        for (&col, text) in &extra.gr_map {
+          fp = hash64(text.as_bytes()) ^ fp.rotate_left(17) ^ u64::from(col);
+        }
+      }
+      // A zero fingerprint would alias the "not cached" sentinel.
+      if fp == 0 { 1 } else { fp }
     };
-    self.fp_cache.set((fp, true));
+    self.fp_cache.set(fp);
     fp
   }
 }

@@ -2,10 +2,22 @@ use std::{collections::VecDeque, mem, rc::Rc};
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::cell::{Cell, Row, attr, shared_blank_row};
+use crate::{
+  cell::{Cell, Row, attr, shared_blank_row},
+  grapheme::{is_extend_candidate, upgrades_width},
+  style::{STYLE_DEFAULT, Style, StyleTable},
+};
 
 const MAX_KBD_STACK: usize = 16;
 pub(crate) const MAX_OSC_QUEUE: usize = 16;
+
+/// Default horizontal tab stops: every 8 columns, excluding column 0.
+fn default_tab_stop_li(cols: u16) -> Vec<u16> {
+  (1..=usize::from(cols) / 8)
+    .map(|i| (i * 8) as u16)
+    .filter(|&c| c < cols)
+    .collect()
+}
 
 /// Whether `ch` is a CJK ideograph, i.e. one of the code points that are always two columns wide.
 ///
@@ -24,6 +36,10 @@ fn is_wide_ideograph(ch: char) -> bool {
 #[inline]
 fn width_bucket(ch: char) -> u8 {
   if is_wide_ideograph(ch) {
+    return 2;
+  }
+  // A regional indicator is half of a flag and occupies one full cell of a two-column glyph.
+  if matches!(ch, '\u{1F1E6}'..='\u{1F1FF}') {
     return 2;
   }
   match ch.width() {
@@ -45,7 +61,54 @@ pub mod term_mode {
   pub const FOCUS_EVENT: u16 = 1 << 7;
   pub const SGR_MOUSE: u16 = 1 << 8;
   pub const SYNC_OUTPUT: u16 = 1 << 9;
+  /// `IRM` (`CSI 4 h`): printable characters insert instead of overwrite.
+  pub const INSERT: u16 = 1 << 10;
+  /// `DECSCNM` (`CSI ? 5 h`): whole-screen reverse video.
+  pub const REVERSE_VIDEO: u16 = 1 << 11;
+  /// `?1007`: alternate scroll sends cursor keys on the alternate screen.
+  pub const ALT_SCROLL: u16 = 1 << 12;
   pub const DEFAULT_FLAGS: u16 = AUTOWRAP | CURSOR_VISIBLE;
+}
+
+/// Maps a GL byte to its DEC Special Graphics glyph (`ESC ( 0`); other bytes pass through.
+#[must_use]
+#[inline]
+pub fn dec_special(b: u8) -> char {
+  match b {
+    b'_' => ' ',
+    b'`' => '◆',
+    b'a' => '▒',
+    b'b' => '␉',
+    b'c' => '␌',
+    b'd' => '␍',
+    b'e' => '␊',
+    b'f' => '°',
+    b'g' => '±',
+    b'h' => '␤',
+    b'i' => '␋',
+    b'j' => '┘',
+    b'k' => '┐',
+    b'l' => '┌',
+    b'm' => '└',
+    b'n' => '┼',
+    b'o' => '⎺',
+    b'p' => '⎻',
+    b'q' => '─',
+    b'r' => '⎼',
+    b's' => '⎽',
+    b't' => '├',
+    b'u' => '┤',
+    b'v' => '┴',
+    b'w' => '┬',
+    b'x' => '│',
+    b'y' => '≤',
+    b'z' => '≥',
+    b'{' => 'π',
+    b'|' => '≠',
+    b'}' => '£',
+    b'~' => '·',
+    _ => b as char,
+  }
 }
 
 /// Active cursor coordinates and current SGR rendition.
@@ -55,6 +118,7 @@ pub struct Cursor {
   pub row: u16,
   pub fg: u32,
   pub bg: u32,
+  pub ul: u32,
   pub attr: u16,
   pub wrap_pending: bool,
 }
@@ -336,6 +400,14 @@ pub struct Screen {
   pub bell_cnt: u32,
   pub last_ch: char,
   pub gen_ctr: u64,
+  /// Interned renditions referenced by the cells of both buffers.
+  pub style_tab: StyleTable,
+  /// G0/G1 charset designators (`0` = DEC Special Graphics, `1` = ASCII).
+  pub charset_li: [u8; 2],
+  /// Which of G0/G1 is invoked as GL (`SO` selects 1, `SI` selects 0).
+  pub gl: u8,
+  /// Sorted horizontal tab stops (columns); empty means no stops left of the margin.
+  pub tab_stop_li: Vec<u16>,
 }
 
 impl Screen {
@@ -367,6 +439,10 @@ impl Screen {
       bell_cnt: 0,
       last_ch: ' ',
       gen_ctr: 1,
+      style_tab: StyleTable::new(),
+      charset_li: [1, 1],
+      gl: 0,
+      tab_stop_li: default_tab_stop_li(cols),
     }
   }
 
@@ -455,6 +531,128 @@ impl Screen {
     self.gen_ctr
   }
 
+  /// Interns the cursor's current rendition and returns its screen-local style id.
+  #[inline]
+  pub fn cur_style_id(&mut self) -> u16 {
+    self.style_tab.intern(Style {
+      fg: self.cursor.fg,
+      bg: self.cursor.bg,
+      ul: self.cursor.ul,
+    })
+  }
+
+  /// Resolves the rendition of one stored cell.
+  #[must_use]
+  #[inline]
+  pub fn style_of(&self, cell: &Cell) -> Style {
+    self.style_tab.get(cell.style_id)
+  }
+
+  /// Resolves the rendition of the cell at `(row, col)` of the active screen.
+  #[must_use]
+  #[inline]
+  pub fn cell_style(&self, row: usize, col: usize) -> Style {
+    self.style_tab.get(self.row(row).cell_li[col].style_id)
+  }
+
+  /// Whether the invoked GL charset is DEC Special Graphics.
+  #[must_use]
+  #[inline]
+  pub fn gl_graphics(&self) -> bool {
+    self.charset_li[usize::from(self.gl)] == 0
+  }
+
+  /// Maps one byte through the invoked GL charset.
+  #[must_use]
+  #[inline]
+  pub fn map_gl(&self, b: u8) -> char {
+    if self.gl_graphics() {
+      dec_special(b)
+    } else {
+      char::from(b)
+    }
+  }
+
+  /// Designates G0 (`slot == 0`) or G1 (`slot == 1`) as ASCII (`1`) or DEC graphics (`0`).
+  pub fn set_charset(&mut self, slot: u8, designator: u8) {
+    if let Some(slot) = self.charset_li.get_mut(usize::from(slot)) {
+      *slot = u8::from(designator != b'0');
+    }
+  }
+
+  /// Invokes G1 (`SO`) or G0 (`SI`) as GL.
+  #[inline]
+  pub fn select_gl(&mut self, g1: bool) {
+    self.gl = u8::from(g1);
+  }
+
+  /// Next horizontal tab stop right of `col`, clamped to the last column.
+  #[must_use]
+  pub fn next_tab(&self, col: u16) -> u16 {
+    self
+      .tab_stop_li
+      .iter()
+      .copied()
+      .find(|&c| c > col)
+      .unwrap_or(self.cols - 1)
+  }
+
+  /// Previous horizontal tab stop left of `col`.
+  #[must_use]
+  pub fn prev_tab(&self, col: u16) -> u16 {
+    self
+      .tab_stop_li
+      .iter()
+      .copied()
+      .take_while(|&c| c < col)
+      .last()
+      .unwrap_or(0)
+  }
+
+  /// `HTS (ESC H)`: set a tab stop at `col`.
+  pub fn set_tab_stop(&mut self, col: u16) {
+    if col >= self.cols {
+      return;
+    }
+    match self.tab_stop_li.binary_search(&col) {
+      Ok(_) => {}
+      Err(pos) => self.tab_stop_li.insert(pos, col),
+    }
+  }
+
+  /// `TBC (CSI 0 g)`: clear the tab stop at `col`.
+  pub fn clear_tab_stop(&mut self, col: u16) {
+    if let Ok(pos) = self.tab_stop_li.binary_search(&col) {
+      self.tab_stop_li.remove(pos);
+    }
+  }
+
+  /// `TBC (CSI 3 g)`: clear every tab stop.
+  pub fn clear_all_tab_stop(&mut self) {
+    self.tab_stop_li.clear();
+  }
+
+  /// Opens a `width`-cell gap at the cursor for `IRM` insert mode.
+  fn insert_gap(&mut self, width: usize) {
+    let cols = usize::from(self.cols);
+    let col = usize::from(self.cursor.col);
+    if width == 0 || col + width >= cols {
+      return;
+    }
+    let row_idx = usize::from(self.cursor.row);
+    let rev = self.next_gen();
+    let row = self.row_mut(row_idx);
+    if let Some(extra) = row.extra.as_mut() {
+      extra.shift_right(col as u16, width as u16, cols as u16);
+    }
+    row.cell_li.copy_within(col..cols - width, col + width);
+    row.cell_li[col..col + width].fill(Cell::BLANK);
+    row.clear_gr_range(col, col + width);
+    row.occ = cols as u16;
+    row.trim_occ();
+    row.mark_dirty(rev);
+  }
+
   #[must_use]
   #[inline]
   pub const fn is_alt_screen(&self) -> bool {
@@ -512,6 +710,28 @@ impl Screen {
     }
   }
 
+  /// Splits the active row buffer from the style table so a decoder can write cells and intern
+  /// their renditions at the same time without a second screen borrow.
+  #[inline]
+  pub(crate) fn buf_and_style(&mut self) -> (&mut RowBuf, &mut StyleTable) {
+    let Self {
+      cols,
+      rows,
+      primary_buf,
+      alt_buf,
+      mode,
+      style_tab,
+      ..
+    } = self;
+    let (col_cnt, row_cnt) = (*cols, *rows);
+    let buf = if (*mode & term_mode::ALT_SCREEN) != 0 {
+      alt_buf.get_or_insert_with(|| RowBuf::blank(col_cnt, row_cnt))
+    } else {
+      primary_buf
+    };
+    (buf, style_tab)
+  }
+
   /// Logical row iterator for the active screen.
   #[inline]
   pub fn active_row_iter(&self) -> impl Iterator<Item = &Rc<Row>> {
@@ -544,12 +764,19 @@ impl Screen {
     if bytes.is_empty() {
       return;
     }
+    // Insert mode and DEC Special Graphics need per-scalar handling; both are rare.
+    if self.has_mode(term_mode::INSERT) || self.gl_graphics() {
+      for &b in bytes {
+        let ch = self.map_gl(b);
+        self.put_char(ch);
+      }
+      return;
+    }
     let cols = usize::from(self.cols);
     let autowrap = self.has_mode(term_mode::AUTOWRAP);
-    let fg = self.cursor.fg;
-    let bg = self.cursor.bg;
-    let cur_attr = self.cursor.attr & !attr::WIDE_CONT;
-    let has_sgr = fg != 0 || bg != 0 || cur_attr != 0;
+    let sid = self.cur_style_id();
+    let cur_attr = self.cursor.attr & !(attr::WIDE_CONT | attr::WIDE | attr::HAS_GRAPHEME);
+    let has_sgr = sid != STYLE_DEFAULT || cur_attr != 0;
 
     while !bytes.is_empty() {
       if self.cursor.wrap_pending {
@@ -575,18 +802,21 @@ impl Screen {
 
       let rev = self.next_gen();
       let row = self.row_mut(row_idx);
+      row.clear_gr_range(col, end);
       if row.cell_li[col].is_wide_cont() && col > 0 {
         row.cell_li[col - 1] = Cell::BLANK;
+        row.clear_gr((col - 1) as u16);
       }
-      if row.cell_li[end - 1].width == 2 && end < cols {
+      if row.cell_li[end - 1].width() == 2 && end < cols {
         row.cell_li[end] = Cell::BLANK;
+        row.clear_gr(end as u16);
       }
       let mut any_visible = has_sgr;
       for (dst, &b) in row.cell_li[col..end].iter_mut().zip(chunk) {
         if b != b' ' {
           any_visible = true;
         }
-        *dst = Cell::new(char::from(b), fg, bg, cur_attr, 1);
+        *dst = Cell::new(char::from(b), sid, cur_attr);
       }
       if any_visible {
         row.occ = row.occ.max(end as u16);
@@ -603,7 +833,7 @@ impl Screen {
           let last = bytes[bytes.len() - 1];
           let rev_last = self.next_gen();
           let row_tail = self.row_mut(row_idx);
-          row_tail.set_cell(cols - 1, Cell::new(char::from(last), fg, bg, cur_attr, 1));
+          row_tail.set_cell(cols - 1, Cell::new(char::from(last), sid, cur_attr));
           row_tail.mark_dirty(rev_last);
           self.last_ch = char::from(last);
           break;
@@ -622,13 +852,25 @@ impl Screen {
     }
     let cols = usize::from(self.cols);
     let autowrap = self.has_mode(term_mode::AUTOWRAP);
-    let fg = self.cursor.fg;
-    let bg = self.cursor.bg;
-    let cur_attr = self.cursor.attr & !attr::WIDE_CONT;
+    let sid = self.cur_style_id();
+    let cur_attr = self.cursor.attr & !(attr::WIDE_CONT | attr::WIDE | attr::HAS_GRAPHEME);
     let mut rev = 0u64;
     let mut dirty_row: Option<usize> = None;
+    // A scalar directly after an attached ZWJ always continues the emoji sequence.
+    let mut after_zwj = false;
 
     for ch in text.chars() {
+      // Combining marks, variation selectors, ZWJ sequences and flag halves join the cell to the
+      // left of the cursor instead of consuming a column of their own.
+      if !ch.is_ascii()
+        && (after_zwj || is_extend_candidate(ch))
+        && self.try_attach_cluster(ch)
+      {
+        after_zwj = ch == '\u{200D}';
+        self.last_ch = ch;
+        continue;
+      }
+      after_zwj = false;
       let w = if ch.is_ascii() {
         u8::from(ch >= ' ' && ch != '\x7F')
       } else {
@@ -683,21 +925,24 @@ impl Screen {
         rev = self.next_gen();
         dirty_row = Some(row_idx);
       }
+      if self.has_mode(term_mode::INSERT) {
+        self.insert_gap(usize::from(w));
+      }
       let row = self.row_mut(row_idx);
       if row.cell_li[col].is_wide_cont() && col > 0 {
         row.set_cell(col - 1, Cell::BLANK);
-      } else if row.cell_li[col].width == 2 && col + 1 < cols {
+      } else if row.cell_li[col].width() == 2 && col + 1 < cols {
         row.set_cell(col + 1, Cell::BLANK);
       }
 
       if w == 2 && col + 1 < cols {
-        if row.cell_li[col + 1].width == 2 && col + 2 < cols {
+        if row.cell_li[col + 1].width() == 2 && col + 2 < cols {
           row.set_cell(col + 2, Cell::BLANK);
         }
         row.set_wide_pair(
           col,
-          Cell::new(ch, fg, bg, cur_attr, 2),
-          Cell::new(' ', fg, bg, cur_attr | attr::WIDE_CONT, 0),
+          Cell::wide(ch, sid, cur_attr),
+          Cell::wide_cont(sid, cur_attr),
         );
         row.mark_dirty(rev);
         if col + 2 >= cols {
@@ -707,7 +952,7 @@ impl Screen {
           self.cursor.col = (col + 2) as u16;
         }
       } else {
-        row.set_cell(col, Cell::new(ch, fg, bg, cur_attr, 1));
+        row.set_cell(col, Cell::new(ch, sid, cur_attr));
         row.mark_dirty(rev);
         if col + 1 >= cols {
           self.cursor.wrap_pending = autowrap;
@@ -718,11 +963,73 @@ impl Screen {
     }
   }
 
+  /// Attaches `ch` to the grapheme cluster left of the cursor when UAX #29 says it extends it.
+  ///
+  /// Returns `true` when the scalar was consumed; the cursor keeps its column, except when `U+FE0F`
+  /// upgrades a narrow base to emoji presentation and the cell grows to two columns.
+  pub fn try_attach_cluster(&mut self, ch: char) -> bool {
+    let col = usize::from(self.cursor.col);
+    if col == 0 {
+      return false;
+    }
+    let row_idx = usize::from(self.cursor.row);
+    let mut head = col - 1;
+    {
+      let row = self.row(row_idx);
+      if row.cell_li[head].is_wide_cont() {
+        if head == 0 {
+          return false;
+        }
+        head -= 1;
+      }
+      let cell = row.cell_li[head];
+      if cell.ch == ' ' && !cell.has_grapheme() {
+        return false;
+      }
+      let extra = row.gr_at(head as u16).unwrap_or("");
+      if !crate::grapheme::is_cluster_extend_parts(ch, cell.ch, extra) {
+        return false;
+      }
+    }
+    let cols = usize::from(self.cols);
+    let base_cell = self.row(row_idx).cell_li[head];
+    let upgrade = upgrades_width(ch, base_cell.ch) && base_cell.width() == 1 && head + 1 < cols;
+    let rev = self.next_gen();
+    let wrapped = self.has_mode(term_mode::AUTOWRAP);
+    let mut cursor_after: Option<(u16, bool)> = None;
+    {
+      let row = self.row_mut(row_idx);
+      row.push_gr(head as u16, ch);
+      if upgrade {
+        let cont_attr = row.cell_li[head].attr | attr::WIDE | attr::HAS_GRAPHEME;
+        row.cell_li[head].attr = cont_attr;
+        let sid = row.cell_li[head].style_id;
+        row.clear_gr((head + 1) as u16);
+        row.cell_li[head + 1] = Cell::wide_cont(sid, cont_attr);
+        row.occ = row.occ.max((head + 2) as u16);
+        cursor_after = Some(if head + 2 >= cols {
+          ((cols - 1) as u16, wrapped)
+        } else {
+          ((head + 2) as u16, false)
+        });
+      }
+      row.mark_dirty(rev);
+    }
+    if let Some((col_after, at_end)) = cursor_after {
+      self.cursor.col = col_after;
+      if at_end {
+        self.cursor.wrap_pending = true;
+      }
+    }
+    true
+  }
+
   /// Current blank fill cell preserving active SGR background if non-default.
   #[must_use]
   #[inline]
-  pub const fn erase_cell(&self) -> Cell {
-    Cell::blank_with(0, self.cursor.bg, 0)
+  pub fn erase_cell(&mut self) -> Cell {
+    let sid = self.style_tab.intern_fg_bg(0, self.cursor.bg);
+    Cell::blank_with(sid, 0)
   }
 
   /// Resizes primary and (if initialized) alternate buffers, clamping cursor and scroll margins.
@@ -744,6 +1051,10 @@ impl Screen {
     self.cursor.row = cur_row;
     self.cols = cols;
     self.rows = rows;
+    self.tab_stop_li.retain(|&c| c < cols);
+    if self.tab_stop_li.is_empty() {
+      self.tab_stop_li = default_tab_stop_li(cols);
+    }
     self.scroll_top = 0;
     self.scroll_bottom = rows - 1;
     self.cursor.col = self.cursor.col.min(cols - 1);
@@ -792,6 +1103,9 @@ impl Screen {
     self.scroll_bottom = self.rows - 1;
     self.mode = term_mode::DEFAULT_FLAGS;
     self.mouse_mode = 0;
+    self.charset_li = [1, 1];
+    self.gl = 0;
+    self.tab_stop_li = default_tab_stop_li(cols);
     self.kbd_primary_li.clear();
     self.kbd_alt_li.clear();
     self.modify_other_keys = 0;
@@ -802,6 +1116,7 @@ impl Screen {
   pub fn soft_reset(&mut self) {
     self.cursor.fg = 0;
     self.cursor.bg = 0;
+    self.cursor.ul = 0;
     self.cursor.attr = 0;
     self.cursor.wrap_pending = false;
     self.cursor_style = 0;
@@ -811,6 +1126,8 @@ impl Screen {
     self.scroll_bottom = self.rows - 1;
     self.mode = (self.mode & term_mode::ALT_SCREEN) | term_mode::DEFAULT_FLAGS;
     self.mouse_mode = 0;
+    self.charset_li = [1, 1];
+    self.gl = 0;
     self.modify_other_keys = 0;
     self.active_kbd_li_mut().clear();
   }
@@ -911,80 +1228,8 @@ impl Screen {
 
   /// Writes one printable Unicode scalar at the cursor, handling autowrap and CJK wide glyphs.
   pub fn put_char(&mut self, ch: char) {
-    let width = width_bucket(ch);
-    if width == 0 {
-      return;
-    }
-    self.last_ch = ch;
-    if self.cursor.wrap_pending {
-      if self.has_mode(term_mode::AUTOWRAP) {
-        let rev = self.next_gen();
-        let row_idx = usize::from(self.cursor.row);
-        let row = self.row_mut(row_idx);
-        row.wrapped = true;
-        row.mark_dirty(rev);
-        self.cursor.col = 0;
-        self.linefeed();
-      } else {
-        self.cursor.wrap_pending = false;
-      }
-    }
-    if width == 2 && self.cols >= 2 && self.cursor.col + 1 >= self.cols {
-      if self.has_mode(term_mode::AUTOWRAP) {
-        let rev = self.next_gen();
-        let row_idx = usize::from(self.cursor.row);
-        let col_idx = usize::from(self.cursor.col);
-        let row = self.row_mut(row_idx);
-        row.set_cell(col_idx, Cell::BLANK);
-        row.wrapped = true;
-        row.mark_dirty(rev);
-        self.cursor.col = 0;
-        self.linefeed();
-      } else {
-        return;
-      }
-    }
-
-    let rev = self.next_gen();
-    let col = usize::from(self.cursor.col);
-    let row_idx = usize::from(self.cursor.row);
-    let fg = self.cursor.fg;
-    let bg = self.cursor.bg;
-    let cur_attr = self.cursor.attr & !attr::WIDE_CONT;
-    let cols = usize::from(self.cols);
-
-    let row = self.row_mut(row_idx);
-    if row.cell_li[col].is_wide_cont() && col > 0 {
-      row.set_cell(col - 1, Cell::BLANK);
-    } else if row.cell_li[col].width == 2 && col + 1 < cols {
-      row.set_cell(col + 1, Cell::BLANK);
-    }
-
-    if width == 2 && col + 1 < cols {
-      if row.cell_li[col + 1].width == 2 && col + 2 < cols {
-        row.set_cell(col + 2, Cell::BLANK);
-      }
-      row.set_wide_pair(
-        col,
-        Cell::new(ch, fg, bg, cur_attr, 2),
-        Cell::new(' ', fg, bg, cur_attr | attr::WIDE_CONT, 0),
-      );
-      row.mark_dirty(rev);
-      if col + 2 >= cols {
-        self.cursor.col = (cols - 1) as u16;
-        self.cursor.wrap_pending = self.has_mode(term_mode::AUTOWRAP);
-      } else {
-        self.cursor.col = (col + 2) as u16;
-      }
-    } else {
-      row.set_cell(col, Cell::new(ch, fg, bg, cur_attr, 1));
-      row.mark_dirty(rev);
-      if col + 1 >= cols {
-        self.cursor.wrap_pending = self.has_mode(term_mode::AUTOWRAP);
-      } else {
-        self.cursor.col = (col + 1) as u16;
-      }
-    }
+    let mut buf = [0u8; 4];
+    self.put_utf8_run(ch.encode_utf8(&mut buf));
   }
 
   /// Erases cells inside the current row over `start..end`.
@@ -1007,6 +1252,7 @@ impl Screen {
     }
     let row = self.row_mut(r);
     row.cell_li[start..end].fill(blank);
+    row.clear_gr_range(start, end);
     row.repair_wide_pair(blank);
     if blank.is_blank() {
       if end >= usize::from(row.occ) {
@@ -1099,8 +1345,12 @@ impl Screen {
     let rev = self.next_gen();
     let row_idx = usize::from(self.cursor.row);
     let row = self.row_mut(row_idx);
+    if let Some(extra) = row.extra.as_mut() {
+      extra.shift_left(col as u16, cnt as u16);
+    }
     row.cell_li.copy_within(col + cnt..cols, col);
     row.cell_li[cols - cnt..cols].fill(blank);
+    row.clear_gr_range(cols - cnt, cols);
     row.repair_wide_pair(blank);
     row.occ = cols as u16;
     row.trim_occ();
@@ -1119,8 +1369,12 @@ impl Screen {
     let rev = self.next_gen();
     let row_idx = usize::from(self.cursor.row);
     let row = self.row_mut(row_idx);
+    if let Some(extra) = row.extra.as_mut() {
+      extra.shift_right(col as u16, cnt as u16, cols as u16);
+    }
     row.cell_li.copy_within(col..cols - cnt, col + cnt);
     row.cell_li[col..col + cnt].fill(blank);
+    row.clear_gr_range(col, col + cnt);
     row.repair_wide_pair(blank);
     row.occ = cols as u16;
     row.trim_occ();
