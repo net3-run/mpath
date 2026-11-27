@@ -9,9 +9,8 @@
 //! - [`MpSession`]: the whole protocol as a sans-I/O state machine driven by
 //!   caller-supplied `Instant` values. No sockets, no clocks, no threads.
 //!
-//! The default dependency surface keeps strictly to `bytes`, `getrandom`,
-//! `ihash`, `mpath-cc`, `mpath-cc-mix`, `mpath-codec`, `mpath-link`
-//! and `thiserror`.
+//! The default dependency surface keeps strictly to `bytes`, `fearless_simd`,
+//! `getrandom`, `ihash`, `mpath-cc`, `mpath-codec`, `mpath-link` and `thiserror`.
 
 mod class;
 mod config;

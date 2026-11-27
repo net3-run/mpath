@@ -12,7 +12,8 @@ use mpath_link::{AsyncLink, LinkAddr};
 
 use crate::{
   PunchContext, PunchHost, PunchMethod, PunchSignal, PunchStrategy, PunchedPath, Result,
-  UdpProbeCfg, probe_udp_links, push_unique_addr, recv_ctl_decode, send_ctl_encode,
+  UdpProbeCfg, port::PortSet, probe_udp_links, push_unique_addr, recv_ctl_decode,
+  send_ctl_encode,
 };
 
 /// Initiator symmetric punch sync frame (`0x0300`).
@@ -270,13 +271,21 @@ impl SymPuncher {
       // LCG permutation so a spray round never repeats a port.
       let mut dst_li = base_li.clone();
       if let Some(&template) = base_li.first() {
+        let mut seen = PortSet::new();
+        for addr in &dst_li {
+          if addr.kind == template.kind && addr.ip == template.ip {
+            seen.insert(addr.port_hint);
+          }
+        }
         let base = i32::from(template.port_hint);
         for delta in 1..=EASY_SYM_PORT_WINDOW {
           for signed in [base + delta, base - delta] {
             if (1024..=i32::from(u16::MAX)).contains(&signed) {
               let mut p = template;
               p.port_hint = signed as u16;
-              push_unique_addr(&mut dst_li, p);
+              if seen.insert(p.port_hint) {
+                dst_li.push(p);
+              }
             }
           }
         }
@@ -286,7 +295,9 @@ impl SymPuncher {
         for _ in 0..self.spray_cnt {
           let mut p = template;
           p.port_hint = spray.next_port();
-          push_unique_addr(&mut dst_li, p);
+          if seen.insert(p.port_hint) {
+            dst_li.push(p);
+          }
         }
       }
       return (dst_li, self.spray_cnt.max(1));

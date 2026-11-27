@@ -8,9 +8,6 @@ pub const MAX_ENDPOINT_LEN: usize = 1024;
 pub enum EndpointKind {
   Direct,
   Relay,
-  Yggdrasil,
-  Mycelium,
-  Veilid,
   Custom(u8),
   Ssh,
 }
@@ -20,14 +17,11 @@ impl Encode for EndpointKind {
     match *self {
       Self::Direct => w.u8(0),
       Self::Relay => w.u8(1),
-      Self::Yggdrasil => w.u8(2),
-      Self::Mycelium => w.u8(3),
-      Self::Veilid => w.u8(4),
       Self::Custom(id) => {
-        w.u8(5)?;
+        w.u8(2)?;
         w.u8(id)
       }
-      Self::Ssh => w.u8(6),
+      Self::Ssh => w.u8(3),
     }
   }
 }
@@ -37,11 +31,8 @@ impl<'de> Decode<'de> for EndpointKind {
     match r.u8()? {
       0 => Ok(Self::Direct),
       1 => Ok(Self::Relay),
-      2 => Ok(Self::Yggdrasil),
-      3 => Ok(Self::Mycelium),
-      4 => Ok(Self::Veilid),
-      5 => Ok(Self::Custom(r.u8()?)),
-      6 => Ok(Self::Ssh),
+      2 => Ok(Self::Custom(r.u8()?)),
+      3 => Ok(Self::Ssh),
       _ => Err(CodecError::Enum),
     }
   }
@@ -68,21 +59,6 @@ impl PeerEndpoint {
   #[must_use]
   pub fn relay(addr: &[u8]) -> Self {
     Self::new(EndpointKind::Relay, addr.to_vec())
-  }
-
-  #[must_use]
-  pub fn yggdrasil(addr: &[u8]) -> Self {
-    Self::new(EndpointKind::Yggdrasil, addr.to_vec())
-  }
-
-  #[must_use]
-  pub fn mycelium(addr: &[u8]) -> Self {
-    Self::new(EndpointKind::Mycelium, addr.to_vec())
-  }
-
-  #[must_use]
-  pub fn veilid(addr: &[u8]) -> Self {
-    Self::new(EndpointKind::Veilid, addr.to_vec())
   }
 
   #[must_use]
