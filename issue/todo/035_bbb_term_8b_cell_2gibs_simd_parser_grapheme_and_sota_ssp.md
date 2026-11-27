@@ -1,0 +1,61 @@
+# Issue 035: `bbb-term` 8B `Cell`、2+ GiB/s SIMD 解析器、字素簇保真、无花屏极简 ANSI 与 SOTA SSP
+
+状态：Todo
+优先级：P0
+依赖：无
+正交修改范围：`bbb-term/`
+
+## 竞品与学术论文对标
+
+- 竞品：`../mosh`（`terminalframebuffer.h` / `terminaldisplay.cc:135-346` / `transportsender-impl.h:398-415` / `terminaloverlay.cc:96-795`）、Ghostty（8B `Cell` + `StyleTable` + SIMD/LUT VT 解析）、Alacritty `vte`（4 KiB 查表 DFA）、WezTerm/Kitty（稀疏 `grapheme_map`）。
+- 规范与算法：Paul Williams VT500 4 KiB 状态迁移表 DFA、Unicode UAX #29 字素簇边界、ECMA-48 / xterm DEC 2026（Synchronized Output）、DEC Special Graphics。
+
+## 问题剖析与 SOTA 优化方案
+
+### 1. `[P0]` 五项立即造成花屏、撕裂、崩溃或密码泄露的正确性/安全 Bug
+
+1. **Pending-Wrap 渲染花屏（`bbb-term/src/diff.rs:1757-1791`）**：上一行末列满格触发 `autowrap` 时设置 `wrap_ready_row = Some(r_idx - 1)` 并提前把逻辑 `cur_y = r_idx; cur_x = 0`，但真实终端仍停在 `(r_idx - 1, cols - 1)` pending-wrap。若第 `r_idx` 行第 0 列未变被跳过、第 5 列变化，输出 `\x1b[5C` (`CUF`) 会在上一行末空跑并把下一行内容画错行！修复：仅在实际写出 `(r_idx, 0)` 后才确认 `cur_y/cur_x`，若跳过首列则立即置 `cur_x = -1; cur_y = -1` 强制绝对 `CUP`（或对标 Mosh `terminaldisplay.cc:339-346` 强制重绘首列完成换行）。
+2. **`DEC 2026 (SYNC_OUTPUT)` 被忽略引起 TUI 撕裂（`ssp.rs:418-525`）**：`VtParser` 已存 `term_mode::SYNC_OUTPUT`，`SspHost` 发送时却不检查导致 Neovim/Zellij/Claude Code 帧被拦腰截断；同时 `HDR_MODES` 每次开关白发模式头。修复：`SYNC_OUTPUT` 置位时 `sync_hold_since` 最多聚合 **120 ms**（`force_sync`/退出豁免）并从 wire `HDR_MODES` 掩码剔除该位。
+3. **`FragAssembler` 单槽位多路径互毁与 32,000× 内存放大 DoS（`ssp.rs:543-614`）**：仅保留 1 个槽位，多路径下帧 `N+1` 早于帧 `N` 尾片到达即销毁帧 `N`；`MAX_FRAG_CNT = 16384` 让单包 12 B 伪造头直接分配 **384 KiB** (`vec![None; 16384]`)。修复：改为 **4 槽位乱序重组队列**，收紧 `MAX_FRAG_CNT = 512`（单帧上限 ~550 KiB）并懒分配分片 Vec；同步修复 `on_user_msg` 处理 `Resize` 漏置 `dirty_since`（`ssp.rs:340-347`）导致窗口缩放后死等不发帧的缺陷。
+4. **密码框退格误确认 & `Delete/Home/End` 错位（`predict.rs:284, 431`）**：`predict.rs:431` `if pred.ch != pred.orig_ch || pred.blank` 导致无回显密码框按 Backspace 推进 `confirmed_epoch`，使后续密码字符在本地明文显示（违背 Mosh `CorrectNoCredit`）；`predict.rs:284` 忽略 `b'~' | b'u'` 使 `Delete/Home/End` 不进入 `tentative` 直接错位叠字。修复：删除 `|| pred.blank`；仅忽略鼠标 `M`/`m` 与焦点 `I`/`O`，`~`/`u` 强制 `become_tentative()`。
+5. **4 处宽字符半格撕裂（`grid.rs:935-962, 1034-1069`、`cell.rs:292-300`）**：`erase_row_range`、`delete_chars`、`insert_chars`、`Row::resize` 在操作边界切断宽字符左/右半格时未清理残留半格。抽统一 `clear_wide_boundary` 清理。
+
+### 2. `[P0]` Ghostty 8B `Cell` + `StyleTable` + `Row` 缓冲池与 UAX #29 字素簇保真
+
+- **内存减半与零分配滚屏（`cell.rs:115-231`、`grid.rs:154-211`、`parser.rs:619, 1031`）**：
+  - 将 16 B `Cell`（4 格/缓存行）重排为 **`#[repr(C, align(8))]` 8 字节**（8 格/缓存行）：`ch_flags: u32`（21b 码点 + `width:2b` + `wide_cont` + `has_grapheme` + `has_hyperlink` + `protected`）+ `style_id: u16` + `hyperlink_id: u16`；`StyleTable` 统一托管前景/背景/下划线色（解锁 `SGR 58/59` 与按格持久 `OSC 8` 超链接），200×60 屏体积从 **192 KiB 降至 96 KiB**。
+  - `Row::fp_cache` 由 `(u64, bool)` 16B 改为 `StdCell<u64>` 8B（`0` 表示失效）；在 `Screen` 添加容量 8–16 的 `row_pool: Vec<Row>`，全屏 `scroll_up`/`scroll_down` 时通过 `Rc::try_unwrap` 回收滚出独占行并在 `row_mut` 优先复用，**将 4000 行连续滚屏的 3,940 次 3.2 KiB `malloc+memcpy` 降为 0 次堆分配**。
+- **字素簇完整保真（`grid.rs:580, 857`、`diff.rs:796`）**：为 `Row` 增加 `extra: Option<Box<RowExtra>>`（内含 `grapheme_map: ihash::HashMap<u16, ...>`，纯 ASCII 时保持 `None` 零字节/零查询开销），支持零宽组合音标（`e\u{0301}`）、`U+200D` ZWJ Emoji 串（`👨‍👩‍👧‍👦`）、`U+FE0F` VS16 升宽、肤色修饰与成对国旗（`🇨🇳`）端到端解析、wire 同步与渲染（单格封顶 16 码点防 DoS）。
+- **脏行位图与 $O(1)$ 增量比对**：`Screen` 维护 `gen_ctr` 与 `[u64; 4]` 脏行位图；`encode_diff_into` 与 `render_ansi` 前置 `Rc::ptr_eq(p, n)`（零指针解引用），仅改 1 行时 `encode + render` `< 2 µs`。
+
+### 3. `[P0]` `VtParser` 546 MiB/s → 2.0–4.0+ GiB/s SIMD + LUT DFA 极速引擎与 VT500 补齐
+
+- **消除 6 重性能瓶颈（`parser.rs:14-44, 115-508`、`grid.rs:479-662`）**：
+  1. 在 `VtParser::feed` 入口一次性完成 `dispatch!(self.simd_level, ...)` 单态化，避免每片段重复分派；ASCII 扫描补齐 **`u8x16` + `u8x32`**（混合 ANSI 短片段 7–19 B 不再跳过 SIMD）。
+  2. 基于 8B `Cell` 拆分 `put_ascii_run`（`has_sgr` 时去除内循环空格判断分支，用模板 `u64` SIMD 批量填充）。
+  3. 重构 `put_utf8_run`：将 `row_mut(row_idx)` 外提到行循环外，行内直接索引写 `cell_li[col]` 并在换行/结束时一次性更新 `row.occ` 与 `mark_dirty`（消除每字符 3 次 `invalidate_fp` + `Rc::make_mut` 检查），且单遍吞吐中英混排空格与 UTF-8 避免乒乓切换。
+  4. 为高频 SGR/CUP（`\x1b[0m` / `\x1b[m` / `38;2;r;g;bm` / `38;5;nm` / `CSI r;c H`）增加零参数数组直通快路径，其余控制序列迁至编译期 **4 KiB 查表 Paul Williams DFA**（取代 220 行手写嵌套 `match`）。
+- **VT500/xterm 核心兼容补齐（`parser.rs:207, 254, 608, 731, 774`）**：实现 `ESC ( 0` / `ESC ( B` / `SO` / `SI` DEC Special Graphics 制表符、`CUU`/`CUD` 非 Origin 滚动区边界夹紧、`IRM` (`CSI 4 h/l`)、自定义 Tab Stop (`ESC H` / `CSI g`)、`?1048` / `?5` / `?1007`、`OSC 10/11` 背景色查询与 `env!("CARGO_PKG_VERSION")` `XTVERSION`。
+
+### 4. `[P1]` 清理 `diff.rs` ~500 行死代码、Mosh 级极简 ANSI、`SspHost` 字典压缩与 Mosh 预测完善
+
+- **删死代码 & 纠正基准**：彻底删除零生产调用的 `CellRun`/`RowPatch`/`FrameDiff`/`diff_screen`/`apply_diff` 等约 500 行旧 AST 代码；将 `diff.rs`（1912 L）拆分为 `diff/{mod,scroll,wire,ansi}.rs`；重构 `term_hotpath` 与 `bbb/bench/main.rs` 直接压测生产实跑的 `encode_diff_into` + `decode_apply_diff`。
+- **极简 `render_ansi`**：增量模式继承 `prev.cursor`（省略逐字打字 6–10 B `CUP`）；补全 `CHA`/`VPA`/`CUB`/`CUD`/多 `\r\n`、`BCE` 非默认背景整行 `EL`/`ECH`、重复字符 `REP (CSI n b)`、无二次写入/无 `copy_within` 的算术对比 `push_sgr`（配合 `itoa` 消除手写十进制），以及无 `SYNC_OUTPUT` 终端移动前置隐身光标 `\x1b[?25l`。
+- **SOTA SSP**：引入 Mosh `prospective_resend`（`diff_buf.len() < 1000` 时顺带比对 `ack_diff_buf` 加速丢包自愈）；全面复用 `decomp_buf`/`zstd_buf`/`user_msg_buf` 及单分片 12 B 包头预留切片；新增 16 KiB 静态/前缀终端 Zstd 字典（降低 `cat`/`ls`/`htop` 线缆流量 **30–50%**）；合并连续 Resize 风暴；`ack_timeout` 计入 `4 * rttvar + ACK_DELAY`。
+- **`PredictionEngine` 对标 `mosh/terminaloverlay.cc`**：新增按行内插/退格右左移位、细粒度 `kill_epoch(bad_epoch)`（禁止错杀合法在途早期 epoch）、左侧单元格样式继承与确认后样式向下传播、`!active()` 滞回关闭防闪灭、大卡顿 `glitch` 下划线提示与宽字符末列换行补齐。
+- **代码规范**：清理全 crate 复数命名（`cols`/`rows`/`bytes`/`delete_chars`/`is_blank_cells` 等）与 `diff.rs:1702`、`predict.rs:413,454` `.expect(...)`（移除 `immediate-abort` 下无谓 panic 路径）。
+
+## 正确性与性能验收
+
+- **正确性测试**：
+  1. Pending-wrap 下一行首列不变、中列改写回放逐格一致测试。
+  2. `e\u{0301}`、`👨‍👩‍👧‍👦`、`⚠️`、`🇨🇳` 经 `VtParser -> encode_diff_into -> decode_apply_diff -> render_ansi` 端到端完整保真测试；纯 ASCII `Row::extra == None` 断言。
+  3. 多路径乱序双帧交替到达 `FragAssembler` 重组测试、12 B 恶意高 `frag_cnt` 零放大测试、`SYNC_OUTPUT` 120 ms 原子帧聚合测试、`Resize` 合并与即时触发测试。
+  4. 密码框退格不确认 epoch 测试、`Delete`/`Home`/`End` 进入 tentative 测试、行内插入移位与 `kill_epoch` 测试；`DEC Line Drawing`、`CUU`/`CUD` 滚动区、`erase_row_range`/`DCH`/`ICH`/`resize` 宽字符防撕裂测试。
+- **性能基准**：
+  - 编译/运行期断言：`size_of::<Cell>() == 8`，4000 行滚动解析总分配次数 **`< 70`**（原 ~4000）。
+  - `term_hotpath`: `vt_parse/mixed_ansi_utf8_200x60` 从 `516 µs (546 MiB/s)` 降至 **`< 140 µs (> 2.0 GiB/s)`**，新增 `vt_parse/pure_ascii_200x60` **`> 4.0 GiB/s`**；`render_ansi_200x60` **`< 8 µs`** 且 `vim`/`htop` 输出 ANSI 字节 **`-25% ~ -45%`**；仅改 1 行时 `encode_diff_into + render_ansi < 2 µs`；SSP 启用终端字典下 `ls`/`htop` 线缆字节 **`-30%+`**。
+
+## 代码规范与工程门禁
+
+- 严格遵守 `clippy.toml` 与 `./skill/rust.md`（使用 `itoa`/`ihash`/`fearless_simd`/`memchr`），拆分超过 600 行文件，0 警告通过 `./sh/clippy.sh`、`./test.sh`、`cargo shear`。

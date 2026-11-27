@@ -25,8 +25,8 @@ use log::{LevelFilter, set_max_level};
 use mpath_ssh::SshAuthConfig;
 use qio::Runtime;
 use restart::{RestartOpt, run_restart};
-use status::{StatusOpt, run_status};
 use serve_session::run_serve_session_stdio;
+use status::{StatusOpt, run_status};
 
 /// Runs the `bbb` command-line entrypoint and returns the process exit code.
 pub fn run_cli() -> i32 {

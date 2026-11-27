@@ -136,10 +136,11 @@ mod imp {
 #[cfg(not(unix))]
 mod imp {
   #[cfg(windows)]
+  use qio::{spawn_blocking, time::timeout};
+
+  #[cfg(windows)]
   use super::AGENT_RPC_TIMEOUT;
   use super::AgentIdentity;
-  #[cfg(windows)]
-  use qio::{spawn_blocking, time::timeout};
   #[cfg(not(windows))]
   use crate::Error;
 
@@ -266,8 +267,8 @@ mod imp {
         spawn_blocking(move || win_pipe::sign_with_agent(&blob, &alg, &data)),
       )
       .await
-      .map_err(|_| crate::Error::Timeout)?
-      .map_err(|e| crate::Error::Io(e.into()))?
+      .map_err(|_| Error::Timeout)?
+      .map_err(|e| Error::Io(e.into()))?
     }
     #[cfg(not(windows))]
     {

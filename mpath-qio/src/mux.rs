@@ -14,8 +14,9 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use ihash::{HashMap, HashMapExt};
 use mpath_core::{
-  Chunk, Error, MpConfig, MpSession, PathStat, Result, Role, SessionState, SessionStats, StreamClass,
-  TxSink, wire::{CloseReason, Header, PacketKind},
+  Chunk, Error, MpConfig, MpSession, PathStat, Result, Role, SessionState, SessionStats,
+  StreamClass, TxSink,
+  wire::{CloseReason, Header, PacketKind},
 };
 use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkId, RxMeta};
 use mpath_obfs::{OBFS_HDR_LEN, ObfsKey, ObfsLink};

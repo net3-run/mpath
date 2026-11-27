@@ -1,0 +1,84 @@
+# Issue 032: `mpath-core` / `mpath-cc` / `mpath-sim` 零拷贝 ACK、无死锁自适应 FEC、端到端 ECN、真 BBRv3/CUBIC 与多流公平性
+
+状态：Todo
+优先级：P0
+依赖：`031`
+正交修改范围：`mpath-core/`、`mpath-cc/`、`mpath-sim/`
+
+## 竞品与学术论文对标
+
+- 竞品：`../tquic`（`bbr3.rs:357-480`、`cubic.rs:34-160`、`copa.rs:39-289`、`delivery_rate.rs`）、`../picoquic`（`pacing.c`、`loss_recovery.c`）、`../noq`（`bbr3/mod.rs:15-120`）、`../xquic`（`fec_schemes/{xqc_reed_solomon,xqc_packet_mask}.c`）。
+- 论文 / RFC：RFC 9002（RTT/非破坏性 PTO/ECN）、RFC 8985（RACK-TLP `reo_wnd`）、RFC 9438（CUBIC）、RFC 9406（HyStart++）、RFC 9331（L4S）、RFC 6817 / Copa（NSDI '18）、RFC 8289（CoDel `interval / sqrt(count)`）、`draft-cardwell-iccrg-bbr-congestion-control-02`、`draft-cheng-iccrg-delivery-rate-estimation` §3.3、Ferlin et al. IFIP Networking '16（BLEST）。
+
+## 问题剖析与 SOTA 优化方案
+
+### 1. `[P0]` `AckFrame` 2064 B `Copy` 栈拷贝风暴
+
+- **现状与剖析**：`SACK_MAX = 250`、`SackRange` 8 B，导致 `AckFrame`（`mpath-core/src/wire/ack.rs:12,36-52`）高达 **2,064 B**（>32 缓存行）却派生了 `Copy`。`SessionScratch` 内联两个 `AckFrame`（4,128 B）使 `MpSession` 本体膨胀 >4 KiB；更严重的是 `tx_data.rs:529,684`（即使 `has_ack == false`）、`tx.rs:220,289` 与 `rx.rs:286-288` 为绕开借用检查直接写 `let mut ack = session.sc.ack1;`，每包产生 **2,064–8,256 B** 栈 `memcpy`。
+- **SOTA 方案**：移除 `AckFrame` 的 `Copy`，`sack_li` 改为可复用 `Vec<SackRange>`（`AckFrame` 本体压至 ~88 B）或 `Box<AckFrame>`；通过拆分 `MpSession` 字段借用（`(&mut self.path_li, &mut self.sc)`）原地读写，`steady_state_tx_rx_zero_alloc` 保持稳态 0 堆分配、0 KiB 栈拷贝。
+
+### 2. `[P0]` `FecParity` 2.6 MiB 永久死锁、盲视丢包与 GFNI 交织 SOTA 重构
+
+- **现状与剖析**：
+  1. **序列号死锁**：`tx_data.rs:792-811` 为 `FecParity` 分配 `p_seq = path.seq` 并递增 `next_seq()` 却不入 `flight`；接收端 `on_fec_pkt`（`rx.rs:362`）传 `is_unreliable_ctl = true` 永不调用 `bm.record(p_seq)`。仅发 ~250 块（~2.6 MiB）即因死洞撑爆 `SACK_MAX = 250`，`peer_wnd_used` 耗尽永久死锁。
+  2. **绕过 CC 与隐藏丢包**：`FecParity` 不检查 `cwnd`/pacing 也不计入 `budget`；`deliver_fec_recovered`（`rx.rs:198`）伪装正常到达包写入 `RecvBitmap`，令拥塞控制完全失明。
+  3. **静态 `R<=2` 死代码与低效内核**：`MpConfig::fec_parity_cnt` 默认 0，`configure` (`fec.rs:324`) 为死代码；缺突发交织（3–8 包连丢恢复率 0%）；`gf_mul_xor_slice`/`gf_scale_in_place`（`fec.rs:172-194`）每符号调用 `dispatch!(Level::new(), ...)`；未用 x86_64 GFNI 指令；`push_data` 双遍扫描；`tx_data.rs:768` + `fec.rs:382,415,423` 多重序列化与堆拷贝；`FecDecoder::on_parity`（`fec.rs:668-702`）两轮 $O(K \cdot C)$ 线性扫且 `RX_SYM_CACHE_CAP = 32` 仅容 2 块；`FecParityFrame`（104 B）把 `Frame` 撑大至 112 B 且写最多 16 个 varint seq。
+- **SOTA 方案**：
+  - 将 `FecParity` `p_seq` 置 `0`（不消耗可靠 `path.seq`），计入 `lane.on_sent_at` 与 `budget`；在 `AckFrame` 反馈 `fec_recovered_cnt` 保证 CC 不因前向纠错失明。
+  - 将 `FecParityFrame` 装入 `Box` 保持 `enum Frame <= 48 B`，线缆精简为 `(group_id, parity_idx, base_seq, mask_or_cnt)`。
+  - `RX_SYM_CACHE_CAP` 扩为 >= 128 的 `O(1)` 环形索引表（`seq & (CAP - 1)`）；消除 TX 二次编码与 `enc.scratch` 拷贝；融合单遍 `P0/P1` 编码；缓存 `Level` 并增加 **运行期检测 `is_x86_feature_detected!("gfni")` 的 `_mm512_gf2p8affine_epi64_epi8` / `_mm256_gf2p8affine_epi64_epi8` 内核**（保持 `.cargo/config.toml` 对 Haswell+/Zen1+ 的可移植性）。
+  - 接入基于 `loss_ppm` 与突发长度自适应调整 `(K, R)` 与深度 `D = 2..4` 的块交织；将 `mpath-core/src/fec.rs:714-783` 内联测试迁出至 `mpath-core/tests/`。
+
+### 3. `[P0]` 端到端 ECN 闭环与 `mpath-sim` RFC 8289 CoDel / ECN 仿真修复
+
+- **现状与剖析**：
+  - `driver.rs:387` / `mux.rs:379` 收到 CE 包后错调本地接收端的 `session.on_ecn_ce()` 误伤反向发包窗口，`AckFrame` 缺 `(ect0_cnt, ect1_cnt, ce_cnt)`（RFC 9000 §19.3.2），导致真实发送端收不到 CE。
+  - `mpath-sim`（`profile.rs:179-212, 320-343`、`world.rs:87-96, 118, 572-581`）仅累加 `stat.mark_ecn` 却未在 `InflightPkt` / `SimSocket.inbox` / `SimLink::recv_meta_from` 传递 ECN 标记；且 CoDel 缺 `first_above_time` 门控与 `interval / isqrt(count)` 加速律。
+- **SOTA 方案**：为 `AckFrame` 增加 `ACK_FLAG_ECN` 与三元组 VarInt 反馈；发送端实现 ECN 路径验证与自动回退 `Not-ECT` 状态机，将 `delta_ce` 精确送入发送端 CC（支持 BBRv3 / Prague 响应）；打通 `mpath-sim` 全链路 ECN 字段传播并补全 RFC 8289 CoDel 状态机。
+
+### 4. `[P0]` `next_timer` 阻塞时 100% CPU 自旋
+
+- **现状**：`mpath-core/src/session/tx_sched.rs:412-415, 524-526` 无条件对非空 `pending_dgram`/`pending_ctl`/`pending_skip` 压入 `now`。当所有路径满窗、pacing 等待、令牌桶耗尽或服务端命中 3× 抗放大时，`poll_transmit` 无法发包，队列非空触发 `next_timer` 无限返回 `Some(now)` 死循环。
+- **方案**：`pending_dgram` 仅在存在可立即发送路径时返回 `now`，否则注册最早 pacing/令牌桶恢复截止时间；全路径受 3× 抗放大阻塞时跳过压入 `now`，等待入站包触发下一唤醒。
+
+### 5. `[P0]` `CoreState::on_sent_at` EDT `.min(now_ns)` 欠债抹除 & 热路径除法清零
+
+- **现状**：`mpath-cc/src/core_state/mod.rs:157-161` 的 `.min(now_ns)` 在突发或超余量发包后把未来欠债强制截断归零，真实速率击穿 `pacing_rate` 引发 policer 微突发丢包；且 `on_sent_at`/`pacing_wait_for`/`token_available`（`151,154,265,286`）每包执行多次 64/128-bit 除法。
+- **方案**：移除 `.min(now_ns)` 遵循真 EDT 模型 `next_send_ns = next_send_ns.max(now_ns - burst_ns) + send_ns`（仅异常突发设 `now_ns + 2 * burst_ns` 上限）；在 `pacing_rate` 变更时预计算定点倒数 `ns_per_byte_q32`，将发送判定与欠债累加降为单次 64-bit 乘移位。
+
+### 6. `[P0]` `SmoothState` 减窗缺失 `acked / cwnd` 雪崩 Bug & Copa 低延迟模式
+
+- **现状**：`mpath-cc/src/algo/smooth/mod.rs:104-121` 减窗分支漏乘 `acked / cwnd`，单 RTT 收到 $N$ 个 ACK 时窗口连续腰斩指数塌缩；`BURST_BYTE_MAX = 32 KiB` 配 `150 µs` 地板限制高带宽表现；`DelayFilter`（`smooth/filter.rs:3-85`）80% 槽位永不过期命中且线性扫描 14 槽。
+- **方案**：立即修复减窗按 `acked / cwnd` 缩放（并放宽动态 `burst_cap = 2ms * pacing_rate`）；补充可选整数定点 **Copa**（NSDI '18，参考 `../tquic/src/congestion_control/copa.rs`）以兼顾低排队延迟与高竞争吞吐；`DelayFilter` 换用 $O(1)$ `MinMax`。
+
+### 7. `[P1]` RFC 9002 非破坏性 PTO + RACK 定时器、`FlightRing` 零退化、`BBRv3`/`CUBIC` 对齐及缓存行瘦身
+
+- **损耗与调度修复 (`mpath-core`)**：
+  1. `tx_data.rs:64` 与 `path/mod.rs:581-591, 748-799`：将破坏性 `loss_take` RTO 改为真正的 RFC 9002 PTO（克隆 1–2 个最老在途包探测，保留原包在 `flight` 且不减 `cwnd`，移除 `+ 2 * srtt` 补丁）；注册每路径 `loss_time_ns` 到 `next_timer` 完成 RACK `reo_wnd` 时间丢包检测，改用自适应缓慢衰减计数取代单次 +10 尖刺。
+  2. `path/flight.rs:142-160, 236-265, 327-345, 525-554` & `path/ack.rs:236-265, 385-425`：保持 `reuse_seq` 留在 flat ring 内（仅 `< head_seq` 入 `overflow`）；`drain_overflow_sack` 与 `lost_ring` 改二分/双指针归并消除 $O(|O| \cdot |S|)$ 及 8192 次探测；`FlightRing` 用哨兵 `sent_ns == UNSET_NS` 去 `Option` 并拆分冷重传载荷将热槽压至 `<= 64 B`（1 缓存行）。
+  3. `LinkPath` 冷热分离（热头 `<= 256 B`，冷盒 `Box<PathCold>`，整体 `<= 768 B`）；`DataFrame` 改用标志位+VarInt 编码将 19 B 压缩至 5–10 B；修复 `handshake.rs:309,374` `wire_cap = mtu + 11` 潜在溢出为 `mtu`；缓存 `best_path`/`eta_us` 消除每批 `u128` 除法与重复 `decision()`；增强 BLEST 备选路径选择与动态 `lambda`；`PathDelaySensor` 改用 `MinMax`；为 `Stream::delivered_ooo` (`stream.rs:250`) 与 `known_peer_li` (`session/mod.rs:107`) 加上限防 OOM；`queue_ctl`/`poll_stream_frag`/`try_reclaim_stream` 改零分配/迭代/$O(1)$。
+- **拥塞控制与交付率 (`mpath-cc`)**：
+  1. `delivery_rate.rs:83-153` & `path/mod.rs:695-707`：改用单调字节计数器 `app_limited_delivered = delivered + inflight` 免疫 `reuse_seq` 倒退；纳秒精度算速率；分车道独立统计避免双车道相互污染。
+  2. `Highspeed`（BBRv3）：补齐 2-Cycle `bw_hi` + 短期丢包/ECN `bw_lo` 约束、`[2s, 3s]` 随机探底与 Reno 轮次上限、ProbeRTT `max(0.5*BDP, 4 MSS)` 与 `max(200 ms, 1 RTT)` 持续时长、Startup `loss >= 2% && events >= 6` 退出、平滑 `ProbeBwUp` 替代注入 2–8× 虚假 `bw_win` 的 policer 解锁风暴，消除 `probe.rs:62-63` `i128` 除法。
+  3. `Balanced`（RFC 9438 CUBIC）：修正 `beta = 0.7` 与快速收敛 `0.85`，补齐 TCP-Friendly `W_est`、HyStart++（RFC 9406）、`app_limited` 期间冻结时间、按包号结束恢复期，将 `icbrt_u128` 替换为 Linux `bictcp_cubic_root` 64 B 查找表 + 2 步 `u64` 牛顿迭代。
+  4. `CoreState` 内部时间戳统一 `u32` µs、删除冗余 `tuning: HighspeedTuning`、加 `size_of` 编译期守卫、清理死代码 `WindowedMax`。
+
+### 8. `[P1/P2]` `mpath-sim` 共享瓶颈多流仿真、6 类端到端套件与模块规整
+
+- 在 `mpath-sim` 新增共享哑铃瓶颈队列与多会话驱动器，在 `sim_wan.rs` 补全 `MpSession` 覆盖的 6 类真实场景：**20 MiB FEC 突发丢包**、**BBRv3/CUBIC 多流公平性（JFI）**、**Gilbert-Elliott 部分丢包 (`ge_bad_loss_ppm`)**、**10% 乱序下的 RACK 伪重传率**、**5G/LTE 带宽阶跃+重尾抖动**、**双向 A-MPDU 聚包 & CoDel-ECN 队列压制**。
+- 按 `./skill/rust.md` 拆分超大文件（`world.rs` 1222L、`tx_data.rs` 902L、`session/mod.rs` 849L、`path/mod.rs` 834L、`fec.rs` 783L），合并 6 处重复逻辑，删除 `mpath-sim/src/lib.rs:9,17` 双重导出与 `mpath-core`/`mpath-cc` 过度暴露的内部符号（`debug_*`/`mul_div*`），修正 `mpath-core/src/lib.rs:13` 过时文档注释并统一英文复数命名（如 `encode_frames` -> `encode_frame_li`）。
+
+## 正确性与性能验收
+
+- **正确性测试**：
+  1. 20 MiB 开启 FEC + 10% 随机/突发丢包端到端传送测试：验证 `una` 持续推进无死锁、0-RTT 恢复率及尾延迟 `-40%+`，且 CC 对底层丢包有真实感知。
+  2. CoDel-ECN 全链路仿真测试：发送端精确响应 CE 计数，队列时延收敛至 CoDel target 附近且零丢包。
+  3. 满窗/pacing/3× 抗放大阻塞下 `next_timer` 不返回 `Some(now)`；EDT 超发欠债速率误差 `< 1%`；LEDBAT++ 单 RTT 多 ACK 退让有界测试；RFC 9002 PTO 单包探测不扣窗测试；`delivered_ooo` 边界防护测试。
+  4. `mpath-sim` 共享瓶颈双流 `BBRv3 vs BBRv3` 与 `BBRv3 vs CUBIC` 测试：**Jain Fairness Index `>= 0.85`**；10% 乱序下 RACK 虚假重传 **`< 1%`**。
+- **性能基准与布局断言**：
+  - 编译期断言：`size_of::<Frame>() <= 48`、`size_of::<LinkPath>() <= 768`、`AckFrame` 非 `Copy`；Release 汇编检查无 `__udivti3` 落入 `CoreState`/`best_path`/`balanced` 热路径。
+  - `core_hotpath/session/tx_rx_loopback_1k_pkts` 从 `1.131 ms (884 Kpps)` 提升至 **`< 0.70 ms (> 1.4 Mpps)`**；`mpath-cc` 单次 `on_sent_at + decision` **`< 4 ns`**。
+
+## 代码规范与工程门禁
+
+- 严格遵守 `clippy.toml` 与 `./skill/rust.md`，0 处 `#[allow(...)]`、`src/` 0 内联测试，完成 `./sh/clippy.sh`、`./test.sh` 与 `cargo shear` 全面验证。

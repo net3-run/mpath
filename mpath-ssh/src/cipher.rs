@@ -352,8 +352,8 @@ impl CipherState {
         let mut main = ChaCha20::new(ChaChaKey::from_slice(k2), ChaChaNonce::from_slice(&nonce));
         let mut poly_raw = Zeroizing::new([0u8; 32]);
         main.apply_keystream(poly_raw.as_mut());
-        let expected_tag =
-          Poly1305::new(PolyKey::from_slice(poly_raw.as_ref())).compute_unpadded(&frame[..body_end]);
+        let expected_tag = Poly1305::new(PolyKey::from_slice(poly_raw.as_ref()))
+          .compute_unpadded(&frame[..body_end]);
         let actual_tag = &frame[body_end..];
         if expected_tag.as_slice().ct_eq(actual_tag).unwrap_u8() != 1 {
           return Err(Error::Crypto("chacha20-poly1305 tag mismatch"));

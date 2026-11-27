@@ -524,8 +524,8 @@ pub fn load_all(sock_path: &Path) -> Vec<StatFile> {
       let _ = fs::remove_file(&path);
       continue;
     };
-    let stale = now.saturating_sub(snap.stamp_unix) > STATUS_STALE_AFTER.as_secs()
-      || !pid_alive(snap.pid());
+    let stale =
+      now.saturating_sub(snap.stamp_unix) > STATUS_STALE_AFTER.as_secs() || !pid_alive(snap.pid());
     if stale {
       let _ = fs::remove_file(&path);
       continue;

@@ -1,0 +1,45 @@
+# Issue 038: 全工作区 SOTA 基准测试矩阵、汇编剖析流水线与跨机实测文档收官
+
+状态：Todo
+优先级：P1
+依赖：`031`、`032`、`033`、`034`、`035`、`036`、`037`
+正交修改范围：各 crate `benches/`、`action.js`、`sh/profile.sh`、全局测试门禁与 `i18n/zh/` 文档修订
+
+## 对标与工程规范
+
+- 内部规范：`./skill/loop.md`（评测、Profile/汇编分析、复盘）、`./skill/bench.md`（统一 Harness、`parity` 指纹、SVG/Markdown 拆分）、`./skill/test.md`（`~/.config/action/` 多主机正交测试）、`./skill/doc.md`（文档写法与 `i18n-site`/`mdt` 发布审批门禁）。
+- 本机已安装剖析工具：`cargo-asm`、`/usr/bin/llvm-objdump`、`/usr/bin/objdump`、`hyperfine`（按需辅以 `perf` / `flamegraph` / `samply`）。
+
+## 基准盲区与工程收官清单
+
+### 1. `[P1]` 补全五大子系统关键 Microbench 与真实负载对比 Harness
+
+1. **`mpath-cc/benches/cc_hotpath.rs`（当前空白）**：补齐 `Highspeed` (BBRv3)、`Smooth` (LEDBAT++/Copa)、`Balanced` (RFC 9438 CUBIC)、`DeliveryRateEstimator` 与 `MinMax` 的单次 `on_ack`/`on_loss`/`decision`/`on_sent_at` 纳秒微基准（验 `< 4 ns` 目标）。
+2. **`mpath-qio/benches/qio_hotpath.rs`（当前空白）**：补齐 `QioMpMux` `M ∈ {1, 64, 1024, 10000}` 定时与收发延迟、UDP `GSO/GRO/sendmmsg/recvmmsg`、零拷贝 `SharedPooledBytes` vs 旧拷贝路径、`TcpLink` (`AsyncReadManaged` + `write_zc`) 单流 GiB/s 吞吐与 8 核 `SO_REUSEPORT` cBPF 扩展比基准。
+3. **`mpath-core` & `mpath-obfs` 基准增补**：
+   - `mpath-core/benches/core_hotpath.rs` 增加 GF(256) GFNI vs Split-Nibble 编码/双包丢失解码吞吐（GiB/s），以及无拷贝 `TxSink` 对比；
+   - `mpath-obfs/benches/obfs_hotpath.rs` 增加 `ObfsLink` 原地 `seal`/`open`、2048-bit `ReplayWindow`、`Aegis128L` vs `aws-lc-rs`/`ring` AES-128/256-GCM 对比。
+4. **`msync/benches/sync_hotpath.rs`（当前仅覆盖 256 KiB 小样例）**：补齐 **64 MiB 单遍并行 CDC+哈希吞吐**、**10 万/100 万文件 `SyncCatalog` 插入/RBSR 摘要/拆分内存与延迟**、`autozstd` 混合语料（可压/不可压切换）+ `PackBatch` 字典压缩比、以及单机环回端到端同步流水线基准。
+5. **`bbb-term` & `bbb` 真实负载与竞品对标**：
+   - 修正 `bbb-term/benches/term_hotpath.rs` 与 `bbb/bench/main.rs` 测生产实跑的 `encode_diff_into` + `decode_apply_diff`，新增 **4000 行 COW 滚屏洪峰解析与 Diff 基准**、`pure_ascii_200x60` 与 SSP 分片重组基准；
+   - `bbb/bench/main.rs` 新增 **高吞吐 PTY 流（`cat`/`yes` 背压与合帧延迟）**、**真实 WAN 丢包漫游切换毫秒延迟**、以及与 **`mosh`/`ssh`** 的端到端延时及带宽横向对比（输出结果迁移至 `sonic-rs`）。
+
+### 2. `[P1]` 标准化 `action.js` 调度与汇编/热点剖析脚本（`sh/profile.sh`）
+
+- 为 `mpath-core`、`mpath-cc`、`mpath-obfs`、`mpath-qio`、`msync`、`bbb-term` 补齐或校验 `action.js`（对齐根 `action.js` 与 `bbb/action.js`），使 `rs.bench` 与 `parity` 一致性指纹校验全工作区可用。
+- 新增可重复执行的汇编与热点剖析脚本 `sh/profile.sh`（基于 `cargo-asm` / `llvm-objdump` / `hyperfine`），自动化断言与检验：
+  1. `mpath-cc`（`CoreState`/`Balanced`/`Highspeed`）与 `mpath-core::tx_sched` 热路径汇编中 **0 次 `__udivti3` / `__divti3`** 软件 128 位除法；
+  2. `mpath-obfs` 与 `mpath-core::fec` 发射期望的 AES-NI/VAES/VPCLMULQDQ/GFNI 或 SIMD 指令序列；
+  3. `hyperfine` 对比 `msync` vs `rsync` 本地/回环大目录及大文件冷热同步耗时与 RSS 峰值。
+
+### 3. `[P1]` 多平台真实主机实测与全仓库门禁收官
+
+- 依据 `./skill/test.md` 与 `./skill/bench.md`，使用 `~/.config/action/` 真实主机矩阵执行：
+  1. `rs.test` 多平台全量测试（x86_64 Linux、ARM64、macOS、Windows）；
+  2. `msync/bench/bench.js` 5 场景广域网实机对比 `rsync` 与 `bbb/bench/bench.js` 多机采集（更新 `bench/data/*.json` 与 `i18n/zh/bench/*.md` SVG 图表）；
+  3. 全工作区门禁复查：`TMPDIR=/var/tmp cargo check --workspace --examples`、`./sh/clippy.sh`（0 警告）、`./test.sh`（0 失败/0 无故跳过）、`cargo shear`（0 问题）、`cargo tree -d -e normal --workspace`（0 双版本加密或重型冗余依赖）、全仓 `src/` **0 内联 `#[cfg(test)]`** 与 `skill/rust.md` 规范核验。
+  4. 按 `./skill/doc.md` 同步修订各变动 crate 的 `i18n/zh/README.md` 与 `examples/`（保持代码、文档、示例逻辑完全一致），提交用户审阅后再按审批执行 `i18n-site` 与 `bun x mdt`。
+
+## 验收标准
+
+- 五大子系统全部拥有可一键复现、输出 `parity` 指纹与定量延迟/吞吐/内存指标的 benchmark；`sh/profile.sh` 校验热路径零 128 位软除法；多机 `rs.test` 与 `rs.bench` 全通过并产出更新后的中文文档与评测报表。

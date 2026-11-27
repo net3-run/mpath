@@ -1,7 +1,11 @@
 use std::time::{Duration, Instant};
 
 use super::{MpSession, RATE_WIN};
-use crate::{class::StreamClass, stats::{PathStat, SessionStats}, stream::Stream};
+use crate::{
+  class::StreamClass,
+  stats::{PathStat, SessionStats},
+  stream::Stream,
+};
 
 impl MpSession {
   /// Debug: flight-table size, retained bytes, reinject queue length plus

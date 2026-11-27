@@ -1,16 +1,16 @@
 #[cfg(not(unix))]
 use std::thread;
-#[cfg(unix)]
-use std::{io::Error as IoError, mem::zeroed};
 use std::{
   cell::RefCell,
   env,
   io::{self, Read, Write},
-  rc::Rc,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
   path::PathBuf,
+  rc::Rc,
   time::{Duration, Instant},
 };
+#[cfg(unix)]
+use std::{io::Error as IoError, mem::zeroed};
 
 use bbb_term::{PredictMode, PredictionEngine, Screen, SspClient, StatusBanner, render_ansi};
 use bytes::Bytes;
@@ -46,13 +46,13 @@ use crate::{
   Error, Result,
   cli::resolve_session_mode,
   ipc::{SessionMode, default_sock_path},
-  reconnect::{ReconnectCtx, reconnect_over_ssh},
-  status::{ClientKind, ClientPhase, ClientPub, PubCtx},
   proto::{
     BbbSetupAck, BbbSetupReq, BbbTcpPunchAck, BbbTcpPunchReq, ExecFrameDecoder, ExecStreamFrame,
     MSG_BBB_SETUP, MSG_BBB_SETUP_ACK, MSG_BBB_TCP_PUNCH, MSG_BBB_TCP_PUNCH_ACK, decode_vered,
     encode_vered,
   },
+  reconnect::{ReconnectCtx, reconnect_over_ssh},
+  status::{ClientKind, ClientPhase, ClientPub, PubCtx},
   tty::{
     ClientSignal, enter_raw_mode, local_tty_info, stdin_is_tty, stdout_is_tty, watch_client_signals,
   },
@@ -634,8 +634,12 @@ impl RoamTracker {
   fn retry_sec(&self) -> u32 {
     self.next_retry_at.map_or(0, |at| {
       let left = at.saturating_duration_since(Instant::now());
-      u32::try_from(left.as_secs().saturating_add(u64::from(left.subsec_nanos() > 0)))
-        .unwrap_or(u32::MAX)
+      u32::try_from(
+        left
+          .as_secs()
+          .saturating_add(u64::from(left.subsec_nanos() > 0)),
+      )
+      .unwrap_or(u32::MAX)
     })
   }
 
@@ -772,10 +776,7 @@ struct SessionIo {
 }
 
 /// Session phase for status reporting, mirroring the reconnect banner decision.
-fn session_phase(
-  conn: &QioMpConn<ObfsLink<QioLink, SlabPage>>,
-  roam: &RoamTracker,
-) -> ClientPhase {
+fn session_phase(conn: &QioMpConn<ObfsLink<QioLink, SlabPage>>, roam: &RoamTracker) -> ClientPhase {
   if !conn.is_established() {
     return ClientPhase::Connecting;
   }
@@ -979,7 +980,12 @@ async fn run_pty_client(
   loop {
     let now = Instant::now();
     pred.update_srtt(conn.srtt());
-    stat_pub.tick(&conn, session_phase(&conn, &roam), roam.attempt_cnt_u16(), roam.retry_sec());
+    stat_pub.tick(
+      &conn,
+      session_phase(&conn, &roam),
+      roam.attempt_cnt_u16(),
+      roam.retry_sec(),
+    );
 
     // Heartbeat, delayed-ACK expiry, or unacknowledged keystroke retransmission keeps SSP alive.
     let ack_due = ack_pending_since.is_some_and(|s| now.saturating_duration_since(s) >= ACK_DELAY);
@@ -1297,7 +1303,12 @@ async fn run_exec_client(
 
   loop {
     let now = Instant::now();
-    stat_pub.tick(&conn, session_phase(&conn, &roam), roam.attempt_cnt_u16(), roam.retry_sec());
+    stat_pub.tick(
+      &conn,
+      session_phase(&conn, &roam),
+      roam.attempt_cnt_u16(),
+      roam.retry_sec(),
+    );
     if now.saturating_duration_since(last_hb) >= HEARTBEAT_INTERVAL {
       last_hb = now;
       let _ = conn.try_send_datagram(Bytes::from_static(b"HB"));

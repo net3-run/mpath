@@ -3,6 +3,7 @@
 use std::{array, fmt::Write as FmtWrite, io, io::IsTerminal};
 
 use jiff::{Timestamp, tz::TimeZone};
+use mpath_core::PathState;
 use mpath_link::LinkAddr;
 
 use super::{ClientKind, ClientPhase, ClientStat, DaemonStat, PathRow, Report, unix_now};
@@ -73,12 +74,12 @@ fn fmt_addr(addr: Option<&LinkAddr>) -> String {
 }
 
 fn path_state_label(code: u8) -> &'static str {
-  match mpath_core::PathState::from_code(code) {
-    Some(mpath_core::PathState::Probe) => "probe",
-    Some(mpath_core::PathState::Active) => "active",
-    Some(mpath_core::PathState::Standby) => "standby",
-    Some(mpath_core::PathState::Draining) => "draining",
-    Some(mpath_core::PathState::Closed) | None => "closed",
+  match PathState::from_code(code) {
+    Some(PathState::Probe) => "probe",
+    Some(PathState::Active) => "active",
+    Some(PathState::Standby) => "standby",
+    Some(PathState::Draining) => "draining",
+    Some(PathState::Closed) | None => "closed",
   }
 }
 
@@ -129,10 +130,10 @@ impl Style {
   }
 
   fn state(&self, code: u8, text: &str) -> String {
-    match mpath_core::PathState::from_code(code) {
-      Some(mpath_core::PathState::Active) => self.wrap("32", text),
-      Some(mpath_core::PathState::Standby | mpath_core::PathState::Probe) => self.wrap("33", text),
-      Some(mpath_core::PathState::Draining) => self.wrap("36", text),
+    match PathState::from_code(code) {
+      Some(PathState::Active) => self.wrap("32", text),
+      Some(PathState::Standby | PathState::Probe) => self.wrap("33", text),
+      Some(PathState::Draining) => self.wrap("36", text),
       _ => self.dim(text),
     }
   }
@@ -174,7 +175,7 @@ fn render_client(style: Style, client: &ClientStat, out: &mut String) {
   let live_cnt = client
     .path_li
     .iter()
-    .filter(|p| matches!(mpath_core::PathState::from_code(p.state), Some(s) if s.is_live()))
+    .filter(|p| matches!(PathState::from_code(p.state), Some(s) if s.is_live()))
     .count();
   let mut detail = format!(
     "        tx {}  rx {}  paths {} (live {})",
@@ -198,17 +199,16 @@ fn render_client(style: Style, client: &ClientStat, out: &mut String) {
     return;
   }
   let head: [&str; COL_CNT] = [
-    "path", "slot", "lane", "state", "rtt", "loss", "cwnd", "inflight", "tx", "rx", "local",
-    "peer",
+    "path", "slot", "lane", "state", "rtt", "loss", "cwnd", "inflight", "tx", "rx", "local", "peer",
   ];
   let mut row_li: Vec<[String; COL_CNT]> = Vec::with_capacity(client.path_li.len());
   let mut ordered: Vec<&PathRow> = client.path_li.iter().collect();
   // Live lanes first so the interesting rows stay on screen when a path list grows long.
   ordered.sort_by_key(|p| {
-    let rank = match mpath_core::PathState::from_code(p.state) {
-      Some(mpath_core::PathState::Active) => 0,
-      Some(mpath_core::PathState::Standby | mpath_core::PathState::Probe) => 1,
-      Some(mpath_core::PathState::Draining) => 2,
+    let rank = match PathState::from_code(p.state) {
+      Some(PathState::Active) => 0,
+      Some(PathState::Standby | PathState::Probe) => 1,
+      Some(PathState::Draining) => 2,
       _ => 3,
     };
     (rank, p.slot)
@@ -319,7 +319,12 @@ pub fn human(host_label: &str, report: &Report, report_unix: u64) -> String {
     out.push('\n');
   }
   for daemon in &report.daemon_li {
-    render_daemon(style, daemon, now.saturating_sub(daemon.start_unix), &mut out);
+    render_daemon(
+      style,
+      daemon,
+      now.saturating_sub(daemon.start_unix),
+      &mut out,
+    );
     out.push('\n');
   }
   for (idx, client) in report.client_li.iter().enumerate() {
@@ -454,4 +459,3 @@ fn hex_uuid(uuid: &[u8; 16]) -> String {
   // SAFETY-free: the buffer only ever holds ASCII hex digits.
   String::from_utf8_lossy(&buf).into_owned()
 }
-

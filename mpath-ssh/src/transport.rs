@@ -1,11 +1,4 @@
-use std::{
-  cell::RefCell,
-  collections::VecDeque,
-  net::IpAddr,
-  rc::Rc,
-  str,
-  time::Duration,
-};
+use std::{cell::RefCell, collections::VecDeque, net::IpAddr, rc::Rc, str, time::Duration};
 
 use qio::{
   JoinHandle,
@@ -18,12 +11,7 @@ use qio::{
 };
 use ssh_key::PublicKey;
 
-use crate::{
-  Error, Result,
-  auth::DEFAULT_REKEY_PKT,
-  cipher::CipherState,
-  client::SshExecChannel,
-};
+use crate::{Error, Result, auth::DEFAULT_REKEY_PKT, cipher::CipherState, client::SshExecChannel};
 
 pub(crate) const CLIENT_VERSION: &str = "SSH-2.0-mpath_0.1";
 
@@ -434,7 +422,11 @@ pub(crate) struct SshTransport {
 }
 
 impl SshTransport {
-  pub(crate) fn new(stream: TcpStream, rekey_byte_limit: u64, io_timeout: Duration) -> Result<Self> {
+  pub(crate) fn new(
+    stream: TcpStream,
+    rekey_byte_limit: u64,
+    io_timeout: Duration,
+  ) -> Result<Self> {
     let remote_ip = stream.peer_addr()?.ip();
     Ok(Self::from_stream(
       SshByteStream::Tcp(stream),
@@ -488,7 +480,12 @@ impl SshTransport {
 
   pub(crate) fn split(self) -> (SshRxLock, SshTxLock, IpAddr, Rc<RefCell<RekeyState>>) {
     let rekey = Rc::clone(&self.rx.rekey);
-    (self.rx.into_lock(), self.tx.into_lock(), self.remote_ip, rekey)
+    (
+      self.rx.into_lock(),
+      self.tx.into_lock(),
+      self.remote_ip,
+      rekey,
+    )
   }
 }
 

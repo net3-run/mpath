@@ -1,7 +1,8 @@
 use std::time::Duration;
 
-use crate::{path::PathState, session::SessionState};
 use mpath_link::LinkAddr;
+
+use crate::{path::PathState, session::SessionState};
 
 /// Aggregate view of one session, computed on demand.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

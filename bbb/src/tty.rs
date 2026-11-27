@@ -12,9 +12,9 @@ use qio::{
   signal::Signal,
   tty::{TtyDriver, TtyInfo},
 };
-use qio_trait::SignalKind;
 #[cfg(not(unix))]
 use qio::{signal::SignalSet, time::sleep};
+use qio_trait::SignalKind;
 #[cfg(windows)]
 use windows_sys::Win32::{
   Foundation::HANDLE,

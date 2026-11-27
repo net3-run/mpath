@@ -1,0 +1,77 @@
+# Issue 033: `mpath-qio` / `qio` 零拷贝池化切片、$O(1)$ 时间轮、内核硬件卸载与 `SO_REUSEPORT` cBPF 多核导流
+
+状态：Todo
+优先级：P0
+依赖：`031`、`032`
+正交修改范围：`/home/winix/rs/io/qio/`、`mpath-qio/`
+
+## 竞品与学术论文对标
+
+- 竞品：`../tquic` / `../quiche`（`UDP_GRO` 切片 + `UDP_SEGMENT` GSO + `recvmmsg`/`sendmmsg` 批量零拷贝）、`../noq`（`quinn-udp` ECN + GSO + GRO 真实能力探测）、Cloudflare `quiche` + Linux `SO_TXTIME` (`fq`/`etf` 硬件 EDT 整形) 与 `SO_ATTACH_REUSEPORT_CBPF`（L7 连接 ID 多核精确路由）。
+- `qio` 底座能力盘点：复用并完善 `/home/winix/rs/io/qio` 的 `qio_uring::{bufring, recvm, udp, net}`、`qio_exec::TimerWheel`、`qio_buf::BufPool`、`qio_tcp::OwnedReadHalf::fill_buf` (`AsyncReadManaged`) 及 `DriverCfg` (`fixed_fd_cap`/`napi`)。
+
+## 问题剖析与 SOTA 优化方案
+
+### 1. `[P0]` 修复 `OwnedBuf::prepend` 静默崩溃隐患与内核能力/系统调用三大即时性能缺陷
+
+- **隐患 — `mpath-qio/src/slab.rs:276-283`**：`OwnedBuf::prepend` 使用 `.expect("SlabPage prepend length overflow")` 和 `assert!(new_len <= self.capacity())`。因工作区开启 `panic = "immediate-abort"`（`Cargo.toml:54`），外部或仿真注入接近 `SLAB_CAP` 且 headroom 不足的包会直接静默硬崩溃。应改为返回 `Result`/`bool` 并在链路层入口严格截断/校验负载上限 `<= SLAB_CAP - OBFS_AEAD_HDR_LEN`。
+- **假阳性 `UDP_GRO` — `qio_uring/src/udp.rs:1147-1161`、`mpath-qio/src/udp.rs:45-48, 64-66`、`pump.rs:266-270, 291-294`**：`qio_uring` `set_gro(true)` 吞掉 `ENOPROTOOPT | EOPNOTSUPP` 返回 `Ok(())`，使 `mpath-qio` 在无 GRO 内核上仍错误开启 `LinkCaps::GRO`，导致每 socket 申请 64 KiB `SizeClass::K64` 且将 `mmsg_batch` 从 64 砍至 8（**32× 内存浪费 + 8× 批处理降级**）。修复：在 `qio` 将 `set_gro(&self, bool) -> IoResult<bool>` 改为返回内核真实开启状态（或 `getsockopt(UDP_GRO)` 回读），仅 `Ok(true)` 时置 `LinkCaps::GRO`。
+- **多余 `getpeername()` — `qio_uring/src/udp.rs:1740`、`qio_posix/src/net_ext.rs:232`、`mpath-qio/src/udp.rs:330`**：`UringSock` 缺失 `cached_peer`，每次 `try_send_gso` 都执行一次 `libc::getpeername()`（每次 GSO 突发多 1 次 syscall）。修复：在 `UringSock` 新增 `cached_peer: Cell<Option<SocketAddr>>`（`connect()` 更新、`try_send_gso` 优先用显式 `dst` 或缓存地址）。
+- **TX ECN 死置位 — `mpath-qio/src/udp.rs:58-60`**：硬编码 `sock.set_tos_ecn(0)`（`Not-ECT`）却置 `LinkCaps::ECN`，路由器永不打标。修复：切换初始 `ECT(0)`（`0x02`）并支持上层 `032` ECN 黑洞验证失败时调用 `set_ecn(false)` 回退 `0`，补齐 IPv6 `IPV6_TCLASS`/`IPV6_RECVTCLASS` 对等验证。
+
+### 2. `[P0]` 全链路零拷贝：消除 `rx_arena` 整载拷贝、TCP 4 次拷贝与 `driver.rs` Datagram 漂移
+
+- **现状与剖析**：
+  - 因 `qio_buf::PooledBuf::freeze()`（`qio_buf/src/pool.rs:853-877`）返回 `!Send` `LocalBuf` 并每次堆配 `Box::new(PooledShared)`，UDP/GRO RX 收到明文后必须从 `SlabPage` 整包 `memcpy` 到 `rx_arena: BytesMut` 再 `split().freeze()`（`mpath-qio/src/driver.rs:366-380`、`mux.rs:355-374`）；且 `driver.rs:367` 遗漏 `PacketKind::Datagram`（仅处理 `Data`）导致数据报在 `mpath-core` 多拷贝 1 次。
+  - `TcpLink`（`mpath-qio/src/tcp.rs:63-68, 198-295`）RX 历经 4 次拷贝（socket -> `rx_scratch` -> `rx_buf` + `copy_within` -> `SlabPage` -> `rx_arena`），TX 每次帧头分配 `Box<[u8; 2]>` + 无 `writev` 合并，完全闲置 `qio_tcp` 现成的 `AsyncReadManaged`（`OP_RECV` + `PbufRing`）与 `write_zc`（`OP_SEND_ZC`）。
+- **SOTA 方案（严格遵守 `mpath` `clippy.toml` 无原子约束）**：
+  - 在 **`/home/winix/rs/io/qio/qio_buf`** 内部封装跨核无锁/原子回收的 `Send` 池化切片 `SharedPooledBytes`（实现 `bytes::Bytes::from_owner` trait）：页表/槽位头部携带跨核无锁 MPSC 归还链表与引用计数，同核释放直回本地 `free_li`，跨核释放入归还链表由所属核 tick 批回收。`mpath-qio` 仅持有安全的 `bytes::Bytes`，100% 零 `Arc`/`Atomic*` 违例，44 段 GRO 超包共享单个页 owner + `Bytes::slice` 零拷贝直交 `mpath-core` / `MpShardHandle`！
+  - 立即补齐 `driver.rs:367` 对 `PacketKind::Datagram` 的零额外拷贝分支。
+  - 重构 `TcpLink`：RX 直接通过 `qio_tcp::OwnedReadHalf::fill_buf`/`consume` 消费 `PbufRing` 托管缓冲消除 `rx_scratch`/`rx_buf`；TX 声明 `tx_headroom() = 2` 原地前写 `u16_be` 长度（删 `Box<[u8; 2]>`），合并多帧 `writev` 及大块 `write_zc`，并在 `qio` 增加 `TCP_QUICKACK` 支持。
+
+### 3. `[P0]` `QioMpMux` `BinaryHeap` ($O(\log M)$ + tombstone 尖刺) 替换为 $O(1)$ 位图时间轮
+
+- **现状与剖析**：`mpath-qio/src/mux.rs:64-69, 390, 425-492, 819` 为每个会话更新堆入 `BinaryHeap<Reverse<TimerNode>>`，旧节点残余 tombstone 膨胀至 `4M + 256` 后执行 `compact_timer_heap` 造成 $O(M \log M)$ 尖刺。而 `qio_exec/src/timer.rs:334` 已存在 4 KiB 4 级 64-bit 位图分层时间轮。
+- **SOTA 方案**：在 `qio_exec`（通过 `qio::time` 导出）抽取无 `Waker` 的侵入/索引版 **`KeyedTimerWheel<K>`**（`upsert(slot, deadline)` / `cancel(slot)` / `pop_expired(now)` / `next_deadline()` 全部 $O(1)$）；`QioMpMux` 热路径改为紧凑 `slot_idx: u32` 数组配合 `KeyedTimerWheel<u32>`，彻底消除 `timer_gen`、tombstone 堆与重整尖刺。
+
+### 4. `[P1]` `QioMpMux` GRO 44× 查找消除与 `SO_REUSEPORT` cBPF `wire_sid` 多核线性扩展
+
+- **现状**：`handle_inbound_udp`（`mux.rs:626-699`）对 44 段 GRO 超包在循环内重复执行 44 次 `entry_map` 借用哈希 + 44 次 `Rc::clone` + 44 次 `udp_path_map` 28B 键查找 + 44 次 `rx_arena` 借用；且 `bind_reuse_port`（`udp.rs:108`）无法在多核下按 `wire_sid` 定向，漫游/多路径必跨核错乱。
+- **SOTA 方案**：
+  1. `handle_inbound_udp` 缓存 `(last_sid, last_path_id)`，借用 `&Rc<QioUdpLink>` 并在循环外借用一次处理链，使连续同会话 GRO 段 44 次查找降为 **1 次**。
+  2. 在 `qio`（`qio_posix`/`qio_uring`/`qio_udp`）添加 `SockOpt::attach_reuseport_cbpf(&[libc::sock_filter])`；`QioMpMux` 注入约 10 条指令的 cBPF 程序读取 UDP payload 前 8B `wire_sid` 折叠取模至对应核，保证 NAT 源端口切换与多路径 100% 稳定落核无跨核锁竞争。
+
+### 5. `[P1]` `qio` 内核硬件卸载补全与 `DriverCfg` 高性能特性激活
+
+- **现状**：
+  - `qio` 未开放 `PbufRing` 给 `udp`（无 UDP `IORING_OP_RECVMSG` + `IORING_RECV_MULTISHOT`）；缺 `OP_SENDMSG_ZC = 53`（`qio_uring/src/uring/abi.rs:25-88`）；缺多目标批量 `try_send_mmsg_to`；缺 `SO_TXTIME`/`SCM_TXTIME` 导致 `mpath-cc` 的精确 EDT `next_send_ns` 被卡死在 `SPIN_FLOOR = 150 µs`（`driver.rs:37,863`、`mux.rs:48,797,1355`），10 Gbps 唤醒单次放行 187 KB 突发。
+  - 全局均使用 `DriverCfg::new()` 默认值，导致 `qio_trait/src/driver.rs:211-221` 已写好的 **`fixed_fd_cap` (`IORING_REGISTER_FILES`)** 与 **`napi` (`IORING_REGISTER_NAPI`)** 全部关闭；`driver.rs:819` 关闭时硬睡 200 µs 而非 `sock.close().await`。
+- **SOTA 方案**：
+  - 在 `mpath-qio` 提供 `mux_driver_cfg()` 默认启用 `fixed_fd_cap: 1024`、`sq_cap: 1024` 与按需 `napi`/`net_busy_poll_us`；将 `driver.rs:819` 200 µs 盲等改为 `sock.close().await`。
+  - 扩展 `qio`：开放 `PbufRing` 到 `udp` 支撑 `OP_RECVMSG` + `IORING_RECV_MULTISHOT`（`io_uring_recvmsg_out` 解析源地址 + CMSG ECN/GRO）；加入 `OP_SENDMSG_ZC` 用于大 GSO 突发（`>= 8 KiB`）；实现多目标 `try_send_mmsg_to`；增加 `set_txtime` + `send_gso_at(..., txtime_ns)`（`SCM_TXTIME` 交 Linux `fq` 硬件按纳秒平滑整形，用户态突发容忍度放宽至 1–2 ms 大幅降唤醒）。
+
+### 6. `[P1]` 修复漫游路径上限耗尽、`MpShardHandle` 唤醒风暴及 `driver`/`mux` 漂移合并
+
+- **缺陷修复**：
+  - `driver.rs:668` `add_punched_path` 在达到 `PATH_MAX = 32` 时不再永久报错 `NoPath`，改为淘汰失活最久路径、中止其 `rx_task` 并关闭旧 fd 复用槽位（支撑 `036` 无限次漫游）。
+  - 修复 `mux.rs:786-789` `pending_chunk.is_some()` 漏调 `deliver_chunk_li()`、修复 `mux.rs:1473` TCP RX 硬编码 `2048`（改按 `link.meta().mtu` 与帧上限取最大值）。
+- **唤醒合并与去重**：
+  - 跨线程通道 `MpShardHandle` 通过在 **`qio` (`qio_chan`) 内置合并唤醒原语**（如 `coalesce_wake` 标志封装在 `qio_chan` 内部，保证 **`mpath-qio` 不直接触碰任何 `Atomic*`/`Arc` 违禁类型**）使单批 100 帧仅触发 1 次 `sig_tx` 唤醒；同时为同线程调用者提供 `!Send` `LocalShardHandle`（`Rc<Cell<bool>>` + `Rc<RefCell<VecDeque>>`）实现 0 原子/0 通道开销。
+  - 抽取 `driver.rs`（898 L）与 `mux.rs`（1616 L）共同的 `SessionDriveCore`（消除 ~400 行重复逻辑与未来漂移）；粗粒度定时器与看门狗改用 `coarsetime` 减少 `Instant::now()`（`mux.rs:1500` 等）；拆分 `mux/` 与 `driver/` 目录模块，删除 `slab.rs:354` 空壳 `LocalSlabPool::put`，清洗 `pop_expired_timers`/`spawn_mux_tasks` 复数命名。
+
+## 正确性与性能验收
+
+- **正确性测试**：
+  1. `OwnedBuf::prepend` 越界不再 panic/abort 测试；`set_gro` 在禁用 GRO 环境下准确返回 `false`。
+  2. 连续漫游 40 次（超出 `PATH_MAX = 32`）全部成功且进程打开 fd 数恒定。
+  3. 8 核 `SO_REUSEPORT` cBPF 多核压测下 NAT 源端口切换 0 跨核失序、0 锁竞争。
+  4. `fq_codel`/`ecn` 网络仿真下发送端 `ECT(0)` 标记与黑洞 $\le 2\text{ PTO}$ 回退测试。
+- **性能基准**：
+  - 无 GRO 环境单 socket RX 池 RSS 降低 **~96%**（512 KiB -> 128 KiB），`recvmmsg` 平均批量 `>= 32`。
+  - `strace -c` 下 100k 次 GSO 发送 `getpeername` 调用数 **`100,000 -> 0`**，小突发 CPU 降 **15%–25%**。
+  - 10 Gbps 回环 benchmark：UDP/GRO RX `memcpy` 归零（CPU `-20%–35%`）；TCP 单流吞吐 **`+40%+`**；10,000 会话 × 100k/s 定时更新 P99.9 tick 延迟从 >2 ms 降至 **`< 50 µs`**；`SO_TXTIME` 下包间隔抖动降 **>90%**；单批 100 帧写 `sig_tx` 唤醒 `100 -> 1`；8 核 cBPF 吞吐扩展 **`> 6.5×`**。
+
+## 代码规范与工程门禁
+
+- 严格分离边界：任何必要的原子引用计数/无锁回收原语均封装在 `/home/winix/rs/io/qio`，确保 `mpath-qio` 下 `./sh/clippy.sh` 严格满足 `clippy.toml`（零 `Arc`/`Atomic*`/`Mutex`/`allow`）。
+- `qio` 修改同步通过 `cargo test -p qio_trait -p qio_buf -p qio_exec -p qio_uring -p qio_posix -p qio_udp -p qio --all-features`，`mpath` 通过 `./test.sh` 与 `cargo shear`。

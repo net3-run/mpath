@@ -42,8 +42,8 @@ use crate::{
     write_daemon_pid,
   },
   proto::{ExecFrameDecoder, ExecStreamFrame},
-  status,
   pty::{PtyEvent, PtyReactor, PtySession, PtySpec},
+  status,
 };
 
 const SILENCE_DISCONNECT: Duration = Duration::from_secs(15);
@@ -269,7 +269,8 @@ pub async fn run_daemon(
   let stat_state = Rc::clone(&state);
   spawn_local(async move {
     loop {
-      if let Either::Left(()) = select(stat_state.stop.aborted(), sleep(STATUS_PUBLISH_INTERVAL)).await
+      if let Either::Left(()) =
+        select(stat_state.stop.aborted(), sleep(STATUS_PUBLISH_INTERVAL)).await
       {
         break;
       }

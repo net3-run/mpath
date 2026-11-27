@@ -1,7 +1,7 @@
-#[cfg(unix)]
-use std::os::fd::RawFd;
 #[cfg(not(unix))]
 use std::io;
+#[cfg(unix)]
+use std::os::fd::RawFd;
 use std::{
   cell::RefCell,
   io::{self as std_io, Error as IoError, ErrorKind, Read, Write},
@@ -12,19 +12,19 @@ use std::{
 
 #[cfg(unix)]
 use libc::{
-  EAGAIN, EINVAL, EINTR, EPERM, EWOULDBLOCK, S_IFMT, S_IFREG, STDIN_FILENO, STDOUT_FILENO,
-  c_void, fstat, read, stat, write,
+  EAGAIN, EINTR, EINVAL, EPERM, EWOULDBLOCK, S_IFMT, S_IFREG, STDIN_FILENO, STDOUT_FILENO, c_void,
+  fstat, read, stat, write,
 };
 use mpath_codec::{decode_exact, encode_u32_framed};
 use mpath_ctl::{ControlChannel, ControlMsg, MAX_MSG_PAYLOAD, PeerEndpoint};
+#[cfg(not(unix))]
+use qio::spawn_blocking;
 #[cfg(unix)]
 use qio::{
   Either, select, spawn_blocking,
   sync::AbortSource,
   watch::{RawPollKind, wait_raw_fd},
 };
-#[cfg(not(unix))]
-use qio::spawn_blocking;
 use qio::{
   chan::{AsyncRx, MAsyncTx, mpsc},
   sync::Mutex,
@@ -95,9 +95,12 @@ impl SshControlChannel {
       reader,
       stash: Vec::with_capacity(4096),
     };
-    timeout(DEFAULT_HANDSHAKE_TIMEOUT, await_prelude(&mut ctl_rx, &cmd_name))
-      .await
-      .map_err(|_| Error::Timeout)??;
+    timeout(
+      DEFAULT_HANDSHAKE_TIMEOUT,
+      await_prelude(&mut ctl_rx, &cmd_name),
+    )
+    .await
+    .map_err(|_| Error::Timeout)??;
     Ok(Self {
       rx: Mutex::new(ctl_rx),
       tx: Mutex::new(writer),
@@ -161,7 +164,9 @@ fn decode_ctl_frame(stash: &mut Vec<u8>) -> Result<Option<ControlMsg>> {
   let len = usize::try_from(u32::from_be_bytes([stash[0], stash[1], stash[2], stash[3]]))
     .map_err(|_| Error::Protocol("control frame length overflow".into()))?;
   if len == 0 || len > CTL_SCRATCH_CAP {
-    return Err(Error::Protocol(format!("invalid control frame size: {len}")));
+    return Err(Error::Protocol(format!(
+      "invalid control frame size: {len}"
+    )));
   }
   let total = 4 + len;
   if stash.len() < total {
@@ -308,7 +313,12 @@ impl UnixStdioRx {
       .get_or_insert_with(|| !fd_is_regular(STDIN_FILENO));
     if pollable {
       loop {
-        match select(close.aborted(), wait_raw_fd(STDIN_FILENO, RawPollKind::Read)).await {
+        match select(
+          close.aborted(),
+          wait_raw_fd(STDIN_FILENO, RawPollKind::Read),
+        )
+        .await
+        {
           Either::Left(()) => return Err(Error::Closed),
           Either::Right(Ok(ready)) => {
             if !ready.readable && !ready.hup && !ready.err {
@@ -377,7 +387,12 @@ impl UnixStdioTx {
       .get_or_insert_with(|| !fd_is_regular(STDOUT_FILENO));
     if pollable {
       while off < data.len() {
-        match select(close.aborted(), wait_raw_fd(STDOUT_FILENO, RawPollKind::Write)).await {
+        match select(
+          close.aborted(),
+          wait_raw_fd(STDOUT_FILENO, RawPollKind::Write),
+        )
+        .await
+        {
           Either::Left(()) => return Err(Error::Closed),
           Either::Right(Ok(ready)) => {
             if ready.err && !ready.writable {

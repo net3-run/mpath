@@ -13,9 +13,7 @@ use crate::{
   cipher::{CipherKind, CipherState},
   config::SshTarget,
   known_host::{KnownHostCheck, verify_known_host_pair_async},
-  transport::{
-    CLIENT_VERSION, RekeyState, SshRx, SshTransport, SshTx, recv_kex_phase_packet,
-  },
+  transport::{CLIENT_VERSION, RekeyState, SshRx, SshTransport, SshTx, recv_kex_phase_packet},
   wire::{SshBuf, SshReader},
 };
 

@@ -24,7 +24,9 @@ use mpath_link::LinkAddr;
 use mpath_obfs::{ObfsKey, ObfsLink};
 use mpath_punch::{DualStackProfile, PunchedPath};
 use mpath_qio::{QioLink, SlabPage};
-use mpath_ssh::{HostKeyPolicy, SshAuthConfig, SshClient, SshControlChannel, SshTarget, shell_quote};
+use mpath_ssh::{
+  HostKeyPolicy, SshAuthConfig, SshClient, SshControlChannel, SshTarget, shell_quote,
+};
 use qio::time::timeout;
 
 use crate::{
@@ -210,7 +212,9 @@ async fn tcp_fallback(
     .await
     .map_err(|_| Error::Timeout)??;
   if ack_msg.kind != MSG_BBB_TCP_PUNCH_ACK {
-    return Err(Error::Remote("unexpected tcp punch ack during recovery".into()));
+    return Err(Error::Remote(
+      "unexpected tcp punch ack during recovery".into(),
+    ));
   }
   let ack: BbbTcpPunchAck = decode_vered(&ack_msg.payload)?;
   if !ack.ok {

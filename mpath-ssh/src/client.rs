@@ -224,8 +224,7 @@ impl SshClient {
     let mut cur = Self::connect_stream(stream, &first, auth).await?;
 
     for hop in hop_iter {
-      let direct =
-        with_timeout(io_timeout, cur.open_direct_tcpip(&hop.hostname, hop.port)).await?;
+      let direct = with_timeout(io_timeout, cur.open_direct_tcpip(&hop.hostname, hop.port)).await?;
       let peer_ip = hop
         .hostname
         .parse::<IpAddr>()
@@ -242,8 +241,7 @@ impl SshClient {
     auth: &SshAuthConfig,
   ) -> Result<Self> {
     let io_timeout = auth.effective_timeout();
-    let mut transport =
-      SshTransport::new(stream, auth.effective_rekey_byte_limit(), io_timeout)?;
+    let mut transport = SshTransport::new(stream, auth.effective_rekey_byte_limit(), io_timeout)?;
     Self::finish_handshake(&mut transport, target, auth, io_timeout).await?;
     let (rx, tx, remote_ip, rekey) = transport.split();
     Ok(Self {
@@ -414,7 +412,11 @@ impl SshClient {
   /// Opens an RFC 4254 §7.2 `"direct-tcpip"` forwarding channel towards `dst_host:dst_port`.
   pub async fn open_direct_tcpip(&self, dst_host: &str, dst_port: u16) -> Result<SshExecChannel> {
     let (local_id, remote_id, remote_win, remote_max_pkt) = self
-      .open_channel_common("direct-tcpip", Some((dst_host, dst_port)), "direct-tcpip rejected")
+      .open_channel_common(
+        "direct-tcpip",
+        Some((dst_host, dst_port)),
+        "direct-tcpip rejected",
+      )
       .await?;
     let state = Rc::new(RefCell::new(ChanState::new(remote_win)));
     let (reader, writer) =
@@ -465,8 +467,7 @@ impl SshClient {
           }
           _ => {
             if let Some(data) =
-              dispatch_channel_pkt(&pkt, local_id, remote_id, &self.tx, &self.rekey, &state)
-                .await?
+              dispatch_channel_pkt(&pkt, local_id, remote_id, &self.tx, &self.rekey, &state).await?
               && !data.is_empty()
             {
               state.borrow_mut().rx_buf.push_back(data);

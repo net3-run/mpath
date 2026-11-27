@@ -1165,7 +1165,13 @@ impl MockSrvSession {
     }
     self.out_cipher = MockCipher {
       kind: self.cipher_kind,
-      key: derive_kex_bytes(&k_mp.0, &h, b'D', &self.session_id, self.cipher_kind.key_len()),
+      key: derive_kex_bytes(
+        &k_mp.0,
+        &h,
+        b'D',
+        &self.session_id,
+        self.cipher_kind.key_len(),
+      ),
       iv: derive_kex_bytes(&k_mp.0, &h, b'B', &self.session_id, 12)
         .try_into()
         .unwrap_or([0; 12]),
@@ -1178,7 +1184,13 @@ impl MockSrvSession {
     }
     self.in_cipher = MockCipher {
       kind: self.cipher_kind,
-      key: derive_kex_bytes(&k_mp.0, &h, b'C', &self.session_id, self.cipher_kind.key_len()),
+      key: derive_kex_bytes(
+        &k_mp.0,
+        &h,
+        b'C',
+        &self.session_id,
+        self.cipher_kind.key_len(),
+      ),
       iv: derive_kex_bytes(&k_mp.0, &h, b'A', &self.session_id, 12)
         .try_into()
         .unwrap_or([0; 12]),
@@ -1489,8 +1501,7 @@ fn ssh_rekey_server_initiated_and_client_byte_threshold() -> Void {
       let cp = client_key.public_key().clone();
       let srv_task = rt.spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");
-        let _ = run_mock_ssh_rekey_server(stream, CipherKind::ChaCha20Poly1305, hk, cp, true)
-          .await;
+        let _ = run_mock_ssh_rekey_server(stream, CipherKind::ChaCha20Poly1305, hk, cp, true).await;
       });
       let target = SshTarget {
         host: "127.0.0.1".into(),
@@ -1555,7 +1566,9 @@ fn ssh_rekey_server_initiated_and_client_byte_threshold() -> Void {
           .await?;
       for idx in 0..3u32 {
         let payload = vec![b'A' + idx as u8; 2048];
-        ctl.send(&ControlMsg::new(0x0105, idx + 10, payload.clone())).await?;
+        ctl
+          .send(&ControlMsg::new(0x0105, idx + 10, payload.clone()))
+          .await?;
         let echo = ctl.recv().await?;
         assert_eq!(echo.req_id, idx + 10);
         assert_eq!(echo.payload, payload);
@@ -1601,7 +1614,10 @@ fn handshake_timeout_returns_timeout_error() -> Void {
       Ok(_) => panic!("stalled handshake must time out"),
       Err(e) => e,
     };
-    assert!(matches!(err, Error::Timeout), "expected Timeout, got {err:?}");
+    assert!(
+      matches!(err, Error::Timeout),
+      "expected Timeout, got {err:?}"
+    );
     assert!(started.elapsed() < Duration::from_secs(1));
     let _ = srv_task.await;
     OK

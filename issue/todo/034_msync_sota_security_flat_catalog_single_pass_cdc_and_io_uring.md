@@ -1,0 +1,81 @@
+# Issue 034: `msync` 安全闭环、扁平静态索引、单遍并行 FastCDC 与真零拷贝 `io_uring` 流水线
+
+状态：Todo
+优先级：P0
+依赖：`031`、`032`、`033`
+正交修改范围：`msync/`
+
+## 竞品与学术论文对标
+
+- 竞品：`rsync`（pipelined delta + `--links`/`--perms`/`--sparse` 元数据语义）、`rclone`（并行过滤与流控）、`croc`、`zsync`。
+- 论文 / 算法：FastCDC (USENIX ATC '16)、UltraCDC 零全同页快速跳过 (IEEE IPCCC '22)、Range-Based Set Reconciliation（Prefix-Sum / 静态有序数组取代指针树，对标 Negentropy）、Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`、Linux `io_uring` `fallocate`/`fadvise`/`SEEK_DATA`/`SEEK_HOLE`。
+
+## 问题剖析与 SOTA 优化方案
+
+### 1. `[P0]` 安全漏洞与数据一致性/死锁隐患
+
+1. **非 SSH 模式明文裸奔 & 硬编码默认密码**（`msync/src/engine/mod.rs:149-188, 220-237`、`engine/session/connect.rs:31-42`、`runner/mod.rs:15, 462-467`）：028 仅给 SSH 引导接入 `AeadCarrier`，`serve`/`push`/`pull`/`sync`/`SubscriptionSession` 仍裸跑明文，中间人可伪造 `Tombstone` 清空目标目录；未传 `--secret` 还静默回退 `b"msync-default-secret"`。应接入 `031` `ObfsLink`（`Aegis128L` / `Aes256Gcm`），并强制要求显式 `--secret`/`--secret-file`（或临时密钥 / 显式 `--insecure-dev-secret`）。
+2. **密钥 `Debug` 泄露与内存未擦除**（`bootstrap.rs:90, 106`、`auth.rs:112-118`）：`SyncSetupReq` 与 `StandaloneSecretAuth` 直接 `#[derive(Debug)]` 打印 32 B 密钥且未清零。应改为脱敏 `[REDACTED]` + `Drop` volatile zeroize。
+3. **Symlink 逃逸 TOCTOU**（`space.rs:239-289`、`fs_io.rs:115, 391, 457`）：`symlink_metadata` + `open` 存在 TOCTOU 且 `verified_dir_set` 永不失效，会话中途父目录被换 symlink 可越权读写根外任意文件。应在 Unix 持有根目录 `root_fd`，统一走 **`openat2(root_fd, rel, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`**（老内核降级逐级 `openat(O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)`），同时省去 `verified_dir_set` 与重复路径 `lstat`。
+4. **看门狗、挂起与 OOM DoS 修复**：
+   - Client 侧补齐与 Server 共用的 `retry_stalled_active_dl`；删去 Server `server/mod.rs:198` 的全局 `!decompress_inflight.is_empty()` 门控（改为按文件独立计时），`FullStream` 停滞（`server/mod.rs:224`）先发 `GetSig` 精准补缺而非重传整文件。
+   - 修复 `handle_pack_need`（`server/handler.rs:224-230`）遇刚变大的文件静默跳过导致 Client 永久挂起；明确拆分空 `ChunkSelection::IndexList` 语义（`server/handler.rs:267`、`client/transfer.rs:747`）。
+   - `early_data_map`（`rx_chunk.rs:121-132`）增设最大帧数上限 `MAX_EARLY_FRAME_CNT = 4096` 防 0-byte 帧 OOM，已完成文件直接跳过偏移线性扫描；将 `build_io_runtime` 移出 `run_serve_notify` 会话 `loop`（`runner/mod.rs:225, 256`）。
+   - 为 `ActiveFileDownload` 补齐 `Drop` 清理孤儿 `.msync.part.*`，并利用确定性 `.msync.part.<digest16>.<name>` + `.msync/resume/` 已收位图实现大文件断网断点续传。
+
+### 2. `[P0]` 扁平静态 `SyncCatalog` 消除百万文件 1.2 GiB 堆分配与零改动 $O(N \log N)$ 退化
+
+- **现状与剖析**：
+  - `SyncCatalog` 同时持 `BTreeMap<Path, CatalogEntry>` + `OrderTreap`（每节点 192 B `Box<Node>`，1M 文件即 100 万次单独堆分配、2800 万次 cache miss）+ `TransferCtx` 4 个双向 `file_id` Map，1M 文件峰值 RAM 达 **1.0–1.2 GiB**（400–500 万次分配）；`split_slice_fast`（`catalog/mod.rs:355-359`）分裂 16 路竟走 32 遍全树下降；`iter_slice` 变为 $O(K \log N)$；多 subspace 时 `covers_all_entries` 退化全扫。
+  - **严重退化**：`server/handler.rs:127-135` 在根节点摘要全等后，仍然遍历全树调用 `baseline.set(to_owned(), ...)`，使 100 万零改动文件 RBSR 瞬间退化为 100 万次堆分配！`server/mod.rs:820-848` 连算两次全树摘要；`Path::cmp`（`model.rs:374-379`）每次节点比较都在跑 `split('/')` 迭代器。
+- **SOTA 方案**：
+  - 将 `SyncCatalog` 重构为 **紧凑扁平排序主表 `entries: Vec<CatalogEntry>`（下标 `+ 1` 直接充当 `file_id`！）+ 排序索引 `order_idx: Vec<u32>` + 前缀摘要 `prefix_sum: Vec<Summary>`**（或 16 叉 Arena B-Tree）。`summarise_slice` 仅需 2 次二分 + 1 次区间差分；`split_slice(k)` 降为 $O(k)$ 直接下标切片；`iter_slice` 变为 $O(K)$ 连续切片直访；1M 文件内存由 ~658 MiB 相关结构压缩至 ~220 MiB（3 次连续 `Vec` 分配）。
+  - 零改动 RBSR 匹配时保留已有增量基线不再全量遍历 `baseline.set`；复用 `server/mod.rs:820` 的统计结果给 `SyncStats`。
+  - 利用路径禁用 `\0` 不变量，将 `Path::cmp` 改为首个不等字节处把 `b'/'` 映射为 `0u8` 的单遍对比（快 5–10×）；`Summary` 实现 `Copy`，`EntryFingerprint::xor` 改 4×`u64` 异或。
+
+### 3. `[P0]` 单遍 4-Lane 条带并行 FastCDC + BLAKE3 + `ihash128` 融合引擎
+
+- **现状与剖析**：`msync/src/chunk.rs:352-745` 对 `>= 16 MiB` 文件打开同一文件 **2 次**、派生 1 + 4 = **5 个无亲和性 OS 临时线程** + 分配 1 MiB 堆缓冲，**从磁盘读 2 遍全文件**；`< 16 MiB` 文件单核串行扫描 **3 遍**（Gear -> BLAKE3 -> `ihash128`）并滑窗 `copy_within` 高达 7 MiB；`StreamingCutter::next_cut` 用带边界检查的标量 `while` 索引（仅 ~3.5 GiB/s）；`fastcdc = "5.0.0"` 仅用来取 256 项 Gear 常量表。
+- **SOTA 方案**：
+  - **单遍融合读盘（1× 磁盘读）**：利用固定 `scan_li`/`codec_li` 工作池和预分配缓冲，每次读入 4 MiB（BLAKE3 子树对齐）条带并在 L2/L3 缓存热态下**单遍同步算出** BLAKE3 CV、FastCDC 切点（含 `max_size` 接缝重锚，与 `FastCDC::new` 100% 逐字节一致）与 `ihash128`，完全消灭临时 OS 线程与双遍 I/O。
+  - `StreamingCutter` 内核 4/8 字节展开 + `get_unchecked`（消除每字节 4 次越界检查），结合 UltraCDC 风格 `fearless_simd` 64 B 零/同值页快速跳过，对零填充块提速 3–5×。
+  - 内联 256 项静态 Gear 表，彻底移除 `fastcdc` 依赖。
+
+### 4. `[P0]` 端到端零拷贝传输 & 真异步非阻塞 `io_uring` 磁盘 I/O
+
+- **TX/RX 零拷贝**：
+  - TX 读盘直接预留 `DATA_FRAME_HDR_RESERVE = 64 B` headroom（`async_read_slice_file`）；`Type::Raw` 原地前写帧头直发；`Type::Zstd` 由 `WorkerCodec` 调用 `mzstd::compress_to_uninit`（支持 `(level_idx, wlog)` 3 槽位缓存消 `reconfigure` 抖动，Known-size `decompress_into` 消二次扩容拷贝），消除当前 `to_vec()` + `encode_wire_frame` **2 次整块 `memcpy` 和 8 MiB 无谓清零**。
+  - RX 将 `STREAM_BUF_RETAIN_CAP` 动态放宽至 `4 MiB`（配全池上限）消除高频 `mmap/munmap`；配合 `032` `mpath-core` 无序流合并交付/批量收包，将 4 MiB 帧的 3,400 次逐碎片通道搬运压至直接命中 `push_direct_owned`。
+- **Core 0 去阻塞 & `qio::fs` 特性落地**：
+  - 将 `try_reflink_span`/`try_kernel_copy_spans`（`FICLONERANGE`/`copy_file_range`）移出 Core 0 放入异步 disk worker 池；用 `qio::fs::read_dir_bulk` / `openat2` 替代同步 `symlink_metadata`。
+  - `finalize_part` 从同步阻塞 `.await` 改为非阻塞状态机 `verifying_part_map`；`FullStream` 接收写盘时流式增量计算 `blake3::hazmat` CV，**省去 40 GiB 新文件写入后再全盘回读验证的一遍磁盘 I/O**。
+  - 调用 `qio::fs::File::allocate(0, total_len)`（`OP_FALLOCATE`）预分配连续盘区防碎片与中途 ENOSPC，读写大文件全量开启 `File::advise(..., Advise::Sequential)` 与滑窗每 32 MiB `Advise::DontNeed` 防止刷爆宿主机 Page Cache。
+  - 读写盘由串行 QD=1 升级为 `spawn_local` 有界并发队列（QD=16–32），Linux 补齐 `SEEK_DATA`/`SEEK_HOLE` 稀疏空洞探测与 `FALLOC_FL_PUNCH_HOLE`，支持 POSIX 权限位（`fchmod`）、空目录与受 `openat2` 约束的安全符号链接（对齐 `rsync -a`）。
+
+### 5. `[P1]` 流控背压、自适应压缩反馈矫正、字典化 `PackBatch` 与 WAL 增量缓存
+
+- **调度与背压**：`TxScheduler::pump_submit` 检查 `conn.stats().send_queue < max(4 * bdp, 4 MiB)` 防慢速 WAN 下塞满 1 GiB TX 队列与 Bufferbloat；动态调节 `MAX_ACTIVE_LARGE_FILES`（4..64）；`PackNeed` 引入滑动并发窗口；`SubscriptionSession`（`session/handler.rs`）迁入 `TxScheduler`。
+- **`autozstd` 自激振荡矫正与小文件字典**：链接容量喂入 **`max(delivery_rate_bps, pacing_rate_bps)`** 防低 CPU 压缩误拉低带宽估计导致死循环；耦合 `srtt`/`loss_ppm`/`send_queue` 动态调整 `NetSignal::{bw_weight, max_encode_us}`；`group_small_entry_li` 按 `(ext_bucket, parent_dir, name)` 排序聚批（高熵已压缩扩展名直接 0-CPU 跳过，同扩展名源码共享 `mzstd` Raw/Zstd `CDict`/`DDict` 压降线缆 15–35%）。
+- **持久化缓存 (`ChunkCache` / `BaselineMap`)**：增加 16 B `ihash128` 校验尾 + `sync_data` + `sync_dir` + `.msync/state.lock` (`File::try_lock`) 防掉电损坏与并发写丢；主表与 `chunk_li` 分离懒加载 + 小增量 WAL 追加（1M 条目加载从全量反序列化降至 `< 15 ms`）+ 全扫后过期条目 GC + 精确预设容量消 9 次 rehash + 复用 `WillowPath`；`finalize_part` 驱逐单条目不再全量重写整库。
+- **去除 `ignore` (`regex-automata`) 与增量 Watch**：用确定性 zero-regex gitignore/glob FSM（约 200 行支持 `**`/`!negation`）+ `qio::fs::read_dir_bulk` 彻底替代 `ignore` crate（消除 `regex-automata` 等 ~15 个传递依赖与二次 `.gitignore` 解析）；`runner/watch.rs` 复用长连接 `SubscriptionSession` 与增量事件扫描、缓存父目录规则链。
+
+### 6. `[P2]` 对照 `skill/rust.md` 代码与接口全面精炼
+
+- **JSON/格式化/时间戳/枚举**：`msync/src/json.rs:20-47`、`runner/mod.rs:151-190` 迁至 `sonic-rs`；`progress_fmt.rs` 改单缓冲 `itoa`/`zmij`；协议与 CLI 枚举引入 `strum`；看门狗时间改 `coarsetime`。
+- **拆大与去重**：拆分 `model.rs`（887 L）、`server/mod.rs`（880 L，消解 624 L `run_server_conn`）、`chunk.rs`（853 L）、`client/transfer.rs`（814 L，消解 375 L `execute_sync`）、`ctx.rs`（731 L）、`common/transfer.rs`（676 L）；合并 Client/Server 重复 `wait_*`、握手机制及假 `ErrorMsg` `VecDeque` 占位写法；删旧阻塞 `stream_file_chunk_li`。
+- **依赖与接口收敛**：`mpath-pubip` 设为 `optional` 并归入 `cli` feature，`qio/watch` 与 `qio/ext` 精准按 `cli`/`not(unix)` 门控；将 828 处 `pub` 与 `lib.rs` 60+ 二次导出收敛为最小高层 API；全面清理复数命名（`SyncStats`、`ClientStreams`、`*_bytes` 改 `_byte_cnt` 等）。
+
+## 正确性与性能验收
+
+- **正确性测试**：
+  1. 非 SSH 模式全载荷抓包/篡改拒绝测试（无密钥/篡改 `Tombstone` 被 AEAD 拦截）、`Debug` 脱敏断言、symlink 逃逸 `openat2` 拒绝测试。
+  2. 断点截断 `chunk_cache.bin`/`baseline.bin` 校验失败回退恢复测试、`.msync.part.*` 崩溃清理与断网断点续传测试。
+  3. 10 万小文件（含中途文件暴增 `> SMALL_FILE_MAX`）`PackNeed` 无挂起、0-byte `early_data_map` DoS 上限、稀疏文件 `SEEK_HOLE` 保留空洞、POSIX `+x`/symlink 保真及双端 40 GiB 无回读一致校验。
+- **性能基准**：
+  - `catalog/rbsr_summarise_split_root_4096` 从 `421.86 µs` 降至 **`< 40 µs`**（`> 10×`）；100k–1M 文件零改动 RBSR 为严格 $O(1)$，峰值 RSS 降低 **`> 55%`**。
+  - 新增 64 MiB 单遍并行 CDC+哈希基准：总耗时 **`-45% ~ -60%`**，磁盘读字节减半。
+  - `pack_batch` 与 4 MiB 端到端回环传输吞吐提升 **`+30% ~ +60%`**；`S3_many_small` 混合语料线缆体积再降 **`15%–35%`**；多机 5 场景 WAN 实测全面领先 `rsync`。
+
+## 代码规范与工程门禁
+
+- 严格遵守 `clippy.toml` 与 `./skill/rust.md`，验证 `./sh/clippy.sh` 0 警告、`./test.sh` 全绿、`cargo shear` 无未用依赖、`msync` 不再包含 `regex-automata` / `fastcdc`。

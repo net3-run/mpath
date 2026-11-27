@@ -1,8 +1,8 @@
 //! Status snapshots and roaming re-bootstrap regression tests.
 
 use std::{
-  net::{Ipv4Addr, SocketAddr},
   env, fs,
+  net::{Ipv4Addr, SocketAddr},
   path::{Path, PathBuf},
   process::{self, Command, Stdio},
   thread,
@@ -126,7 +126,10 @@ fn snapshot_round_trip_survives_reload() -> Result<()> {
     StatBody::Client(back) => {
       assert_eq!(back.peer, client.peer);
       assert_eq!(back.phase, client.phase);
-      assert_eq!(back.path_li, client.path_li, "path rows must survive the codec");
+      assert_eq!(
+        back.path_li, client.path_li,
+        "path rows must survive the codec"
+      );
     }
     StatBody::Daemon(_) => return Err(anyhow!("expected a client snapshot")),
   }
@@ -186,9 +189,15 @@ fn render_human_lists_paths_and_json_is_parseable() -> Result<()> {
   assert!(text.contains("udp4"), "lane label missing: {text}");
 
   let raw = json("test-host", &report, 1_700_000_100);
-  assert!(raw.starts_with("{\"host\":\"test-host\""), "bad json: {raw}");
+  assert!(
+    raw.starts_with("{\"host\":\"test-host\""),
+    "bad json: {raw}"
+  );
   assert!(raw.contains("\"peer\":\"pj\""), "peer missing: {raw}");
-  assert!(raw.contains("\"socket\":") || raw.contains("\"sock\":"), "sock missing");
+  assert!(
+    raw.contains("\"socket\":") || raw.contains("\"sock\":"),
+    "sock missing"
+  );
   assert!(raw.ends_with("]}"), "unterminated json: {raw}");
   OK
 }
