@@ -212,3 +212,4 @@
 - DEC 制表符/`IRM`/制表位/`?5`/`?1007`/`?1048`/`DECRQM`/`OSC 10/11`/真实版本 `XTVERSION`。
 - 滚屏改为原地 `recycle_slot`，去掉临时 `Vec`、`Rc::try_unwrap` 与 `Rc::new`；`REP` 压缩重复字形，SSP 增加 Mosh 式 prospective resend。
 - 29/29 测试通过。剩余：4 KiB 编译期 DFA 与 2 GiB/s 目标、Zstd 字典、预测器行内插与命名清理。
+- 复核修复：VS16 升宽与 `IRM` 插入后调用 `repair_wide_pair`，`TBC 3` 清空制表位后 `resize` 不再重建默认值，行指纹对 `gr_map` 迭代顺序不敏感，解码列宽与解析端统一使用 `width_bucket`。

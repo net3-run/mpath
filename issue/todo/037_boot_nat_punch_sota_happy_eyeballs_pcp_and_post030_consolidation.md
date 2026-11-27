@@ -83,4 +83,5 @@
 - mux 喷射按 socket 轮转覆盖全部目标端口；探测共用 V4/V6 两份目标切片，每 tick 发满突发。
 - 候选画像先扫描网卡，无公网/ULA IPv6 时跳过 v6 STUN，并 `mem::take` 池内列表减少克隆。
 - 客户端按 RFC 8305 在 UDP 起跑 200 ms 后并发拨 TCP，UDP 被阻断时不再等满打洞窗口。
-- 剩余：PCP/NAT-PMP/UPnP、`SymToCone` 定向喷射与三轮生日悖论、`pubip` feature gate 裁剪、`mpath-ssh` 遗留与测试去重。
+- `mpath-ssh` 嵌套 `direct-tcpip` 写任务在会话析构时中止，重协商 mock 保留并重放 KEX 期间的应用数据，`ProxyJump`/`server-initiated rekey` 用例恢复通过。
+- 剩余：PCP/NAT-PMP/UPnP、`SymToCone` 定向喷射与三轮生日悖论、`pubip` feature gate 裁剪、`mpath-ssh` 多跳栈/1 GiB rekey 上限与测试去重、`Cargo.lock` 加密栈双版本收敛。
