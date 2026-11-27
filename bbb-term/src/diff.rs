@@ -1207,8 +1207,19 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
   };
 
   let mut cur_sgr = (0u32, 0u32, 0u16);
-  let mut cur_x: i32 = -1;
-  let mut cur_y: i32 = -1;
+  // The previous frame ended by parking the cursor on `prev.cursor`, so an incremental frame can
+  // start from there instead of paying a CUP before the first changed cell (typing is a run of
+  // one-cell frames right where the cursor already is).
+  let mut cur_x: i32 = prev.filter(|_| !full_redraw).map_or(-1, |p| {
+    if p.cursor.wrap_pending {
+      -1
+    } else {
+      i32::from(p.cursor.col)
+    }
+  });
+  let mut cur_y: i32 = prev
+    .filter(|_| !full_redraw)
+    .map_or(-1, |p| i32::from(p.cursor.row));
   let mut wrap_ready_row: Option<usize> = None;
 
   let next_buf = next.active_buf();

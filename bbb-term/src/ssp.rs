@@ -760,6 +760,11 @@ impl SspClient {
   pub fn queue_resize(&mut self, col_cnt: u16, row_cnt: u16) -> u64 {
     let seq = self.next_user_seq;
     self.next_user_seq = self.next_user_seq.saturating_add(1);
+    // A resize carries an absolute size, so a drag storm collapses to its latest value instead
+    // of replaying dozens of intermediate sizes (and their acks) through the session.
+    self
+      .pending_li
+      .retain(|(_, ev)| !matches!(ev, UserEvent::Resize { .. }));
     self
       .pending_li
       .push_back((seq, UserEvent::Resize { col_cnt, row_cnt }));

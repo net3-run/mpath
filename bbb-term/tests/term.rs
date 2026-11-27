@@ -6,8 +6,8 @@ use std::{
 use aok::{OK, Result};
 use bbb_term::{
   Color, HostFrame, PredictMode, PredictionEngine, Screen, SspClient, SspHost, StatusBanner,
-  UserAction, UserMsg, VtParser, attr, decode_apply_diff, encode_diff_into, encode_diff_to_vec,
-  render_ansi, term_mode,
+  UserAction, UserEvent, UserMsg, VtParser, attr, decode_apply_diff, encode_diff_into,
+  encode_diff_to_vec, render_ansi, term_mode,
 };
 use ctor::ctor;
 use mpath_codec::{Decode, Encode, Reader, Writer};
@@ -1042,5 +1042,50 @@ fn wide_glyph_boundaries_never_leave_half_cells() -> Result<()> {
     "resize kept half a wide glyph: {row4:?}"
   );
   assert_eq!(row_text(&screen4, 0), "ab");
+  OK
+}
+
+/// A drag-resize fires SIGWINCH dozens of times; only the final size has to reach the host.
+#[test]
+fn resize_storm_collapses_to_latest_size() -> Result<()> {
+  let mut cli = SspClient::new(80, 24);
+  let t0 = Instant::now();
+  for (c, r) in [(81u16, 24u16), (90, 30), (100, 40), (120, 50)] {
+    let _ = cli.queue_resize(c, r);
+  }
+  let msg_bytes = cli.build_user_msg(false, t0).expect("resize msg");
+  let msg = UserMsg::decode(&mut Reader::new(&msg_bytes))?;
+  assert_eq!(
+    msg.event_li.len(),
+    1,
+    "only the latest resize should remain"
+  );
+  assert_eq!(
+    msg.event_li[0],
+    UserEvent::Resize {
+      col_cnt: 120,
+      row_cnt: 50
+    }
+  );
+  OK
+}
+
+/// Typing at the cursor position must not pay a CUP before every character: the incremental
+/// frame may start from where the previous frame parked the cursor.
+#[test]
+fn incremental_frame_inherits_cursor_without_cup() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut reply = Vec::new();
+  let mut s1 = Screen::new(40, 6);
+  parser.feed(b"\xe2\x9d\xaf ", &mut s1, &mut reply);
+  let mut s2 = s1.clone();
+  parser.feed(b"a", &mut s2, &mut reply);
+  let mut out = Vec::new();
+  render_ansi(Some(&s1), &s2, &mut out);
+  let text = String::from_utf8_lossy(&out);
+  assert!(
+    !text.contains("[2;3H") && !text.contains("[2;1H"),
+    "frame should continue from the inherited cursor: {text:?}"
+  );
   OK
 }
