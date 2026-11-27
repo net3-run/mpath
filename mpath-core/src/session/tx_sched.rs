@@ -495,7 +495,8 @@ pub(crate) fn next_timer(session: &MpSession, now: Instant) -> Option<Instant> {
         path.rcv.last_recv_ns.min(path.lane_ka_at_ns)
       };
       let due_ns = last_activity.saturating_add(ka_ns);
-      if due_ns < UNSET_NS - 1 {
+      // A zero keepalive disables lane pings entirely; never schedule a wake for it.
+      if ka_ns > 0 && due_ns < UNSET_NS - 1 {
         push!(abs_instant(session.base, due_ns));
       }
     }

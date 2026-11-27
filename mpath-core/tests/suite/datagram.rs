@@ -61,29 +61,33 @@ fn datagram_unreliable_skip_and_idle_zero() -> Result<()> {
   let start = Instant::now();
   let cfg = MpConfig {
     idle_timeout: Duration::ZERO,
+    // Keepalive (session level and per lane) legitimately schedules a wake of its own, so it is
+    // pushed far out to isolate the idle behaviour (`ZERO` would mean "always due").
+    keepalive: Duration::from_secs(3600),
     mtu_max: mpath_core::MTU_BASE,
     ..Default::default()
   };
   let (mut cli, mut srv) = handshake_pair(cfg.clone(), cfg, start)?;
 
-  // idle_timeout = ZERO never schedules an idle timer.
-  assert!(cli.next_timer(start).is_none());
+  // idle_timeout = ZERO never schedules an idle timer; nothing else is due right after handshake.
+  assert!(
+    cli
+      .next_timer(start)
+      .is_none_or(|t| t >= start + Duration::from_secs(60)),
+    "unexpected immediate timer: {:?}",
+    cli.next_timer(start).map(|t| t.saturating_duration_since(start))
+  );
   assert_eq!(cli.last_recv_at(), start);
 
   // Also verify nonzero idle_timeout schedules at last_recv + idle_timeout.
-  let (cli_idle, _) = handshake_pair(
-    MpConfig {
-      idle_timeout: Duration::from_secs(30),
-      mtu_max: mpath_core::MTU_BASE,
-      ..Default::default()
-    },
-    MpConfig {
-      idle_timeout: Duration::from_secs(30),
-      mtu_max: mpath_core::MTU_BASE,
-      ..Default::default()
-    },
-    start,
-  )?;
+  // Keepalive is pushed out again so the idle timer is the earliest deadline.
+  let idle_cfg = MpConfig {
+    idle_timeout: Duration::from_secs(30),
+    keepalive: Duration::from_secs(3600),
+    mtu_max: mpath_core::MTU_BASE,
+    ..Default::default()
+  };
+  let (cli_idle, _) = handshake_pair(idle_cfg.clone(), idle_cfg, start)?;
   assert_eq!(
     cli_idle.next_timer(start),
     Some(start + Duration::from_secs(30))
@@ -146,5 +150,34 @@ fn datagram_queue_drops_oldest_when_full() -> Result<()> {
   });
   assert_eq!(cnt, 64);
   assert!(first.ends_with(b"f-16"));
+  OK
+}
+
+/// Standby lanes go silent while the session keepalive only pings the best path, so their NAT
+/// bindings expire; the per-lane keepalive has to schedule a wake and then actually emit.
+#[test]
+fn lane_keepalive_schedules_and_emits() -> Result<()> {
+  let start = Instant::now();
+  let cfg = MpConfig {
+    keepalive: Duration::from_secs(1),
+    idle_timeout: Duration::ZERO,
+    mtu_max: mpath_core::MTU_BASE,
+    ..Default::default()
+  };
+  let (mut cli, _srv) = handshake_pair(cfg.clone(), cfg, start)?;
+
+  let due = cli.next_timer(start).expect("keepalive must schedule a wake");
+  assert!(
+    due <= start + Duration::from_secs(1),
+    "keepalive wake is too late: {:?}",
+    due.saturating_duration_since(start)
+  );
+
+  let mut pkt_cnt = 0usize;
+  cli.poll_transmit(start + Duration::from_millis(1100), &mut |_, buf| {
+    pkt_cnt += 1;
+    buf.len()
+  });
+  assert!(pkt_cnt > 0, "keepalive deadline must emit a ping");
   OK
 }

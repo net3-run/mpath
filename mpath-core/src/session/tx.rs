@@ -438,6 +438,10 @@ fn flush_lane_keepalive<S: TxSink>(
     return;
   }
   let ka_ns = u64::try_from(session.cfg.keepalive.as_nanos()).unwrap_or(u64::MAX);
+  // `keepalive = 0` means "no lane keepalive"; without this guard every tick would be due.
+  if ka_ns == 0 {
+    return;
+  }
   let ts = session.ts_us(now) & !PING_ECHO_BIT;
   for path_id in 0..session.path_li.len() {
     if txo.blocked() {

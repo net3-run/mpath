@@ -3,8 +3,9 @@ use std::os::fd::AsRawFd;
 use std::{
   io::{Error as IoError, ErrorKind},
   path::{Path as FsPath, PathBuf},
-  result,
 };
+#[cfg(target_os = "linux")]
+use std::result;
 
 use bytes::Bytes;
 use ihash::HashSet;
@@ -13,7 +14,7 @@ use libc::{
   EACCES, EINVAL, ENOSYS, EOPNOTSUPP, EXDEV, c_int, c_long, c_ulong, copy_file_range, ioctl, loff_t,
 };
 #[cfg(unix)]
-use libc::{UTIME_OMIT, futimens, timespec};
+use libc::{UTIME_OMIT, c_long, futimens, timespec};
 #[cfg(target_os = "linux")]
 use qio::yield_now;
 use qio::{
