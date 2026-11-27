@@ -1,4 +1,5 @@
 use std::{
+  net::IpAddr,
   path::{Path, PathBuf},
   time::Duration,
 };
@@ -12,7 +13,7 @@ use mpath_ssh::{
 use super::{build_sync_config, ensure_dir, parse_optional_subdir, resolve_push_target};
 use crate::{
   bootstrap::{SyncSetupReq, bootstrap_client_over_ctl, bootstrap_server_over_ctl, level_to_u8},
-  cli::{CommonOpt, ServerOpt, SshTransferOpt},
+  cli::{ClientStdioOpt, CommonOpt, ServerOpt, SshTransferOpt},
   engine::{
     DEFAULT_TCP_CONN_CNT, DEFAULT_UDP_PORT_CNT, MAX_TCP_CONN_CNT, MAX_UDP_PORT_CNT, SyncConfig,
     SyncStats,
@@ -135,30 +136,41 @@ pub fn run_ssh_sync_with_target(
 
     let mut secret = [0u8; 32];
     getrandom::fill(&mut secret)?;
-    let req = SyncSetupReq {
-      mode,
-      remote_path,
-      port_cnt: u16::try_from(cfg.port_cnt.clamp(1, MAX_UDP_PORT_CNT))
-        .unwrap_or(u16::try_from(DEFAULT_UDP_PORT_CNT).unwrap_or(4)),
-      tcp_conn_cnt: u16::try_from(cfg.tcp_conn_cnt.clamp(1, MAX_TCP_CONN_CNT))
-        .unwrap_or(u16::try_from(DEFAULT_TCP_CONN_CNT).unwrap_or(3)),
-      cc_mode: cfg.cc_mode,
-      delete: cfg.delete,
-      dry_run: cfg.dry_run,
-      conflict_policy: cfg.conflict_policy,
-      tcp_only,
-      compress_disabled: cfg.compress_disabled,
-      compression_level_u8: level_to_u8(cfg.compression_level),
-      respect_gitignore: cfg.respect_gitignore,
-      exclude_li: cfg.ignore_rule_li.clone(),
-      subdir: cfg.subdir.as_ref().map(ToString::to_string),
-      secret,
-      peer_visible_ip: Some(peer_ip),
-    };
+    let req = build_client_req(mode, &cfg, remote_path, tcp_only, secret, Some(peer_ip));
     let stat = bootstrap_client_over_ctl(&ctl, Some(peer_ip), cfg, req).await?;
     let _ = ctl.close().await;
     Ok(stat)
   })
+}
+
+fn build_client_req(
+  mode: SyncMode,
+  cfg: &SyncConfig,
+  remote_path: String,
+  tcp_only: bool,
+  secret: [u8; 32],
+  peer_ip: Option<IpAddr>,
+) -> SyncSetupReq {
+  SyncSetupReq {
+    mode,
+    remote_path,
+    port_cnt: u16::try_from(cfg.port_cnt.clamp(1, MAX_UDP_PORT_CNT))
+      .unwrap_or(u16::try_from(DEFAULT_UDP_PORT_CNT).unwrap_or(4)),
+    tcp_conn_cnt: u16::try_from(cfg.tcp_conn_cnt.clamp(1, MAX_TCP_CONN_CNT))
+      .unwrap_or(u16::try_from(DEFAULT_TCP_CONN_CNT).unwrap_or(3)),
+    cc_mode: cfg.cc_mode,
+    delete: cfg.delete,
+    dry_run: cfg.dry_run,
+    conflict_policy: cfg.conflict_policy,
+    tcp_only,
+    compress_disabled: cfg.compress_disabled,
+    compression_level_u8: level_to_u8(cfg.compression_level),
+    respect_gitignore: cfg.respect_gitignore,
+    exclude_li: cfg.ignore_rule_li.clone(),
+    subdir: cfg.subdir.as_ref().map(ToString::to_string),
+    secret,
+    peer_visible_ip: peer_ip,
+  }
 }
 
 fn build_ssh_client_cfg(
@@ -196,6 +208,50 @@ pub fn run_stdio_server(opt: ServerOpt) -> Result<SyncStats> {
   let rt = build_io_runtime(base_cfg.pin_cpu)?;
   rt.block_on(async move {
     let stat = bootstrap_server_over_ctl(&ctl, base_cfg).await?;
+    let _ = ctl.close().await;
+    Ok(stat)
+  })
+}
+
+/// Runs `msync client-stdio`, driving the control plane over this process's
+/// `stdin`/`stdout` while UDP/TCP punching and sync run peer-to-peer.
+pub fn run_client_stdio(opt: ClientStdioOpt) -> Result<SyncStats> {
+  let mode = if opt.pull {
+    SyncMode::Pull
+  } else {
+    SyncMode::Push
+  };
+  let (root, subdir) = if opt.pull {
+    if !opt.common.dry_run {
+      ensure_dir(&opt.src)?;
+    }
+    (
+      opt.src.clone(),
+      parse_optional_subdir(opt.common.subdir.as_deref())?,
+    )
+  } else {
+    let (root, subdir, _single_file) = resolve_push_target(&opt.src, opt.common.subdir.as_deref())?;
+    (root, subdir)
+  };
+  let mut cfg = build_sync_config(&root, subdir, &opt.common);
+  cfg.mode = mode;
+
+  let mut secret = [0u8; 32];
+  getrandom::fill(&mut secret)?;
+  let req = build_client_req(
+    mode,
+    &cfg,
+    opt.remote_path,
+    opt.tcp_only,
+    secret,
+    opt.peer_ip,
+  );
+  let ep = PeerEndpoint::ssh(b"stdio-client");
+  let ctl = StdioControlChannel::stdio(ep)?;
+  let peer_ip = opt.peer_ip;
+  let rt = build_io_runtime(cfg.pin_cpu)?;
+  rt.block_on(async move {
+    let stat = bootstrap_client_over_ctl(&ctl, peer_ip, cfg, req).await?;
     let _ = ctl.close().await;
     Ok(stat)
   })

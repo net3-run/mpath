@@ -1,12 +1,15 @@
-use std::{net::SocketAddr, path::PathBuf};
+use std::{
+  net::{IpAddr, SocketAddr},
+  path::PathBuf,
+};
 
 use clap_args::clap::ArgMatches;
 use mpath_cc::CongestionMode;
 use mpath_ssh::{HostKeyPolicy, RemoteSpec, parse_remote_spec};
 
 use super::{
-  CommandOpt, CommonOpt, CompressMode, DEFAULT_LISTEN, DEFAULT_REMOTE_BIN, PullOpt, PushOpt,
-  ServeOpt, ServerOpt, SshTransferOpt, SyncOpt,
+  ClientStdioOpt, CommandOpt, CommonOpt, CompressMode, DEFAULT_LISTEN, DEFAULT_REMOTE_BIN,
+  ProbeOpt, PullOpt, PushOpt, ServeOpt, ServerOpt, SshTransferOpt, SyncOpt,
 };
 use crate::{
   engine::{DEFAULT_TCP_CONN_CNT, DEFAULT_UDP_PORT_CNT, MAX_TCP_CONN_CNT, MAX_UDP_PORT_CNT},
@@ -64,6 +67,17 @@ pub fn parse_match(matched: &ArgMatches) -> Result<CommandOpt> {
           common,
         }))
       }
+      "probe" => Ok(CommandOpt::Probe(ProbeOpt {
+        common: parse_common(sub, None)?,
+      })),
+      "client-stdio" => Ok(CommandOpt::ClientStdio(ClientStdioOpt {
+        src: required_path(sub, "src")?,
+        remote_path: required_string(sub, "remote-path")?,
+        peer_ip: sub.get_one::<IpAddr>("peer-ip").copied(),
+        pull: sub.get_flag("pull"),
+        tcp_only: sub.get_flag("tcp-only"),
+        common: parse_common(sub, None)?,
+      })),
       other => Err(Error::InvalidArg(format!("unknown subcommand: {other}"))),
     };
   }

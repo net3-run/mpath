@@ -11,10 +11,11 @@ use std::{
 use log::debug;
 use mpath_nat::{NatClassifier, NatProbeInput, NatType, StunReq, StunResp};
 use qio::{
-  buf::{LocalBuf, LocalBufMut},
-  net::NetCore,
+  buf::{LocalBuf, LocalBufMut, ReadRentExt, WriteRentExt},
+  net::{Domain, NetCore, SockOpt, current_net_core},
   spawn_local,
   sync::{AbortSource, Notify},
+  tcp::TcpSock,
   time::timeout,
   try_current_driver,
   udp::UdpSock,
@@ -26,6 +27,7 @@ use crate::{
 };
 
 const STUN_MAX_PKT: usize = 512;
+const STUN_HDR_LEN: usize = 20;
 
 /// Single STUN Binding response metadata and RTT.
 #[derive(Clone, Copy, Debug)]
@@ -185,6 +187,100 @@ pub async fn reflect_udp_socket(
     Ok(res) => res,
     Err(_) => Err(Error::Timeout),
   }
+}
+
+/// Probes the external TCP mapping of `local_bind` over RFC 5389 STUN/TCP.
+///
+/// Binds a reusable local socket and tries up to 3 same-family STUN servers,
+/// returning `(actual_local, mapped)` for the first verified response.
+pub async fn reflect_tcp_socket(
+  local_bind: SocketAddr,
+  server_li: &[SocketAddr],
+  wait_dur: Duration,
+) -> Result<(SocketAddr, SocketAddr)> {
+  let want_v6 = local_bind.is_ipv6();
+  let cand_li: Vec<SocketAddr> = server_li
+    .iter()
+    .copied()
+    .filter(|sa| sa.is_ipv6() == want_v6)
+    .take(3)
+    .collect();
+  if cand_li.is_empty() {
+    return Err(Error::NoPublicIp);
+  }
+
+  let core = current_net_core();
+  let opt = SockOpt::new().with_reuse_addr_port().with_nodelay(true);
+  let deadline = Instant::now() + wait_dur;
+  let cand_cnt = cand_li.len();
+  let mut last_err = Error::NoPublicIp;
+  for (idx, srv) in cand_li.into_iter().enumerate() {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+      break;
+    }
+    // Share the remaining budget across untried servers so one blackholed
+    // endpoint cannot consume the whole window.
+    let left = u32::try_from(cand_cnt - idx).unwrap_or(1);
+    let budget = rem.checked_div(left).unwrap_or(rem);
+    if budget.is_zero() {
+      break;
+    }
+    match timeout(budget, probe_stun_tcp_once(&core, local_bind, srv, opt)).await {
+      Ok(Ok(pair)) => return Ok(pair),
+      Ok(Err(err)) => last_err = err,
+      Err(_) => last_err = Error::Timeout,
+    }
+  }
+  Err(last_err)
+}
+
+/// Sends one Binding Request over a fresh TCP connection bound to `local_bind`,
+/// reads the exact 20-byte header plus declared body, and verifies the response.
+async fn probe_stun_tcp_once(
+  core: &NetCore,
+  local_bind: SocketAddr,
+  server: SocketAddr,
+  opt: SockOpt,
+) -> Result<(SocketAddr, SocketAddr)> {
+  let mut stream = TcpSock::with_opt(core.clone(), Domain::from_addr(local_bind), opt)
+    .bind(local_bind)?
+    .connect(server)
+    .await?;
+  let actual_local = stream.local_addr()?;
+  let tx_id = new_tx_id();
+  let req = StunReq {
+    tx_id,
+    change_ip: false,
+    change_port: false,
+    add_fingerprint: false,
+  };
+  let mut raw = [0u8; STUN_MAX_PKT];
+  let len = req.encode_to(&mut raw)?;
+  let (res, _) = stream.write_all(raw[..len].to_vec()).await;
+  res?;
+
+  let (res, hdr) = stream.read_exact(vec![0u8; STUN_HDR_LEN]).await;
+  res?;
+  let body_len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+  if body_len > STUN_MAX_PKT - STUN_HDR_LEN {
+    return Err(Error::Timeout);
+  }
+  let (res, body) = stream.read_exact(vec![0u8; body_len]).await;
+  res?;
+  let mut pkt = Vec::with_capacity(STUN_HDR_LEN + body_len);
+  pkt.extend_from_slice(&hdr);
+  pkt.extend_from_slice(&body);
+
+  let resp = StunResp::decode_from(&pkt)?;
+  if resp.tx_id != tx_id {
+    return Err(Error::NoPublicIp);
+  }
+  let mapped = resp.mapped.ok_or(Error::NoPublicIp)?;
+  if !is_public_ip(mapped.ip()) {
+    return Err(Error::NoPublicIp);
+  }
+  Ok((actual_local, mapped))
 }
 
 /// Runs concurrent multi-STUN NAT classification (EasyTier style, without hard-requiring `OTHER-ADDRESS`).

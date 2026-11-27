@@ -825,6 +825,70 @@ fn bootstrap_udp_punch_and_tcp_fallback_via_stdio_ctl() -> Void {
   OK
 }
 
+#[test]
+fn bootstrap_tcp_punch_fallback_when_direct_tcp_is_unreachable() -> Void {
+  // The server listens on 127.0.0.1, while the client dials 127.0.0.2, so the
+  // direct TCP attempt is refused and the synchronized simultaneous open runs.
+  let src_dir = TempDir::new("ctl-punch-src")?;
+  let dst_dir = TempDir::new("ctl-punch-dst")?;
+  let payload = make_varied_payload(64 * 1024, 91);
+  fs::write(src_dir.path().join("data.bin"), &payload)?;
+
+  let listener = StdTcpListener::bind("127.0.0.1:0")?;
+  let addr = listener.local_addr()?;
+  let cli_sock = StdTcpStream::connect(addr)?;
+  let (srv_sock, _) = listener.accept()?;
+  let cli_ctl = open_client_pipe_ctl(cli_sock.try_clone()?, cli_sock)?;
+
+  let srv_root = dst_dir.path().to_path_buf();
+  let srv_handle = thread::spawn(move || -> MsyncResult<SyncStats> {
+    let srv_ctl =
+      StdioControlChannel::from_pipes(PeerEndpoint::ssh(b"cli"), srv_sock.try_clone()?, srv_sock)?;
+    let rt = Runtime::new()?;
+    let mut cfg = SyncConfig::new(srv_root);
+    cfg.pin_cpu = false;
+    cfg.port_cnt = 1;
+    cfg.tcp_conn_cnt = 1;
+    rt.block_on(bootstrap_server_over_ctl(&srv_ctl, cfg))
+  });
+
+  let cli_root = src_dir.path().to_path_buf();
+  let cli_stat = Runtime::new()?.block_on(async move {
+    let mut cfg = SyncConfig::new(cli_root);
+    cfg.pin_cpu = false;
+    cfg.port_cnt = 1;
+    cfg.tcp_conn_cnt = 1;
+    cfg.mode = SyncMode::Push;
+    let req = SyncSetupReq {
+      mode: SyncMode::Push,
+      remote_path: String::new(),
+      port_cnt: 1,
+      tcp_conn_cnt: 1,
+      cc_mode: CongestionMode::Highspeed,
+      delete: false,
+      dry_run: false,
+      conflict_policy: ConflictPolicy::Newest,
+      tcp_only: true,
+      compress_disabled: false,
+      compression_level_u8: None,
+      respect_gitignore: true,
+      exclude_li: Vec::new(),
+      subdir: None,
+      secret: [0x56; 32],
+      peer_visible_ip: Some("127.0.0.1".parse().expect("v4")),
+    };
+    bootstrap_client_over_ctl(&cli_ctl, Some("127.0.0.2".parse().expect("v4")), cfg, req).await
+  })?;
+
+  let _srv_stat = srv_handle
+    .join()
+    .map_err(|_| anyhow!("bootstrap server panicked"))??;
+  assert_eq!(cli_stat.total_files, 1);
+  assert_eq!(cli_stat.ports_used, 1);
+  assert_eq!(fs::read(dst_dir.path().join("data.bin"))?, payload);
+  OK
+}
+
 struct MockSshBuf(Vec<u8>);
 
 impl MockSshBuf {

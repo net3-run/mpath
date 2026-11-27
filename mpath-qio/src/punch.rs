@@ -9,7 +9,7 @@ use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkId, LinkMeta, Result as LinkResult, RxMeta,
 };
 use mpath_punch::{Error as PunchError, PunchHost, Result as PunchResult};
-use qio::time::{sleep, timeout};
+use qio::time::sleep;
 
 use super::{
   slab::{LocalSlabPool, SlabPage},
@@ -145,6 +145,7 @@ fn map_tcp_err(err: TcpError) -> PunchError {
   match err {
     TcpError::Io(io_err) => PunchError::Link(LinkError::Io(io_err)),
     TcpError::Link(le) => PunchError::Link(le),
+    TcpError::Timeout => PunchError::Timeout,
   }
 }
 
@@ -181,10 +182,9 @@ impl PunchHost for QioPunchHost {
     let local_sa = local.to_socket_addr()?;
     let remote_sa = remote.to_socket_addr()?;
     let id = self.alloc_id();
-    let res = timeout(dur, TcpLink::connect_reuse(local_sa, remote_sa, id))
+    let link = TcpLink::sim_open_reuse(local_sa, remote_sa, id, dur)
       .await
-      .map_err(|_| PunchError::Timeout)?;
-    let link = res.map_err(map_tcp_err)?;
+      .map_err(map_tcp_err)?;
     Ok(QioLink::Tcp(link))
   }
 

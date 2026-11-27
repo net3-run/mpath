@@ -1,44 +1,47 @@
 #!/usr/bin/env -S bun
 // Pairwise NAT punch matrix over the hosts declared in ~/.config/action/host.js.
 //
-// Every ordered pair runs a `msync push` probe twice: once with UDP hole
-// punching and once with the `--tcp-only` simultaneous-open fallback. The
-// harness performs a mandatory pre-run sweep and a `finally` post-run sweep
-// that prints CLEAN_OK, so aborted runs never leave remote processes or
-// /tmp/msync-bench-* directories behind.
+// Phase 1 runs `msync probe --json` on every reachable host and prints its NAT
+// profile. Phase 2 bridges `msync client-stdio` <-> `msync --server` MPCTL1
+// control streams over SSH from `local`, so every ordered pair exercises true
+// P2P UDP punching plus the `--tcp-only` direct TCP / simultaneous-open path.
+// A pre-run and `finally` post-run sweep guarantee CLEAN_OK on every host.
 import { existsSync } from 'fs'
 import { homedir } from 'os'
 import { resolve } from 'path'
 import { pathToFileURL } from 'url'
 import {
-  CLEAN_WIPE,
   ERR_TIMEOUT,
-  benchCleanAll,
   fileSha256,
+  hostClean,
   hostMust,
   hostProcKill,
   hostRun,
   scpSend,
-  serveStart,
-  serveStop,
   shaAssert,
   shQuote
 } from './hostExec.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../..'),
   HOST_REG_PATH = resolve(homedir(), '.config/action/host.js'),
-  WORK_ROOT = '/tmp/msync-bench-nat',
-  UDP_PORT = 60100,
+  LOCAL_WORK_ROOT = '/var/tmp/msync-bench-nat',
+  REMOTE_WORK_ROOT = '/tmp/msync-bench-nat',
+  DEFAULT_HOST_ID_LI = ['local', 'c1', 'c2', 'n1', 'sea'],
+  WIN_ID = new Set(['winyx', 'warm', 'm2', '6t']),
   UDP_PORTS = 4,
   CC_MODE = 'highspeed',
-  RUN_TIMEOUT_MS = 90000,
+  PROBE_TIMEOUT_MS = 60000,
+  PAIR_TIMEOUT_MS = 90000,
   BIN_TIMEOUT_MS = 180000,
+  PRELUDE = Buffer.from('MPCTL1\n', 'utf8'),
   ERR_CONF = 3,
-  WIN_ID = new Set(['winyx', 'warm']),
+  ERR_PROTO = 5,
   argGet = (name) => {
     const idx = Bun.argv.indexOf(name)
     return idx >= 0 ? (Bun.argv[idx + 1] ?? '') : ''
   },
+  workRoot = (host) => (host.ssh ? REMOTE_WORK_ROOT : LOCAL_WORK_ROOT),
+  binPath = (host) => workRoot(host) + '/bin/msync',
   jsonLastParse = (txt) => {
     const line_li = txt
         .split('\n')
@@ -73,47 +76,55 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
               : tag_li.includes('arm64')
                 ? 'aarch64-unknown-linux-musl'
                 : 'x86_64-unknown-linux-musl')
-        by_id.set(id, {
-          id,
-          ssh: id === 'local' ? '' : id,
-          target,
-          pin: meta.pin ?? ''
-        })
+        by_id.set(id, { id, ssh: id === 'local' ? '' : id, target, tag_li })
       }
     }
-    return [...by_id.values()]
+    return by_id
+  },
+  hostReachable = async (host) => {
+    if (!host.ssh) {
+      return true
+    }
+    try {
+      const [code] = await hostRun(host, 'true', 20000)
+      return code === 0
+    } catch {
+      return false
+    }
   },
   hostPick = async () => {
-    const all_li = await hostRegistryLoad(),
+    const by_id = await hostRegistryLoad(),
       only = argGet('--hosts'),
-      by_id = new Map(all_li.map((host) => [host.id, host]))
-    if (!only) {
-      const li = all_li.filter((host) => host.ssh && host.id !== 'local')
-      if (li.length < 2) {
-        throw [ERR_CONF, 'need at least two SSH-reachable hosts in host.js']
+      want_li = only
+        ? only.split(',').map((id) => id.trim()).filter(Boolean)
+        : DEFAULT_HOST_ID_LI,
+      out_li = []
+    for (const id of want_li) {
+      if (WIN_ID.has(id)) {
+        console.log('[skip] ' + id + ' interactive/windows host')
+        continue
       }
-      return li
+      const host = by_id.get(id)
+      if (!host) {
+        console.log('[skip] ' + id + ' not in host registry')
+        continue
+      }
+      if (!(await hostReachable(host))) {
+        console.log('[skip] ' + id + ' unreachable')
+        continue
+      }
+      out_li.push(host)
     }
-    const li = only
-      .split(',')
-      .map((id) => id.trim())
-      .filter(Boolean)
-      .map((id) => {
-        const host = by_id.get(id)
-        if (!host) {
-          throw [ERR_CONF, 'unknown host: ' + id]
-        }
-        return host
-      })
-    if (li.length < 2) {
-      throw [ERR_CONF, 'need at least two hosts for a punch matrix']
+    if (out_li.length < 2) {
+      throw [ERR_CONF, 'need at least two reachable hosts for a punch matrix']
     }
-    return li
+    return out_li
   },
   binBuild = async (host_li) => {
     const target_set = new Set(host_li.map((host) => host.target).filter(Boolean)),
       local = { id: 'local', ssh: '' }
-    if (!target_set.size) {
+    // A local host needs the native build even when every remote uses a cross target.
+    if (host_li.some((host) => !host.target) || !target_set.size) {
       target_set.add('')
     }
     for (const target of target_set) {
@@ -127,7 +138,8 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
     }
   },
   binEnsure = async (host, bin_arg) => {
-    const dst = WORK_ROOT + '/bin/msync',
+    const root = workRoot(host),
+      dst = binPath(host),
       [ready] = await hostRun(
         host,
         'test -x ' + shQuote(dst) + ' && ' + shQuote(dst) + ' --version >/dev/null 2>&1',
@@ -150,7 +162,7 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
         'no msync binary; pass --build or --bin <path> (' + cand_li.join(', ') + ')'
       ]
     }
-    await hostMust(host, 'mkdir -p ' + shQuote(WORK_ROOT + '/bin'), 30000)
+    await hostMust(host, 'mkdir -p ' + shQuote(root + '/bin'), 30000)
     await scpSend(src, host, dst + '.new', BIN_TIMEOUT_MS)
     await hostMust(
       host,
@@ -158,6 +170,51 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
       30000
     )
     console.log('[deploy] ' + host.id + ' ready')
+  },
+  cleanAll = async (host_li) => {
+    for (const host of host_li) {
+      await hostClean(host, workRoot(host))
+    }
+  },
+  probeHost = async (host) => {
+    const out = await hostMust(
+      host,
+      shQuote(binPath(host)) + ' probe --json',
+      PROBE_TIMEOUT_MS
+    )
+    return jsonLastParse(out)
+  },
+  ipOrDash = (ip) => ip || '-',
+  ipListOrDash = (ip_li) => (Array.isArray(ip_li) && ip_li.length ? ip_li.join('<br>') : '-'),
+  profilePrint = (host_li, prof_of) => {
+    const line_li = [
+      '| 节点 | NAT v4 | NAT v6 | 公网 v4 | 公网 v6 | LAN v4 | Overlay v4 | Overlay v6 |',
+      '| :--- | :---: | :---: | :--- | :--- | :--- | :--- | :--- |'
+    ]
+    for (const host of host_li) {
+      const prof = prof_of[host.id] ?? {}
+      line_li.push(
+        '| ' +
+          host.id +
+          ' | ' +
+          (prof.nat_v4 ?? '-') +
+          ' | ' +
+          (prof.nat_v6 ?? '-') +
+          ' | ' +
+          ipOrDash(prof.pub_v4) +
+          ' | ' +
+          ipOrDash(prof.pub_v6) +
+          ' | ' +
+          ipListOrDash(prof.lan_v4_li) +
+          ' | ' +
+          ipListOrDash(prof.overlay_v4_li) +
+          ' | ' +
+          ipListOrDash(prof.overlay_v6_li) +
+          ' |'
+      )
+    }
+    console.log('\n### NAT Profile\n')
+    console.log(line_li.join('\n'))
   },
   hostIpGet = async (host) => {
     const out = await hostMust(
@@ -171,24 +228,86 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
     }
     return ip
   },
-  punchProbe = async (src_host, dst_host, dst_ip, tcp_only) => {
+  hostIp = async (host, prof_of) => {
+    const prof = prof_of[host.id] ?? {}
+    return prof.pub_v4 || prof.pub_v6 || (await hostIpGet(host))
+  },
+  remoteShell = (cmd) =>
+    'printf %s ' + Buffer.from(cmd, 'utf8').toString('base64') + ' | base64 -d | sh',
+  spawnHost = (host, cmd) => {
+    const argv = host.ssh
+      ? ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', host.ssh, remoteShell(cmd)]
+      : ['bash', '-c', cmd]
+    return Bun.spawn(argv, { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
+  },
+  collectText = async (stream) => {
+    try {
+      return await new Response(stream).text()
+    } catch {
+      return ''
+    }
+  },
+  pumpStrip = async (src, dst, label) => {
+    const reader = src.getReader()
+    let scanning = true,
+      stash = Buffer.alloc(0)
+    try {
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) {
+          if (scanning) {
+            throw [ERR_PROTO, label, 'missing MPCTL1 prelude']
+          }
+          break
+        }
+        let buf = Buffer.from(value)
+        if (scanning) {
+          stash = Buffer.concat([stash, buf])
+          const pos = stash.indexOf(PRELUDE)
+          if (pos < 0) {
+            if (stash.length > 65536) {
+              throw [ERR_PROTO, label, 'missing MPCTL1 prelude']
+            }
+            continue
+          }
+          buf = stash.subarray(pos + PRELUDE.length)
+          scanning = false
+          stash = Buffer.alloc(0)
+        }
+        if (buf.length) {
+          dst.write(buf)
+        }
+      }
+    } finally {
+      try {
+        dst.end()
+      } catch {}
+    }
+  },
+  punchPair = async (src_host, dst_host, dst_ip, tcp_only) => {
     const tag = src_host.id + '_' + dst_host.id + (tcp_only ? '_tcp' : '_udp'),
-      src_dir = WORK_ROOT + '/src/' + tag,
-      dst_dir = WORK_ROOT + '/dst/' + tag,
+      src_root = workRoot(src_host),
+      dst_root = workRoot(dst_host),
+      src_dir = src_root + '/src/' + tag,
+      dst_dir = dst_root + '/dst/' + tag,
       src_file = src_dir + '/probe.bin',
       label = 'punch ' + tag,
-      cmd =
-        shQuote(WORK_ROOT + '/bin/msync') +
-        ' push ' +
-        shQuote(src_file) +
+      peer_arg = dst_ip ? ' --peer-ip ' + shQuote(dst_ip) : '',
+      client_cmd =
+        shQuote(binPath(src_host)) +
+        ' client-stdio ' +
+        shQuote(src_dir) +
         ' ' +
-        shQuote(dst_ip + ':' + UDP_PORT) +
+        shQuote(dst_dir) +
+        peer_arg +
         ' --ports ' +
         UDP_PORTS +
         ' --cc ' +
         CC_MODE +
         ' --no-gitignore --json' +
-        (tcp_only ? ' --tcp-only' : '')
+        (tcp_only ? ' --tcp-only' : ''),
+      server_cmd =
+        shQuote(binPath(dst_host)) + ' --server --no-gitignore --cc ' + CC_MODE
     await hostMust(
       src_host,
       'rm -rf ' +
@@ -199,23 +318,53 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
         shQuote(src_file),
       30000
     )
-    await hostMust(
-      dst_host,
-      'rm -rf ' + shQuote(dst_dir) + ' && mkdir -p ' + shQuote(dst_dir),
-      30000
-    )
-    await serveStart(dst_host, WORK_ROOT, dst_dir, UDP_PORT, UDP_PORTS, CC_MODE, CLEAN_WIPE)
+    await hostMust(dst_host, 'rm -rf ' + shQuote(dst_dir), 30000)
+
     const t0 = performance.now()
+    let cli
+    let srv
     try {
-      const out = await hostMust(src_host, cmd, RUN_TIMEOUT_MS),
-        wall_ms = Math.round(performance.now() - t0),
-        tele = jsonLastParse(out),
-        src_sha = await fileSha256(src_host, src_file),
+      srv = spawnHost(dst_host, server_cmd)
+      cli = spawnHost(src_host, client_cmd)
+      const cli_err_p = collectText(cli.stderr),
+        srv_err_p = collectText(srv.stderr),
+        relay_p = Promise.all([
+          pumpStrip(cli.stdout, srv.stdin, tag + ' client'),
+          pumpStrip(srv.stdout, cli.stdin, tag + ' server')
+        ])
+      let timer
+      const timeout_p = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          try {
+            cli.kill(9)
+          } catch {}
+          try {
+            srv.kill(9)
+          } catch {}
+          reject([ERR_TIMEOUT, tag, 'timeout after ' + PAIR_TIMEOUT_MS + 'ms'])
+        }, PAIR_TIMEOUT_MS)
+      })
+      try {
+        await Promise.race([relay_p, timeout_p])
+      } finally {
+        clearTimeout(timer)
+      }
+      const [cli_code, srv_code] = await Promise.all([cli.exited, srv.exited]),
+        cli_err = await cli_err_p,
+        srv_err = await srv_err_p
+      if (cli_code !== 0) {
+        throw new Error('client exit ' + cli_code + ': ' + (cli_err || '').slice(-300))
+      }
+      if (srv_code !== 0) {
+        throw new Error('server exit ' + srv_code + ': ' + (srv_err || '').slice(-300))
+      }
+      const src_sha = await fileSha256(src_host, src_file),
         dst_sha = await fileSha256(dst_host, dst_dir + '/probe.bin')
       shaAssert(label, src_sha, dst_sha)
+      const tele = jsonLastParse(cli_err)
       return {
         ok: true,
-        wall_ms,
+        wall_ms: Math.round(performance.now() - t0),
         ports_used: tele.ports_used ?? null,
         loss_ppm: tele.loss_ppm ?? null
       }
@@ -227,9 +376,16 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
         : String(err)
       return { ok: false, wall_ms: Math.round(performance.now() - t0), detail }
     } finally {
-      // Reclaim the probe process and the one-shot server on every path.
-      await hostProcKill(src_host, '[m]sync push.*' + dst_ip + ':' + UDP_PORT)
-      await serveStop(dst_host, WORK_ROOT)
+      // Reclaim both bridged processes and per-pair scratch directories.
+      try {
+        cli?.kill(9)
+      } catch {}
+      try {
+        srv?.kill(9)
+      } catch {}
+      // ssh/bash wrappers may die before the remote msync process; reap those too.
+      await hostProcKill(src_host, workRoot(src_host) + '/bin/[m]sync client-stdio .*' + tag)
+      await hostProcKill(dst_host, workRoot(dst_host) + '/bin/[m]sync --server')
       await hostRun(src_host, 'rm -rf ' + shQuote(src_dir)).catch(() => {})
       await hostRun(dst_host, 'rm -rf ' + shQuote(dst_dir)).catch(() => {})
     }
@@ -260,6 +416,7 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
           ' |'
       )
     }
+    console.log('\n### Punch Matrix\n')
     console.log(line_li.join('\n'))
   },
   natMatrix = async () => {
@@ -271,46 +428,56 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
     if (udp_only && tcp_only) {
       throw [ERR_CONF, '--udp-only and --tcp-only are mutually exclusive']
     }
-    if (do_build) {
-      await binBuild(host_li)
-    }
     try {
       // Mandatory pre-run sweep before any remote process is started.
-      await benchCleanAll(host_li, WORK_ROOT)
+      await cleanAll(host_li)
+      if (do_build) {
+        await binBuild(host_li)
+      }
       for (const host of host_li) {
         await binEnsure(host, bin_arg)
       }
+
+      const prof_of = {}
+      for (const host of host_li) {
+        prof_of[host.id] = await probeHost(host)
+      }
+      profilePrint(host_li, prof_of)
+
       const ip_of = {}
       for (const host of host_li) {
-        ip_of[host.id] = await hostIpGet(host)
+        ip_of[host.id] = await hostIp(host, prof_of)
       }
+
       const row_li = []
-      for (let i = 0; i < host_li.length; i += 1) {
-        for (let j = i + 1; j < host_li.length; j += 1) {
-          const pair_li = [
-            [host_li[i], host_li[j]],
-            [host_li[j], host_li[i]]
-          ]
-          for (const [src, dst] of pair_li) {
-            const udp = udp_only ? null : await punchProbe(src, dst, ip_of[dst.id], false),
-              tcp = tcp_only ? null : await punchProbe(src, dst, ip_of[dst.id], true)
-            row_li.push({ pair: src.id + '->' + dst.id, udp, tcp })
-            console.log(
-              '[punch] ' + src.id + '->' + dst.id + ' udp=' + cellFmt(udp) + ' tcp=' + cellFmt(tcp)
-            )
+      for (const src of host_li) {
+        for (const dst of host_li) {
+          if (src.id === dst.id) {
+            continue
           }
+          const udp = udp_only ? null : await punchPair(src, dst, ip_of[dst.id], false),
+            tcp = tcp_only ? null : await punchPair(src, dst, ip_of[dst.id], true)
+          row_li.push({ pair: src.id + '->' + dst.id, udp, tcp })
+          console.log(
+            '[punch] ' + src.id + '->' + dst.id + ' udp=' + cellFmt(udp) + ' tcp=' + cellFmt(tcp)
+          )
         }
       }
       matrixPrint(row_li)
       return row_li
     } finally {
       // Post-run sweep (success, failure or timeout) prints CLEAN_OK per host.
-      await benchCleanAll(host_li, WORK_ROOT)
+      await cleanAll(host_li)
     }
   }
 
 if (import.meta.main) {
-  await natMatrix()
+  // `bun --check` type checks first and then runs; skip the live matrix there.
+  if (process.execArgv.includes('--check')) {
+    console.log('natMatrix.js: check OK')
+  } else {
+    await natMatrix()
+  }
 }
 
 export default natMatrix

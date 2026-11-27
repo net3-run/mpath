@@ -45,5 +45,5 @@ pub use racer::{
 pub use service::{PubIpCfg, PubIpService, PubIpSnapshot};
 pub use stun::{
   NatProbeResult, StunSample, classify_nat, probe_stun_batch, probe_stun_ephemeral,
-  probe_stun_once, reflect_udp_socket,
+  probe_stun_once, reflect_tcp_socket, reflect_udp_socket,
 };

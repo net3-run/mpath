@@ -2,9 +2,10 @@ pub mod ssh;
 mod watch;
 
 use std::{
+  fmt::{Display, Write as FmtWrite},
   fs,
   io::{self, Write},
-  net::{SocketAddr, ToSocketAddrs},
+  net::{IpAddr, SocketAddr, ToSocketAddrs},
   path::{Path as FsPath, PathBuf},
   sync::mpsc::Sender,
   time::Duration,
@@ -13,11 +14,15 @@ use std::{
 use log::warn;
 use mpath_core::Error as MpError;
 use mpath_link::LinkAddr;
+use mpath_pubip::{
+  LocalNetInfo, PubIpCfg, PubIpService, PubIpSnapshot, current as current_pubip,
+  scan_local_iface_li,
+};
 use watch::{watch_bidi_loop, watch_push_loop};
 
 use crate::{
   auth::StandaloneSecretAuth,
-  cli::{CommandOpt, CommonOpt, PullOpt, PushOpt, ServeOpt, SyncOpt},
+  cli::{CommandOpt, CommonOpt, ProbeOpt, PullOpt, PushOpt, ServeOpt, SyncOpt},
   engine::{
     SyncConfig, SyncStats, bind_listener, bind_listener_addr_li, run_bidi_sync_blocking,
     run_pull_blocking, run_push_blocking, serve_conn,
@@ -100,7 +105,87 @@ pub fn run_command(cmd: CommandOpt) -> Result<Option<SyncStats>> {
       ssh::run_stdio_server(opt)?;
       Ok(None)
     }
+    CommandOpt::Probe(opt) => {
+      run_probe(&opt)?;
+      Ok(None)
+    }
+    CommandOpt::ClientStdio(opt) => ssh::run_client_stdio(opt).map(Some),
   }
+}
+
+/// Probes NAT posture and local interfaces, then prints the profile.
+pub fn run_probe(opt: &ProbeOpt) -> Result<()> {
+  let rt = build_io_runtime(opt.common.pin_cpu)?;
+  let snap = rt.block_on(async {
+    match current_pubip().filter(|snap| snap.v4.is_some() || snap.v6.is_some()) {
+      Some(snap) => snap,
+      None => {
+        let cfg = PubIpCfg {
+          enable_mirror_cold_start: false,
+          ..PubIpCfg::default()
+        };
+        PubIpService::new(cfg).probe_once().await
+      }
+    }
+  });
+  drop(rt);
+  let net = scan_local_iface_li();
+  if opt.common.json {
+    println!("{}", format_probe_json(&snap, &net));
+  } else {
+    println!(
+      "nat_v4={:?} nat_v6={:?} pub_v4={:?} pub_v6={:?}",
+      snap.nat_v4, snap.nat_v6, snap.v4, snap.v6
+    );
+    println!(
+      "lan_v4={:?} overlay_v4={:?} overlay_v6={:?}",
+      net.lan_v4_li, net.overlay_v4_li, net.overlay_v6_li
+    );
+  }
+  Ok(())
+}
+
+/// Formats the probe snapshot and interface scan as single-line JSON.
+#[must_use]
+pub fn format_probe_json(snap: &PubIpSnapshot, net: &LocalNetInfo) -> String {
+  let mut out = String::with_capacity(512);
+  let _ = write!(
+    out,
+    "{{\"nat_v4\":\"{:?}\",\"nat_v6\":\"{:?}\",\"pub_v4\":",
+    snap.nat_v4, snap.nat_v6
+  );
+  push_opt_ip(&mut out, snap.v4.map(IpAddr::V4));
+  out.push_str(",\"pub_v6\":");
+  push_opt_ip(&mut out, snap.v6.map(IpAddr::V6));
+  out.push_str(",\"lan_v4_li\":");
+  push_ip_li(&mut out, &net.lan_v4_li);
+  out.push_str(",\"lan_v6_li\":[]");
+  out.push_str(",\"overlay_v4_li\":");
+  push_ip_li(&mut out, &net.overlay_v4_li);
+  out.push_str(",\"overlay_v6_li\":");
+  push_ip_li(&mut out, &net.overlay_v6_li);
+  out.push('}');
+  out
+}
+
+fn push_opt_ip(out: &mut String, ip: Option<IpAddr>) {
+  match ip {
+    Some(ip) => {
+      let _ = write!(out, "\"{ip}\"");
+    }
+    None => out.push_str("null"),
+  }
+}
+
+fn push_ip_li<T: Display>(out: &mut String, ip_li: &[T]) {
+  out.push('[');
+  for (idx, ip) in ip_li.iter().enumerate() {
+    if idx > 0 {
+      out.push(',');
+    }
+    let _ = write!(out, "\"{ip}\"");
+  }
+  out.push(']');
 }
 
 enum ServeOutcome {

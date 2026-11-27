@@ -1,9 +1,15 @@
-use std::net::SocketAddr;
+use std::{
+  cell::RefCell,
+  io::{Error as IoError, ErrorKind, Result as IoResult},
+  net::{SocketAddr, TcpListener as StdTcpListener},
+  rc::Rc,
+  time::Duration,
+};
 
 use aok::{OK, Void};
 use mpath_link::{AsyncLink, Error as LinkError, LinkCaps, LinkId, LinkKind};
 use mpath_qio::{TcpLink, TcpListener};
-use qio::Runtime;
+use qio::{Runtime, spawn_local, sync::Notify, time::timeout};
 
 #[ctor::ctor(unsafe)]
 fn _log_init() {
@@ -48,6 +54,73 @@ fn tcp_framed_roundtrip_and_eof() -> Void {
     drop(cli);
     let (eof_res, _) = srv.recv_from(Vec::with_capacity(64)).await;
     assert!(matches!(eof_res, Err(LinkError::Closed)));
+    OK
+  })
+}
+
+fn free_loopback_port() -> IoResult<u16> {
+  let sock = StdTcpListener::bind("127.0.0.1:0")?;
+  Ok(sock.local_addr()?.port())
+}
+
+#[test]
+fn sim_open_reuse_connects_both_loopback_peers() -> Void {
+  Runtime::new()?.block_on(async {
+    let a: SocketAddr = ([127, 0, 0, 1], free_loopback_port()?).into();
+    let b: SocketAddr = ([127, 0, 0, 1], free_loopback_port()?).into();
+    let link_li = Rc::new(RefCell::new([None::<TcpLink>, None::<TcpLink>]));
+    let done_cnt = Rc::new(RefCell::new(0u8));
+    let notify = Rc::new(Notify::new());
+
+    for (idx, (local, remote)) in [(a, b), (b, a)].into_iter().enumerate() {
+      let link_c = Rc::clone(&link_li);
+      let done_c = Rc::clone(&done_cnt);
+      let wake = Rc::clone(&notify);
+      let id = LinkId(u32::try_from(idx + 1).unwrap_or(u32::MAX));
+      spawn_local(async move {
+        if let Ok(link) = TcpLink::sim_open_reuse(local, remote, id, Duration::from_secs(3)).await {
+          link_c.borrow_mut()[idx] = Some(link);
+        }
+        *done_c.borrow_mut() += 1;
+        wake.notify_one();
+      })
+      .detach();
+    }
+
+    while *done_cnt.borrow() < 2 {
+      notify.notified().await;
+    }
+    let (link_a, link_b) = {
+      let mut slot = link_li.borrow_mut();
+      (
+        slot[0].take().expect("peer a simultaneous-open link"),
+        slot[1].take().expect("peer b simultaneous-open link"),
+      )
+    };
+
+    // Both endpoints must share one connection; a crossed accept/connect pair
+    // would leave each side writing into a socket the peer never reads.
+    let a_dst = *link_a.remote_addr();
+    assert_eq!(link_a.send_to(&a_dst, b"from-a".to_vec()).await.0?, 6);
+    let (res, buf) = timeout(
+      Duration::from_secs(2),
+      link_b.recv_from(Vec::with_capacity(64)),
+    )
+    .await
+    .map_err(|_| IoError::new(ErrorKind::TimedOut, "peer b recv timeout"))?;
+    let (len, _src) = res?;
+    assert_eq!(&buf[..len], b"from-a");
+
+    let b_dst = *link_b.remote_addr();
+    assert_eq!(link_b.send_to(&b_dst, b"from-b".to_vec()).await.0?, 6);
+    let (res, buf) = timeout(
+      Duration::from_secs(2),
+      link_a.recv_from(Vec::with_capacity(64)),
+    )
+    .await
+    .map_err(|_| IoError::new(ErrorKind::TimedOut, "peer a recv timeout"))?;
+    let (len, _src) = res?;
+    assert_eq!(&buf[..len], b"from-b");
     OK
   })
 }

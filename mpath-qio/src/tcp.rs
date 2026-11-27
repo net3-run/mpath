@@ -6,20 +6,31 @@ use std::{
   io::{Error as IoError, ErrorKind},
   net::SocketAddr,
   result::Result as StdResult,
+  time::Duration,
 };
 
 use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkMeta, OwnedBuf,
   Result as LinkResult,
 };
+use mpath_punch::{Either, select2};
 use qio::{
   buf::{IoBuf, IoBufMut, IoBufMutExt, IoPair, ReadRentExt, WriteRentExt},
   net::{Domain, SockOpt, current_net_core},
   tcp::{OwnedReadHalf, OwnedWriteHalf, TcpListener as QioTcpListener, TcpSock, TcpStream},
+  time::{sleep, timeout},
 };
 use thiserror::Error as ThisError;
 
 const TCP_MTU_HINT: u16 = 1460;
+/// Lower bound of the simultaneous-open connect retry gap.
+const SIM_RETRY_MIN_MS: u64 = 30;
+/// Retry gap step.
+const SIM_RETRY_STEP_MS: u64 = 10;
+/// Retry gap variants; `MIN + (CNT - 1) * STEP` caps at 80 ms.
+const SIM_RETRY_STEP_CNT: u64 = 6;
+/// Per-attempt cap so a hanging SYN does not block the retry loop.
+const SIM_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// Failure binding or upgrading a TCP link.
 #[derive(ThisError, Debug)]
@@ -28,6 +39,8 @@ pub enum TcpError {
   Io(#[from] IoError),
   #[error(transparent)]
   Link(#[from] LinkError),
+  #[error("tcp simultaneous open timed out")]
+  Timeout,
 }
 
 impl From<qio::IoError> for TcpError {
@@ -97,6 +110,46 @@ impl TcpLink {
       .connect(remote)
       .await?;
     Self::from_stream(stream, id)
+  }
+
+  /// Performs TCP simultaneous open between `local` and `remote`.
+  ///
+  /// A reusable listener on `local` races an outgoing retry loop from the same
+  /// port; whichever side completes first yields the connected link.
+  pub async fn sim_open_reuse(
+    local: SocketAddr,
+    remote: SocketAddr,
+    id: LinkId,
+    dur: Duration,
+  ) -> TcpResult<Self> {
+    let listener = QioTcpListener::bind_reused(current_net_core(), local)?;
+    let actual_local = listener.local_addr()?;
+    let accept_fut = async {
+      let (stream, _peer) = listener.accept().await?;
+      Self::from_stream(stream, id)
+    };
+    let connect_fut = async {
+      let mut attempt = 0u64;
+      loop {
+        match timeout(
+          SIM_ATTEMPT_TIMEOUT,
+          Self::connect_reuse(actual_local, remote, id),
+        )
+        .await
+        {
+          Ok(Ok(link)) => return Ok(link),
+          Ok(Err(_)) | Err(_) => {
+            let gap = SIM_RETRY_MIN_MS + (attempt % SIM_RETRY_STEP_CNT) * SIM_RETRY_STEP_MS;
+            attempt = attempt.wrapping_add(1);
+            sleep(Duration::from_millis(gap)).await;
+          }
+        }
+      }
+    };
+    match timeout(dur, select2(accept_fut, connect_fut)).await {
+      Ok(Either::Left(res) | Either::Right(res)) => res,
+      Err(_) => Err(TcpError::Timeout),
+    }
   }
 
   /// Link metadata (`LinkCaps::RELIABLE_STREAM`, TCP kind, local address).
