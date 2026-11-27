@@ -15,7 +15,7 @@ use mpath_punch::{
   same_ip_family, select_punch_method,
 };
 use mpath_qio::{QioLink, QioMpConn, QioMpMux, QioUdpLink, SlabPage};
-use qio::{Either, select, tcp::TcpListener};
+use qio::{Either, select, spawn_local, tcp::TcpListener, time::sleep};
 
 use crate::{
   Error, Result,
@@ -105,6 +105,48 @@ pub struct PeerBootSpec {
   pub tcp_auth_tok: [u8; 32],
 }
 
+/// RFC 8305 style head start: the TCP fallback starts dialing shortly after
+/// the first UDP attempt instead of waiting for the whole punch window.
+const HAPPY_EYEBALLS_TCP_DELAY: Duration = Duration::from_millis(200);
+
+/// Serial direct-TCP -> simultaneous-open fallback shared by `tcp_only` and
+/// the case where UDP negotiation produced no path.
+async fn client_tcp_fallback<Ctl: ControlChannel, C: BootCarrier>(
+  ctl: &Ctl,
+  carrier: C,
+  peer: &PeerBootSpec,
+  cfg: &BootCfg,
+) -> Result<Vec<mpath_punch::PunchedPath<C::Link>>> {
+  let Some(rip) = peer.peer_ip else {
+    return Err(Error::Protocol);
+  };
+  if peer.peer_tcp_port == 0 {
+    return Err(Error::Timeout);
+  }
+  match dial_server_tcp(
+    &carrier,
+    SocketAddr::new(rip, peer.peer_tcp_port),
+    cfg.tcp_conn_cnt.max(1),
+    cfg.io_timeout,
+    peer.tcp_auth_tok,
+  )
+  .await
+  {
+    Ok(found) => Ok(found),
+    Err(_) => {
+      client_tcp_punch(
+        ctl,
+        carrier,
+        rip,
+        peer.peer_tcp_port,
+        peer.session_token,
+        cfg.io_timeout,
+      )
+      .await
+    }
+  }
+}
+
 /// Client-side 1-to-1 full-power bootstrap over any [`ControlChannel`] (used by `msync`
 /// and standalone P2P callers). Races 4-lane UDP punch (`Cone`, `SymToCone`, `BothEasySym`),
 /// hot-adds remaining families in background, and falls back through direct TCP -> TCP simultaneous open.
@@ -115,10 +157,39 @@ pub async fn boot_client_p2p<Ctl: ControlChannel, C: BootCarrier>(
   peer: &PeerBootSpec,
   cfg: &BootCfg,
 ) -> Result<BootConn<C::Link>> {
-  let (path_li, punch_race, remote_prof) = if cfg.tcp_only {
-    (None, None, DualStackProfile::default())
+  let mut punch_race = None;
+  let (final_path_li, remote_prof) = if cfg.tcp_only {
+    (
+      client_tcp_fallback(ctl, carrier, peer, cfg).await?,
+      DualStackProfile::default(),
+    )
   } else if let Some(prep) = prep_opt {
-    run_dual_udp_negotiation(
+    // Happy Eyeballs: the direct-TCP dial waits only a short head start, so a
+    // UDP-blocked path falls back in ~200 ms instead of the full punch window.
+    let carrier_tcp = carrier.clone();
+    let peer_ip = peer.peer_ip;
+    let peer_tcp_port = peer.peer_tcp_port;
+    let tcp_auth_tok = peer.tcp_auth_tok;
+    let tcp_cnt = cfg.tcp_conn_cnt.max(1);
+    let io_timeout = cfg.io_timeout;
+    let mut tcp_join = spawn_local(async move {
+      sleep(HAPPY_EYEBALLS_TCP_DELAY).await;
+      let Some(rip) = peer_ip else {
+        return Err(Error::Protocol);
+      };
+      if peer_tcp_port == 0 {
+        return Err(Error::Timeout);
+      }
+      dial_server_tcp(
+        &carrier_tcp,
+        SocketAddr::new(rip, peer_tcp_port),
+        tcp_cnt,
+        io_timeout,
+        tcp_auth_tok,
+      )
+      .await
+    });
+    let udp = run_dual_udp_negotiation(
       ctl,
       carrier.clone(),
       prep,
@@ -128,44 +199,34 @@ pub async fn boot_client_p2p<Ctl: ControlChannel, C: BootCarrier>(
       peer.session_token,
       cfg.io_timeout,
       cfg.udp_punch_timeout,
-    )
-    .await?
-  } else {
-    (None, None, DualStackProfile::default())
-  };
-
-  let final_path_li = match path_li {
-    Some(found) => found,
-    None => {
-      let Some(rip) = peer.peer_ip else {
-        return Err(Error::Protocol);
-      };
-      if peer.peer_tcp_port == 0 {
-        return Err(Error::Timeout);
+    );
+    match select(udp, &mut tcp_join).await {
+      Either::Left(Ok((Some(found), race, prof))) => {
+        tcp_join.cancel();
+        punch_race = race;
+        (found, prof)
       }
-      match dial_server_tcp(
-        &carrier,
-        SocketAddr::new(rip, peer.peer_tcp_port),
-        cfg.tcp_conn_cnt.max(1),
-        cfg.io_timeout,
-        peer.tcp_auth_tok,
-      )
-      .await
-      {
-        Ok(found) => found,
-        Err(_) => {
-          client_tcp_punch(
-            ctl,
-            carrier,
-            rip,
-            peer.peer_tcp_port,
-            peer.session_token,
-            cfg.io_timeout,
-          )
-          .await?
+      Either::Left(_) => {
+        // No UDP path (or UDP failed early): the TCP dial is already racing.
+        match tcp_join.await {
+          Ok(Ok(found)) => (found, DualStackProfile::default()),
+          _ => (
+            client_tcp_fallback(ctl, carrier, peer, cfg).await?,
+            DualStackProfile::default(),
+          ),
         }
       }
+      Either::Right(Ok(Ok(found))) => (found, DualStackProfile::default()),
+      Either::Right(_) => (
+        client_tcp_fallback(ctl, carrier, peer, cfg).await?,
+        DualStackProfile::default(),
+      ),
     }
+  } else {
+    (
+      client_tcp_fallback(ctl, carrier, peer, cfg).await?,
+      DualStackProfile::default(),
+    )
   };
 
   let conn = QioMpConn::from_punched(Role::Client, final_path_li, cfg.mp_cfg.clone())?;

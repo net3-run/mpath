@@ -541,11 +541,7 @@ pub(crate) fn chunk_file_streaming_with_buf_and_avg(
     Some(&mut hasher),
   )?;
   if total_chunked != len {
-    return Err(IoError::new(
-      ErrorKind::InvalidData,
-      "file size changed while hashing",
-    )
-    .into());
+    return Err(IoError::new(ErrorKind::InvalidData, "file size changed while hashing").into());
   }
   let root = PayloadDigest::from(*hasher.finalize().as_bytes());
   Ok((root, avg_u32, chunk_li))
