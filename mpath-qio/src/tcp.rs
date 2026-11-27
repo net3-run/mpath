@@ -51,6 +51,12 @@ impl From<qio::IoError> for TcpError {
   }
 }
 
+impl From<qio::tcp::TcpError> for TcpError {
+  fn from(err: qio::tcp::TcpError) -> Self {
+    Self::Io(IoError::from(err))
+  }
+}
+
 pub type TcpResult<T> = StdResult<T, TcpError>;
 
 /// Framed `[u16_be len | payload]` TCP carrier declaring [`LinkCaps::RELIABLE_STREAM`].

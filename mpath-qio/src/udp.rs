@@ -184,8 +184,18 @@ impl QioUdpLink {
 
 /// True when `bind_with_cfg` failed because the OS rejected large socket
 /// buffers or an optional tuning flag (not address-in-use or permission errors).
-fn is_opt_reject(err: &qio::IoError) -> bool {
-  let io_err = io::Error::from(*err);
+fn is_opt_reject(err: &qio::udp::UdpError) -> bool {
+  // A policy rejection (pool count, port overflow, closed handle) is never
+  // fixed by retrying with default buffer sizes.
+  match err {
+    qio::udp::UdpError::Io(err) => is_opt_reject_io(*err),
+    _ => false,
+  }
+}
+
+/// Same classification for an I/O failure that did not pass through [`qio::udp::UdpError`].
+fn is_opt_reject_io(err: qio::IoError) -> bool {
+  let io_err = io::Error::from(err);
   if matches!(
     io_err.kind(),
     ErrorKind::InvalidInput | ErrorKind::Unsupported
@@ -229,7 +239,7 @@ fn bind_one_opt(core: &NetCore, addr: SocketAddr, reuse_port: bool) -> Result<Ud
     Ok(sock) => Ok(sock),
     // macOS can report `ENOBUFS`/`EINVAL` for an oversized `SO_SNDBUF`, so a
     // second attempt with operating-system defaults keeps the link usable.
-    Err(ref err) if is_opt_reject(err) => {
+    Err(ref err) if is_opt_reject_io(*err) => {
       UdpSock::bind_with_cfg(core.clone(), addr, &plain_opt(reuse_port))
         .map_err(io::Error::from)
         .map_err(Error::from)
@@ -256,8 +266,8 @@ fn bind_pool_at(core: &NetCore, addr: SocketAddr, cnt: usize) -> Result<Vec<UdpS
 }
 
 /// Maps a `qio` I/O failure onto the link error surface.
-fn link_io(err: qio::IoError) -> LinkError {
-  LinkError::Io(err.into())
+fn link_io(err: impl Into<qio::IoError>) -> LinkError {
+  LinkError::Io(err.into().into())
 }
 
 impl AsyncLink<SlabPage> for QioUdpLink {

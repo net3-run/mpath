@@ -1920,6 +1920,7 @@ version = "0.1.0"
 dependencies = [
  "ihash",
  "libc",
+ "parking_lot",
  "qio_posix",
  "qio_slab",
  "qio_trait",
@@ -1930,6 +1931,7 @@ name = "qio_mac"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "parking_lot",
  "qio_buf",
  "qio_fsblock",
  "qio_posix",
@@ -2046,6 +2048,7 @@ version = "0.1.0"
 dependencies = [
  "qio_net",
  "qio_trait",
+ "thiserror",
 ]
 
 [[package]]
