@@ -17,6 +17,8 @@ host:
     arch: x86_64-unknown-linux-gnu
     target:
     bin: target/release/msync
+    # Local /tmp is quota-exhausted; keep bench data on the large /var/tmp.
+    work_root: /var/tmp/msync-bench
     inbound_udp: 0
     inbound_rsync: 0
     outbound_block:
@@ -34,6 +36,15 @@ host:
     inbound_rsync: 0
     ssh_direct:
       - n1
+
+  c2:
+    ssh: c2
+    ip: 154.53.62.227
+    arch: x86_64-unknown-linux-musl
+    target: x86_64-unknown-linux-musl
+    bin: target/x86_64-unknown-linux-musl/release/msync
+    inbound_udp: 0
+    inbound_rsync: 0
 
   n1:
     ssh: n1

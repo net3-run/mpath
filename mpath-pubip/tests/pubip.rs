@@ -16,16 +16,17 @@ use mpath_pubip::{
   PubIpService, QuorumStatus, clear_default, current, decode_bencode, decode_find_node_resp,
   decode_tracker_peer_li, encode_bt_handshake, encode_find_node, install_default, is_cn_ipv6,
   is_overlay_iface, is_overlay_ipv4, is_overlay_ipv6, is_public_ipv4, is_public_ipv6,
-  is_virtual_iface, parse_bt_port_from_stream, parse_torrent_meta, scan_local_iface_li,
-  sha1_digest,
+  is_virtual_iface, parse_bt_port_from_stream, parse_torrent_meta, reflect_tcp_socket,
+  scan_local_iface_li, sha1_digest,
 };
 use qio::{
   Runtime,
-  buf::{LocalBuf, LocalBufMut},
+  buf::{LocalBuf, LocalBufMut, ReadRentExt, WriteRentExt},
   current_driver,
   net::NetCore,
   spawn_local,
   sync::AbortSource,
+  tcp::TcpListener as QioTcpListener,
   time::sleep,
   udp::UdpSock,
 };
@@ -318,6 +319,54 @@ async fn spawn_mock_stun(
   })
   .detach();
   Ok(addr)
+}
+
+#[test]
+fn tcp_stun_reflection_reads_exact_header_and_body() -> Void {
+  Runtime::new()?.block_on(async {
+    let listener = QioTcpListener::bind(
+      NetCore::new(current_driver()),
+      "127.0.0.1:0".parse::<SocketAddr>()?,
+    )?;
+    let srv_sa = listener.local_addr()?;
+    let mapped: SocketAddr = "66.94.126.189:40001".parse()?;
+    spawn_local(async move {
+      let Ok((mut stream, _peer)) = listener.accept().await else {
+        return;
+      };
+      let (res, hdr) = stream.read_exact(vec![0u8; 20]).await;
+      if res.is_err() {
+        return;
+      }
+      let body_len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+      let (res, body) = stream.read_exact(vec![0u8; body_len]).await;
+      if res.is_err() {
+        return;
+      }
+      let mut req_raw = hdr.to_vec();
+      req_raw.extend_from_slice(&body);
+      let Ok(req) = StunReq::decode_from(&req_raw) else {
+        return;
+      };
+      let resp = StunResp {
+        tx_id: req.tx_id,
+        mapped: Some(mapped),
+        other: None,
+        add_fingerprint: false,
+      };
+      let mut raw = [0u8; 128];
+      if let Ok(len) = resp.encode_to(&mut raw) {
+        let _ = stream.write_all(raw[..len].to_vec()).await;
+      }
+    })
+    .detach();
+
+    let (actual, got) =
+      reflect_tcp_socket("127.0.0.1:0".parse()?, &[srv_sa], Duration::from_secs(2)).await?;
+    assert_eq!(got, mapped);
+    assert_eq!(actual.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    OK
+  })
 }
 
 #[test]

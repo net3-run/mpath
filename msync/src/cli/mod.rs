@@ -1,18 +1,67 @@
 mod parse;
 mod spec;
 
-use std::{fmt, net::SocketAddr, path::PathBuf};
+use std::{
+  fmt,
+  net::{IpAddr, SocketAddr},
+  path::PathBuf,
+};
 
 use autozstd::Level;
+use clap_args::clap::{Arg, ArgAction, Command, value_parser};
 use mpath_cc::CongestionMode;
 use mpath_ssh::HostKeyPolicy;
 pub use parse::parse_match;
-pub use spec::build_cli;
 
 use crate::{
   error::{Error, Result},
   proto::ConflictPolicy,
 };
+
+/// Attaches `msync` subcommands, rsync positional `<SRC> <DST>`, and shared flags
+/// onto a `clap_args` root `Command`.
+#[must_use]
+pub fn build_cli(cmd: Command) -> Command {
+  spec::build_cli(cmd)
+    .subcommand(probe_cmd())
+    .subcommand(client_stdio_cmd())
+}
+
+fn probe_cmd() -> Command {
+  Command::new("probe").about("Classify local NAT posture and print a JSON profile")
+}
+
+fn client_stdio_cmd() -> Command {
+  Command::new("client-stdio")
+    .about(
+      "Run the sync client over MPCTL1 on stdin/stdout (external coordinator bridges the peer)",
+    )
+    .arg(
+      Arg::new("src")
+        .value_name("SRC_DIR_OR_FILE")
+        .required(true)
+        .help("Local source directory or file"),
+    )
+    .arg(
+      Arg::new("remote-path")
+        .value_name("REMOTE_PATH")
+        .required(true)
+        .help("Server-side sync root path"),
+    )
+    .arg(
+      Arg::new("peer-ip")
+        .long("peer-ip")
+        .value_name("IP")
+        .value_parser(value_parser!(IpAddr))
+        .help("Peer public IP used for direct UDP/TCP punch endpoints"),
+    )
+    .arg(
+      Arg::new("pull")
+        .long("pull")
+        .action(ArgAction::SetTrue)
+        .help("Pull from the peer instead of pushing"),
+    )
+}
 
 pub(super) const DEFAULT_LISTEN: &str = "0.0.0.0:60000";
 pub(super) const DEFAULT_PORT_STR: &str = "4";
@@ -173,6 +222,23 @@ pub struct ServerOpt {
   pub common: CommonOpt,
 }
 
+/// Options for `msync probe` NAT/interface profile output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeOpt {
+  pub common: CommonOpt,
+}
+
+/// Options for `msync client-stdio`, driven by an external coordinator over stdio.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientStdioOpt {
+  pub src: PathBuf,
+  pub remote_path: String,
+  pub peer_ip: Option<IpAddr>,
+  pub pull: bool,
+  pub tcp_only: bool,
+  pub common: CommonOpt,
+}
+
 /// Parsed CLI command ready for execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandOpt {
@@ -182,4 +248,6 @@ pub enum CommandOpt {
   Sync(SyncOpt),
   SshTransfer(SshTransferOpt),
   Server(ServerOpt),
+  Probe(ProbeOpt),
+  ClientStdio(ClientStdioOpt),
 }

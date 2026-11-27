@@ -71,8 +71,9 @@ const corpusPy = (corpus_dir, src_msync, src_core) =>
     'with open(os.path.join(CORPUS,"s5_inc_mid.tar"),"wb") as f:\n' +
     '  f.write(base[:mid]);f.write(p64);f.write(base[mid:])\n',
   corpusEnsure = async (conf) => {
-    const { work_root, repo_root, host_map } = conf,
+    const { repo_root, host_map } = conf,
       local_host = host_map.local,
+      work_root = local_host.work_root,
       corpus_dir = work_root + '/corpus',
       sentinel = corpus_dir + '/s5_inc_mid.tar',
       src_msync = resolve(repo_root, 'msync/src'),

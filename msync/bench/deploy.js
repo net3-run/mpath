@@ -19,8 +19,8 @@ const ERR_CONF = 3,
     }
   },
   deployHost = async (host, conf, bundle_path) => {
-    const { work_root, timeout_ms } = conf,
-      { id, ssh, bin_path } = host,
+    const { timeout_ms } = conf,
+      { id, ssh, bin_path, work_root } = host,
       bin_dst = work_root + '/bin/msync'
     await hostMust(host, 'mkdir -p ' + shQuote(work_root + '/bin'), 30000)
     await scpSend(bin_path, host, bin_dst + '.new', timeout_ms)

@@ -25,36 +25,45 @@ fn exec() -> i32 {
     Err(err) => return fail(&err),
   };
   let (json, quiet, verbose) = common_flags(&cmd);
-  if json || quiet || matches!(cmd, CommandOpt::Server(_)) {
+  // The stdio client reserves stdout for the MPCTL1 control stream.
+  let out_to_stderr = matches!(cmd, CommandOpt::ClientStdio(_));
+  if json || quiet || matches!(cmd, CommandOpt::Server(_) | CommandOpt::ClientStdio(_)) {
     set_max_level(LevelFilter::Off);
   }
+  let emit = |line: String| {
+    if out_to_stderr {
+      eprintln!("{line}");
+    } else {
+      println!("{line}");
+    }
+  };
   match run_command(cmd) {
     Ok(Some(stat)) => {
       if json {
-        println!("{}", format_stat_json(&stat));
+        emit(format_stat_json(&stat));
       } else if !quiet {
         if stat.dry_run {
-          println!(
+          emit(format!(
             "msync dry-run files={} push={} pull={} delete={} elapsed_ms={}",
             stat.total_files,
             stat.planned_push_li.len(),
             stat.planned_pull_li.len(),
             stat.planned_delete_li.len(),
             stat.elapsed_ms,
-          );
+          ));
           if verbose {
             for p in &stat.planned_push_li {
-              println!("  > {p}");
+              emit(format!("  > {p}"));
             }
             for p in &stat.planned_pull_li {
-              println!("  < {p}");
+              emit(format!("  < {p}"));
             }
             for p in &stat.planned_delete_li {
-              println!("  * delete {p}");
+              emit(format!("  * delete {p}"));
             }
           }
         } else {
-          println!(
+          emit(format!(
             "msync ok files={} logical_bytes={} wire_bytes={} reused_bytes={} elapsed_ms={} throughput_mbps={:.3}",
             stat.total_files,
             stat.logical_bytes,
@@ -62,7 +71,7 @@ fn exec() -> i32 {
             stat.reused_bytes,
             stat.elapsed_ms,
             stat.throughput_mbps,
-          );
+          ));
         }
       }
       EXIT_OK
@@ -80,6 +89,8 @@ fn common_flags(cmd: &CommandOpt) -> (bool, bool, bool) {
     CommandOpt::Sync(o) => &o.common,
     CommandOpt::SshTransfer(o) => &o.common,
     CommandOpt::Server(o) => &o.common,
+    CommandOpt::Probe(o) => &o.common,
+    CommandOpt::ClientStdio(o) => &o.common,
   };
   (c.json, c.quiet, c.verbose)
 }
