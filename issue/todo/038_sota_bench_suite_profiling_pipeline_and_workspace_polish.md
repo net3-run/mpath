@@ -1,6 +1,6 @@
 # Issue 038: 全工作区 SOTA 基准测试矩阵、汇编剖析流水线与跨机实测文档收官
 
-状态：Todo
+状态：进行中（cc 基准与剖析门禁已完成）
 优先级：P1
 依赖：`031`、`032`、`033`、`034`、`035`、`036`、`037`
 正交修改范围：各 crate `benches/`、`action.js`、`sh/profile.sh`、全局测试门禁与 `i18n/zh/` 文档修订
@@ -43,3 +43,11 @@
 ## 验收标准
 
 - 五大子系统全部拥有可一键复现、输出 `parity` 指纹与定量延迟/吞吐/内存指标的 benchmark；`sh/profile.sh` 校验热路径零 128 位软除法；多机 `rs.test` 与 `rs.bench` 全通过并产出更新后的中文文档与评测报表。
+
+## 本轮进展（2026-11-28）
+
+- 新增 `mpath-cc/benches/cc_hotpath.rs`：三种算法的 `on_ack` + `decision` + `on_sent_at` 稳态微基准。
+- `sh/profile.sh` 汇编门禁：按所属 crate 统计 `__udivti3`/`__divti3`，当前 `mpath-cc`、`mpath-core`、`mpath-obfs`、`bbb-term` 全部为零；同时校验 obfs 的 AES/PMULL 与 FEC 的 `pshufb`/`tbl`。
+- `sh/profile.sh bench` 用 `msync serve` 环回与 `rsync` 对同一 133 MiB 混合负载各跑三轮，校验内容指纹并输出中位耗时、吞吐与峰值 RSS（本机一次采样：rsync 172.5 MiB/s / 9.5 MiB，msync 337.3 MiB/s / 74.7 MiB）。
+- `mpath-cc`、`mpath-core`、`mpath-obfs`、`bbb-term`、`msync` 增加 `action.js` 基准路由。
+- 剩余：`mpath-qio` 基准（依赖 033）、`msync`/`bbb` 大负载基准、多主机 `rs.bench` 与图表文档。

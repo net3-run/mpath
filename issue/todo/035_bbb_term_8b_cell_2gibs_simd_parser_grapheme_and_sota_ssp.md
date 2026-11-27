@@ -1,6 +1,6 @@
 # Issue 035: `bbb-term` 8B `Cell`、2+ GiB/s SIMD 解析器、字素簇保真、无花屏极简 ANSI 与 SOTA SSP
 
-状态：进行中（§1、§2 已完成；§3 部分完成；§4 部分完成）
+状态：进行中（§2 完成；§3/§4 部分完成）
 优先级：P0
 依赖：无
 正交修改范围：`bbb-term/`
@@ -204,3 +204,11 @@
 ## 代码规范与工程门禁
 
 - 严格遵守 `clippy.toml` 与 `./skill/rust.md`（使用 `itoa`/`ihash`/`fearless_simd`/`memchr`），拆分超过 600 行文件，0 警告通过 `./sh/clippy.sh`、`./test.sh`、`cargo shear`。
+
+## 本轮进展（2026-11-28）
+
+- 8 字节 `Cell` 与按屏 `StyleTable`，200×60 屏幕 192 KiB 降到 96 KiB；支持 `SGR 58/59` 下划线颜色。
+- UAX #29 字素簇在解析、差分与 ANSI 渲染全链路保真，纯文本行不额外分配。
+- DEC 制表符/`IRM`/制表位/`?5`/`?1007`/`?1048`/`DECRQM`/`OSC 10/11`/真实版本 `XTVERSION`。
+- 滚屏改为原地 `recycle_slot`，去掉临时 `Vec`、`Rc::try_unwrap` 与 `Rc::new`；`REP` 压缩重复字形，SSP 增加 Mosh 式 prospective resend。
+- 29/29 测试通过。剩余：4 KiB 编译期 DFA 与 2 GiB/s 目标、Zstd 字典、预测器行内插与命名清理。

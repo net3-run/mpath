@@ -1,6 +1,6 @@
 # Issue 033: `mpath-qio` / `qio` 零拷贝池化切片、$O(1)$ 时间轮、内核硬件卸载与 `SO_REUSEPORT` cBPF 多核导流
 
-状态：Todo
+状态：阻塞（外部 `/Users/z/rs/io/qio` 正被并行会话修改，未改动）
 优先级：P0
 依赖：`031`、`032`
 正交修改范围：`/home/winix/rs/io/qio/`、`mpath-qio/`
@@ -75,3 +75,6 @@
 
 - 严格分离边界：任何必要的原子引用计数/无锁回收原语均封装在 `/home/winix/rs/io/qio`，确保 `mpath-qio` 下 `./sh/clippy.sh` 严格满足 `clippy.toml`（零 `Arc`/`Atomic*`/`Mutex`/`allow`）。
 - `qio` 修改同步通过 `cargo test -p qio_trait -p qio_buf -p qio_exec -p qio_uring -p qio_posix -p qio_udp -p qio --all-features`，`mpath` 通过 `./test.sh` 与 `cargo shear`。
+## 本轮说明（2026-11-28）
+
+`qio` 仓库同时被另一会话持续编辑（工作区存在未提交改动、编译状态不稳定），本轮不修改外部 `qio`，`mpath-qio` 只保留上游 API 变更的适配修复（`UdpError`/`TcpError` 映射）。待外部改动收敛后再执行本单。

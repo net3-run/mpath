@@ -1,6 +1,6 @@
 # Issue 030: 控制面安全加固、`qio` 深度复用与跨 Crate 死代码清理
 
-状态：Todo
+状态：进行中（本轮范围已完成，剩余见下）
 优先级：P1
 依赖：`026`
 
@@ -50,3 +50,10 @@
 - `mpath-pubip` 的 `dht`/`mirror`/`netmon`/`doh` feature gate 与对外 API 收窄会波及 `mpath-boot`（037），未在本批次改动。
 - `mpath-ssh` 的 1 GiB Rekey 与 ProxyJump 直通已由既有实现覆盖；`StdioControlChannel` 自定义阻塞读线程无法在不改 `Read` 契约的前提下回收。
 - 全工作区 `clippy` 被 `mpath-qio` 既有 `absolute_paths` 报错阻断（非 030 范围）。
+
+## 本轮进展（2026-11-28）
+
+- `mpath-pubip` 每台 STUN 服务器三探测位掩码等待、DHT 投票去重、`IFLA_IFNAME` 网卡事件、共享 `webpki` 根证书。
+- `mpath-punch` `PortSet` 位图 O(K) 去重、非阻塞 `try_send_to`、mux 喷射按 socket 轮转全覆盖；`mpath-ctl` 死端点变体删除。
+- `msync` JSON 迁移 `sonic-rs`，公共文档同步更新。
+- 剩余：`StdioControlChannel` 阻塞读取、`drive_rx` 逐包装箱 future、`pubip` feature gate 收敛（转 037）。

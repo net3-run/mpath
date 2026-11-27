@@ -1,6 +1,6 @@
 # Issue 037: `mpath-boot` Happy Eyeballs、NAT/PCP 穿透闭环、依赖去重与 Post-030 遗留收敛
 
-状态：Todo
+状态：进行中（关键 NAT/Happy Eyeballs 已完成）
 优先级：P0/P1
 依赖：`030`、`031`、`033`
 正交修改范围：`mpath-boot/`、`mpath-punch/`、`mpath-nat/`、`mpath-pubip/`、`mpath-doh/`、`mpath-ssh/`（仅 Post-030 遗留项）
@@ -76,3 +76,11 @@
 ## 代码规范与工程门禁
 
 - 严格遵守 `clippy.toml` 与 `./skill/rust.md`，验证 `./sh/clippy.sh` 0 警告、`./test.sh` 全绿、`cargo shear` 无未用依赖。
+
+## 本轮进展（2026-11-28）
+
+- TCP 打洞候选区分 `(addr, reflexive)`，只绑定显式本地地址；校验对端 `Pong` 并排空尾包后再移交会话，补全 `sender_nonce` 防自环。
+- mux 喷射按 socket 轮转覆盖全部目标端口；探测共用 V4/V6 两份目标切片，每 tick 发满突发。
+- 候选画像先扫描网卡，无公网/ULA IPv6 时跳过 v6 STUN，并 `mem::take` 池内列表减少克隆。
+- 客户端按 RFC 8305 在 UDP 起跑 200 ms 后并发拨 TCP，UDP 被阻断时不再等满打洞窗口。
+- 剩余：PCP/NAT-PMP/UPnP、`SymToCone` 定向喷射与三轮生日悖论、`pubip` feature gate 裁剪、`mpath-ssh` 遗留与测试去重。

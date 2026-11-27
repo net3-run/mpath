@@ -4,6 +4,8 @@
 
 底层基于 [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch)、[mpath-pubip](https://atomgit.com/net3/mpath/tree/main/mpath-pubip)、[mpath-qio](https://atomgit.com/net3/mpath/tree/main/mpath-qio) 与 [mpath-obfs](https://atomgit.com/net3/mpath/tree/main/mpath-obfs)。
 
+客户端按 RFC 8305 并发回退：UDP 打洞起跑 200 ms 后同时拨号全部 TCP 候选，先成功者胜出；UDP 被阻断时不再等满整个打洞窗口。候选画像先扫描本机接口，没有公网或 ULA IPv6 时跳过 v6 STUN。
+
 ## 使用与接口
 
 ```rust

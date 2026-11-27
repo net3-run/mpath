@@ -1,6 +1,6 @@
 # Issue 036: `bbb` UDS 鉴权防提权、`pidfd` 无 TOCTOU、亚 500ms 无限漫游、全异步防卡死与多客户端 Reattach
 
-状态：Todo
+状态：进行中（安全与漫游已完成）
 优先级：P0
 依赖：`033`、`035`
 正交修改范围：`bbb/`
@@ -70,3 +70,12 @@
 ## 代码规范与工程门禁
 
 - 严格遵守 `clippy.toml` 与 `./skill/rust.md`，验证 `./sh/clippy.sh` 0 警告、`./test.sh` 全绿、`cargo shear` 无未用依赖。
+
+## 本轮进展（2026-11-28）
+
+- 套接字目录 `canonicalize` 后校验属主与 `0700`；命令行按 `--sock` 精确匹配并去引号；`/proc` 或 `ps` 校验对端 uid。
+- 守护进程在删除陈旧套接字前先探测，拒绝接管仍在运行或未响应的实例；套接字 `chmod 0600`。
+- 漫游静默触发降至 600 ms，TCP 在 250 ms 后与 UDP 竞速；漫游成功后立即发送 SSP 心跳，避免旧画面滞留。
+- Windows 调整窗口大小时先更新 `last`，消除 resize 风暴。
+- 新增 `daemon_socket_is_private_and_second_instance_is_refused` 端到端测试。
+- 剩余：`pidfd` 消除 TOCTOU、多客户端 reattach、全异步 IO、Windows ConPTY。

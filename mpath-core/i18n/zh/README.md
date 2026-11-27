@@ -10,6 +10,8 @@
 
 > 性能实测（2026-11-26 Criterion 微基准）：`wire/data_header_encode_decode` 60.6 ns（19.97 GiB/s），`reassemble/reassemble_1mib_block_ooo`（1 MiB 四路交错乱序重组）127.3 µs（7.67 GiB/s），`session_4path_loss/tx_rx_4path_5pct_loss_sack`（4 路径 5% 丢包 SACK 恢复）889.2 µs（1.36 GiB/s）；`alloc.rs` 验证稳定态收发与 ACK/SACK **0 次堆分配**。
 
+队头阻塞预算、队列时延与 pacing 唤醒全部复用 `mpath_cc::mul_div`，热路径不出现软件 128 位除法。
+
 ## 使用与接口
 
 ```rust

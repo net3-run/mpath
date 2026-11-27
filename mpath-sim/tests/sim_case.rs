@@ -647,8 +647,8 @@ fn punch_with_known_nat<P: PunchStrategy<SimPunchHost>>(
   let host_b = world.host(n_b);
   let (sig_a, sig_b) = SimControlPair::new(
     world,
-    PeerEndpoint::yggdrasil(b"node-a"),
-    PeerEndpoint::yggdrasil(b"node-b"),
+    PeerEndpoint::relay(b"node-a"),
+    PeerEndpoint::relay(b"node-b"),
     Duration::from_millis(10),
   );
 

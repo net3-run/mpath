@@ -1,6 +1,6 @@
 # Issue 032: `mpath-core` / `mpath-cc` / `mpath-sim` 零拷贝 ACK、无死锁自适应 FEC、端到端 ECN、真 BBRv3/CUBIC 与多流公平性
 
-状态：Todo
+状态：进行中（拥塞控制部分完成）
 优先级：P0
 依赖：`031`
 正交修改范围：`mpath-core/`、`mpath-cc/`、`mpath-sim/`
@@ -82,3 +82,11 @@
 ## 代码规范与工程门禁
 
 - 严格遵守 `clippy.toml` 与 `./skill/rust.md`，0 处 `#[allow(...)]`、`src/` 0 内联测试，完成 `./sh/clippy.sh`、`./test.sh` 与 `cargo shear` 全面验证。
+
+## 本轮进展（2026-11-28）
+
+- `Smooth` 窗口下降按 `acked/cwnd` 缩放（LEDBAT++），不再整窗跳降；EDT 保留真实出发债务并封顶两桶；`dgram_wake` 仅在路径可发时立即唤醒。
+- `mpath-cc` 确认路径去除全部 128 位软除法：`num::mul_div*` 改用移位相减宽除法，CUBIC 立方根改用 64 位硬件除法。
+- `mpath-core` 队头阻塞预算、队列时延与 pacing 唤醒改用共享 `mul_div`。
+- 新增 `cc_hotpath` 基准与 `edt_accumulates_burst_debt` 回归测试。
+- 剩余：零拷贝 ACK/FEC、端到端 ECN、BBRv3 完整模型与多流公平仿真。
