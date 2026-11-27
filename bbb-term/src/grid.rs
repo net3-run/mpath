@@ -220,6 +220,74 @@ impl Screen {
     }
   }
 
+  /// Writes a contiguous slice of printable ASCII bytes (`0x20..=0x7E`),
+  /// preserving exact wide-cell boundary cleanup and autowrap semantics.
+  pub fn put_ascii_run(&mut self, mut bytes: &[u8]) {
+    if bytes.is_empty() {
+      return;
+    }
+    let cols = usize::from(self.cols);
+    let autowrap = self.has_mode(term_mode::AUTOWRAP);
+    let fg = self.cursor.fg;
+    let bg = self.cursor.bg;
+    let cur_attr = self.cursor.attr & !attr::WIDE_CONT;
+
+    while !bytes.is_empty() {
+      if self.cursor.wrap_pending {
+        if autowrap {
+          let rev = self.next_gen();
+          let row_idx = usize::from(self.cursor.row);
+          let row = &mut self.active_row_li_mut()[row_idx];
+          row.wrapped = true;
+          row.rev = rev;
+          self.cursor.col = 0;
+          self.linefeed();
+        } else {
+          self.cursor.wrap_pending = false;
+        }
+      }
+
+      let col = usize::from(self.cursor.col);
+      let row_idx = usize::from(self.cursor.row);
+      let avail = cols - col;
+      let take = bytes.len().min(avail);
+      let chunk = &bytes[..take];
+      let end = col + take;
+
+      let rev = self.next_gen();
+      let row = &mut self.active_row_li_mut()[row_idx];
+      if row.cell_li[col].is_wide_cont() && col > 0 {
+        row.cell_li[col - 1] = Cell::BLANK;
+      }
+      if row.cell_li[end - 1].width == 2 && end < cols {
+        row.cell_li[end] = Cell::BLANK;
+      }
+      for (dst, &b) in row.cell_li[col..end].iter_mut().zip(chunk) {
+        *dst = Cell::new(char::from(b), fg, bg, cur_attr, 1);
+      }
+      row.rev = rev;
+      self.last_ch = char::from(chunk[take - 1]);
+
+      if end >= cols {
+        self.cursor.col = (cols - 1) as u16;
+        self.cursor.wrap_pending = autowrap;
+        if !autowrap && bytes.len() > take {
+          // Overwrite the rightmost column with remaining bytes without wrapping.
+          let last = bytes[bytes.len() - 1];
+          let rev_last = self.next_gen();
+          let row_tail = &mut self.active_row_li_mut()[row_idx];
+          row_tail.cell_li[cols - 1] = Cell::new(char::from(last), fg, bg, cur_attr, 1);
+          row_tail.rev = rev_last;
+          self.last_ch = char::from(last);
+          break;
+        }
+      } else {
+        self.cursor.col = end as u16;
+      }
+      bytes = &bytes[take..];
+    }
+  }
+
   /// Current blank fill cell preserving active SGR background if non-default.
   #[must_use]
   #[inline]

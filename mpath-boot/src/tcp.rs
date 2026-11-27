@@ -1,13 +1,14 @@
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
+  hint::black_box,
   mem::take,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
   rc::Rc,
   time::{Duration, Instant},
 };
 
-use blake3::Hash as Blake3Hash;
+use fastrand::u64 as rand_u64;
 use mpath_codec::{
   Decode, Encode, Reader, Result as CodecResult, Writer, decode_vec_bounded, encode_slice,
 };
@@ -240,7 +241,7 @@ pub async fn dial_mux_tcp_any(
       if let Either::Right(Ok(obfs)) = select(stop_c.aborted(), fut).await {
         let mut w = win_c.borrow_mut();
         if w.is_none() {
-          let wrapped = ObfsLink::new(QioLink::Tcp(obfs.into_inner()), key, true);
+          let wrapped = obfs.map_inner(QioLink::Tcp);
           *w = Some(PunchedPath {
             link: wrapped,
             remote: LinkAddr::from_tcp_addr(sa),
@@ -386,8 +387,7 @@ pub async fn obfs_tcp_sim_open(
       return Ok((tcp, target, started.elapsed()));
     }
     let jitter = Duration::from_millis(
-      SIM_RETRY_BACKOFF_MIN_MS
-        + fastrand::u64(..=(SIM_RETRY_BACKOFF_MAX_MS - SIM_RETRY_BACKOFF_MIN_MS)),
+      SIM_RETRY_BACKOFF_MIN_MS + rand_u64(..=(SIM_RETRY_BACKOFF_MAX_MS - SIM_RETRY_BACKOFF_MIN_MS)),
     );
     let wait = jitter.min(deadline.saturating_duration_since(Instant::now()));
     if wait.is_zero() {
@@ -554,9 +554,7 @@ pub async fn accept_server_tcp<C: BootCarrier>(
           )
           .await
           {
-            Either::Right(Ok((Ok(()), got_tok)))
-              if Blake3Hash::from(*got_tok) == Blake3Hash::from(expected_tok) =>
-            {
+            Either::Right(Ok((Ok(()), got_tok))) if ct_eq_32(&got_tok, &expected_tok) => {
               Some((stream, peer_sa))
             }
             _ => None,
@@ -618,4 +616,12 @@ pub async fn accept_server_tcp<C: BootCarrier>(
     });
   }
   Ok(out)
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+  let diff = a
+    .iter()
+    .zip(b.iter())
+    .fold(0u8, |acc, (&x, &y)| acc | (x ^ y));
+  black_box(diff) == 0
 }

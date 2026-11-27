@@ -1,0 +1,67 @@
+# 双栈打洞与多路径引导
+
+`mpath-boot` 将多路径应用的建联流程抽离为独立引导层，封装 STUN 反射、公网 IPv4 / IPv6 与覆盖网/内网四通道并发打洞、UDP 竞速、TCP 同时打开及断网换端口漫游，供 [msync](https://atomgit.com/net3/mpath/tree/main/msync) 与 [bbb](https://atomgit.com/net3/mpath/tree/main/bbb) 共同复用。
+
+底层基于 [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch)、[mpath-pubip](https://atomgit.com/net3/mpath/tree/main/mpath-pubip)、[mpath-qio](https://atomgit.com/net3/mpath/tree/main/mpath-qio) 与 [mpath-obfs](https://atomgit.com/net3/mpath/tree/main/mpath-obfs)。
+
+## 使用与接口
+
+```rust
+//! 演示构造共享端口视图、双栈候选画像提取以及明文/混淆载体。
+
+use std::net::{IpAddr, Ipv4Addr};
+
+use mpath_boot::{
+  BootPortSpec, CLIENT_GLARE_NONCE, ObfsCarrier, PlainCarrier, SharedBootPool,
+  extract_tcp_addr_li, extract_udp_addr_li,
+};
+use mpath_obfs::ObfsKey;
+use qio::Runtime;
+
+fn main() -> aok::Result<()> {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    // 汇总共用的四轨 UDP 端口及 TCP 监听端口
+    let spec = BootPortSpec {
+      udp_v4_port_li: vec![45_001, 45_002],
+      udp_v6_port_li: vec![45_003],
+      priv_v4_port_li: vec![45_004],
+      priv_v6_port_li: vec![],
+      tcp_v4_port: 46_000,
+      tcp_v6_port: 46_001,
+    };
+    let pool = SharedBootPool::from_parts(spec, Default::default(), Default::default());
+
+    // 针对对端可见 IP 构建打洞候选画像，并提取 UDP/TCP 地址列表
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let profile = pool.build_profile(CLIENT_GLARE_NONCE, Some(loopback));
+    let udp_li = extract_udp_addr_li(&profile);
+    let tcp_li = extract_tcp_addr_li(&profile, Some(loopback), 46_000, 46_001);
+
+    assert_eq!(udp_li.len(), 2);
+    assert_eq!(tcp_li.len(), 1);
+
+    // 供后续建联选用的零配置明文或混淆载体
+    let _plain = PlainCarrier;
+    let _obfs = ObfsCarrier::client(ObfsKey::from_uuid([0x11; 16]));
+    Ok::<_, aok::Error>(())
+  })?;
+  Ok(())
+}
+```
+
+### 载体抽象
+
+- `PlainCarrier`：直接使用 `QioLink`（明文 UDP/TCP 传输）。
+- `ObfsCarrier`：为每条 UDP/TCP 子路径自动套用 `ObfsLink`，适配共享端口解复用。
+
+### 端口池与画像
+
+- `bind_multi_lane_udp_pool` / `prepare_dual_stack_punch`：绑定公网 v4/v6 与覆盖网 v4/v6 并发通道并完成 STUN 反射。
+- `SharedBootPool`：缓存守护进程的 STUN 映射、本地网卡视图与监听端口，`fetch_refresh` / `apply_refresh` 支持无锁后台增量刷新。
+
+### 建联、复用与漫游
+
+- `boot_client_p2p` / `boot_server_p2p`：面向单会话的点对点双栈建联与背景打洞热汇聚。
+- `boot_mux_client` / `mux_daemon_spray`：面向共享守护端口的多会话混淆建联、对称 NAT 协同喷射与 TCP 同时打开 (`obfs_tcp_sim_open`)。
+- `roam_obfs_udp`：网络切换后以新 UDP 端口探测并迁移现有多路径会话。

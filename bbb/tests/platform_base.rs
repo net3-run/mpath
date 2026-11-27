@@ -15,7 +15,7 @@ use bbb::{
   pty::{PtyEvent, PtyReactor, PtySpec},
 };
 use ctor::ctor;
-use qio::{Runtime, spawn_local, sync::Notify};
+use qio::{Runtime, spawn_local, sync::Notify, time::timeout};
 
 #[ctor(unsafe)]
 fn init() {
@@ -82,15 +82,33 @@ fn pty_spawn_resize_output_and_exit_code() -> Result<()> {
 
     let mut out = Vec::new();
     let mut exit_code = None;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-      match pty.recv().await {
-        Some(PtyEvent::Output(chunk)) => out.extend_from_slice(&chunk),
-        Some(PtyEvent::Exit(code)) => {
+    let wait_dur = if cfg!(windows) {
+      Duration::from_secs(15)
+    } else {
+      Duration::from_secs(5)
+    };
+    let deadline = Instant::now() + wait_dur;
+    loop {
+      let Some(remain) = deadline.checked_duration_since(Instant::now()) else {
+        let text = String::from_utf8_lossy(&out);
+        panic!("pty test timed out waiting for exit; captured: {text:?}");
+      };
+      match timeout(remain, pty.recv()).await {
+        Ok(Some(PtyEvent::Output(chunk))) => {
+          if cfg!(windows) && chunk.windows(4).any(|w| w == b"\x1b[6n") {
+            let _ = pty.write(b"\x1b[1;1R");
+          }
+          out.extend_from_slice(&chunk);
+        }
+        Ok(Some(PtyEvent::Exit(code))) => {
           exit_code = Some(code);
           break;
         }
-        None => break,
+        Ok(None) => break,
+        Err(_) => {
+          let text = String::from_utf8_lossy(&out);
+          panic!("pty recv timed out waiting for exit; captured: {text:?}");
+        }
       }
     }
     let text = String::from_utf8_lossy(&out);
@@ -130,16 +148,33 @@ fn exec_session_piped_stdin_stdout_stderr_and_exit() -> Result<()> {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let mut code_opt = None;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-      match sess.recv().await {
-        Some(ExecEvent::Stdout(b)) => out.extend_from_slice(&b),
-        Some(ExecEvent::Stderr(b)) => err.extend_from_slice(&b),
-        Some(ExecEvent::Exit(c)) => {
+    let wait_dur = if cfg!(windows) {
+      Duration::from_secs(15)
+    } else {
+      Duration::from_secs(5)
+    };
+    let deadline = Instant::now() + wait_dur;
+    loop {
+      let Some(remain) = deadline.checked_duration_since(Instant::now()) else {
+        panic!(
+          "exec test timed out waiting for exit; out={:?} err={:?}",
+          String::from_utf8_lossy(&out),
+          String::from_utf8_lossy(&err)
+        );
+      };
+      match timeout(remain, sess.recv()).await {
+        Ok(Some(ExecEvent::Stdout(b))) => out.extend_from_slice(&b),
+        Ok(Some(ExecEvent::Stderr(b))) => err.extend_from_slice(&b),
+        Ok(Some(ExecEvent::Exit(c))) => {
           code_opt = Some(c);
           break;
         }
-        None => break,
+        Ok(None) => break,
+        Err(_) => panic!(
+          "exec recv timed out waiting for exit; out={:?} err={:?}",
+          String::from_utf8_lossy(&out),
+          String::from_utf8_lossy(&err)
+        ),
       }
     }
     let out_str = String::from_utf8_lossy(&out);
@@ -174,6 +209,7 @@ fn concurrent_5way_ipc_spawns_single_daemon() -> Result<()> {
 
   let res = Runtime::new()?.block_on(async {
     let pid_li = Rc::new(RefCell::new(Vec::new()));
+    let err_li = Rc::new(RefCell::new(Vec::new()));
     let done = Rc::new(Cell::new(0usize));
     let notify = Rc::new(Notify::new());
 
@@ -181,16 +217,26 @@ fn concurrent_5way_ipc_spawns_single_daemon() -> Result<()> {
       let bin_c = bbb_bin.clone();
       let sock_c = sock_path.clone();
       let pid_c = Rc::clone(&pid_li);
+      let err_c = Rc::clone(&err_li);
       let done_c = Rc::clone(&done);
       let wake_c = Rc::clone(&notify);
       spawn_local(async move {
         let extra = vec!["--daemon-idle".to_string(), "1".to_string()];
-        let conn = ensure_daemon_connected_with_exe(&bin_c, &sock_c, &extra).await;
-        if let Ok(mut stream) = conn
-          && send_ipc(&mut stream, &IpcReq::Ping).await.is_ok()
-          && let Ok(IpcResp::Pong { pid }) = recv_ipc(&mut stream).await
-        {
-          pid_c.borrow_mut().push(pid);
+        match ensure_daemon_connected_with_exe(&bin_c, &sock_c, &extra).await {
+          Ok(mut stream) => {
+            if let Err(e) = send_ipc(&mut stream, &IpcReq::Ping).await {
+              err_c.borrow_mut().push(format!("send_ipc: {e}"));
+            } else {
+              match recv_ipc(&mut stream).await {
+                Ok(IpcResp::Pong { pid }) => pid_c.borrow_mut().push(pid),
+                Ok(other) => err_c
+                  .borrow_mut()
+                  .push(format!("unexpected resp: {other:?}")),
+                Err(e) => err_c.borrow_mut().push(format!("recv_ipc: {e}")),
+              }
+            }
+          }
+          Err(e) => err_c.borrow_mut().push(format!("connect: {e}")),
         }
         done_c.set(done_c.get() + 1);
         wake_c.notify_one();
@@ -198,10 +244,28 @@ fn concurrent_5way_ipc_spawns_single_daemon() -> Result<()> {
       .detach();
     }
 
+    let deadline = Instant::now() + Duration::from_secs(15);
     while done.get() < 5 {
-      notify.notified().await;
+      let Some(remain) = deadline.checked_duration_since(Instant::now()) else {
+        panic!(
+          "concurrent_5way_ipc timed out; done={} pids={:?} errs={:?}",
+          done.get(),
+          pid_li.borrow(),
+          err_li.borrow()
+        );
+      };
+      if timeout(remain, notify.notified()).await.is_err() {
+        panic!(
+          "concurrent_5way_ipc notify timed out; done={} pids={:?} errs={:?}",
+          done.get(),
+          pid_li.borrow(),
+          err_li.borrow()
+        );
+      }
     }
 
+    let errs = err_li.borrow();
+    assert!(errs.is_empty(), "5way ipc errors: {errs:?}");
     let got_pid_li = pid_li.borrow().clone();
     assert_eq!(got_pid_li.len(), 5);
     let first = got_pid_li[0];

@@ -33,7 +33,7 @@ use qio::{
 use crate::{
   Error, Result,
   exec::{ExecEvent, ExecSession},
-  ipc::{IpcReq, IpcResp, SessionMode, daemon_lock_path, prepare_sock_dir, recv_ipc, send_ipc},
+  ipc::{IpcReq, IpcResp, SessionMode, prepare_sock_dir, recv_ipc, send_ipc},
   proto::{ExecFrameDecoder, ExecStreamFrame},
   pty::{PtyEvent, PtyReactor, PtySession, PtySpec},
 };
@@ -143,44 +143,39 @@ pub async fn run_daemon(
     usize::from(cfg.port_cnt).clamp(1, 8),
     cfg.loopback_ip,
   )?;
-  let (all_udp_li, pub_v4_port_li, pub_v6_port_li, priv_v4_port_li, priv_v6_port_li, boot_pool) =
-    if cfg.loopback_ip.is_none() {
-      let prep = prepare_dual_stack_punch(pool, SERVER_GLARE_NONCE, None).await;
-      let boot = SharedBootPool::from_prepared(&prep, tcp_v4_port, tcp_v6_port);
-      let p4 = local_port_li(&prep.pub_v4_li);
-      let p6 = local_port_li(&prep.pub_v6_li);
-      let r4 = local_port_li(&prep.priv_v4_li);
-      let r6 = local_port_li(&prep.priv_v6_li);
-      let mut all = Vec::new();
-      all.extend(prep.pub_v4_li);
-      all.extend(prep.pub_v6_li);
-      all.extend(prep.priv_v4_li);
-      all.extend(prep.priv_v6_li);
-      (all, p4, p6, r4, r6, boot)
-    } else {
-      let p4 = local_port_li(&pool.pub_v4_li);
-      let p6 = local_port_li(&pool.pub_v6_li);
-      let r4 = local_port_li(&pool.priv_v4_li);
-      let r6 = local_port_li(&pool.priv_v6_li);
-      let boot = SharedBootPool::from_parts(
-        BootPortSpec {
-          udp_v4_port_li: p4.clone(),
-          udp_v6_port_li: p6.clone(),
-          priv_v4_port_li: r4.clone(),
-          priv_v6_port_li: r6.clone(),
-          tcp_v4_port,
-          tcp_v6_port,
-        },
-        Default::default(),
-        Default::default(),
-      );
-      let mut all = Vec::new();
-      all.extend(pool.pub_v4_li);
-      all.extend(pool.pub_v6_li);
-      all.extend(pool.priv_v4_li);
-      all.extend(pool.priv_v6_li);
-      (all, p4, p6, r4, r6, boot)
-    };
+  let (all_udp_li, boot_pool) = if cfg.loopback_ip.is_none() {
+    let prep = prepare_dual_stack_punch(pool, SERVER_GLARE_NONCE, None).await;
+    let boot = SharedBootPool::from_prepared(&prep, tcp_v4_port, tcp_v6_port);
+    let mut all = Vec::new();
+    all.extend(prep.pub_v4_li);
+    all.extend(prep.pub_v6_li);
+    all.extend(prep.priv_v4_li);
+    all.extend(prep.priv_v6_li);
+    (all, boot)
+  } else {
+    let p4 = local_port_li(&pool.pub_v4_li);
+    let p6 = local_port_li(&pool.pub_v6_li);
+    let r4 = local_port_li(&pool.priv_v4_li);
+    let r6 = local_port_li(&pool.priv_v6_li);
+    let boot = SharedBootPool::from_parts(
+      BootPortSpec {
+        udp_v4_port_li: p4,
+        udp_v6_port_li: p6,
+        priv_v4_port_li: r4,
+        priv_v6_port_li: r6,
+        tcp_v4_port,
+        tcp_v6_port,
+      },
+      Default::default(),
+      Default::default(),
+    );
+    let mut all = Vec::new();
+    all.extend(pool.pub_v4_li);
+    all.extend(pool.pub_v6_li);
+    all.extend(pool.priv_v4_li);
+    all.extend(pool.priv_v6_li);
+    (all, boot)
+  };
 
   let mux = Rc::new(QioMpMux::new(all_udp_li, tcp_listener_li)?);
   let udp_port_li = mux.udp_port_li();
@@ -207,16 +202,8 @@ pub async fn run_daemon(
         if let Either::Left(()) = select(st.stop.aborted(), sleep(STUN_REFRESH_AGE)).await {
           break;
         }
-        let fresh = SharedBootPool::new(BootPortSpec {
-          udp_v4_port_li: pub_v4_port_li.clone(),
-          udp_v6_port_li: pub_v6_port_li.clone(),
-          priv_v4_port_li: priv_v4_port_li.clone(),
-          priv_v6_port_li: priv_v6_port_li.clone(),
-          tcp_v4_port,
-          tcp_v6_port,
-        })
-        .await;
-        *st.boot_pool.borrow_mut() = fresh;
+        let (snap, local_net) = SharedBootPool::fetch_refresh().await;
+        st.boot_pool.borrow_mut().apply_refresh(snap, local_net);
       }
     })
     .detach();
@@ -264,7 +251,6 @@ pub async fn run_daemon(
 
   let _ = accept_task.await;
   let _ = fs::remove_file(&cfg.sock_path);
-  let _ = fs::remove_file(daemon_lock_path(&cfg.sock_path));
   Ok(())
 }
 
@@ -532,6 +518,7 @@ async fn run_pty_session(
   let started_at = Instant::now();
   let mut last_contact = started_at;
   let mut exit_at: Option<Instant> = None;
+  let mut exit_force_pending = false;
   let mut established_exit_at: Option<Instant> = None;
   let mut pty_done = false;
 
@@ -575,19 +562,7 @@ async fn run_pty_session(
         match dgram {
           Some(raw) => {
             last_contact = Instant::now();
-            let mut r = Reader::new(&raw);
-            if let Ok(msg) = UserMsg::decode(&mut r) {
-              for act in host.on_user_msg(&msg) {
-                match act {
-                  UserAction::Input(bytes) => {
-                    let _ = pty.write(&bytes);
-                  }
-                  UserAction::Resize { col_cnt, row_cnt } => {
-                    let _ = pty.resize(col_cnt, row_cnt);
-                  }
-                }
-              }
-            }
+            dispatch_user_dgram(&raw, &mut host, &mut pty);
           }
           None => break,
         }
@@ -600,19 +575,7 @@ async fn run_pty_session(
         match evt {
           Either::Left(Some(raw)) => {
             last_contact = Instant::now();
-            let mut r = Reader::new(&raw);
-            if let Ok(msg) = UserMsg::decode(&mut r) {
-              for act in host.on_user_msg(&msg) {
-                match act {
-                  UserAction::Input(bytes) => {
-                    let _ = pty.write(&bytes);
-                  }
-                  UserAction::Resize { col_cnt, row_cnt } => {
-                    let _ = pty.resize(col_cnt, row_cnt);
-                  }
-                }
-              }
-            }
+            dispatch_user_dgram(&raw, &mut host, &mut pty);
           }
           Either::Left(None) => break,
           Either::Right(Some(PtyEvent::Output(bytes))) => {
@@ -631,6 +594,7 @@ async fn run_pty_session(
                 PtyEvent::Exit(code) => {
                   host.mark_exit(code, Instant::now());
                   exit_at = Some(Instant::now());
+                  exit_force_pending = true;
                   pty_done = true;
                   break;
                 }
@@ -640,6 +604,7 @@ async fn run_pty_session(
           Either::Right(Some(PtyEvent::Exit(code))) => {
             host.mark_exit(code, Instant::now());
             exit_at = Some(Instant::now());
+            exit_force_pending = true;
             pty_done = true;
           }
           Either::Right(None) => {
@@ -647,6 +612,7 @@ async fn run_pty_session(
             if exit_at.is_none() {
               host.mark_exit(0, Instant::now());
               exit_at = Some(Instant::now());
+              exit_force_pending = true;
             }
           }
         }
@@ -656,7 +622,8 @@ async fn run_pty_session(
     let now = Instant::now();
     last_contact = last_contact.max(handle.last_recv_at());
     if now.saturating_duration_since(last_contact) <= SILENCE_DISCONNECT {
-      let force = exit_at.is_some();
+      let force = exit_force_pending;
+      exit_force_pending = false;
       let st = handle.stats();
       let bw = if st.delivery_rate_bps > 0 {
         st.delivery_rate_bps
@@ -670,6 +637,22 @@ async fn run_pty_session(
     }
   }
   let _ = handle.close().await;
+}
+
+fn dispatch_user_dgram(raw: &[u8], host: &mut SspHost, pty: &mut PtySession) {
+  let mut r = Reader::new(raw);
+  if let Ok(msg) = UserMsg::decode(&mut r) {
+    for act in host.on_user_msg(&msg) {
+      match act {
+        UserAction::Input(bytes) => {
+          let _ = pty.write(&bytes);
+        }
+        UserAction::Resize { col_cnt, row_cnt } => {
+          let _ = pty.resize(col_cnt, row_cnt);
+        }
+      }
+    }
+  }
 }
 
 async fn drain_exec_peer_close(handle: &MuxSessionHandle, max_wait: Duration) {

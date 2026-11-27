@@ -804,7 +804,15 @@ fn strict_kex_rejects_pre_newkeys_ignore_and_validates_alias_hostname() -> Void 
       let mut out = MockCipher::none();
       let (res, _) = wr.write_all(out.seal(0, &[2, 0, 0, 0, 0])).await;
       res.expect("ignore");
-      let _ = rd.read(Vec::with_capacity(256)).await;
+      // Keep the write half open while draining until the client closes after rejecting SSH_MSG_IGNORE.
+      loop {
+        let (r, _) = rd.read(Vec::with_capacity(256)).await;
+        match r {
+          Ok(0) | Err(_) => break,
+          Ok(_) => {}
+        }
+      }
+      drop(wr);
     });
 
     let target = SshTarget {

@@ -418,17 +418,19 @@ struct FragAssembler {
   frag_cnt: u16,
   part_li: Vec<Option<Vec<u8>>>,
   got_cnt: u16,
+  total_bytes: usize,
 }
 
 impl FragAssembler {
   fn push(&mut self, pkt: &[u8]) -> Result<Option<Vec<u8>>> {
+    const MAX_FRAG_CNT: usize = MAX_PAYLOAD_BYTES.div_ceil(256);
     if pkt.len() < FRAG_HDR_LEN {
       return Err(Error::InvalidFrame);
     }
     let frame_num = u64::from_be_bytes(pkt[..8].try_into().map_err(|_| Error::InvalidFrame)?);
     let frag_idx = u16::from_be_bytes(pkt[8..10].try_into().map_err(|_| Error::InvalidFrame)?);
     let frag_cnt = u16::from_be_bytes(pkt[10..12].try_into().map_err(|_| Error::InvalidFrame)?);
-    if frag_cnt == 0 || frag_idx >= frag_cnt {
+    if frag_cnt == 0 || frag_idx >= frag_cnt || usize::from(frag_cnt) > MAX_FRAG_CNT {
       return Err(Error::InvalidFrame);
     }
     if frame_num < self.frame_num {
@@ -439,28 +441,34 @@ impl FragAssembler {
       self.frag_cnt = frag_cnt;
       self.part_li = vec![None; usize::from(frag_cnt)];
       self.got_cnt = 0;
+      self.total_bytes = 0;
+    } else if self.frag_cnt == 0 {
+      // Duplicate or retransmitted fragment for an already-completed frame.
+      return Ok(None);
     } else if frag_cnt != self.frag_cnt {
       return Err(Error::InvalidFrame);
     }
     let slot = &mut self.part_li[usize::from(frag_idx)];
     if slot.is_none() {
-      *slot = Some(pkt[FRAG_HDR_LEN..].to_vec());
+      let chunk = &pkt[FRAG_HDR_LEN..];
+      let next_total = self.total_bytes.saturating_add(chunk.len());
+      if next_total > MAX_PAYLOAD_BYTES {
+        return Err(Error::InvalidFrame);
+      }
+      self.total_bytes = next_total;
+      *slot = Some(chunk.to_vec());
       self.got_cnt += 1;
     }
     if self.got_cnt < self.frag_cnt {
       return Ok(None);
     }
-    let total: usize = self
-      .part_li
-      .iter()
-      .filter_map(|p| p.as_ref().map(Vec::len))
-      .sum();
-    let mut out = Vec::with_capacity(total);
+    let mut out = Vec::with_capacity(self.total_bytes);
     for chunk in self.part_li.drain(..).flatten() {
       out.extend_from_slice(&chunk);
     }
     self.frag_cnt = 0;
     self.got_cnt = 0;
+    self.total_bytes = 0;
     Ok(Some(out))
   }
 }
@@ -604,7 +612,9 @@ impl SspClient {
       self.snap_li.pop_front();
     }
     if self.snap_li.len() >= MAX_HOST_SNAPSHOT_CNT {
-      self.snap_li.pop_front();
+      // Keep the oldest retained anchor snapshot matching `SspHost` eviction when ACKs lag.
+      let evict = self.snap_li.len() / 2;
+      self.snap_li.remove(evict);
     }
     self.snap_li.push_back(Snapshot {
       num: frame.new_num,
@@ -651,8 +661,11 @@ fn encode_to_vec<T: Encode>(val: &T) -> Vec<u8> {
 
 fn fragment_payload(frame_num: u64, data: &[u8], max_dgram: usize) -> Vec<Bytes> {
   let body_cap = max_dgram.saturating_sub(FRAG_HDR_LEN).max(256);
-  let frag_cnt = data.len().div_ceil(body_cap).max(1) as u16;
-  let mut out = Vec::with_capacity(usize::from(frag_cnt));
+  let frag_cnt_usize = data.len().div_ceil(body_cap).max(1);
+  let Ok(frag_cnt) = u16::try_from(frag_cnt_usize) else {
+    return Vec::new();
+  };
+  let mut out = Vec::with_capacity(frag_cnt_usize);
   for (idx, chunk) in data.chunks(body_cap).enumerate() {
     let mut pkt = Vec::with_capacity(FRAG_HDR_LEN + chunk.len());
     pkt.extend_from_slice(&frame_num.to_be_bytes());

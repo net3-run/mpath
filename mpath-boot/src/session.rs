@@ -395,9 +395,12 @@ pub async fn run_mux_sym_server_punch(
   ) else {
     return;
   };
+  const SYM_PROBE_CTR_BASE: u64 = 1u64 << 60;
   let carrier = ObfsCarrier::server(key);
-  let mut wrapped_li: Vec<ObfsLink<QioLink, SlabPage>> =
-    udp_li.into_iter().map(|l| carrier.wrap_udp(l)).collect();
+  let mut wrapped_li: Vec<ObfsLink<QioLink, SlabPage>> = udp_li
+    .into_iter()
+    .map(|l| carrier.wrap_udp(l).with_tx_ctr(SYM_PROBE_CTR_BASE))
+    .collect();
   let host = carrier.make_host();
   let signal = NoopSignal;
   let pctx = PunchContext::new(&host, &signal, key.session_id(), srv_v4, cli_v4, dur);

@@ -141,7 +141,7 @@ fn main() -> aok::Result<()> {
 - `--workers <N>`：计算线程数量，`0` 为自动分配。
 - `--no-pin`：关闭 CPU 绑核亲和性。
 - `--cc <MODE>`：拥塞控制模式，可选 `highspeed`、`smooth`、`balanced`，默认 `highspeed`。
-- `--compress <LEVEL>`：`zstd` 压缩级别，可选 `auto`、`off`、`fastest`、`fast`、`balanced`、`strong`，默认 `auto`。
+- `--compress <LEVEL>`：`zstd` 压缩级别，可选 `auto`、`off`、`ultrafast`、`superfast`、`fastest`、`fast`、`balanced`、`strong`、`high`，默认 `auto`。
 - `--subdir <PATH>`：将同步范围限制在相对子目录内。
 - `--no-gitignore`：不读取 `.gitignore` 过滤规则。
 - `--ignore-file <PATH>`：指定自定义忽略规则文件。

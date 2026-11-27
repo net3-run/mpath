@@ -488,6 +488,13 @@ pub(crate) fn flush_dgram<S: TxSink>(
     return;
   }
   let mut ack = AckFrame::new(0, 0, 0);
+  let max_live_mtu = session
+    .path_li
+    .iter()
+    .filter(|p| p.state.is_live())
+    .map(|p| usize::from(p.mtu).min(usize::from(session.peer_mtu())))
+    .max()
+    .unwrap_or(0);
   for _ in 0..TX_PKT_MAX {
     if txo.blocked() {
       return;
@@ -497,6 +504,10 @@ pub(crate) fn flush_dgram<S: TxSink>(
     };
     let body_len = 3 + data.len();
     let need = HEADER_LEN + body_len;
+    if max_live_mtu > 0 && max_live_mtu < need {
+      session.pending_dgram.pop_front();
+      continue;
+    }
     let Some(path_id) = best_path(session, StreamClass::Control, need, now, budget, false) else {
       return;
     };
@@ -695,16 +706,16 @@ fn send_lane<S: TxSink>(
     .is_some();
 
   if !emitted {
-    let orig_seq = session.path_li[path_id].next_seq();
+    // Packet never left the wire; re-enqueue with fresh sequence semantics so no SkipSeq hole is emitted.
     session.rtx_li.push_back(RtxJob {
       kind: PacketKind::Data,
       class,
       body: sent_body,
       try_cnt: 0,
       home: path_id,
-      orig_seq,
-      fresh_seq: false,
-      retire_orig: true,
+      orig_seq: 0,
+      fresh_seq: true,
+      retire_orig: false,
     });
     return false;
   }

@@ -566,7 +566,7 @@ async fn run_connected_client(
   }
 }
 
-fn spawn_stdin_reader() -> AsyncRx<mpsc::Ring<Option<Bytes>>> {
+fn spawn_stdin_reader() -> Result<AsyncRx<mpsc::Ring<Option<Bytes>>>> {
   let (tx, rx) = mpsc::bounded_block_async(128);
   thread::Builder::new()
     .name("bbb-stdin-rx".into())
@@ -586,9 +586,8 @@ fn spawn_stdin_reader() -> AsyncRx<mpsc::Ring<Option<Bytes>>> {
           }
         }
       }
-    })
-    .expect("spawn stdin reader thread");
-  rx
+    })?;
+  Ok(rx)
 }
 
 async fn run_pty_client(
@@ -610,7 +609,7 @@ async fn run_pty_client(
   let _ = stdout.write_all(b"\x1b[?1049h\x1b[2J\x1b[H");
   let _ = stdout.flush();
 
-  let stdin_rx = spawn_stdin_reader();
+  let stdin_rx = spawn_stdin_reader()?;
   let (win_tx, win_rx) = mpsc::bounded_async(16);
   spawn_local(watch_window_resize(win_tx)).detach();
 
@@ -618,6 +617,7 @@ async fn run_pty_client(
   let mut pred = PredictionEngine::new(predict_mode);
   let mut prev_view = Screen::new(col_cnt, row_cnt);
   let mut has_prev_view = false;
+  let mut ansi_buf = Vec::with_capacity(4096);
   let mut ever_alt_screen = false;
   let mut ctrl_prefix_pending = false;
   let mut last_hb = Instant::now();
@@ -657,6 +657,7 @@ async fn run_pty_client(
         &mut stdout,
         &mut prev_view,
         &mut has_prev_view,
+        &mut ansi_buf,
         ssp.screen(),
         &pred,
         Some(&StatusBanner {
@@ -691,6 +692,7 @@ async fn run_pty_client(
               &mut stdout,
               &mut prev_view,
               &mut has_prev_view,
+              &mut ansi_buf,
               ssp.screen(),
               &pred,
               None,
@@ -704,6 +706,7 @@ async fn run_pty_client(
               &mut stdout,
               &mut prev_view,
               &mut has_prev_view,
+              &mut ansi_buf,
               ssp.screen(),
               &pred,
               None,
@@ -750,6 +753,7 @@ async fn run_pty_client(
               &mut stdout,
               &mut prev_view,
               &mut has_prev_view,
+              &mut ansi_buf,
               ssp.screen(),
               &pred,
               banner.as_ref(),
@@ -774,6 +778,7 @@ async fn run_pty_client(
           &mut stdout,
           &mut prev_view,
           &mut has_prev_view,
+          &mut ansi_buf,
           ssp.screen(),
           &pred,
           Some(b),
@@ -784,6 +789,7 @@ async fn run_pty_client(
         &mut stdout,
         &mut prev_view,
         &mut has_prev_view,
+        &mut ansi_buf,
         ssp.screen(),
         &pred,
         None,
@@ -832,20 +838,26 @@ fn render_to_stdout(
   stdout: &mut io::Stdout,
   prev_view: &mut Screen,
   has_prev: &mut bool,
+  ansi_buf: &mut Vec<u8>,
   base: &Screen,
   pred: &PredictionEngine,
   banner_opt: Option<&StatusBanner>,
 ) {
-  let mut next_view = base.clone();
-  pred.apply_overlay(&mut next_view, banner_opt, Instant::now());
-  let mut ansi = Vec::with_capacity(4096);
+  ansi_buf.clear();
   let prev_ref = (*has_prev).then_some(&*prev_view);
-  render_ansi(prev_ref, &next_view, &mut ansi);
-  if !ansi.is_empty() {
-    let _ = stdout.write_all(&ansi);
+  if pred.has_overlay(base, banner_opt) {
+    let mut next_view = base.clone();
+    pred.apply_overlay(&mut next_view, banner_opt, Instant::now());
+    render_ansi(prev_ref, &next_view, ansi_buf);
+    *prev_view = next_view;
+  } else {
+    render_ansi(prev_ref, base, ansi_buf);
+    prev_view.clone_from(base);
+  }
+  if !ansi_buf.is_empty() {
+    let _ = stdout.write_all(ansi_buf);
     let _ = stdout.flush();
   }
-  *prev_view = next_view;
   *has_prev = true;
 }
 
@@ -856,7 +868,7 @@ async fn run_exec_client(
   tcp_sa_li: Vec<SocketAddr>,
 ) -> Result<i32> {
   let in_stream = conn.open_stream(StreamClass::Highspeed, true).await?;
-  let stdin_rx = spawn_stdin_reader();
+  let stdin_rx = spawn_stdin_reader()?;
   let mut stdout = io::stdout();
   let mut stderr = io::stderr();
   let mut decoder = ExecFrameDecoder::default();

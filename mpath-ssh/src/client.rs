@@ -2,7 +2,7 @@ use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
   future::{Future, poll_fn},
-  net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
+  net::{IpAddr, SocketAddr, ToSocketAddrs},
   pin::Pin,
   rc::Rc,
   task::{Poll, Waker},
@@ -163,13 +163,12 @@ impl SshClient {
           None,
           Some(target.host_key_policy),
         );
-        let stream = bridge_direct_tcpip(cur_jump, &hop_target.hostname, hop_target.port).await?;
-        let peer_ip = hop_target.hostname.parse::<IpAddr>().unwrap_or_else(|_| {
-          first_target
-            .hostname
-            .parse::<IpAddr>()
-            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        });
+        let stream =
+          bridge_direct_tcpip(Rc::clone(&cur_jump), &hop_target.hostname, hop_target.port).await?;
+        let peer_ip = hop_target
+          .hostname
+          .parse::<IpAddr>()
+          .unwrap_or_else(|_| cur_jump.remote_ip());
         cur_jump =
           Rc::new(Self::connect_stream_with_peer_ip(stream, peer_ip, &hop_target, auth).await?);
       }
@@ -436,8 +435,7 @@ struct ChanState {
 
 impl ChanState {
   fn wake_writers(&mut self) {
-    let waiter_li: Vec<Waker> = self.win_waiter_li.drain(..).collect();
-    for w in waiter_li {
+    while let Some(w) = self.win_waiter_li.pop_front() {
       w.wake();
     }
   }

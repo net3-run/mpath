@@ -1,7 +1,8 @@
+#[cfg(unix)]
+use std::io::Write;
 use std::{
   cell::Cell,
   env, fs,
-  io::Write,
   iter::repeat_n,
   net::{IpAddr, Ipv4Addr, SocketAddr},
   path::{Path, PathBuf},
@@ -645,9 +646,9 @@ fn e2e_5_lossy_15pct_150ms_ssp_prediction_and_ctrl_c() -> Result<()> {
     assert_eq!(row0, "xyz");
     assert_ne!(view.active_row_li()[0].cell_li[0].attr & attr::UNDERLINE, 0);
 
-    // Clear line and verify Ctrl-C interrupts noisy output without HoL stalling.
+    // End the dummy `xyz` line and verify Ctrl-C interrupts noisy output without HoL stalling.
     let spam_cmd = if cfg!(windows) {
-      "\x1bwhile ($true) { Write-Output ('SPAM:' + 'line') }\r"
+      "\rwhile ($true) { Write-Output ('SPAM:' + 'line') }\r"
     } else {
       "\x15while true; do echo SPAM:$(echo line); done\n"
     };

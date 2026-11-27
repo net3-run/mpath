@@ -352,63 +352,66 @@ impl PredictionEngine {
     let mut mismatch = false;
     let mut any_glitch = false;
 
-    // Retire confirmed or mismatched cell predictions.
-    let mut kept_cell_li = VecDeque::with_capacity(self.cell_li.len());
-    while let Some(pred) = self.cell_li.pop_front() {
+    if self.cell_li.is_empty() && self.cursor_li.is_empty() {
+      return;
+    }
+
+    // Retire confirmed or mismatched cell predictions in-place.
+    self.cell_li.retain(|pred| {
       let age = now.saturating_duration_since(pred.created_at);
       if age >= GLITCH_THRESHOLD {
         any_glitch = true;
       }
       if pred.row >= base.rows || pred.col >= base.cols {
         mismatch = true;
-        continue;
+        return false;
       }
       let actual = &row_li[usize::from(pred.row)].cell_li[usize::from(pred.col)];
-      if echo_ack >= pred.expire_seq {
-        let matched = if pred.blank {
-          actual.ch == ' '
-        } else {
-          actual.ch == pred.ch
-        };
-        if matched {
-          if pred.epoch > self.confirmed_epoch {
-            self.confirmed_epoch = pred.epoch;
-          }
-          if self.glitch_trigger > 0
-            && self
-              .last_quick_confirm
-              .is_none_or(|t| now.saturating_duration_since(t) >= GLITCH_REPAIR_MIN_INTERVAL)
-          {
-            self.last_quick_confirm = Some(now);
-            self.glitch_trigger = self.glitch_trigger.saturating_sub(1);
-          }
-        } else {
-          mismatch = true;
+      if echo_ack < pred.expire_seq {
+        return true;
+      }
+      let matched = if pred.blank {
+        actual.ch == ' '
+      } else {
+        actual.ch == pred.ch
+      };
+      if matched {
+        if pred.epoch > self.confirmed_epoch {
+          self.confirmed_epoch = pred.epoch;
+        }
+        if self.glitch_trigger > 0
+          && self
+            .last_quick_confirm
+            .is_none_or(|t| now.saturating_duration_since(t) >= GLITCH_REPAIR_MIN_INTERVAL)
+        {
+          self.last_quick_confirm = Some(now);
+          self.glitch_trigger = self.glitch_trigger.saturating_sub(1);
         }
       } else {
-        kept_cell_li.push_back(pred);
+        mismatch = true;
       }
-    }
-    self.cell_li = kept_cell_li;
+      false
+    });
 
-    let mut kept_cursor_li = VecDeque::with_capacity(self.cursor_li.len());
-    while let Some(cur) = self.cursor_li.pop_front() {
+    let mut confirmed_cursor_opt: Option<(u16, u16)> = None;
+    self.cursor_li.retain(|cur| {
       if now.saturating_duration_since(cur.created_at) >= GLITCH_THRESHOLD {
         any_glitch = true;
       }
-      if echo_ack >= cur.expire_seq {
-        if cur.row == base.cursor.row && cur.col == base.cursor.col {
-          if cur.epoch > self.confirmed_epoch {
-            self.confirmed_epoch = cur.epoch;
-          }
-        } else {
-          mismatch = true;
-        }
-      } else {
-        kept_cursor_li.push_back(cur);
+      if echo_ack < cur.expire_seq {
+        return true;
       }
+      if cur.epoch > self.confirmed_epoch {
+        self.confirmed_epoch = cur.epoch;
+      }
+      confirmed_cursor_opt = Some((cur.row, cur.col));
+      false
+    });
+    if let Some((row, col)) = confirmed_cursor_opt
+      && (row != base.cursor.row || col != base.cursor.col)
+    {
+      mismatch = true;
     }
-    self.cursor_li = kept_cursor_li;
 
     if any_glitch {
       self.glitch_trigger = GLITCH_REPAIR_CNT;
@@ -421,17 +424,33 @@ impl PredictionEngine {
     }
   }
 
+  fn can_overlay_predictions(&self, screen: &Screen) -> bool {
+    self.is_active()
+      && (self.mode == PredictMode::Experimental
+        || (!screen.is_alt_screen()
+          && !screen.has_mode(term_mode::APP_CURSOR)
+          && screen.kbd_flags() == 0))
+  }
+
+  /// Returns whether applying predictions or status banner would mutate `base`.
+  #[must_use]
+  pub fn has_overlay(&self, base: &Screen, banner_opt: Option<&StatusBanner>) -> bool {
+    banner_opt.is_some()
+      || (self.can_overlay_predictions(base)
+        && (!self.cell_li.is_empty() || !self.cursor_li.is_empty()))
+  }
+
   /// Renders active confirmed-epoch predictions and optional network status bar onto `view`.
   pub fn apply_overlay(&self, view: &mut Screen, banner_opt: Option<&StatusBanner>, now: Instant) {
-    if self.is_active()
-      && (self.mode == PredictMode::Experimental
-        || (!view.is_alt_screen()
-          && !view.has_mode(term_mode::APP_CURSOR)
-          && view.kbd_flags() == 0))
-    {
+    if self.can_overlay_predictions(view) {
       let cols = view.cols;
       let rows_len = view.rows;
       let confirmed_epoch = self.confirmed_epoch;
+      let rev = if self.cell_li.is_empty() {
+        0
+      } else {
+        view.next_gen()
+      };
       for pred in &self.cell_li {
         if pred.epoch > confirmed_epoch + 1 {
           continue;
@@ -455,6 +474,7 @@ impl PredictionEngine {
         } else {
           row.cell_li[c] = Cell::new(pred.ch, cur_cell.fg, cur_cell.bg, new_attr, 1);
         }
+        row.rev = rev;
       }
       if let Some(cur) = self.cursor_li.back()
         && cur.epoch <= confirmed_epoch + 1
@@ -474,8 +494,10 @@ impl PredictionEngine {
       let fg = Color::indexed(7).0;
       let bg = Color::indexed(4).0;
       let bar_attr = attr::BOLD;
+      let rev = view.next_gen();
       let row = &mut view.active_row_li_mut()[0];
       row.cell_li.fill(Cell::blank_with(fg, bg, bar_attr));
+      row.rev = rev;
       let mut col = 0usize;
       for ch in banner.text.chars() {
         let w = ch.width().unwrap_or(0);

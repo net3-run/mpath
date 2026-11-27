@@ -37,6 +37,11 @@ workspace = true
 name = "cli_helper"
 harness = false
 
+[[bench]]
+name = "bbb_bench"
+path = "bench/main.rs"
+harness = false
+
 [dev-dependencies]
 aes-gcm = "0.10.3"
 aok = "0.1.18"

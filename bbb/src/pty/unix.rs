@@ -1,3 +1,5 @@
+#[cfg(not(target_os = "linux"))]
+use std::ffi::CStr;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::mem::zeroed;
 use std::{
@@ -7,19 +9,27 @@ use std::{
   ffi::CString,
   io::{Error as IoError, ErrorKind},
   os::fd::RawFd,
+  path::Path,
   ptr,
+  rc::Rc,
   sync::mpsc::{Receiver, Sender, channel},
   thread::{self, JoinHandle},
   time::Duration,
 };
 
 use bytes::Bytes;
+#[cfg(target_os = "linux")]
+use libc::TIOCGPTN;
+#[cfg(target_os = "macos")]
+use libc::TIOCPTYGNAME;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+use libc::ptsname;
 use libc::{
-  _exit, EAGAIN, EBADF, EINTR, EIO, EWOULDBLOCK, F_SETFD, F_SETFL, FD_CLOEXEC, O_NOCTTY,
-  O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, SIGHUP, SIGKILL, TIOCSCTTY,
-  TIOCSWINSZ, WEXITSTATUS, WIFEXITED, WIFSIGNALED, WNOHANG, WTERMSIG, c_int, c_void, close, dup2,
-  execvp, fcntl, fork, grantpt, ioctl, kill, open, pipe, poll, pollfd, posix_openpt, read, setenv,
-  setsid, unlockpt, waitpid, winsize, write,
+  _exit, EAGAIN, EBADF, EINTR, EIO, EWOULDBLOCK, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC,
+  O_NOCTTY, O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, SIGHUP, SIGKILL,
+  TIOCSCTTY, TIOCSWINSZ, WEXITSTATUS, WIFEXITED, WIFSIGNALED, WNOHANG, WTERMSIG, c_char, c_int,
+  c_void, close, dup2, execve, fcntl, fork, grantpt, ioctl, kill, open, pipe, poll, pollfd,
+  posix_openpt, read, setsid, unlockpt, waitpid, winsize, write,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use libc::{IUTF8, TCSANOW, tcgetattr, tcsetattr, termios};
@@ -64,11 +74,43 @@ struct PollSlot {
   eof_seen: bool,
 }
 
-pub(super) struct ImpReactor {
+struct ImpReactorInner {
   cmd_tx: Sender<PollCmd>,
   wake_wr: RawFd,
-  next_id: Cell<u64>,
   thread_opt: Option<JoinHandle<()>>,
+}
+
+impl ImpReactorInner {
+  fn send_cmd(&self, cmd: PollCmd) {
+    let _ = self.cmd_tx.send(cmd);
+    self.wake();
+  }
+
+  fn wake(&self) {
+    let b = [1u8; 1];
+    // SAFETY: `wake_wr` stays open until `ImpReactorInner::drop` joins the poller thread.
+    unsafe {
+      let _ = write(self.wake_wr, b.as_ptr().cast::<c_void>(), 1);
+    }
+  }
+}
+
+impl Drop for ImpReactorInner {
+  fn drop(&mut self) {
+    self.send_cmd(PollCmd::Shutdown);
+    if let Some(h) = self.thread_opt.take() {
+      let _ = h.join();
+    }
+    // SAFETY: poller thread finished and closed `wake_rd`; `wake_wr` is ours to close.
+    unsafe {
+      let _ = close(self.wake_wr);
+    }
+  }
+}
+
+pub(super) struct ImpReactor {
+  inner: Rc<ImpReactorInner>,
+  next_id: Cell<u64>,
 }
 
 impl ImpReactor {
@@ -90,20 +132,13 @@ impl ImpReactor {
       .map_err(Error::Io)?;
 
     Ok(Self {
-      cmd_tx,
-      wake_wr,
+      inner: Rc::new(ImpReactorInner {
+        cmd_tx,
+        wake_wr,
+        thread_opt: Some(handle),
+      }),
       next_id: Cell::new(1),
-      thread_opt: Some(handle),
     })
-  }
-
-  fn send_cmd(&self, cmd: PollCmd) {
-    let _ = self.cmd_tx.send(cmd);
-    let b = [1u8; 1];
-    // SAFETY: `wake_wr` is a live non-blocking pipe write fd owned by `ImpReactor`.
-    unsafe {
-      let _ = write(self.wake_wr, b.as_ptr().cast::<c_void>(), 1);
-    }
   }
 
   pub(super) fn spawn(&self, spec: &PtySpec<'_>) -> Result<ImpSession> {
@@ -114,7 +149,7 @@ impl ImpReactor {
     self.next_id.set(id.wrapping_add(1));
 
     let (tx, rx) = mpsc::bounded_block_async(EVT_CAP);
-    self.send_cmd(PollCmd::Add {
+    self.inner.send_cmd(PollCmd::Add {
       id,
       fd: master_fd,
       pid,
@@ -124,43 +159,20 @@ impl ImpReactor {
     Ok(ImpSession {
       id,
       rx,
-      cmd_tx: self.cmd_tx.clone(),
-      wake_wr: self.wake_wr,
+      inner: Rc::clone(&self.inner),
       closed: false,
     })
-  }
-}
-
-impl Drop for ImpReactor {
-  fn drop(&mut self) {
-    self.send_cmd(PollCmd::Shutdown);
-    if let Some(h) = self.thread_opt.take() {
-      let _ = h.join();
-    }
-    // SAFETY: poller thread finished and closed `wake_rd`; `wake_wr` is ours to close.
-    unsafe {
-      let _ = close(self.wake_wr);
-    }
   }
 }
 
 pub(super) struct ImpSession {
   id: u64,
   rx: AsyncRx<mpsc::Ring<PtyEvent>>,
-  cmd_tx: Sender<PollCmd>,
-  wake_wr: RawFd,
+  inner: Rc<ImpReactorInner>,
   closed: bool,
 }
 
 impl ImpSession {
-  fn wake(&self) {
-    let b = [1u8; 1];
-    // SAFETY: `wake_wr` remains valid while `PtyReactor` is alive (and `write` handles EBADF safely if reactor dropped first).
-    unsafe {
-      let _ = write(self.wake_wr, b.as_ptr().cast::<c_void>(), 1);
-    }
-  }
-
   pub(super) fn write(&mut self, data: &[u8]) -> Result<()> {
     if self.closed {
       return Err(Error::Closed);
@@ -169,13 +181,14 @@ impl ImpSession {
       return Ok(());
     }
     self
+      .inner
       .cmd_tx
       .send(PollCmd::Write {
         id: self.id,
         data: data.to_vec(),
       })
       .map_err(|_| Error::Closed)?;
-    self.wake();
+    self.inner.wake();
     Ok(())
   }
 
@@ -184,6 +197,7 @@ impl ImpSession {
       return Err(Error::Closed);
     }
     self
+      .inner
       .cmd_tx
       .send(PollCmd::Resize {
         id: self.id,
@@ -191,7 +205,7 @@ impl ImpSession {
         row_cnt,
       })
       .map_err(|_| Error::Closed)?;
-    self.wake();
+    self.inner.wake();
     Ok(())
   }
 
@@ -206,11 +220,10 @@ impl ImpSession {
   pub(super) fn terminate(&mut self) {
     if !self.closed {
       self.closed = true;
-      let _ = self.cmd_tx.send(PollCmd::Remove {
+      self.inner.send_cmd(PollCmd::Remove {
         id: self.id,
         terminate: true,
       });
-      self.wake();
     }
   }
 }
@@ -224,11 +237,11 @@ impl Drop for ImpSession {
 fn set_nonblock_cloexec(fd: RawFd) -> Result<()> {
   // SAFETY: valid file descriptor passed to standard fcntl F_SETFD/F_SETFL.
   unsafe {
-    let flags = fcntl(fd, libc::F_GETFL);
+    let flags = fcntl(fd, F_GETFL);
     if flags >= 0 {
       let _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
-    let fd_flags = fcntl(fd, libc::F_GETFD);
+    let fd_flags = fcntl(fd, F_GETFD);
     if fd_flags >= 0 {
       let _ = fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
     }
@@ -269,7 +282,7 @@ fn open_pty_pair() -> Result<(RawFd, CString)> {
 fn slave_pts_path(master: RawFd) -> Result<CString> {
   let mut ptn: c_int = 0;
   // SAFETY: `TIOCGPTN` writes the integer slave pty index on Linux.
-  if unsafe { ioctl(master, libc::TIOCGPTN, &raw mut ptn) } < 0 {
+  if unsafe { ioctl(master, TIOCGPTN, &raw mut ptn) } < 0 {
     return Err(Error::Io(IoError::last_os_error()));
   }
   CString::new(format!("/dev/pts/{ptn}")).map_err(|e| Error::Pty(e.to_string()))
@@ -277,10 +290,9 @@ fn slave_pts_path(master: RawFd) -> Result<CString> {
 
 #[cfg(target_os = "macos")]
 fn slave_pts_path(master: RawFd) -> Result<CString> {
-  use std::ffi::CStr;
-  let mut buf = [0 as libc::c_char; 128];
+  let mut buf = [0 as c_char; 128];
   // SAFETY: `TIOCPTYGNAME` writes NUL-terminated slave device path into 128-byte buffer on macOS.
-  if unsafe { ioctl(master, libc::TIOCPTYGNAME as _, buf.as_mut_ptr()) } < 0 {
+  if unsafe { ioctl(master, TIOCPTYGNAME as _, buf.as_mut_ptr()) } < 0 {
     return Err(Error::Io(IoError::last_os_error()));
   }
   let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
@@ -289,22 +301,45 @@ fn slave_pts_path(master: RawFd) -> Result<CString> {
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn slave_pts_path(master: RawFd) -> Result<CString> {
-  use std::ffi::CStr;
   // SAFETY: fallback POSIX ptsname.
-  let ptr = unsafe { libc::ptsname(master) };
+  let ptr = unsafe { ptsname(master) };
   if ptr.is_null() {
     return Err(Error::Io(IoError::last_os_error()));
   }
   Ok(unsafe { CStr::from_ptr(ptr) }.to_owned())
 }
 
+fn resolve_exec_path(bin: &str) -> String {
+  if bin.contains('/') || Path::new(bin).is_absolute() {
+    return bin.to_string();
+  }
+  if let Some(path_var) = env::var_os("PATH") {
+    for dir in env::split_paths(&path_var) {
+      let cand = dir.join(bin);
+      if cand.is_file() {
+        return cand.to_string_lossy().into_owned();
+      }
+    }
+  }
+  bin.to_string()
+}
+
 fn spawn_pty_child(master_fd: RawFd, slave_path: &CString, spec: &PtySpec<'_>) -> Result<c_int> {
   let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+  let exec_path = resolve_exec_path(&shell);
+  let exec_c = CString::new(exec_path.as_str()).map_err(|e| Error::Pty(e.to_string()))?;
   let shell_c = CString::new(shell.as_str()).map_err(|e| Error::Pty(e.to_string()))?;
-  let term_key = CString::new("TERM").map_err(|e| Error::Pty(e.to_string()))?;
-  let term_val = CString::new(spec.term).map_err(|e| Error::Pty(e.to_string()))?;
-  let colorterm_key = CString::new("COLORTERM").map_err(|e| Error::Pty(e.to_string()))?;
-  let colorterm_val = CString::new("truecolor").map_err(|e| Error::Pty(e.to_string()))?;
+
+  // Pre-build child environment before `fork` so the child only invokes async-signal-safe `execve`.
+  let mut env_c_li: Vec<CString> = env::vars()
+    .filter(|(k, _)| k != "TERM" && k != "COLORTERM")
+    .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())
+    .collect();
+  env_c_li
+    .push(CString::new(format!("TERM={}", spec.term)).map_err(|e| Error::Pty(e.to_string()))?);
+  env_c_li.push(CString::new("COLORTERM=truecolor").map_err(|e| Error::Pty(e.to_string()))?);
+  let mut envp_ptr_li: Vec<*const c_char> = env_c_li.iter().map(|c| c.as_ptr()).collect();
+  envp_ptr_li.push(ptr::null());
 
   let mut arg_c_li: Vec<CString> = Vec::new();
   if spec.cmd_li.is_empty() {
@@ -316,12 +351,12 @@ fn spawn_pty_child(master_fd: RawFd, slave_path: &CString, spec: &PtySpec<'_>) -
     let login_argv0 = CString::new(format!("-{base}")).map_err(|e| Error::Pty(e.to_string()))?;
     arg_c_li.push(login_argv0);
   } else {
-    arg_c_li.push(shell_c.clone());
+    arg_c_li.push(shell_c);
     arg_c_li.push(CString::new("-c").map_err(|e| Error::Pty(e.to_string()))?);
     let joined = spec.cmd_li.join(" ");
     arg_c_li.push(CString::new(joined).map_err(|e| Error::Pty(e.to_string()))?);
   }
-  let mut argv_ptr_li: Vec<*const libc::c_char> = arg_c_li.iter().map(|c| c.as_ptr()).collect();
+  let mut argv_ptr_li: Vec<*const c_char> = arg_c_li.iter().map(|c| c.as_ptr()).collect();
   argv_ptr_li.push(ptr::null());
 
   let ws = winsize {
@@ -337,7 +372,7 @@ fn spawn_pty_child(master_fd: RawFd, slave_path: &CString, spec: &PtySpec<'_>) -
     return Err(Error::Io(IoError::last_os_error()));
   }
   if pid == 0 {
-    // SAFETY: child process setup: new session, open slave PTY as controlling tty, dup2 stdio, set winsize & TERM, exec shell.
+    // SAFETY: child process setup using strictly async-signal-safe syscalls after `fork()`.
     unsafe {
       let _ = close(master_fd);
       if setsid() < 0 {
@@ -363,9 +398,7 @@ fn spawn_pty_child(master_fd: RawFd, slave_path: &CString, spec: &PtySpec<'_>) -
       if slave_fd > 2 {
         let _ = close(slave_fd);
       }
-      let _ = setenv(term_key.as_ptr(), term_val.as_ptr(), 1);
-      let _ = setenv(colorterm_key.as_ptr(), colorterm_val.as_ptr(), 1);
-      let _ = execvp(shell_c.as_ptr(), argv_ptr_li.as_ptr());
+      let _ = execve(exec_c.as_ptr(), argv_ptr_li.as_ptr(), envp_ptr_li.as_ptr());
       _exit(127);
     }
   }
@@ -375,17 +408,22 @@ fn spawn_pty_child(master_fd: RawFd, slave_path: &CString, spec: &PtySpec<'_>) -
 fn wait_child_status(pid: c_int, block: bool) -> Option<i32> {
   let mut status: c_int = 0;
   let opt = if block { 0 } else { WNOHANG };
-  // SAFETY: `pid` is a valid direct child spawned by `fork()`.
-  let res = unsafe { waitpid(pid, &raw mut status, opt) };
-  if res != pid {
-    return None;
-  }
-  if WIFEXITED(status) {
-    Some(WEXITSTATUS(status))
-  } else if WIFSIGNALED(status) {
-    Some(128 + WTERMSIG(status))
-  } else {
-    Some(1)
+  loop {
+    // SAFETY: `pid` is a valid direct child spawned by `fork()`.
+    let res = unsafe { waitpid(pid, &raw mut status, opt) };
+    if res < 0 && IoError::last_os_error().raw_os_error() == Some(EINTR) {
+      continue;
+    }
+    if res != pid {
+      return None;
+    }
+    if WIFEXITED(status) {
+      return Some(WEXITSTATUS(status));
+    }
+    if WIFSIGNALED(status) {
+      return Some(128 + WTERMSIG(status));
+    }
+    return Some(1);
   }
 }
 
@@ -406,18 +444,32 @@ fn reap_slot(mut slot: PollSlot, terminate: bool) {
     }
   } else {
     flush_slot_pending(&mut slot, 50);
-    if let Some(code) =
-      wait_child_status(slot.pid, false).or_else(|| wait_child_status(slot.pid, true))
-    {
-      let mut evt = Some(PtyEvent::Exit(code));
-      for _ in 0..25 {
-        let Some(e) = evt.take() else { break };
-        match slot.tx.try_send(e) {
-          Ok(()) | Err(TrySendErr::Closed(_)) => break,
-          Err(TrySendErr::Full(returned)) => {
-            evt = Some(returned);
-            thread::sleep(Duration::from_millis(2));
-          }
+    // Bound wait to a short non-blocking poll so one background orphan never freezes the shared poller.
+    let mut code_opt = wait_child_status(slot.pid, false);
+    if code_opt.is_none() {
+      for _ in 0..5 {
+        thread::sleep(Duration::from_millis(2));
+        code_opt = wait_child_status(slot.pid, false);
+        if code_opt.is_some() {
+          break;
+        }
+      }
+    }
+    let code = code_opt.unwrap_or_else(|| {
+      // SAFETY: PTY slave is closed; signal child process group so exiting state converges promptly.
+      unsafe {
+        let _ = kill(-slot.pid, SIGHUP);
+      }
+      wait_child_status(slot.pid, false).unwrap_or(0)
+    });
+    let mut evt = Some(PtyEvent::Exit(code));
+    for _ in 0..25 {
+      let Some(e) = evt.take() else { break };
+      match slot.tx.try_send(e) {
+        Ok(()) | Err(TrySendErr::Closed(_)) => break,
+        Err(TrySendErr::Full(returned)) => {
+          evt = Some(returned);
+          thread::sleep(Duration::from_millis(2));
         }
       }
     }
@@ -449,6 +501,7 @@ fn flush_slot_pending(slot: &mut PollSlot, max_spins: usize) {
 fn poll_loop(wake_rd: RawFd, cmd_rx: Receiver<PollCmd>) {
   let mut slot_li: Vec<PollSlot> = Vec::new();
   let mut pfd_li: Vec<pollfd> = Vec::new();
+  let mut remove_idx_li: Vec<usize> = Vec::new();
   let mut read_buf = [0u8; READ_CHUNK];
   let mut wake_drain = [0u8; 64];
 
@@ -562,7 +615,7 @@ fn poll_loop(wake_rd: RawFd, cmd_rx: Receiver<PollCmd>) {
       }
     }
 
-    let mut remove_idx_li = Vec::new();
+    remove_idx_li.clear();
     for (idx, pfd) in pfd_li.iter().skip(1).enumerate() {
       let slot = &mut slot_li[idx];
       if (pfd.revents & POLLOUT) != 0 {
@@ -617,7 +670,7 @@ fn poll_loop(wake_rd: RawFd, cmd_rx: Receiver<PollCmd>) {
         remove_idx_li.push(idx);
       }
     }
-    for idx in remove_idx_li.into_iter().rev() {
+    for idx in remove_idx_li.drain(..).rev() {
       let slot = slot_li.swap_remove(idx);
       reap_slot(slot, false);
     }

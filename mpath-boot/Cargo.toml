@@ -10,7 +10,6 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-blake3 = "1.8.8"
 fastrand = "2.5.0"
 mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
 mpath-core = { version = "0.1.0", path = "../mpath-core" }

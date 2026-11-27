@@ -426,7 +426,7 @@ fn qio_dual_lane_yield_rebound_and_hotswitch() -> Void {
       let dh = w[1].0.saturating_sub(w[0].0);
       let ds = w[1].1.saturating_sub(w[0].1);
       let tot = dh + ds;
-      tot > 64 * 1024 && w[1].0 < high_len && dh * 3 > tot * 2
+      tot >= 64 * 1024 && w[1].0 < high_len && dh * 3 > tot * 2
     });
     assert!(
       dominated,

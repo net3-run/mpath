@@ -258,7 +258,13 @@ fn build_exec_command(cmd_li: &[String]) -> Command {
       Command::new(shell)
     } else if let Some(ps) = ps_opt {
       let mut cmd = Command::new(ps);
-      cmd.args(["-NoLogo", "-NonInteractive", "-Command", &cmd_li.join(" ")]);
+      cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &cmd_li.join(" "),
+      ]);
       cmd
     } else {
       let shell = env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());

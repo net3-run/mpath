@@ -51,13 +51,12 @@
 | `021` | `mpath-boot` 通用打洞提取、`mpath-qio` `QioMpMux` 与 `mpath-ssh` 跨平台 | Done             | [021](./done/021_mpath_boot_and_qio_mux.md)                             |
 | `022` | `bbb` 跨平台 PTY（Unix / Windows ConPTY）、本地 TTY 与守护 IPC          | Done             | [022](./done/022_bbb_pty_tty_and_ipc.md)                                |
 | `023` | `bbb` 完整守护进程、客户端、SSH 启动、断网漫游与精确空闲退出            | Done             | [023](./done/023_bbb_daemon_client_and_roaming.md)                      |
+| `016` | 修复 `Smooth` 拥塞模式失效、`Highspeed` Policer 解锁死代码与 GSO 合包   | Done             | [016](./done/016_cc_smooth_policer_fix_and_gso_run.md)                  |
+| `017` | 深度复用 `qio`、零拷贝热路径重构与死代码清理                            | Done             | [017](./done/017_qio_reuse_zero_copy_hotpath_and_dead_code_cleanup.md)  |
+| `018` | `~/.config/action` 多主机交叉编译调度与 `msync/bench` `bench.md` 改造   | Done             | [018](./done/018_action_config_cross_compile_and_bench_md_pipeline.md)  |
+| `024` | `~/.config/action` 全平台实机测试与 `skill/bench.md` 性能基准评测       | Done             | [024](./done/024_cross_host_test_and_bbb_bench.md)                      |
+| `025` | 子代理代码规范审查重构与全仓库文档修订                                  | Done             | [025](./done/025_code_review_and_docs.md)                               |
 
 ### 待办 (`todo/`)
 
-| 编号  | 标题                                                                  | 依赖                | 优先级 | 文档                                                                   |
-| ----- | --------------------------------------------------------------------- | ------------------- | ------ | ---------------------------------------------------------------------- |
-| `016` | 修复 `Smooth` 拥塞模式失效、`Highspeed` Policer 解锁死代码与 GSO 合包 | `007`, `015`        | P0     | [016](./todo/016_cc_smooth_policer_fix_and_gso_run.md)                 |
-| `017` | 深度复用 `qio`、零拷贝热路径重构与死代码清理                          | `004`, `qio/179`    | P0     | [017](./todo/017_qio_reuse_zero_copy_hotpath_and_dead_code_cleanup.md) |
-| `018` | `~/.config/action` 多主机交叉编译调度与 `msync/bench` `bench.md` 改造 | `010`, `016`, `017` | P0     | [018](./todo/018_action_config_cross_compile_and_bench_md_pipeline.md) |
-| `024` | `~/.config/action` 全平台实机测试与 `skill/bench.md` 性能基准评测     | `023`               | P0     | [024](./todo/024_cross_host_test_and_bbb_bench.md)                     |
-| `025` | 子代理代码规范审查重构与全仓库文档修订                                | `024`               | P0     | [025](./todo/025_code_review_and_docs.md)                              |
+暂无。

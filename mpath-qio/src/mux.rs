@@ -120,6 +120,7 @@ struct MuxEntry {
   chunk_tx: ChunkTx,
   dgram_tx: DgramTx,
   cmd_rx: CmdRx,
+  session_stop: Rc<AbortSource>,
   close_waiter_li: Vec<OneshotTx<()>>,
   disconnected_deadline: Option<Instant>,
   tx_close_deadline: Option<Instant>,
@@ -267,6 +268,9 @@ impl MuxEntry {
         }
       }
       SessionState::Active => {
+        if header.conv_id != self.session.conv() {
+          return None;
+        }
         if let Some((old_id, old_remote)) =
           self
             .session
@@ -290,9 +294,12 @@ impl MuxEntry {
     if self.session.path_li_len() < self.session.path_max() {
       return self.register_udp_path(udp_idx, Rc::clone(link), src, now);
     }
-    // At path_max on Active sessions, rebind the first UDP path for seamless roaming.
+    // At path_max on Active sessions, rebind only a shared UDP pool path (`map_idx < 0x4000`).
     if self.session.is_active()
-      && let Some((&old_key, &old_id)) = self.udp_path_map.iter().next()
+      && let Some((&old_key, &old_id)) = self
+        .udp_path_map
+        .iter()
+        .find(|&(&(map_idx, _), _)| map_idx < 0x4000)
     {
       self.udp_path_map.remove(&old_key);
       if let Some(entry) = self.bind_li.get_mut(old_id) {
@@ -327,7 +334,9 @@ impl MuxEntry {
   }
 
   fn deliver_plain(&mut self, path_id: usize, plain: &[u8], rx_arena: &mut BytesMut, now: Instant) {
-    let _ = if plain.len() >= 2 && plain[1] == PacketKind::Data.to_u8() {
+    let _ = if plain.len() >= 2
+      && (plain[1] == PacketKind::Data.to_u8() || plain[1] == PacketKind::Datagram.to_u8())
+    {
       if rx_arena.capacity() < plain.len() {
         *rx_arena = BytesMut::with_capacity(RX_ARENA_CAP.max(plain.len()));
       }
@@ -345,6 +354,8 @@ struct MuxInner {
   tcp_listener_li: Vec<Rc<TcpListener>>,
   pool: LocalSlabPool,
   entry_map: RefCell<HashMap<u64, MuxEntry>>,
+  sid_buf: RefCell<Vec<u64>>,
+  dead_buf: RefCell<Vec<u64>>,
   rx_arena: RefCell<BytesMut>,
   wake_tx: SigTx,
   local_notify: Notify,
@@ -355,7 +366,7 @@ struct MuxInner {
 
 impl MuxInner {
   fn wake(&self) {
-    self.local_notify.notify_waiter_li();
+    self.local_notify.notify_one();
   }
 
   fn flush_udp_sync(&self, link: &QioUdpLink, remote: LinkAddr, queue: &mut VecDeque<SlabPage>) {
@@ -403,7 +414,7 @@ impl MuxInner {
       };
       match &target {
         MuxTarget::Udp { link, .. } => {
-          self_flush_udp(inner, link, remote, &mut entry.tx_bucket_li[path_id]);
+          inner.flush_udp_sync(link, remote, &mut entry.tx_bucket_li[path_id]);
           if entry.tx_bucket_li[path_id].is_empty() {
             continue;
           }
@@ -412,8 +423,12 @@ impl MuxInner {
       }
       entry.tx_busy[path_id] = true;
       let inner_c = Rc::clone(inner);
+      let sess_stop = Rc::clone(&entry.session_stop);
+      let is_tcp = matches!(target, MuxTarget::Tcp { .. });
       spawn_local(async move {
-        loop {
+        let mut stop_fut = pin!(inner_c.stop.aborted());
+        let mut sess_stop_fut = pin!(sess_stop.aborted());
+        'tx_loop: loop {
           let mut queue = {
             let mut map = inner_c.entry_map.borrow_mut();
             let Some(e) = map.get_mut(&sid) else {
@@ -428,16 +443,31 @@ impl MuxInner {
             break;
           }
           while let Some(page) = queue.pop_front() {
-            let res_page = match &target {
-              MuxTarget::Udp { link, .. } => link.send_to(&remote, page).await,
-              MuxTarget::Tcp { link } => link.send_to(&remote, page).await,
+            let fut = async {
+              match &target {
+                MuxTarget::Udp { link, .. } => link.send_to(&remote, page).await,
+                MuxTarget::Tcp { link } => link.send_to(&remote, page).await,
+              }
             };
+            let res_page =
+              match select(stop_fut.as_mut(), select(sess_stop_fut.as_mut(), fut)).await {
+                Either::Left(()) | Either::Right(Either::Left(())) => {
+                  for rem in queue.drain(..) {
+                    inner_c.pool.put(rem);
+                  }
+                  break 'tx_loop;
+                }
+                Either::Right(Either::Right(rp)) => rp,
+              };
             inner_c.pool.put(res_page.1);
             if res_page.0.is_err() {
               for rem in queue.drain(..) {
                 inner_c.pool.put(rem);
               }
-              break;
+              if is_tcp && let Some(e) = inner_c.entry_map.borrow_mut().get_mut(&sid) {
+                e.session.on_path_lost(path_id, Instant::now());
+              }
+              break 'tx_loop;
             }
           }
         }
@@ -452,7 +482,13 @@ impl MuxInner {
     }
   }
 
-  fn handle_inbound_udp(&self, udp_idx: usize, src: LinkAddr, mut page: SlabPage, now: Instant) {
+  fn handle_inbound_udp(
+    self: &Rc<Self>,
+    udp_idx: usize,
+    src: LinkAddr,
+    mut page: SlabPage,
+    now: Instant,
+  ) {
     let slice = page.as_mut_slice();
     let Some(sid) = ObfsKey::peek_session_id(slice) else {
       self.pool.put(page);
@@ -479,16 +515,14 @@ impl MuxInner {
           && let Ok(n) = key.seal_in_place(false, ctr, &mut resp, PUNCH_PKT_LEN)
         {
           let link = Rc::clone(&self.udp_li[udp_idx]);
-          if link.try_send_to(&src, &resp[..n]).is_none() {
-            let mut reply_page = self
-              .pool
-              .take_for(n)
-              .unwrap_or_else(|| SlabPage::with_cap_fallback(n));
+          if link.try_send_to(&src, &resp[..n]).is_none()
+            && let Some(mut reply_page) = self.pool.take_for(n)
+          {
             reply_page.copy_from(&resp[..n]);
-            let pool = &self.pool;
-            let _ = pool;
+            let inner_c = Rc::clone(self);
             spawn_local(async move {
-              let _ = link.send_to(&src, reply_page).await;
+              let (_, ret) = link.send_to(&src, reply_page).await;
+              inner_c.pool.put(ret);
             })
             .detach();
           }
@@ -506,11 +540,15 @@ impl MuxInner {
     self.pool.put(page);
   }
 
-  fn drive_all(inner: &Rc<Self>, now: Instant) -> Option<Instant> {
+  fn drive_all(inner: &Rc<Self>, now: Instant) -> (Option<Instant>, bool) {
     let mut next_dl: Option<Instant> = None;
-    let sid_li: Vec<u64> = inner.entry_map.borrow().keys().copied().collect();
-    let mut dead_li = Vec::new();
-    for sid in sid_li {
+    let mut did_any_tx = false;
+    let mut sid_li = inner.sid_buf.borrow_mut();
+    sid_li.clear();
+    sid_li.extend(inner.entry_map.borrow().keys().copied());
+    let mut dead_li = inner.dead_buf.borrow_mut();
+    dead_li.clear();
+    for &sid in sid_li.iter() {
       let mut map = inner.entry_map.borrow_mut();
       let Some(entry) = map.get_mut(&sid) else {
         continue;
@@ -535,6 +573,7 @@ impl MuxInner {
       };
       entry.session.poll_transmit_into(now, &mut sink);
       if sink.did_tx {
+        did_any_tx = true;
         Self::dispatch_entry_tx(inner, sid, entry);
       }
 
@@ -578,8 +617,9 @@ impl MuxInner {
     }
     if !dead_li.is_empty() {
       let mut map = inner.entry_map.borrow_mut();
-      for sid in dead_li {
+      for &sid in dead_li.iter() {
         if let Some(mut entry) = map.remove(&sid) {
+          entry.session_stop.abort();
           for q in &mut entry.tx_bucket_li {
             for p in q.drain(..) {
               inner.pool.put(p);
@@ -593,17 +633,8 @@ impl MuxInner {
       let now_ns = now.saturating_duration_since(inner.base).as_nanos() as u64;
       let _ = inner.pool.trim_idle_rss(now_ns);
     }
-    next_dl
+    (next_dl, did_any_tx)
   }
-}
-
-fn self_flush_udp(
-  inner: &MuxInner,
-  link: &QioUdpLink,
-  remote: LinkAddr,
-  queue: &mut VecDeque<SlabPage>,
-) {
-  inner.flush_udp_sync(link, remote, queue);
 }
 
 /// Handle to one registered session inside [`QioMpMux`].
@@ -746,6 +777,8 @@ impl QioMpMux {
       tcp_listener_li: tcp_listener_li.into_iter().map(Rc::new).collect(),
       pool: LocalSlabPool::new(SLAB_PREALLOC),
       entry_map: RefCell::new(HashMap::new()),
+      sid_buf: RefCell::new(Vec::new()),
+      dead_buf: RefCell::new(Vec::new()),
       rx_arena: RefCell::new(BytesMut::with_capacity(RX_ARENA_CAP)),
       wake_tx,
       local_notify: Notify::new(),
@@ -829,6 +862,7 @@ impl QioMpMux {
       chunk_tx,
       dgram_tx,
       cmd_rx,
+      session_stop: Rc::new(AbortSource::new()),
       close_waiter_li: Vec::new(),
       disconnected_deadline: None,
       tx_close_deadline: None,
@@ -851,19 +885,20 @@ impl QioMpMux {
   /// TCP simultaneous open) to an active registered session and pumps inbound frames.
   pub fn attach_tcp_link(&self, session_id: u64, link: TcpLink) -> Result<usize> {
     let link_rc = Rc::new(link);
-    let path_id = {
+    let (path_id, sess_stop) = {
       let mut map = self.inner.entry_map.borrow_mut();
       let Some(entry) = map.get_mut(&session_id) else {
         return Err(Error::Conv);
       };
-      entry
+      let pid = entry
         .attach_tcp_path(Rc::clone(&link_rc), Instant::now())
-        .ok_or(Error::NoPath)?
+        .ok_or(Error::NoPath)?;
+      (pid, Rc::clone(&entry.session_stop))
     };
     self.inner.wake();
     let inner_c = Rc::clone(&self.inner);
     spawn_local(async move {
-      spawn_mux_tcp_rx(inner_c, session_id, path_id, link_rc).await;
+      spawn_mux_tcp_rx(inner_c, sess_stop, session_id, path_id, link_rc).await;
     })
     .detach();
     Ok(path_id)
@@ -878,7 +913,7 @@ impl QioMpMux {
     remote: LinkAddr,
   ) -> Result<usize> {
     let link_rc = Rc::new(link);
-    let (path_id, map_idx) = {
+    let (path_id, map_idx, sess_stop) = {
       let mut map = self.inner.entry_map.borrow_mut();
       let Some(entry) = map.get_mut(&session_id) else {
         return Err(Error::Conv);
@@ -893,12 +928,12 @@ impl QioMpMux {
           Instant::now(),
         )
         .ok_or(Error::NoPath)?;
-      (path_id, map_idx)
+      (path_id, map_idx, Rc::clone(&entry.session_stop))
     };
     self.inner.wake();
     let inner_c = Rc::clone(&self.inner);
     spawn_local(async move {
-      spawn_mux_session_udp_rx(inner_c, session_id, map_idx, path_id, link_rc).await;
+      spawn_mux_session_udp_rx(inner_c, sess_stop, session_id, map_idx, path_id, link_rc).await;
     })
     .detach();
     Ok(path_id)
@@ -908,6 +943,9 @@ impl QioMpMux {
   pub fn unregister(&self, session_id: u64) -> bool {
     let removed = self.inner.entry_map.borrow_mut().remove(&session_id);
     if let Some(mut entry) = removed {
+      entry.view.state.set(2);
+      entry.view.state_notify.notify_waiter_li();
+      entry.session_stop.abort();
       for q in &mut entry.tx_bucket_li {
         for page in q.drain(..) {
           self.inner.pool.put(page);
@@ -946,15 +984,14 @@ impl QioMpMux {
     let n = key
       .seal_in_place(false, ctr, &mut raw, PUNCH_PKT_LEN)
       .map_err(|_| Error::Frame)?;
-    if link.try_send_to(&dst, &raw[..n]).is_none() {
-      let mut page = self
-        .inner
-        .pool
-        .take_for(n)
-        .unwrap_or_else(|| SlabPage::with_cap_fallback(n));
+    if link.try_send_to(&dst, &raw[..n]).is_none()
+      && let Some(mut page) = self.inner.pool.take_for(n)
+    {
       page.copy_from(&raw[..n]);
+      let inner_c = Rc::clone(&self.inner);
       spawn_local(async move {
-        let _ = link.send_to(&dst, page).await;
+        let (_, ret) = link.send_to(&dst, page).await;
+        inner_c.pool.put(ret);
       })
       .detach();
     }
@@ -1000,18 +1037,6 @@ pub async fn dial_mux_tcp(
     return Err(Error::Handshake);
   }
   Ok(obfs)
-}
-
-trait SlabPageExt {
-  fn with_cap_fallback(cap: usize) -> SlabPage;
-}
-
-impl SlabPageExt for SlabPage {
-  fn with_cap_fallback(cap: usize) -> SlabPage {
-    LocalSlabPool::new(1)
-      .take_for(cap)
-      .expect("LocalSlabPool allocates requested page")
-  }
 }
 
 fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
@@ -1102,10 +1127,10 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
         break;
       }
       while wake_rx.try_recv().is_ok() {}
-      let next_timer = MuxInner::drive_all(&inner, now);
+      let (next_timer, did_tx) = MuxInner::drive_all(&inner, now);
       let horizon = now + MUX_TICK_MAX;
       let target = next_timer.map_or(horizon, |at| at.min(horizon));
-      if target <= now {
+      if target <= now && did_tx {
         yield_now().await;
         now = Instant::now();
         continue;
@@ -1138,11 +1163,14 @@ async fn handle_mux_tcp_conn(inner: Rc<MuxInner>, link: TcpLink) {
     inner.pool.put(page);
     return;
   };
-  let key_opt = inner
-    .entry_map
-    .borrow()
-    .get(&sid)
-    .map(|e| (e.key, e.tx_ctr));
+  let key_opt = {
+    let mut map = inner.entry_map.borrow_mut();
+    map.get_mut(&sid).map(|e| {
+      let ctr = e.tx_ctr;
+      e.tx_ctr = ctr.wrapping_add(1);
+      (e.key, ctr)
+    })
+  };
   let Some((key, ctr)) = key_opt else {
     inner.pool.put(page);
     return;
@@ -1177,35 +1205,48 @@ async fn handle_mux_tcp_conn(inner: Rc<MuxInner>, link: TcpLink) {
   }
 
   let link_rc = Rc::new(link);
-  let path_id_opt = {
+  let attached_opt = {
     let mut map = inner.entry_map.borrow_mut();
     let Some(entry) = map.get_mut(&sid) else {
       return;
     };
-    entry.tx_ctr = entry.tx_ctr.wrapping_add(1);
-    entry.attach_tcp_path(Rc::clone(&link_rc), Instant::now())
+    entry
+      .attach_tcp_path(Rc::clone(&link_rc), Instant::now())
+      .map(|pid| (pid, Rc::clone(&entry.session_stop)))
   };
-  let Some(path_id) = path_id_opt else {
+  let Some((path_id, sess_stop)) = attached_opt else {
     return;
   };
   inner.wake();
-  spawn_mux_tcp_rx(inner, sid, path_id, link_rc).await;
+  spawn_mux_tcp_rx(inner, sess_stop, sid, path_id, link_rc).await;
 }
 
-async fn spawn_mux_tcp_rx(inner: Rc<MuxInner>, sid: u64, path_id: usize, link_rc: Rc<TcpLink>) {
+async fn spawn_mux_tcp_rx(
+  inner: Rc<MuxInner>,
+  sess_stop: Rc<AbortSource>,
+  sid: u64,
+  path_id: usize,
+  link_rc: Rc<TcpLink>,
+) {
   // Pump inbound obfuscated frames on this attached TCP connection until closed or unregistered.
   let mut stop_fut = pin!(inner.stop.aborted());
+  let mut sess_stop_fut = pin!(sess_stop.aborted());
   loop {
     let Some(page) = inner.pool.take_for(2048) else {
       break;
     };
     let rx_fut = link_rc.recv_from(page);
-    let (res, mut page) = match select(stop_fut.as_mut(), rx_fut).await {
-      Either::Left(()) => break,
-      Either::Right(pair) => pair,
-    };
+    let (res, mut page) =
+      match select(stop_fut.as_mut(), select(sess_stop_fut.as_mut(), rx_fut)).await {
+        Either::Left(()) | Either::Right(Either::Left(())) => break,
+        Either::Right(Either::Right(pair)) => pair,
+      };
     let Ok((n, _)) = res else {
       inner.pool.put(page);
+      if let Some(e) = inner.entry_map.borrow_mut().get_mut(&sid) {
+        e.session.on_path_lost(path_id, Instant::now());
+      }
+      inner.wake();
       break;
     };
     page.truncate(n);
@@ -1227,22 +1268,25 @@ async fn spawn_mux_tcp_rx(inner: Rc<MuxInner>, sid: u64, path_id: usize, link_rc
 
 async fn spawn_mux_session_udp_rx(
   inner: Rc<MuxInner>,
+  sess_stop: Rc<AbortSource>,
   sid: u64,
   map_idx: usize,
   default_path_id: usize,
   link_rc: Rc<QioUdpLink>,
 ) {
   let mut stop_fut = pin!(inner.stop.aborted());
+  let mut sess_stop_fut = pin!(sess_stop.aborted());
   let cap = (usize::from(link_rc.meta().mtu).max(1600) + OBFS_HDR_LEN + 64).max(2048);
   loop {
     let Some(mut page) = inner.pool.take_for(cap) else {
       break;
     };
     let rx_fut = link_rc.recv_from(page);
-    let (res, returned) = match select(stop_fut.as_mut(), rx_fut).await {
-      Either::Left(()) => break,
-      Either::Right(pair) => pair,
-    };
+    let (res, returned) =
+      match select(stop_fut.as_mut(), select(sess_stop_fut.as_mut(), rx_fut)).await {
+        Either::Left(()) | Either::Right(Either::Left(())) => break,
+        Either::Right(Either::Right(pair)) => pair,
+      };
     page = returned;
     match res {
       Ok((n, src)) => {

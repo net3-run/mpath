@@ -73,7 +73,23 @@ impl VtParser {
 
   /// Feeds raw PTY bytes into `screen`, appending any terminal DSR responses to `reply`.
   pub fn feed(&mut self, data: &[u8], screen: &mut Screen, reply: &mut Vec<u8>) {
-    for &b in data {
+    let mut i = 0usize;
+    while i < data.len() {
+      // Fast batch scan for printable ASCII while parser is cleanly in Ground state.
+      if self.state == VtState::Ground && self.utf8_need == 0 {
+        let start = i;
+        while i < data.len() && data[i] >= 0x20 && data[i] < 0x7F {
+          i += 1;
+        }
+        if i > start {
+          screen.put_ascii_run(&data[start..i]);
+          if i >= data.len() {
+            break;
+          }
+        }
+      }
+      let b = data[i];
+      i += 1;
       // Incremental UTF-8 continuation bytes in Ground state.
       if self.state == VtState::Ground && self.utf8_need > 0 {
         if (b & 0xC0) == 0x80 {
@@ -278,6 +294,8 @@ impl VtParser {
             }
             self.clear_seq();
             self.state = VtState::Escape;
+            // Re-process `b` in `Escape` state so `\x1b]...\x1b[0m` is not truncated.
+            i -= 1;
             continue;
           }
           if b == 0x07 {
@@ -291,9 +309,11 @@ impl VtParser {
         }
         VtState::DcsIgnore => {
           if self.osc_esc {
-            self.osc_esc = false;
             if b == b'\\' {
+              self.osc_esc = false;
               self.state = VtState::Ground;
+            } else if b != 0x1B {
+              self.osc_esc = false;
             }
           } else if b == 0x1B {
             self.osc_esc = true;
@@ -443,7 +463,7 @@ impl VtParser {
           2026 => u8::from(!screen.has_mode(term_mode::SYNC_OUTPUT)) + 1,
           _ => 0,
         };
-        reply.extend_from_slice(format!("\x1b[?{ps};{pm}$y").as_bytes());
+        push_dec_pair(reply, b"\x1b[?", ps, u16::from(pm), b"$y");
         return;
       }
       if self.interm != 0 {
@@ -451,17 +471,21 @@ impl VtParser {
       }
       match final_byte {
         b'u' => {
-          reply.extend_from_slice(format!("\x1b[?{}u", screen.kbd_flags()).as_bytes());
+          reply.extend_from_slice(b"\x1b[?");
+          push_u16_dec(reply, screen.kbd_flags());
+          reply.push(b'u');
         }
         b'm' if self.param_raw(0) == 4 => {
-          reply.extend_from_slice(format!("\x1b[>4;{}m", screen.modify_other_keys).as_bytes());
+          reply.extend_from_slice(b"\x1b[>4;");
+          push_u16_dec(reply, u16::from(screen.modify_other_keys));
+          reply.push(b'm');
         }
         b'n' => match self.param_raw(0) {
           5 => reply.extend_from_slice(b"\x1b[?0n"),
           6 => {
             let r = screen.cursor.row + 1;
             let c = screen.cursor.col + 1;
-            reply.extend_from_slice(format!("\x1b[?{r};{c}R").as_bytes());
+            push_dec_pair(reply, b"\x1b[?", r, c, b"R");
           }
           _ => {}
         },
@@ -697,8 +721,7 @@ impl VtParser {
         6 => {
           let r = screen.cursor.row + 1;
           let c = screen.cursor.col + 1;
-          let resp = format!("\x1b[{r};{c}R");
-          reply.extend_from_slice(resp.as_bytes());
+          push_dec_pair(reply, b"\x1b[", r, c, b"R");
         }
         _ => {}
       },
@@ -830,4 +853,26 @@ impl VtParser {
       i = next_i;
     }
   }
+}
+
+fn push_u16_dec(out: &mut Vec<u8>, mut val: u16) {
+  let mut buf = [0u8; 5];
+  let mut idx = buf.len();
+  loop {
+    idx -= 1;
+    buf[idx] = b'0' + (val % 10) as u8;
+    val /= 10;
+    if val == 0 {
+      break;
+    }
+  }
+  out.extend_from_slice(&buf[idx..]);
+}
+
+fn push_dec_pair(out: &mut Vec<u8>, prefix: &[u8], first: u16, second: u16, suffix: &[u8]) {
+  out.extend_from_slice(prefix);
+  push_u16_dec(out, first);
+  out.push(b';');
+  push_u16_dec(out, second);
+  out.extend_from_slice(suffix);
 }

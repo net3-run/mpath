@@ -9,7 +9,7 @@ use mpath_obfs::Error as ObfsError;
 use mpath_punch::Error as PunchError;
 use mpath_qio::TcpError;
 use mpath_ssh::Error as SshError;
-use qio::{IoError as QioIoError, signal::SignalError, uds::UdsError};
+use qio::{IoError as QioIoError, signal::SignalError};
 use thiserror::Error as ThisError;
 
 /// Failure in local PTY/Exec spawning, terminal setup, daemon IPC, or session transport.
@@ -35,8 +35,6 @@ pub enum Error {
   Ssh(#[from] SshError),
   #[error(transparent)]
   Term(#[from] TermError),
-  #[error(transparent)]
-  Uds(#[from] UdsError),
   #[error(transparent)]
   Signal(#[from] SignalError),
   #[error("pty error: {0}")]

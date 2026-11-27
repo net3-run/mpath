@@ -1,12 +1,28 @@
-use std::{
-  io::{IsTerminal, stdin, stdout},
-  time::Duration,
-};
+use std::io::{IsTerminal, stdin, stdout};
+#[cfg(not(unix))]
+use std::time::Duration;
+#[cfg(windows)]
+use std::{io, os::windows::io::AsRawHandle};
 
+#[cfg(unix)]
+use libc::{STDIN_FILENO, STDOUT_FILENO};
+#[cfg(unix)]
+use qio::signal::Signal;
+#[cfg(not(unix))]
+use qio::time::sleep;
 use qio::{
   chan::{MAsyncTx, mpsc},
   rt::{PlatDriver, current_driver},
   tty::{TtyDriver, TtyInfo},
+};
+#[cfg(unix)]
+use qio_trait::SignalKind;
+#[cfg(windows)]
+use windows_sys::Win32::{
+  Foundation::HANDLE,
+  System::Console::{
+    DISABLE_NEWLINE_AUTO_RETURN, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, SetConsoleMode,
+  },
 };
 
 use crate::Result;
@@ -15,7 +31,7 @@ use crate::Result;
 pub struct RawTtyGuard {
   _in_guard: <PlatDriver as TtyDriver>::RawGuard,
   #[cfg(windows)]
-  out_orig_mode: Option<(windows_sys::Win32::Foundation::HANDLE, u32)>,
+  out_orig_mode: Option<(HANDLE, u32)>,
 }
 
 impl Drop for RawTtyGuard {
@@ -24,7 +40,7 @@ impl Drop for RawTtyGuard {
     if let Some((h, orig)) = self.out_orig_mode {
       // SAFETY: restores original console output mode captured on entry.
       unsafe {
-        let _ = windows_sys::Win32::System::Console::SetConsoleMode(h, orig);
+        let _ = SetConsoleMode(h, orig);
       }
     }
   }
@@ -32,23 +48,21 @@ impl Drop for RawTtyGuard {
 
 #[cfg(unix)]
 fn stdin_handle() -> <PlatDriver as TtyDriver>::RawHandle {
-  libc::STDIN_FILENO
+  STDIN_FILENO
 }
 
 #[cfg(unix)]
 fn stdout_handle() -> <PlatDriver as TtyDriver>::RawHandle {
-  libc::STDOUT_FILENO
+  STDOUT_FILENO
 }
 
 #[cfg(windows)]
 fn stdin_handle() -> <PlatDriver as TtyDriver>::RawHandle {
-  use std::{io, os::windows::io::AsRawHandle};
   io::stdin().as_raw_handle()
 }
 
 #[cfg(windows)]
 fn stdout_handle() -> <PlatDriver as TtyDriver>::RawHandle {
-  use std::{io, os::windows::io::AsRawHandle};
   io::stdout().as_raw_handle()
 }
 
@@ -91,17 +105,15 @@ pub fn enter_raw_mode() -> Result<RawTtyGuard> {
 }
 
 #[cfg(windows)]
-fn enable_win_vt_out(
-  h: windows_sys::Win32::Foundation::HANDLE,
-) -> Option<(windows_sys::Win32::Foundation::HANDLE, u32)> {
-  use windows_sys::Win32::System::Console::{
-    ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, SetConsoleMode,
-  };
+fn enable_win_vt_out(h: HANDLE) -> Option<(HANDLE, u32)> {
   let mut orig = 0u32;
-  // SAFETY: query and enable VT processing on valid stdout console handle.
+  // SAFETY: query and enable VT processing plus bottom-right wrap suppression on valid stdout handle.
   unsafe {
     if GetConsoleMode(h, &raw mut orig) != 0 {
-      let _ = SetConsoleMode(h, orig | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+      let _ = SetConsoleMode(
+        h,
+        orig | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN,
+      );
       return Some((h, orig));
     }
   }
@@ -112,8 +124,6 @@ fn enable_win_vt_out(
 pub async fn watch_window_resize(tx: MAsyncTx<mpsc::Ring<(u16, u16)>>) {
   #[cfg(unix)]
   {
-    use qio::signal::Signal;
-    use qio_trait::SignalKind;
     let Ok(sig) = Signal::open(current_driver(), SignalKind::WindowResize.as_set()) else {
       return;
     };
@@ -126,7 +136,6 @@ pub async fn watch_window_resize(tx: MAsyncTx<mpsc::Ring<(u16, u16)>>) {
   }
   #[cfg(not(unix))]
   {
-    use qio::time::sleep;
     let mut last = local_tty_info();
     loop {
       sleep(Duration::from_millis(150)).await;
@@ -139,5 +148,4 @@ pub async fn watch_window_resize(tx: MAsyncTx<mpsc::Ring<(u16, u16)>>) {
       }
     }
   }
-  let _ = Duration::ZERO;
 }

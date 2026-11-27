@@ -1,3 +1,7 @@
+export const env = {
+  RUSTC_WRAPPER: ''
+}
+
 export const test = {
   pkg_li: [
     'mpath-cc',

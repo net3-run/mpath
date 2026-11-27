@@ -1,3 +1,4 @@
+use crate::slab::PACK_BATCH_MAX;
 mod fs_io;
 mod pool;
 mod worker;
@@ -123,6 +124,20 @@ impl ComputeTask {
         .iter()
         .map(|(_, _, _, data)| data.len() as u64)
         .sum(),
+      _ => 0,
+    }
+  }
+
+  /// Returns the per-compression-unit byte bound seen by a worker for this task.
+  #[must_use]
+  pub fn compress_unit_bytes(&self) -> usize {
+    match self {
+      Self::CompressChunk { raw, .. } | Self::CompressBlob { raw, .. } => raw.len(),
+      Self::PackSmallBatch { item_li, .. } => item_li
+        .iter()
+        .map(|(_, _, _, data)| data.len())
+        .sum::<usize>()
+        .min(PACK_BATCH_MAX),
       _ => 0,
     }
   }

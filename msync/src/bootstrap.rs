@@ -460,14 +460,32 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
     _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
   };
 
-  let pool = bind_multi_lane_udp_pool(req.tcp_only, base_cfg.port_cnt, req.peer_visible_ip)?;
+  let pool = match bind_multi_lane_udp_pool(req.tcp_only, base_cfg.port_cnt, req.peer_visible_ip) {
+    Ok(p) => p,
+    Err(err) => {
+      send_err_ack(err.to_string()).await;
+      return Err(err.into());
+    }
+  };
   let udp_port_li: Vec<u16> = match req.peer_visible_ip {
     Some(IpAddr::V6(_)) if !pool.pub_v6_li.is_empty() => local_port_li(&pool.pub_v6_li),
     _ if !pool.pub_v4_li.is_empty() => local_port_li(&pool.pub_v4_li),
     _ => local_port_li(&pool.pub_v6_li),
   };
-  let tcp_listener = TcpListener::bind(current_net_core(), bind_sa)?;
-  let tcp_port = tcp_listener.local_addr()?.port();
+  let tcp_listener = match TcpListener::bind(current_net_core(), bind_sa) {
+    Ok(l) => l,
+    Err(err) => {
+      send_err_ack(err.to_string()).await;
+      return Err(err.into());
+    }
+  };
+  let tcp_port = match tcp_listener.local_addr() {
+    Ok(sa) => sa.port(),
+    Err(err) => {
+      send_err_ack(err.to_string()).await;
+      return Err(err.into());
+    }
+  };
 
   let ack = SyncSetupAck {
     ok: true,

@@ -1,5 +1,3 @@
-use std::fmt::Write as _;
-
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, decode_vec_bounded,
   encode_slice,
@@ -330,11 +328,21 @@ fn detect_scroll_up(base_li: &[Row], next_li: &[Row]) -> Option<u16> {
   let max_shift = (n / 2).max(1);
   for shift in 1..=max_shift {
     let remain = n - shift;
-    let matches = (0..remain)
-      .filter(|&r| rows_equal_content(&next_li[r], &base_li[r + shift]))
-      .count();
-    if matches >= 2 && matches * 2 >= remain {
-      return Some(shift as u16);
+    let need = remain.div_ceil(2).max(2);
+    if need > remain {
+      continue;
+    }
+    let mut matches = 0usize;
+    for r in 0..remain {
+      if rows_equal_content(&next_li[r], &base_li[r + shift]) {
+        matches += 1;
+        if matches >= need {
+          return Some(shift as u16);
+        }
+      }
+      if matches + (remain - 1 - r) < need {
+        break;
+      }
     }
   }
   None
@@ -354,7 +362,14 @@ pub fn diff_screen(base: Option<&Screen>, next: &Screen) -> FrameDiff {
         && prev.is_alt_screen() == next.is_alt_screen() =>
     {
       let prev_rows = prev.active_row_li();
-      if let Some(shift) = detect_scroll_up(prev_rows, next_rows) {
+      let changed_cnt = prev_rows
+        .iter()
+        .zip(next_rows.iter())
+        .filter(|(p, n)| p.rev != n.rev)
+        .count();
+      if changed_cnt >= 2
+        && let Some(shift) = detect_scroll_up(prev_rows, next_rows)
+      {
         scroll_opt = Some(ScrollHint { lines: shift });
         let shift_usize = usize::from(shift);
         for (idx, next_row) in next_rows.iter().enumerate() {
@@ -368,7 +383,7 @@ pub fn diff_screen(base: Option<&Screen>, next: &Screen) -> FrameDiff {
             });
           }
         }
-      } else {
+      } else if changed_cnt > 0 {
         for (idx, (prev_row, next_row)) in prev_rows.iter().zip(next_rows.iter()).enumerate() {
           if prev_row.rev != next_row.rev && !rows_equal_content(prev_row, next_row) {
             patch_li.push(RowPatch {
@@ -479,7 +494,45 @@ pub fn apply_diff(screen: &mut Screen, diff: &FrameDiff) -> Result<()> {
   Ok(())
 }
 
-fn push_sgr(out: &mut String, cur: (u32, u32, u16), next: (u32, u32, u16)) {
+#[inline]
+fn push_dec_u16(out: &mut Vec<u8>, mut v: u16) {
+  let mut tmp = [0u8; 5];
+  let mut idx = tmp.len();
+  loop {
+    idx -= 1;
+    tmp[idx] = b'0' + (v % 10) as u8;
+    v /= 10;
+    if v == 0 {
+      break;
+    }
+  }
+  out.extend_from_slice(&tmp[idx..]);
+}
+
+#[inline]
+fn push_dec_u8(out: &mut Vec<u8>, v: u8) {
+  if v >= 100 {
+    out.push(b'0' + v / 100);
+    out.push(b'0' + (v / 10) % 10);
+    out.push(b'0' + v % 10);
+  } else if v >= 10 {
+    out.push(b'0' + v / 10);
+    out.push(b'0' + v % 10);
+  } else {
+    out.push(b'0' + v);
+  }
+}
+
+#[inline]
+fn push_cup(out: &mut Vec<u8>, row_1based: u16, col_1based: u16) {
+  out.extend_from_slice(b"\x1b[");
+  push_dec_u16(out, row_1based);
+  out.push(b';');
+  push_dec_u16(out, col_1based);
+  out.push(b'H');
+}
+
+fn push_sgr(out: &mut Vec<u8>, cur: (u32, u32, u16), next: (u32, u32, u16)) {
   if cur == next {
     return;
   }
@@ -491,35 +544,35 @@ fn push_sgr(out: &mut String, cur: (u32, u32, u16), next: (u32, u32, u16)) {
     || (cur_bg != 0 && bg == 0)
     || (fg == 0 && bg == 0 && new_attr == 0);
 
-  out.push_str("\x1b[");
+  out.extend_from_slice(b"\x1b[");
   let mut first = true;
-  let mut sep = |s: &mut String| {
+  let mut sep = |s: &mut Vec<u8>| {
     if first {
       first = false;
     } else {
-      s.push(';');
+      s.push(b';');
     }
   };
   let (eff_fg, eff_bg, eff_attr) = if need_reset {
     sep(out);
-    out.push('0');
+    out.push(b'0');
     (0, 0, 0)
   } else {
     (cur_fg, cur_bg, cur_attr)
   };
   let added = new_attr & !eff_attr;
   for (flag, code) in [
-    (attr::BOLD, "1"),
-    (attr::DIM, "2"),
-    (attr::ITALIC, "3"),
-    (attr::BLINK, "5"),
-    (attr::REVERSE, "7"),
-    (attr::HIDDEN, "8"),
-    (attr::STRIKE, "9"),
+    (attr::BOLD, b'1'),
+    (attr::DIM, b'2'),
+    (attr::ITALIC, b'3'),
+    (attr::BLINK, b'5'),
+    (attr::REVERSE, b'7'),
+    (attr::HIDDEN, b'8'),
+    (attr::STRIKE, b'9'),
   ] {
     if (added & flag) != 0 {
       sep(out);
-      out.push_str(code);
+      out.push(code);
     }
   }
   let eff_ul = attr::underline_style(eff_attr);
@@ -527,48 +580,57 @@ fn push_sgr(out: &mut String, cur: (u32, u32, u16), next: (u32, u32, u16)) {
   if new_ul != eff_ul && new_ul != 0 {
     sep(out);
     if new_ul == attr::UL_SINGLE {
-      out.push('4');
+      out.push(b'4');
     } else {
-      let _ = write!(out, "4:{new_ul}");
+      out.extend_from_slice(b"4:");
+      push_dec_u8(out, new_ul);
     }
   }
   if fg != eff_fg && fg != 0 {
     let c = Color(fg);
     if let Some(idx) = c.as_indexed() {
+      sep(out);
       if idx < 8 {
-        sep(out);
-        let _ = write!(out, "{}", 30 + idx);
+        push_dec_u8(out, 30 + idx);
       } else if idx < 16 {
-        sep(out);
-        let _ = write!(out, "{}", 82 + idx);
+        push_dec_u8(out, 82 + idx);
       } else {
-        sep(out);
-        let _ = write!(out, "38;5;{idx}");
+        out.extend_from_slice(b"38;5;");
+        push_dec_u8(out, idx);
       }
     } else if let Some((r, g, b)) = c.as_rgb() {
       sep(out);
-      let _ = write!(out, "38;2;{r};{g};{b}");
+      out.extend_from_slice(b"38;2;");
+      push_dec_u8(out, r);
+      out.push(b';');
+      push_dec_u8(out, g);
+      out.push(b';');
+      push_dec_u8(out, b);
     }
   }
   if bg != eff_bg && bg != 0 {
     let c = Color(bg);
     if let Some(idx) = c.as_indexed() {
+      sep(out);
       if idx < 8 {
-        sep(out);
-        let _ = write!(out, "{}", 40 + idx);
+        push_dec_u8(out, 40 + idx);
       } else if idx < 16 {
-        sep(out);
-        let _ = write!(out, "{}", 92 + idx);
+        push_dec_u8(out, 92 + idx);
       } else {
-        sep(out);
-        let _ = write!(out, "48;5;{idx}");
+        out.extend_from_slice(b"48;5;");
+        push_dec_u8(out, idx);
       }
     } else if let Some((r, g, b)) = c.as_rgb() {
       sep(out);
-      let _ = write!(out, "48;2;{r};{g};{b}");
+      out.extend_from_slice(b"48;2;");
+      push_dec_u8(out, r);
+      out.push(b';');
+      push_dec_u8(out, g);
+      out.push(b';');
+      push_dec_u8(out, b);
     }
   }
-  out.push('m');
+  out.push(b'm');
 }
 
 /// Renders minimal ANSI/ECMA-48 escape sequence transforming `prev` into `next`.
@@ -597,7 +659,9 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
     }
   }
 
-  let mut buf = String::with_capacity(1024);
+  let sync_start = out.len();
+  out.extend_from_slice(b"\x1b[?2026h");
+  let body_start = out.len();
 
   let full_redraw = match prev {
     Some(p) => {
@@ -611,7 +675,7 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
   let mut cur_y: i32 = -1;
 
   if full_redraw {
-    buf.push_str("\x1b[?25l\x1b[0m\x1b[H\x1b[2J");
+    out.extend_from_slice(b"\x1b[?25l\x1b[0m\x1b[H\x1b[2J");
     cur_x = 0;
     cur_y = 0;
   }
@@ -656,33 +720,29 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
         continue;
       }
       if cur_y != r_idx as i32 || cur_x != c_idx as i32 {
-        let _ = write!(buf, "\x1b[{};{}H", r_idx + 1, c_idx + 1);
+        push_cup(out, (r_idx + 1) as u16, (c_idx + 1) as u16);
         cur_y = r_idx as i32;
         cur_x = c_idx as i32;
       }
       let next_sgr = (cell.fg, cell.bg, cell.attr & !attr::WIDE_CONT);
-      push_sgr(&mut buf, cur_sgr, next_sgr);
+      push_sgr(out, cur_sgr, next_sgr);
       cur_sgr = next_sgr;
-      buf.push(cell.ch);
+      let mut enc = [0u8; 4];
+      out.extend_from_slice(cell.ch.encode_utf8(&mut enc).as_bytes());
       let step = if cell.width == 2 { 2 } else { 1 };
       cur_x += step;
       c_idx += step as usize;
     }
 
-    if visible_end < next_row.cell_li.len()
-      && (full_redraw || prev_non_blank_end > visible_end)
-      && (visible_end > 0 || full_redraw || prev_non_blank_end > 0)
-    {
+    if visible_end < next_row.cell_li.len() && !full_redraw && prev_non_blank_end > visible_end {
       if cur_y != r_idx as i32 || cur_x != visible_end as i32 {
-        let _ = write!(buf, "\x1b[{};{}H", r_idx + 1, visible_end + 1);
+        push_cup(out, (r_idx + 1) as u16, (visible_end + 1) as u16);
         cur_y = r_idx as i32;
         cur_x = visible_end as i32;
       }
-      push_sgr(&mut buf, cur_sgr, (0, 0, 0));
+      push_sgr(out, cur_sgr, (0, 0, 0));
       cur_sgr = (0, 0, 0);
-      if !full_redraw || visible_end < next_row.cell_li.len() {
-        buf.push_str("\x1b[K");
-      }
+      out.extend_from_slice(b"\x1b[K");
     }
   }
 
@@ -690,33 +750,33 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
   let prev_mode = prev.map_or(0, |p| p.mode);
   let prev_mouse = prev.map_or(0, |p| p.mouse_mode);
   if full_redraw || (prev_mode & term_mode::APP_CURSOR) != (next.mode & term_mode::APP_CURSOR) {
-    buf.push_str(if next.has_mode(term_mode::APP_CURSOR) {
-      "\x1b[?1h"
+    out.extend_from_slice(if next.has_mode(term_mode::APP_CURSOR) {
+      b"\x1b[?1h"
     } else {
-      "\x1b[?1l"
+      b"\x1b[?1l"
     });
   }
   if full_redraw || (prev_mode & term_mode::APP_KEYPAD) != (next.mode & term_mode::APP_KEYPAD) {
-    buf.push_str(if next.has_mode(term_mode::APP_KEYPAD) {
-      "\x1b="
+    out.extend_from_slice(if next.has_mode(term_mode::APP_KEYPAD) {
+      b"\x1b="
     } else {
-      "\x1b>"
+      b"\x1b>"
     });
   }
   if full_redraw
     || (prev_mode & term_mode::BRACKETED_PASTE) != (next.mode & term_mode::BRACKETED_PASTE)
   {
-    buf.push_str(if next.has_mode(term_mode::BRACKETED_PASTE) {
-      "\x1b[?2004h"
+    out.extend_from_slice(if next.has_mode(term_mode::BRACKETED_PASTE) {
+      b"\x1b[?2004h"
     } else {
-      "\x1b[?2004l"
+      b"\x1b[?2004l"
     });
   }
   if full_redraw || (prev_mode & term_mode::FOCUS_EVENT) != (next.mode & term_mode::FOCUS_EVENT) {
-    buf.push_str(if next.has_mode(term_mode::FOCUS_EVENT) {
-      "\x1b[?1004h"
+    out.extend_from_slice(if next.has_mode(term_mode::FOCUS_EVENT) {
+      b"\x1b[?1004h"
     } else {
-      "\x1b[?1004l"
+      b"\x1b[?1004l"
     });
   }
   if full_redraw
@@ -724,31 +784,41 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
     || (prev_mode & term_mode::SGR_MOUSE) != (next.mode & term_mode::SGR_MOUSE)
   {
     if next.mouse_mode == 0 {
-      buf.push_str("\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l");
+      out.extend_from_slice(b"\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l");
     } else {
       if prev_mouse != 0 && prev_mouse != next.mouse_mode {
-        let _ = write!(buf, "\x1b[?{}l", prev_mouse);
+        out.extend_from_slice(b"\x1b[?");
+        push_dec_u16(out, prev_mouse);
+        out.push(b'l');
       }
-      let _ = write!(buf, "\x1b[?{}h", next.mouse_mode);
-      buf.push_str(if next.has_mode(term_mode::SGR_MOUSE) {
-        "\x1b[?1006h"
+      out.extend_from_slice(b"\x1b[?");
+      push_dec_u16(out, next.mouse_mode);
+      out.push(b'h');
+      out.extend_from_slice(if next.has_mode(term_mode::SGR_MOUSE) {
+        b"\x1b[?1006h"
       } else {
-        "\x1b[?1006l"
+        b"\x1b[?1006l"
       });
     }
   }
   let prev_kbd = prev.map_or(0, Screen::kbd_flags);
   let next_kbd = next.kbd_flags();
   if prev_kbd != next_kbd || (full_redraw && next_kbd != 0) {
-    let _ = write!(buf, "\x1b[={next_kbd};1u");
+    out.extend_from_slice(b"\x1b[=");
+    push_dec_u16(out, next_kbd);
+    out.extend_from_slice(b";1u");
   }
   let prev_mok = prev.map_or(0, |p| p.modify_other_keys);
   if prev_mok != next.modify_other_keys || (full_redraw && next.modify_other_keys != 0) {
-    let _ = write!(buf, "\x1b[>4;{}m", next.modify_other_keys);
+    out.extend_from_slice(b"\x1b[>4;");
+    push_dec_u8(out, next.modify_other_keys);
+    out.push(b'm');
   }
   let prev_cs = prev.map_or(0, |p| p.cursor_style);
   if prev_cs != next.cursor_style || (full_redraw && next.cursor_style != 0) {
-    let _ = write!(buf, "\x1b[{} q", next.cursor_style);
+    out.extend_from_slice(b"\x1b[");
+    push_dec_u8(out, next.cursor_style);
+    out.extend_from_slice(b" q");
   }
 
   let cursor_moved = full_redraw
@@ -756,22 +826,22 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
     || cur_y != -1
     || prev.is_none_or(|p| p.cursor.row != next.cursor.row || p.cursor.col != next.cursor.col);
   if cursor_moved {
-    let _ = write!(buf, "\x1b[{};{}H", next.cursor.row + 1, next.cursor.col + 1);
+    push_cup(out, next.cursor.row + 1, next.cursor.col + 1);
   }
   if full_redraw
     || (prev_mode & term_mode::CURSOR_VISIBLE) != (next.mode & term_mode::CURSOR_VISIBLE)
   {
-    buf.push_str(if next.has_mode(term_mode::CURSOR_VISIBLE) {
-      "\x1b[?25h"
+    out.extend_from_slice(if next.has_mode(term_mode::CURSOR_VISIBLE) {
+      b"\x1b[?25h"
     } else {
-      "\x1b[?25l"
+      b"\x1b[?25l"
     });
   }
-  push_sgr(&mut buf, cur_sgr, (0, 0, 0));
+  push_sgr(out, cur_sgr, (0, 0, 0));
 
-  if !buf.is_empty() {
-    out.extend_from_slice(b"\x1b[?2026h");
-    out.extend_from_slice(buf.as_bytes());
+  if out.len() == body_start {
+    out.truncate(sync_start);
+  } else {
     out.extend_from_slice(b"\x1b[?2026l");
   }
 }

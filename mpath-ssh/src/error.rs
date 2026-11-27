@@ -2,7 +2,7 @@ use std::{io::Error as IoError, result::Result as StdResult};
 
 use mpath_codec::Error as CodecError;
 use mpath_ctl::Error as CtlError;
-use qio::{IoError as QioIoError, dns::DnsError, tcp::TcpError, uds::UdsError};
+use qio::{IoError as QioIoError, dns::DnsError};
 use ssh_encoding::Error as SshEncodingError;
 use ssh_key::Error as KeyError;
 use thiserror::Error as ThisError;
@@ -10,7 +10,7 @@ use thiserror::Error as ThisError;
 /// Failure returned by the pure-Rust `qio` SSHv2 client and control channel.
 #[derive(ThisError, Debug)]
 pub enum Error {
-  #[error("io error: {0}")]
+  #[error(transparent)]
   Io(#[from] IoError),
   #[error("ssh protocol error: {0}")]
   Protocol(String),
@@ -28,11 +28,11 @@ pub enum Error {
   RemoteCommandNotFound { cmd: String, stderr: String },
   #[error("remote ssh command exited with status {code}: {stderr}")]
   RemoteExit { code: u32, stderr: String },
-  #[error("control codec error: {0}")]
+  #[error(transparent)]
   Codec(#[from] CodecError),
-  #[error("ssh key error: {0}")]
+  #[error(transparent)]
   Key(#[from] KeyError),
-  #[error("ssh encoding error: {0}")]
+  #[error(transparent)]
   SshEncoding(#[from] SshEncodingError),
   #[error("ssh config error: {0}")]
   Config(String),
@@ -46,18 +46,6 @@ pub type Result<T> = StdResult<T, Error>;
 
 impl From<QioIoError> for Error {
   fn from(err: QioIoError) -> Self {
-    Self::Io(err.into())
-  }
-}
-
-impl From<TcpError> for Error {
-  fn from(err: TcpError) -> Self {
-    Self::Io(err.into())
-  }
-}
-
-impl From<UdsError> for Error {
-  fn from(err: UdsError) -> Self {
     Self::Io(err.into())
   }
 }

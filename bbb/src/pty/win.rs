@@ -23,8 +23,9 @@ use windows_sys::Win32::{
     Threading::{
       CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
       GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-      PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTUPINFOEXW, SetEvent,
-      TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
+      PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+      STARTUPINFOEXW, SetEvent, TerminateProcess, UpdateProcThreadAttribute,
+      WaitForMultipleObjects, WaitForSingleObject,
     },
   },
 };
@@ -59,7 +60,7 @@ pub(super) struct ImpSession {
   ctl_tx: Sender<WinCtl>,
   ctl_ev: HANDLE,
   wait_handle: Option<JoinHandle<()>>,
-  rx: AsyncRx<mpsc::Ring<PtyEvent>>,
+  rx: Option<AsyncRx<mpsc::Ring<PtyEvent>>>,
   closed: bool,
 }
 
@@ -83,7 +84,7 @@ impl ImpSession {
           null_mut(),
         )
       };
-      if ok == 0 {
+      if ok == 0 || written == 0 {
         return Err(Error::Io(IoError::last_os_error()));
       }
       off += written as usize;
@@ -106,11 +107,14 @@ impl ImpSession {
   }
 
   pub(super) async fn recv(&self) -> Option<PtyEvent> {
-    self.rx.recv().await.ok()
+    match &self.rx {
+      Some(rx) => rx.recv().await.ok(),
+      None => None,
+    }
   }
 
   pub(super) fn try_recv(&self) -> Option<PtyEvent> {
-    self.rx.try_recv().ok()
+    self.rx.as_ref().and_then(|rx| rx.try_recv().ok())
   }
 
   pub(super) fn terminate(&mut self) {
@@ -118,6 +122,8 @@ impl ImpSession {
       return;
     }
     self.closed = true;
+    // Drop receiver first so full ring buffer sends in reader/waiter threads unblock immediately.
+    drop(self.rx.take());
     let _ = self.ctl_tx.send(WinCtl::Terminate);
     // SAFETY: signal wait thread to terminate child and close ConPTY cleanly.
     unsafe {
@@ -158,7 +164,8 @@ fn default_win_cmdline(cmd_li: &[String]) -> String {
     if low.ends_with("cmd.exe") {
       format!("\"{shell}\" /C {joined}")
     } else {
-      format!("\"{shell}\" -NoLogo -Command \"{joined}\"")
+      let escaped = joined.replace('"', "\\\"");
+      format!("\"{shell}\" -NoLogo -NoProfile -Command \"{escaped}\"")
     }
   }
 }
@@ -227,7 +234,9 @@ fn wait_and_drain_conpty(
     ClosePseudoConsole(hpc);
   }
   let _ = rx_done_rx.recv_timeout(PIPE_DRAIN_WAIT);
-  let _ = tx.send(PtyEvent::Exit(exit_code as i32));
+  if !forced_stop {
+    let _ = tx.send(PtyEvent::Exit(exit_code as i32));
+  }
   // SAFETY: release process and main thread handles after exit collection.
   unsafe {
     let _ = CloseHandle(thread_h);
@@ -246,10 +255,18 @@ fn spawn_conpty(spec: &PtySpec<'_>) -> Result<ImpSession> {
     bInheritHandle: 0,
   };
   // SAFETY: allocating anonymous pipes for ConPTY stdio.
-  if unsafe { CreatePipe(&raw mut in_rd, &raw mut in_wr, &raw const sa, 0) } == 0
-    || unsafe { CreatePipe(&raw mut out_rd, &raw mut out_wr, &raw const sa, 0) } == 0
-  {
+  if unsafe { CreatePipe(&raw mut in_rd, &raw mut in_wr, &raw const sa, 0) } == 0 {
     return Err(Error::Io(IoError::last_os_error()));
+  }
+  // SAFETY: allocating stdout anonymous pipe for ConPTY.
+  if unsafe { CreatePipe(&raw mut out_rd, &raw mut out_wr, &raw const sa, 0) } == 0 {
+    let err = IoError::last_os_error();
+    // SAFETY: release first pipe pair before returning error.
+    unsafe {
+      let _ = CloseHandle(in_rd);
+      let _ = CloseHandle(in_wr);
+    }
+    return Err(Error::Io(err));
   }
 
   let size = COORD {
@@ -281,18 +298,28 @@ fn spawn_conpty(spec: &PtySpec<'_>) -> Result<ImpSession> {
   let mut attr_buf = vec![0u64; attr_size.div_ceil(size_of::<u64>())];
   let attr_ptr = attr_buf.as_mut_ptr().cast();
   // SAFETY: initializing attribute list inside appropriately aligned buffer.
-  if unsafe { InitializeProcThreadAttributeList(attr_ptr, 1, 0, &raw mut attr_size) } == 0
-    || unsafe {
-      UpdateProcThreadAttribute(
-        attr_ptr,
-        0,
-        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-        hpc as *mut _,
-        size_of::<HPCON>(),
-        null_mut(),
-        null_mut(),
-      )
-    } == 0
+  if unsafe { InitializeProcThreadAttributeList(attr_ptr, 1, 0, &raw mut attr_size) } == 0 {
+    let err = IoError::last_os_error();
+    // SAFETY: cleanup ConPTY and pipes without calling DeleteProcThreadAttributeList on uninit memory.
+    unsafe {
+      ClosePseudoConsole(hpc);
+      let _ = CloseHandle(in_wr);
+      let _ = CloseHandle(out_rd);
+    }
+    return Err(Error::Io(err));
+  }
+  // SAFETY: bind ConPTY handle to initialized attribute list.
+  if unsafe {
+    UpdateProcThreadAttribute(
+      attr_ptr,
+      0,
+      PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+      hpc as *mut _,
+      size_of::<HPCON>(),
+      null_mut(),
+      null_mut(),
+    )
+  } == 0
   {
     let err = IoError::last_os_error();
     unsafe {
@@ -306,6 +333,8 @@ fn spawn_conpty(spec: &PtySpec<'_>) -> Result<ImpSession> {
 
   let mut si: STARTUPINFOEXW = unsafe { zeroed() };
   si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+  // Isolate child stdio from any redirected parent pipes so ConPTY owns all console I/O.
+  si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
   si.lpAttributeList = attr_ptr;
   let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
   let mut cmdline = to_wide(&default_win_cmdline(spec.cmd_li));
@@ -359,7 +388,7 @@ fn spawn_conpty(spec: &PtySpec<'_>) -> Result<ImpSession> {
 
   let tx_out = tx.clone();
   let out_rd_usize = out_rd as usize;
-  thread::Builder::new()
+  if let Err(err) = thread::Builder::new()
     .name("bbb-conpty-rx".into())
     .spawn(move || {
       let out_rd_h = out_rd_usize as HANDLE;
@@ -394,12 +423,24 @@ fn spawn_conpty(spec: &PtySpec<'_>) -> Result<ImpSession> {
       }
       let _ = rx_done_tx.send(());
     })
-    .map_err(Error::Io)?;
+  {
+    // SAFETY: terminate child and release all handles when reader thread spawn fails.
+    unsafe {
+      let _ = TerminateProcess(pi.hProcess, 1);
+      ClosePseudoConsole(hpc);
+      let _ = CloseHandle(in_wr);
+      let _ = CloseHandle(out_rd);
+      let _ = CloseHandle(pi.hThread);
+      let _ = CloseHandle(pi.hProcess);
+      let _ = CloseHandle(ctl_ev);
+    }
+    return Err(Error::Io(err));
+  }
 
   let proc_usize = pi.hProcess as usize;
   let thread_usize = pi.hThread as usize;
   let ctl_ev_usize = ctl_ev as usize;
-  let wait_handle = thread::Builder::new()
+  let wait_handle = match thread::Builder::new()
     .name("bbb-conpty-wait".into())
     .spawn(move || {
       wait_and_drain_conpty(
@@ -411,15 +452,28 @@ fn spawn_conpty(spec: &PtySpec<'_>) -> Result<ImpSession> {
         rx_done_rx,
         tx,
       );
-    })
-    .map_err(Error::Io)?;
+    }) {
+    Ok(h) => h,
+    Err(err) => {
+      // SAFETY: terminate child and close ConPTY so reader thread observes pipe EOF and exits.
+      unsafe {
+        let _ = TerminateProcess(pi.hProcess, 1);
+        ClosePseudoConsole(hpc);
+        let _ = CloseHandle(in_wr);
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+        let _ = CloseHandle(ctl_ev);
+      }
+      return Err(Error::Io(err));
+    }
+  };
 
   Ok(ImpSession {
     in_wr,
     ctl_tx,
     ctl_ev,
     wait_handle: Some(wait_handle),
-    rx,
+    rx: Some(rx),
     closed: false,
   })
 }

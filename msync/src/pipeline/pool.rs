@@ -16,7 +16,7 @@ use crate::{
   Error, Result,
   chunk::SMALL_FILE_MAX,
   pipeline::{ComputeOutput, ComputeTask, JOB_QUEUE_CAP, worker::execute_task},
-  slab::{CompressPlan, CompressTelemetry, PACK_BATCH_MAX},
+  slab::{CompressPlan, CompressTelemetry},
 };
 
 /// Bounded capacity per dedicated Core 0 -> worker SPSC ring.
@@ -168,8 +168,8 @@ impl ComputePool {
     id
   }
 
-  fn build_plan(&self, job_bytes: u64) -> CompressPlan {
-    if job_bytes == 0 || self.compress_disabled {
+  fn build_plan(&self, unit_bytes: usize) -> CompressPlan {
+    if unit_bytes == 0 || self.compress_disabled {
       return CompressPlan::Disabled;
     }
     if let Some(level) = self.fixed_level {
@@ -183,8 +183,7 @@ impl ComputePool {
       workers,
       self.in_flight_bytes.get(),
     );
-    let sample_len = usize::try_from(job_bytes).unwrap_or(PACK_BATCH_MAX);
-    let choice_li = self.adaptive.borrow_mut().plan_buckets(sample_len, &sig);
+    let choice_li = self.adaptive.borrow_mut().plan_buckets(unit_bytes, &sig);
     CompressPlan::Adaptive {
       choice_li,
       max_window_log: sig.max_window_log,
@@ -203,8 +202,9 @@ impl ComputePool {
     let slot = &self.worker_li[target_idx];
     let tx = slot.tx.as_ref().ok_or(Error::ChannelClosed)?;
     let job_bytes = task.compress_bytes();
+    let unit_bytes = task.compress_unit_bytes();
     let job = WorkerJob {
-      plan: self.build_plan(job_bytes),
+      plan: self.build_plan(unit_bytes),
       job_bytes,
       task,
     };

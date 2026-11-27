@@ -22,9 +22,34 @@ use qio::{
   time::sleep,
 };
 
+const EDNS_OPT_LEN: usize = 11;
+
 #[ctor::ctor(unsafe)]
 fn _log_init() {
   log_init::init();
+}
+
+/// Converts a query (which may include a trailing EDNS0 OPT additional record)
+/// into a response header ready for appending Answer RRs.
+fn query_to_resp_prefix(req_wire: &[u8]) -> Vec<u8> {
+  let ar_cnt = if req_wire.len() >= 12 {
+    u16::from_be_bytes([req_wire[10], req_wire[11]])
+  } else {
+    0
+  };
+  let keep_len = if ar_cnt == 1 && req_wire.len() >= 12 + EDNS_OPT_LEN {
+    req_wire.len() - EDNS_OPT_LEN
+  } else {
+    req_wire.len()
+  };
+  let mut resp = req_wire[..keep_len].to_vec();
+  if resp.len() >= 12 {
+    resp[2] = 0x81;
+    resp[3] = 0x80;
+    resp[6..8].copy_from_slice(&1u16.to_be_bytes());
+    resp[10..12].fill(0);
+  }
+  resp
 }
 
 #[test]
@@ -36,10 +61,7 @@ fn wire_query_encode_decode_a_aaaa_txt() -> Void {
   assert_eq!(&buf[..2], &[0, 0]);
 
   // Craft an AAAA response for `dht.libtorrent.org` using compression pointer 0xC00C.
-  let mut resp = Vec::from(&buf[..n]);
-  resp[2] = 0x81;
-  resp[3] = 0x80;
-  resp[6..8].copy_from_slice(&1u16.to_be_bytes());
+  let mut resp = query_to_resp_prefix(&buf[..n]);
   resp.extend_from_slice(&[0xC0, 0x0C]); // compressed name -> offset 12
   resp.extend_from_slice(&28u16.to_be_bytes()); // AAAA
   resp.extend_from_slice(&1u16.to_be_bytes()); // IN
@@ -54,10 +76,7 @@ fn wire_query_encode_decode_a_aaaa_txt() -> Void {
 
   // Craft a TXT response.
   let tn = encode_query(&mut buf, 0, "stun.easytier.cn", QType::Txt)?;
-  let mut tresp = Vec::from(&buf[..tn]);
-  tresp[2] = 0x81;
-  tresp[3] = 0x80;
-  tresp[6..8].copy_from_slice(&1u16.to_be_bytes());
+  let mut tresp = query_to_resp_prefix(&buf[..tn]);
   tresp.extend_from_slice(&[0xC0, 0x0C]);
   tresp.extend_from_slice(&16u16.to_be_bytes());
   tresp.extend_from_slice(&1u16.to_be_bytes());
@@ -104,12 +123,7 @@ fn poison_filter_rejects_sinkholes_and_fake_ips() -> Void {
 }
 
 fn build_dns_a_or_aaaa_resp(req_wire: &[u8], ip: IpAddr, ttl: u32) -> Vec<u8> {
-  let mut out = req_wire.to_vec();
-  if out.len() >= 12 {
-    out[2] = 0x81;
-    out[3] = 0x80;
-    out[6..8].copy_from_slice(&1u16.to_be_bytes());
-  }
+  let mut out = query_to_resp_prefix(req_wire);
   out.extend_from_slice(&[0xC0, 0x0C]);
   match ip {
     IpAddr::V4(v4) => {

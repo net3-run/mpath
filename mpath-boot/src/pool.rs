@@ -59,6 +59,18 @@ pub struct SharedBootPool {
   refreshed_at: Instant,
 }
 
+fn reflexive_addrs(prof_opt: Option<&PunchProfile>) -> Vec<SocketAddr> {
+  prof_opt
+    .map(|p| {
+      p.candidate_li
+        .iter()
+        .filter(|c| c.reflexive)
+        .filter_map(|c| c.addr.to_socket_addr().ok())
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
 impl SharedBootPool {
   /// Initializes cached public/local interface metadata from pre-bound shared ports.
   pub async fn new(port_spec: BootPortSpec) -> Self {
@@ -77,30 +89,8 @@ impl SharedBootPool {
   /// Creates an instance directly from a startup [`PreparedDualPunch`], preserving NAT-mapped ports.
   #[must_use]
   pub fn from_prepared(prep: &PreparedDualPunch, tcp_v4_port: u16, tcp_v6_port: u16) -> Self {
-    let stun_v4_mapped = prep
-      .local_prof
-      .v4
-      .as_ref()
-      .map(|p| {
-        p.candidate_li
-          .iter()
-          .filter(|c| c.reflexive)
-          .filter_map(|c| c.addr.to_socket_addr().ok())
-          .collect()
-      })
-      .unwrap_or_default();
-    let stun_v6_mapped = prep
-      .local_prof
-      .v6
-      .as_ref()
-      .map(|p| {
-        p.candidate_li
-          .iter()
-          .filter(|c| c.reflexive)
-          .filter_map(|c| c.addr.to_socket_addr().ok())
-          .collect()
-      })
-      .unwrap_or_default();
+    let stun_v4_mapped = reflexive_addrs(prep.local_prof.v4.as_ref());
+    let stun_v6_mapped = reflexive_addrs(prep.local_prof.v6.as_ref());
     let local_net = scan_local_iface_li();
     let snap = current_pubip().unwrap_or_default();
     Self {
@@ -143,14 +133,27 @@ impl SharedBootPool {
     self.port_spec.tcp_v6_port
   }
 
+  /// Fetches fresh public IP snapshot and local interface info without holding any lock.
+  pub async fn fetch_refresh() -> (PubIpSnapshot, LocalNetInfo) {
+    let snap = fast_pubip_snapshot().await;
+    let local_net = scan_local_iface_li();
+    (snap, local_net)
+  }
+
+  /// Applies refreshed public IP snapshot and interface info while preserving bound socket NAT mappings.
+  pub fn apply_refresh(&mut self, snap: PubIpSnapshot, local_net: LocalNetInfo) {
+    self.snap = snap;
+    self.local_net = local_net;
+    self.refreshed_at = Instant::now();
+  }
+
   /// Refreshes cached public IP and interface info if stale past `max_age`.
   pub async fn refresh_if_stale(&mut self, max_age: Duration) {
     if Instant::now().saturating_duration_since(self.refreshed_at) < max_age {
       return;
     }
-    self.snap = fast_pubip_snapshot().await;
-    self.local_net = scan_local_iface_li();
-    self.refreshed_at = Instant::now();
+    let (snap, local_net) = Self::fetch_refresh().await;
+    self.apply_refresh(snap, local_net);
   }
 
   /// Builds a dual-stack server [`DualStackProfile`] immediately without cold STUN delay.

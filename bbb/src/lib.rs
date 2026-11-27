@@ -11,7 +11,7 @@ pub mod ipc;
 pub mod proto;
 pub mod pty;
 pub mod serve_session;
-pub mod tty;
+mod tty;
 
 use cli::{CliMode, build_cli, parse_matches};
 use client::{DirectClientOpt, SshClientOpt, run_direct_client, run_ssh_client};

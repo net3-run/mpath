@@ -27,9 +27,7 @@ pub struct ObfsLink<L, B> {
   dir_client: bool,
   tx_ctr: Cell<u64>,
   meta: LinkMeta,
-  tx_scratch: RefCell<Vec<u8>>,
-  gso_scratch: RefCell<Vec<u8>>,
-  mmsg_scratch: RefCell<Vec<u8>>,
+  scratch: RefCell<Vec<u8>>,
   _buf: PhantomData<fn() -> B>,
 }
 
@@ -49,9 +47,31 @@ where
       dir_client,
       tx_ctr: Cell::new(0),
       meta,
-      tx_scratch: RefCell::new(Vec::with_capacity(2048)),
-      gso_scratch: RefCell::new(Vec::new()),
-      mmsg_scratch: RefCell::new(Vec::new()),
+      scratch: RefCell::new(Vec::with_capacity(2048)),
+      _buf: PhantomData,
+    }
+  }
+
+  /// Overrides the starting transmit nonce counter to isolate probe traffic from session traffic.
+  #[must_use]
+  pub fn with_tx_ctr(self, tx_ctr: u64) -> Self {
+    self.tx_ctr.set(tx_ctr);
+    self
+  }
+
+  /// Transforms the wrapped link type while preserving key, direction, and transmit nonce counter.
+  #[must_use]
+  pub fn map_inner<L2: AsyncLink<B>>(self, f: impl FnOnce(L) -> L2) -> ObfsLink<L2, B> {
+    let inner = f(self.inner);
+    let mut meta = *inner.meta();
+    meta.mtu = meta.mtu.saturating_sub(OBFS_HDR_LEN as u16);
+    ObfsLink {
+      inner,
+      key: self.key,
+      dir_client: self.dir_client,
+      tx_ctr: self.tx_ctr,
+      meta,
+      scratch: self.scratch,
       _buf: PhantomData,
     }
   }
@@ -82,26 +102,19 @@ where
   }
 
   #[inline]
-  fn open_buf(&self, buf: &mut B, wire_len: usize, gso_seg: u16) -> LinkResult<(usize, u16)> {
-    let slice = buf.as_mut_slice();
-    if wire_len > slice.len() {
-      return Err(bad_obfs_err());
-    }
+  fn open_pkt_in_place(key: &ObfsKey, slice: &mut [u8], gso_seg: u16) -> Option<(usize, u16)> {
+    let wire_len = slice.len();
     let seg_len = usize::from(gso_seg);
     if seg_len > 0 && wire_len > seg_len {
       if seg_len <= OBFS_HDR_LEN {
-        return Err(bad_obfs_err());
+        return None;
       }
       let plain_seg = seg_len - OBFS_HDR_LEN;
       let mut out_off = 0usize;
       let mut in_off = 0usize;
       while in_off < wire_len {
         let end = (in_off + seg_len).min(wire_len);
-        let plain_len = self
-          .key
-          .open_in_place(&mut slice[in_off..end])
-          .map_err(|_| bad_obfs_err())?
-          .len();
+        let plain_len = key.open_in_place(&mut slice[in_off..end]).ok()?.len();
         slice.copy_within(
           in_off + OBFS_HDR_LEN..in_off + OBFS_HDR_LEN + plain_len,
           out_off,
@@ -109,16 +122,51 @@ where
         out_off += plain_len;
         in_off = end;
       }
-      buf.truncate(out_off);
-      Ok((out_off, u16::try_from(plain_seg).unwrap_or(u16::MAX)))
+      Some((out_off, u16::try_from(plain_seg).unwrap_or(u16::MAX)))
     } else {
-      let plain_len = self
-        .key
-        .open_shift(&mut slice[..wire_len])
-        .map_err(|_| bad_obfs_err())?;
-      buf.truncate(plain_len);
-      Ok((plain_len, 0))
+      let plain_len = key.open_shift(slice).ok()?;
+      Some((plain_len, 0))
     }
+  }
+
+  #[inline]
+  fn seal_batch_into<'a, const N: usize>(
+    &self,
+    pkt_li: &[&[u8]],
+    scratch: &'a mut Vec<u8>,
+    slice_out: &mut [&'a [u8]; N],
+  ) -> LinkResult<()> {
+    let total_cap: usize = pkt_li.iter().map(|s| OBFS_HDR_LEN + s.len()).sum();
+    if scratch.len() < total_cap {
+      scratch.resize(total_cap, 0);
+    }
+    let mut span_li = [(0usize, 0usize); N];
+    let mut off = 0usize;
+    for (idx, pkt) in pkt_li.iter().enumerate() {
+      let ctr = self.next_ctr();
+      let len = self
+        .key
+        .seal_into(self.dir_client, ctr, pkt, &mut scratch[off..])
+        .map_err(|_| bad_obfs_err())?;
+      span_li[idx] = (off, off + len);
+      off += len;
+    }
+    for (slot, &(s, e)) in slice_out.iter_mut().zip(&span_li[..pkt_li.len()]) {
+      *slot = &scratch[s..e];
+    }
+    Ok(())
+  }
+
+  #[inline]
+  fn open_buf(&self, buf: &mut B, wire_len: usize, gso_seg: u16) -> LinkResult<(usize, u16)> {
+    let slice = buf.as_mut_slice();
+    if wire_len > slice.len() {
+      return Err(bad_obfs_err());
+    }
+    let (plain_len, out_seg) = Self::open_pkt_in_place(&self.key, &mut slice[..wire_len], gso_seg)
+      .ok_or_else(bad_obfs_err)?;
+    buf.truncate(plain_len);
+    Ok((plain_len, out_seg))
   }
 }
 
@@ -185,7 +233,7 @@ where
 
   fn try_send_to(&self, dst: &LinkAddr, buf: &[u8]) -> Option<LinkResult<usize>> {
     let total = OBFS_HDR_LEN + buf.len();
-    let mut scratch = self.tx_scratch.borrow_mut();
+    let mut scratch = self.scratch.borrow_mut();
     if scratch.len() < total {
       scratch.resize(total, 0);
     }
@@ -223,34 +271,19 @@ where
     seg_li: &[&[u8]],
     seg_len: u16,
   ) -> Option<LinkResult<usize>> {
-    if !self.inner.gso_enabled() || seg_li.is_empty() || seg_li.len() > MAX_GSO_SLICE {
+    if !self.inner.gso_enabled()
+      || seg_li.is_empty()
+      || seg_li.len() > MAX_GSO_SLICE
+      || seg_len == 0
+    {
       return None;
     }
-    let wire_seg = usize::from(seg_len) + OBFS_HDR_LEN;
-    let total_cap: usize = seg_li.iter().map(|s| OBFS_HDR_LEN + s.len()).sum();
-    let mut scratch = self.gso_scratch.borrow_mut();
-    if scratch.len() < total_cap {
-      scratch.resize(total_cap, 0);
-    }
-    let mut span_li = [(0usize, 0usize); MAX_GSO_SLICE];
-    let mut off = 0usize;
-    for (idx, seg) in seg_li.iter().enumerate() {
-      let ctr = self.next_ctr();
-      let len = match self
-        .key
-        .seal_into(self.dir_client, ctr, seg, &mut scratch[off..])
-      {
-        Ok(n) => n,
-        Err(_) => return Some(Err(bad_obfs_err())),
-      };
-      span_li[idx] = (off, off + len);
-      off += len;
-    }
+    let wire_seg_u16 = seg_len.checked_add(OBFS_HDR_LEN as u16)?;
+    let mut scratch = self.scratch.borrow_mut();
     let mut slice_li: [&[u8]; MAX_GSO_SLICE] = [&[]; MAX_GSO_SLICE];
-    for (slot, &(s, e)) in slice_li.iter_mut().zip(&span_li[..seg_li.len()]) {
-      *slot = &scratch[s..e];
+    if let Err(err) = self.seal_batch_into(seg_li, &mut scratch, &mut slice_li) {
+      return Some(Err(err));
     }
-    let wire_seg_u16 = u16::try_from(wire_seg).ok()?;
     self
       .inner
       .try_send_gso_vectored(dst, &slice_li[..seg_li.len()], wire_seg_u16)
@@ -260,28 +293,10 @@ where
     if pkt_li.is_empty() || pkt_li.len() > MAX_MMSG_BATCH {
       return None;
     }
-    let total_cap: usize = pkt_li.iter().map(|s| OBFS_HDR_LEN + s.len()).sum();
-    let mut scratch = self.mmsg_scratch.borrow_mut();
-    if scratch.len() < total_cap {
-      scratch.resize(total_cap, 0);
-    }
-    let mut span_li = [(0usize, 0usize); MAX_MMSG_BATCH];
-    let mut off = 0usize;
-    for (idx, pkt) in pkt_li.iter().enumerate() {
-      let ctr = self.next_ctr();
-      let len = match self
-        .key
-        .seal_into(self.dir_client, ctr, pkt, &mut scratch[off..])
-      {
-        Ok(n) => n,
-        Err(_) => return Some(Err(bad_obfs_err())),
-      };
-      span_li[idx] = (off, off + len);
-      off += len;
-    }
+    let mut scratch = self.scratch.borrow_mut();
     let mut slice_li: [&[u8]; MAX_MMSG_BATCH] = [&[]; MAX_MMSG_BATCH];
-    for (slot, &(s, e)) in slice_li.iter_mut().zip(&span_li[..pkt_li.len()]) {
-      *slot = &scratch[s..e];
+    if let Err(err) = self.seal_batch_into(pkt_li, &mut scratch, &mut slice_li) {
+      return Some(Err(err));
     }
     self.inner.try_send_mmsg(dst, &slice_li[..pkt_li.len()])
   }
@@ -298,45 +313,24 @@ where
     let mut kept = 0usize;
     for idx in 0..cnt {
       let wire_len = out_li[idx].len;
-      let seg_len = usize::from(out_li[idx].gso_seg);
+      let gso_seg = out_li[idx].gso_seg;
       if wire_len > buf_li[idx].len() {
         continue;
       }
-      let ok = if seg_len > OBFS_HDR_LEN && wire_len > seg_len {
-        let mut out_off = 0usize;
-        let mut in_off = 0usize;
-        let mut all_ok = true;
-        while in_off < wire_len {
-          let end = (in_off + seg_len).min(wire_len);
-          let Ok(plain) = self.key.open_in_place(&mut buf_li[idx][in_off..end]) else {
-            all_ok = false;
-            break;
-          };
-          let plain_len = plain.len();
-          buf_li[idx].copy_within(
-            in_off + OBFS_HDR_LEN..in_off + OBFS_HDR_LEN + plain_len,
-            out_off,
-          );
-          out_off += plain_len;
-          in_off = end;
-        }
-        if all_ok {
-          out_li[idx].len = out_off;
-          out_li[idx].gso_seg = u16::try_from(seg_len - OBFS_HDR_LEN).unwrap_or(u16::MAX);
-        }
-        all_ok
-      } else if let Ok(plain_len) = self.key.open_shift(&mut buf_li[idx][..wire_len]) {
-        out_li[idx].len = plain_len;
-        out_li[idx].gso_seg = 0;
-        true
-      } else {
-        false
-      };
-      if ok {
+      if let Some((plain_len, out_seg)) =
+        Self::open_pkt_in_place(&self.key, &mut buf_li[idx][..wire_len], gso_seg)
+      {
         if kept != idx {
-          buf_li.swap(kept, idx);
+          let (head, tail) = buf_li.split_at_mut(idx);
+          if head[kept].len() < plain_len {
+            continue;
+          }
+          // Copy plaintext bytes into `buf_li[kept]` so caller-owned backing buffers match `out_li[kept]`.
+          head[kept][..plain_len].copy_from_slice(&tail[0][..plain_len]);
           out_li[kept] = out_li[idx];
         }
+        out_li[kept].len = plain_len;
+        out_li[kept].gso_seg = out_seg;
         kept += 1;
       }
     }

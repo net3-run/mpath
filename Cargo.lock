@@ -1285,7 +1285,6 @@ name = "mpath-boot"
 version = "0.1.0"
 dependencies = [
  "aok",
- "blake3",
  "bytes",
  "ctor",
  "fastrand",
@@ -1848,7 +1847,6 @@ version = "0.1.0"
 dependencies = [
  "qio_slab",
  "qio_trait",
- "thiserror",
 ]
 
 [[package]]
@@ -1866,6 +1864,7 @@ dependencies = [
 name = "qio_chan"
 version = "0.1.0"
 dependencies = [
+ "fastrand",
  "parking_lot",
  "qio_exec",
  "qio_queue",
@@ -1877,6 +1876,7 @@ dependencies = [
 name = "qio_dns"
 version = "0.1.0"
 dependencies = [
+ "fastrand",
  "ihash",
  "qio_buf",
  "qio_exec",
@@ -1949,10 +1949,11 @@ dependencies = [
 name = "qio_linux_sys"
 version = "0.1.0"
 dependencies = [
+ "ihash",
  "libc",
  "qio_posix",
+ "qio_slab",
  "qio_trait",
- "thiserror",
 ]
 
 [[package]]
@@ -1967,7 +1968,6 @@ dependencies = [
  "qio_reactor",
  "qio_slab",
  "qio_trait",
- "thiserror",
 ]
 
 [[package]]
@@ -2000,6 +2000,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "qio_buf",
+ "qio_slab",
  "qio_trait",
 ]
 
@@ -2030,6 +2031,7 @@ version = "0.1.0"
 dependencies = [
  "ihash",
  "itoa",
+ "memchr",
  "qio_buf",
  "qio_dns",
  "qio_exec",
@@ -2040,6 +2042,7 @@ dependencies = [
  "qio_tls",
  "qio_trait",
  "rustls",
+ "smallvec",
  "thiserror",
 ]
 
@@ -2072,18 +2075,16 @@ dependencies = [
 name = "qio_tcp"
 version = "0.1.0"
 dependencies = [
- "qio_exec",
  "qio_net",
  "qio_trait",
- "thiserror",
 ]
 
 [[package]]
 name = "qio_tls"
 version = "0.1.0"
 dependencies = [
- "libc",
  "qio_buf",
+ "qio_linux_sys",
  "qio_sync",
  "qio_trait",
  "rustls",
@@ -2108,10 +2109,8 @@ dependencies = [
 name = "qio_uds"
 version = "0.1.0"
 dependencies = [
- "qio_exec",
  "qio_net",
  "qio_trait",
- "thiserror",
 ]
 
 [[package]]
@@ -2132,11 +2131,11 @@ dependencies = [
 name = "qio_win"
 version = "0.1.0"
 dependencies = [
+ "ihash",
  "qio_buf",
  "qio_queue",
  "qio_slab",
  "qio_trait",
- "thiserror",
  "windows-sys 0.61.2",
 ]
 
