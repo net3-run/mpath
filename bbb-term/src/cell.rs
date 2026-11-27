@@ -294,8 +294,35 @@ impl Row {
     if self.cell_li.len() != target {
       self.cell_li.resize(target, Cell::BLANK);
       self.occ = self.occ.min(cols);
+      self.repair_wide_pair(Cell::BLANK);
       self.trim_occ();
       self.mark_dirty(rev);
+    }
+  }
+
+  /// Replaces any half of a wide character left without its partner by `blank`.
+  ///
+  /// Erasing, deleting, inserting or resizing can split a wide glyph from its continuation cell;
+  /// a lone half renders as a full-width glyph overlapping its neighbour, which is the classic
+  /// "half character" smear. Repair is O(cols) and only runs after boundary edits.
+  pub fn repair_wide_pair(&mut self, blank: Cell) {
+    let cols = self.cell_li.len();
+    let mut c = 0usize;
+    while c < cols {
+      let cell = self.cell_li[c];
+      if cell.is_wide_cont() {
+        if c == 0 || self.cell_li[c - 1].width != 2 {
+          self.cell_li[c] = blank;
+        }
+        c += 1;
+      } else if cell.width == 2 {
+        if c + 1 >= cols || !self.cell_li[c + 1].is_wide_cont() {
+          self.cell_li[c] = blank;
+        }
+        c += 2;
+      } else {
+        c += 1;
+      }
     }
   }
 

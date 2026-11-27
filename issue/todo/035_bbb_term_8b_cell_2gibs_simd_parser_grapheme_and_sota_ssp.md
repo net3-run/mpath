@@ -1,6 +1,6 @@
 # Issue 035: `bbb-term` 8B `Cell`、2+ GiB/s SIMD 解析器、字素簇保真、无花屏极简 ANSI 与 SOTA SSP
 
-状态：Todo
+状态：进行中（§1 已完成，§2–§4 待做）
 优先级：P0
 依赖：无
 正交修改范围：`bbb-term/`
@@ -44,6 +44,37 @@
 - **SOTA SSP**：引入 Mosh `prospective_resend`（`diff_buf.len() < 1000` 时顺带比对 `ack_diff_buf` 加速丢包自愈）；全面复用 `decomp_buf`/`zstd_buf`/`user_msg_buf` 及单分片 12 B 包头预留切片；新增 16 KiB 静态/前缀终端 Zstd 字典（降低 `cat`/`ls`/`htop` 线缆流量 **30–50%**）；合并连续 Resize 风暴；`ack_timeout` 计入 `4 * rttvar + ACK_DELAY`。
 - **`PredictionEngine` 对标 `mosh/terminaloverlay.cc`**：新增按行内插/退格右左移位、细粒度 `kill_epoch(bad_epoch)`（禁止错杀合法在途早期 epoch）、左侧单元格样式继承与确认后样式向下传播、`!active()` 滞回关闭防闪灭、大卡顿 `glitch` 下划线提示与宽字符末列换行补齐。
 - **代码规范**：清理全 crate 复数命名（`cols`/`rows`/`bytes`/`delete_chars`/`is_blank_cells` 等）与 `diff.rs:1702`、`predict.rs:413,454` `.expect(...)`（移除 `immediate-abort` 下无谓 panic 路径）。
+
+## 进度
+
+### 已完成（§1 五项正确性/安全 Bug，均带回归测试）
+
+1. **Pending-Wrap 渲染花屏**：`diff.rs` 现在只有“下一行第 0 列真的要写字符”时才复用 pending-wrap 假设；
+   跳过首列 / 改中列 / `ECH` / 行尾 `EL` 一律把已知光标置为未知（`cur_x = -1; cur_y = -1`）后改发绝对 `CUP`。
+   测试 `pending_wrap_second_row_repaint_is_not_offset`（修复前失败）。
+2. **`DEC 2026` 撕裂**：`SspHost` 在 `SYNC_OUTPUT` 期间挂起已聚合帧，最长 `SYNC_OUTPUT_HOLD_MAX = 120 ms`
+   （`force_sync` 与关闭 `?2026l` 立即放行）；`HDR_MODES` 走线剔除该位（`wire_mode()`）。
+   测试 `sync_output_holds_frames_and_resize_marks_dirty`。
+3. **`FragAssembler` 槽位互毁与放大 DoS**：改为 4 槽乱序重组（满槽时淘汰最旧帧），
+   `MAX_FRAG_CNT = 512`，分片向量按已校验的 `frag_cnt` 懒分配；
+   `UserEvent::Resize` 补 `dirty_since`（`on_user_msg(.., now)` 新增 `now` 参数）。
+   测试 `fragment_reassembly_keeps_interleaved_frame`、`fragment_header_with_huge_count_is_rejected`、
+   `sync_output_holds_frames_and_resize_marks_dirty`。
+4. **密码框退格误确认 / 编辑键错位**：确认条件改为 `pred.ch != pred.orig_ch`（删除 `|| pred.blank`）；
+   `~`/`u` 与其它未知 CSI 终结符统一 `become_tentative()`，仅鼠标 `M`/`m` 与焦点 `I`/`O` 忽略。
+   新增只读 `PredictionEngine::confirmed_epoch()` 便于观测。
+   测试 `blank_prediction_does_not_confirm_epoch`、`edit_keys_suspend_prediction_painting`。
+5. **宽字符半格撕裂**：新增 `Row::repair_wide_pair()`，在 `erase_row_range`、`delete_chars`、
+   `insert_chars`、`Row::resize` 后修复孤立的前导/续格。测试 `wide_glyph_boundaries_never_leave_half_cells`。
+
+### 附带修复
+
+- **PTY 末尾输出丢失（真实缺陷，非测试问题）**：BSD/macOS 在最后一个 slave 关闭时会丢弃 master 上
+  排队的数据，与 pidfd reaper 竞争，导致 `cmd; exit` 只拿到退出码、输出为空
+  （`pty_spawn_resize_output_and_exit_code` 在并发负载下约 1/3 概率失败）。现在会话期间持有
+  一个 slave fd，连续 6 轮全量测试 0 失败。
+- 预测/渲染门槛复查：`kbd_flags` 只在“全部按键转义”（bit 3）时禁用预测（fish 的 `CSI = 5 u` 不再静默关闭预测）；
+  `--predict` 默认改为 `always`；`push_sgr` 不再产生裸 `ESC[m`（tmux 状态栏下划线清除后丢前景/背景色）。
 
 ## 正确性与性能验收
 

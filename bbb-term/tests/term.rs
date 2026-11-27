@@ -981,3 +981,62 @@ fn edit_keys_suspend_prediction_painting() -> Result<()> {
   );
   OK
 }
+
+/// Deleting, inserting or erasing through the middle of a wide glyph must not leave half of it
+/// behind: a lone lead or continuation cell renders as a full-width glyph over its neighbour.
+#[test]
+fn wide_glyph_boundaries_never_leave_half_cells() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut reply = Vec::new();
+  let mut screen = Screen::new(10, 3);
+  // Row 0: a CJK glyph (width 2) at column 2, then cursor back onto its tail.
+  parser.feed("ab中cd".as_bytes(), &mut screen, &mut reply);
+  assert_eq!(row_text(&screen, 0), "ab中cd");
+
+  // DCH at the continuation cell of the glyph: the lead must go too.
+  parser.feed(b"\x1b[1;4H\x1b[1P", &mut screen, &mut reply);
+  let row = screen.row(0);
+  let orphan_lead = row.cell_li.iter().any(|c| c.width == 2);
+  let orphan_tail = row.cell_li.iter().any(|c| c.is_wide_cont());
+  assert!(
+    !orphan_lead || orphan_tail,
+    "row kept a wide lead without its continuation: {row:?}"
+  );
+  assert!(
+    !orphan_tail || orphan_lead,
+    "row kept a continuation without its wide lead"
+  );
+
+  // Same for ICH and for an erase that starts inside the glyph.
+  let mut screen2 = Screen::new(10, 3);
+  parser.feed("ab中cd".as_bytes(), &mut screen2, &mut reply);
+  parser.feed(b"\x1b[1;4H\x1b[1@", &mut screen2, &mut reply);
+  let row2 = screen2.row(0);
+  assert!(
+    !row2.cell_li.iter().any(|c| c.is_wide_cont()) || row2.cell_li.iter().any(|c| c.width == 2)
+  );
+
+  let mut screen3 = Screen::new(10, 3);
+  parser.feed("ab中cd".as_bytes(), &mut screen3, &mut reply);
+  parser.feed(b"\x1b[1;4H\x1b[1K", &mut screen3, &mut reply);
+  let row3 = screen3.row(0);
+  assert!(
+    !row3.cell_li.iter().any(|c| c.width == 2) || row3.cell_li.iter().any(|c| c.is_wide_cont())
+  );
+
+  // Narrowing the screen so the truncation lands inside the glyph.
+  let mut screen4 = Screen::new(10, 3);
+  parser.feed("ab中cd".as_bytes(), &mut screen4, &mut reply);
+  // Truncating to three columns cuts the glyph's continuation cell off.
+  screen4.resize(3, 3);
+  let row4 = screen4.row(0);
+  assert!(
+    row4
+      .cell_li
+      .iter()
+      .all(|c| c.width != 2 && !c.is_wide_cont()),
+    "resize kept half a wide glyph: {row4:?}"
+  );
+  assert_eq!(row_text(&screen4, 0), "ab");
+  OK
+}

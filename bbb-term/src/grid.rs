@@ -951,6 +951,7 @@ impl Screen {
     }
     let row = self.row_mut(r);
     row.cell_li[start..end].fill(blank);
+    row.repair_wide_pair(blank);
     if blank.is_blank() {
       if end >= usize::from(row.occ) {
         row.trim_occ();
@@ -1044,6 +1045,7 @@ impl Screen {
     let row = self.row_mut(row_idx);
     row.cell_li.copy_within(col + cnt..cols, col);
     row.cell_li[cols - cnt..cols].fill(blank);
+    row.repair_wide_pair(blank);
     row.occ = cols as u16;
     row.trim_occ();
     row.mark_dirty(rev);
@@ -1063,6 +1065,7 @@ impl Screen {
     let row = self.row_mut(row_idx);
     row.cell_li.copy_within(col..cols - cnt, col + cnt);
     row.cell_li[col..col + cnt].fill(blank);
+    row.repair_wide_pair(blank);
     row.occ = cols as u16;
     row.trim_occ();
     row.mark_dirty(rev);
