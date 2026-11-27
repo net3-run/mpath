@@ -1254,6 +1254,9 @@ fn edt_accumulates_burst_debt_instead_of_truncating_it() -> Void {
     None,
     false,
   );
+  // The 10 ms gap repaid the first packet's debt and the token bucket is
+  // full, so spend the whole bucket first; only then is the next byte paced.
+  cc.on_sent_at(u64::from(cfg.burst_byte_max), t1);
   let one_byte = cc.pacing_wait_for(1, t1);
   assert!(one_byte > Duration::ZERO, "pacing rate must be active");
   // A same-instant burst must leave behind real departure debt: the next byte
@@ -1305,8 +1308,10 @@ fn pacing_wait_for_tracks_tokens_even_when_cwnd_full() -> Void {
   assert!(cc.inflight() >= cc.cwnd(), "expected cwnd saturated");
 
   let wait = cc.pacing_wait_for(2_770, t1);
+  // EDT keeps up to two buckets of real departure debt, so the wait covers
+  // the capped debt plus this request, not a single 2 ms bucket.
   assert!(
-    wait > Duration::ZERO && wait <= Duration::from_millis(2),
+    wait > Duration::ZERO && wait <= Duration::from_millis(5),
     "expected bounded positive token-bucket wait even when cwnd is full, got {wait:?}"
   );
   assert_eq!(

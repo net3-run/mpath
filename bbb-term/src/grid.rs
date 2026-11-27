@@ -864,10 +864,7 @@ impl Screen {
     for ch in text.chars() {
       // Combining marks, variation selectors, ZWJ sequences and flag halves join the cell to the
       // left of the cursor instead of consuming a column of their own.
-      if !ch.is_ascii()
-        && (after_zwj || is_extend_candidate(ch))
-        && self.try_attach_cluster(ch)
-      {
+      if !ch.is_ascii() && (after_zwj || is_extend_candidate(ch)) && self.try_attach_cluster(ch) {
         after_zwj = ch == '\u{200D}';
         self.last_ch = ch;
         continue;

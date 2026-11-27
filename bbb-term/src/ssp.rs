@@ -535,7 +535,12 @@ impl SspHost {
     // then no longer forces the client to drop the next incremental frame and wait a full RTO.
     if old_num != self.acked_num
       && let Some(acked_snap) = self.sent_li.iter().find(|s| s.num == self.acked_num)
-      && encode_diff_to_vec(Some(&acked_snap.screen), &self.current, &mut self.ack_diff_buf).is_ok()
+      && encode_diff_to_vec(
+        Some(&acked_snap.screen),
+        &self.current,
+        &mut self.ack_diff_buf,
+      )
+      .is_ok()
       && self.ack_diff_buf.len() <= self.diff_buf.len() + PROSPECTIVE_SLACK
     {
       old_num = self.acked_num;

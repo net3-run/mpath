@@ -575,7 +575,11 @@ fn apply_span_runs(
         }
         let w = UnicodeWidthChar::width(ch).unwrap_or(1);
         if w >= 2 && col + 1 < cols {
-          row.set_wide_pair(col, Cell::wide(ch, sid, cell_attr), Cell::wide_cont(sid, cell_attr));
+          row.set_wide_pair(
+            col,
+            Cell::wide(ch, sid, cell_attr),
+            Cell::wide_cont(sid, cell_attr),
+          );
           head = Some(col);
           col += 2;
         } else {
@@ -1096,9 +1100,7 @@ fn append_sgr_params(
     out.push(b'0');
   } else {
     let new_ul = attr::underline_style(new_attr);
-    if (clear.attr & (attr::BOLD | attr::DIM)) != 0
-      && (new_attr & (attr::BOLD | attr::DIM)) == 0
-    {
+    if (clear.attr & (attr::BOLD | attr::DIM)) != 0 && (new_attr & (attr::BOLD | attr::DIM)) == 0 {
       sep(out);
       out.extend_from_slice(b"22");
     }
@@ -1262,13 +1264,7 @@ fn push_sgr(out: &mut Vec<u8>, cur: (u32, u32, u32, u16), next: (u32, u32, u32, 
   }
 
   let start = out.len();
-  append_sgr_params(
-    out,
-    (0, 0, 0, 0),
-    next,
-    true,
-    SgrClear::default(),
-  );
+  append_sgr_params(out, (0, 0, 0, 0), next, true, SgrClear::default());
   let full_len = out.len() - start;
 
   let eff_sel = (

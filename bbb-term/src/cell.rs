@@ -155,11 +155,7 @@ impl Cell {
   #[must_use]
   #[inline]
   pub const fn new(ch: char, style_id: u16, attr: u16) -> Self {
-    Self {
-      ch,
-      attr,
-      style_id,
-    }
+    Self { ch, attr, style_id }
   }
 
   /// A single-column wide head cell.

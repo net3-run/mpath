@@ -970,7 +970,7 @@ impl VtParser {
         0 => screen.clear_tab_stop(screen.cursor.col),
         3 => screen.clear_all_tab_stop(),
         _ => {}
-      }
+      },
       b't' => {
         if self.param_raw(0) == 18 {
           let r = screen.rows;

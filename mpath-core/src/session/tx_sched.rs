@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use mpath_cc::MSS_BYTE;
+use mpath_cc::{MSS_BYTE, mul_div};
 
 use super::{
   handshake::{HELLO_RTX_MAX, HELLO_RTX_NS},
@@ -172,17 +172,17 @@ pub(crate) fn best_path(
     if skewed || lagging {
       let queued = session.pending_tx_byte(class);
       let avail_wnd = session.peer_wnd.saturating_sub(session.peer_wnd_used);
-      let fast_bdp =
-        u128::from(fast_bw).saturating_mul(u128::from(fastest_srtt.as_micros() as u64)) / 1_000_000;
-      let bdp_cap = u64::try_from(fast_bdp.saturating_mul(2))
-        .unwrap_or(HOL_CAP_BYTE_MAX)
+      let fast_bdp = mul_div(
+        fast_bw,
+        u64::try_from(fastest_srtt.as_micros()).unwrap_or(u64::MAX),
+        1_000_000,
+      );
+      let bdp_cap = fast_bdp
+        .saturating_mul(2)
         .clamp(HOL_CAP_BYTE_MIN, HOL_CAP_BYTE_MAX);
       let cap = (avail_wnd / 4).min(bdp_cap);
-      let hol_byte = (u128::from(fast_bw)
-        .saturating_mul(u128::from(chosen_eta.saturating_sub(fast_eta)))
-        / 1_000_000)
-        .min(u128::from(queued));
-      if hol_byte > u128::from(cap) {
+      let hol_byte = mul_div(fast_bw, chosen_eta.saturating_sub(fast_eta), 1_000_000).min(queued);
+      if hol_byte > cap {
         return None;
       }
     }
@@ -523,12 +523,8 @@ pub(crate) fn next_timer(session: &MpSession, now: Instant) -> Option<Instant> {
           let rate = path.lane_of(class).pacing_rate();
           if burst < payload_floor && rate > 0 {
             let deficit = payload_floor.saturating_sub(burst);
-            let wait_ns = u128::from(deficit).saturating_mul(1_000_000_000) / u128::from(rate);
-            let wait = Duration::from_nanos(
-              u64::try_from(wait_ns)
-                .unwrap_or(1_000_000)
-                .clamp(PACING_WAKE_FLOOR_NS, 5_000_000),
-            );
+            let wait_ns = mul_div(deficit, 1_000_000_000, rate);
+            let wait = Duration::from_nanos(wait_ns.clamp(PACING_WAKE_FLOOR_NS, 5_000_000));
             push!(now + wait);
           }
         }

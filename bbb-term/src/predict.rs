@@ -568,10 +568,7 @@ impl PredictionEngine {
           }
         } else if pred.width == 2 && c + 1 < usize::from(cols) {
           row.set_cell(c, Cell::wide(pred.ch, sid, new_attr));
-          row.set_cell(
-            c + 1,
-            Cell::wide_cont(sid, new_attr),
-          );
+          row.set_cell(c + 1, Cell::wide_cont(sid, new_attr));
         } else {
           row.set_cell(c, Cell::new(pred.ch, sid, new_attr));
         }
@@ -610,10 +607,7 @@ impl PredictionEngine {
         }
         if w == 2 && col + 1 < cols {
           row.set_cell(col, Cell::wide(ch, sid, bar_attr));
-          row.set_cell(
-            col + 1,
-            Cell::wide_cont(sid, bar_attr),
-          );
+          row.set_cell(col + 1, Cell::wide_cont(sid, bar_attr));
         } else {
           row.set_cell(col, Cell::new(ch, sid, bar_attr));
         }

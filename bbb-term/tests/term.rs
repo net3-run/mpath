@@ -1238,7 +1238,10 @@ fn cell_is_eight_bytes_and_styles_share_ids() -> Result<()> {
   // The same rendition must intern to the same id, or the whole point of the table is lost.
   let row = screen.row(0);
   assert_eq!(row.cell_li[0].style_id, row.cell_li[2].style_id);
-  assert!(row.extra.is_none(), "plain text must not allocate a cluster map");
+  assert!(
+    row.extra.is_none(),
+    "plain text must not allocate a cluster map"
+  );
 
   // Underline colour survives render_ansi + reparse.
   let mut ansi = Vec::new();
@@ -1321,7 +1324,11 @@ fn grapheme_cluster_cap_bounds_hostile_input() -> Result<()> {
   }
   parser.feed(hostile.as_bytes(), &mut screen, &mut reply);
   let gr = screen.row(0).gr_at(0).unwrap_or("");
-  assert_eq!(gr.chars().count(), 15, "cluster cap keeps 16 scalars incl. base");
+  assert_eq!(
+    gr.chars().count(),
+    15,
+    "cluster cap keeps 16 scalars incl. base"
+  );
   OK
 }
 
@@ -1371,7 +1378,11 @@ fn vt500_decspecial_irm_tabs_and_queries() -> Result<()> {
 
   // DECSCNM / ?1007 / ?1048 are accepted and reported by DECRQM.
   let mut m = Screen::new(10, 2);
-  parser.feed(b"\x1b[?5h\x1b[?1007h\x1b[1;3H\x1b[?1048h", &mut m, &mut reply);
+  parser.feed(
+    b"\x1b[?5h\x1b[?1007h\x1b[1;3H\x1b[?1048h",
+    &mut m,
+    &mut reply,
+  );
   assert!(m.has_mode(term_mode::REVERSE_VIDEO));
   assert!(m.has_mode(term_mode::ALT_SCROLL));
   parser.feed(b"\x1b[1;1H\x1b[?1048l", &mut m, &mut reply);
@@ -1395,7 +1406,10 @@ fn render_uses_rep_for_long_runs_and_replays_exactly() -> Result<()> {
   let mut ansi = Vec::new();
   render_ansi(None, &screen, &mut ansi);
   let text = String::from_utf8(ansi.clone())?;
-  assert!(text.contains("\x1b[29b"), "expected a REP run, got {text:?}");
+  assert!(
+    text.contains("\x1b[29b"),
+    "expected a REP run, got {text:?}"
+  );
   let mut replayed = Screen::new(40, 2);
   let mut p2 = VtParser::new();
   p2.feed(&ansi, &mut replayed, &mut reply);

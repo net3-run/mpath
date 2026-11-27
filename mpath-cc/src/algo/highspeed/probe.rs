@@ -59,9 +59,12 @@ impl HighspeedState {
       let cur_srtt_us = micro(core.srtt);
       let min_rtt_us = micro(core.min_rtt()).max(1);
       self.queue_grad_ppm = if self.prev_round_srtt_us > 0 {
-        let diff = i128::from(cur_srtt_us) - i128::from(self.prev_round_srtt_us);
-        let grad = (diff * 1_000_000) / i128::from(min_rtt_us);
-        i32::try_from(grad.clamp(i128::from(i32::MIN), i128::from(i32::MAX))).unwrap_or(0)
+        let cur = i64::try_from(cur_srtt_us).unwrap_or(i64::MAX);
+        let prev = i64::try_from(self.prev_round_srtt_us).unwrap_or(i64::MAX);
+        let diff = cur.saturating_sub(prev);
+        let den = i64::try_from(min_rtt_us).unwrap_or(i64::MAX).max(1);
+        let grad = diff.saturating_mul(1_000_000) / den;
+        i32::try_from(grad.clamp(i64::from(i32::MIN), i64::from(i32::MAX))).unwrap_or(0)
       } else {
         0
       };

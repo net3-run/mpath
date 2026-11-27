@@ -12,7 +12,9 @@ pub(crate) use ack::REORDER_PKT;
 pub use ack::{AckBatch, AckMeta};
 use bytes::Bytes;
 pub use flight::FlightRing;
-use mpath_cc::{Congestion, CongestionMode, DeliveryRateEstimator, MSS_BYTE, PktRateState};
+use mpath_cc::{
+  Congestion, CongestionMode, DeliveryRateEstimator, MSS_BYTE, PktRateState, mul_div,
+};
 use mpath_codec::Writer;
 use mpath_link::{LinkAddr, LinkCaps, LinkKind};
 pub use pmtud::PmtudState;
@@ -840,7 +842,7 @@ impl LinkPath {
     };
     let queue_byte = decision.inflight.saturating_add(payload_byte as u64);
     let queue_tx_us = queue_byte.checked_mul(1_000_000).map_or_else(
-      || (u128::from(queue_byte) * 1_000_000 / u128::from(bw_bps)) as u64,
+      || mul_div(queue_byte, 1_000_000, bw_bps),
       |num| num / bw_bps,
     );
     let srtt_us = u64::from(self.sensor.srtt_us());
@@ -854,9 +856,8 @@ impl LinkPath {
       .saturating_add(queue_tx_us)
       .saturating_add(one_way_us);
     let den = 1_000_000 - loss_ppm;
-    raw.checked_mul(1_000_000).map_or_else(
-      || u64::try_from(u128::from(raw) * 1_000_000 / u128::from(den)).unwrap_or(u64::MAX),
-      |num| num / den,
-    )
+    raw
+      .checked_mul(1_000_000)
+      .map_or_else(|| mul_div(raw, 1_000_000, den), |num| num / den)
   }
 }
