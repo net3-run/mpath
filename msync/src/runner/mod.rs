@@ -2,7 +2,6 @@ pub mod ssh;
 mod watch;
 
 use std::{
-  fmt::{Display, Write as FmtWrite},
   fs,
   io::{self, IsTerminal, Write},
   net::{IpAddr, SocketAddr, ToSocketAddrs},
@@ -18,6 +17,7 @@ use mpath_pubip::{
   LocalNetInfo, PubIpCfg, PubIpService, PubIpSnapshot, current as current_pubip,
   scan_local_iface_li,
 };
+use sonic_rs::json;
 pub use watch::collect_watch_dir_li_for_root;
 use watch::{watch_bidi_loop, watch_push_loop};
 
@@ -149,44 +149,17 @@ pub fn run_probe(opt: &ProbeOpt) -> Result<()> {
 /// Formats the probe snapshot and interface scan as single-line JSON.
 #[must_use]
 pub fn format_probe_json(snap: &PubIpSnapshot, net: &LocalNetInfo) -> String {
-  let mut out = String::with_capacity(512);
-  let _ = write!(
-    out,
-    "{{\"nat_v4\":\"{:?}\",\"nat_v6\":\"{:?}\",\"pub_v4\":",
-    snap.nat_v4, snap.nat_v6
-  );
-  push_opt_ip(&mut out, snap.v4.map(IpAddr::V4));
-  out.push_str(",\"pub_v6\":");
-  push_opt_ip(&mut out, snap.v6.map(IpAddr::V6));
-  out.push_str(",\"lan_v4_li\":");
-  push_ip_li(&mut out, &net.lan_v4_li);
-  out.push_str(",\"lan_v6_li\":[]");
-  out.push_str(",\"overlay_v4_li\":");
-  push_ip_li(&mut out, &net.overlay_v4_li);
-  out.push_str(",\"overlay_v6_li\":");
-  push_ip_li(&mut out, &net.overlay_v6_li);
-  out.push('}');
-  out
-}
-
-fn push_opt_ip(out: &mut String, ip: Option<IpAddr>) {
-  match ip {
-    Some(ip) => {
-      let _ = write!(out, "\"{ip}\"");
-    }
-    None => out.push_str("null"),
-  }
-}
-
-fn push_ip_li<T: Display>(out: &mut String, ip_li: &[T]) {
-  out.push('[');
-  for (idx, ip) in ip_li.iter().enumerate() {
-    if idx > 0 {
-      out.push(',');
-    }
-    let _ = write!(out, "\"{ip}\"");
-  }
-  out.push(']');
+  let value = json!({
+    "nat_v4": format!("{:?}", snap.nat_v4),
+    "nat_v6": format!("{:?}", snap.nat_v6),
+    "pub_v4": snap.v4.map(IpAddr::V4).map(|ip| ip.to_string()),
+    "pub_v6": snap.v6.map(IpAddr::V6).map(|ip| ip.to_string()),
+    "lan_v4_li": net.lan_v4_li.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
+    "lan_v6_li": Vec::<String>::new(),
+    "overlay_v4_li": net.overlay_v4_li.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
+    "overlay_v6_li": net.overlay_v6_li.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
+  });
+  sonic_rs::to_string(&value).unwrap_or_else(|_| "{}".to_owned())
 }
 
 enum ServeOutcome {

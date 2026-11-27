@@ -26,3 +26,27 @@
 
 - **正确性测试**：`ProxyJump` 无回环端口直通测试、SSH 1 GiB Rekey 测试、`classify_nat` FullCone/Restricted 完整等待测试、DHT 同源重放投票去重测试。
 - **工程验收**：全工作区二进制体积与编译耗时显著下降、`cargo check --workspace --examples && ./sh/clippy.sh && ./test.sh && cargo shear` 零警告通过。
+
+## 完成情况（feat/030 正交批次）
+
+已完成：
+
+- `mpath-pubip/src/stun.rs`：`classify_nat` 改为按每台服务器三类探测（plain / `change_port` / `change_ip+port`）的位掩码等待，普通响应不再提前结束收集，消除 FullCone 被误判为 PortRestricted。
+- `mpath-pubip/src/dht/client.rs`：`fanout_find_node` 用 `u64` 应答位图按目标节点去重，同一源重放不再重复投票或提前结束等待。
+- `mpath-pubip/src/dht/mirror.rs`：`fetch_bytes` 改为 `chunk_managed` 流式读取并在 `max_len` 截断，避免先全量读入响应体。
+- `mpath-pubip/src/netmon.rs`：`RTM_DELLINK` 时 `if_indextoname` 已失效，新增 `IFLA_IFNAME` 属性解析，移除 `veth*` 不再触发重探。
+- `mpath-pubip/src/dht/bencode.rs`：删除手写 SHA-1，改用 `sha1` crate。
+- `mpath-doh/src/tls.rs`：新增 `install_webpki_root_li` 统一 WebPKI 根证书装配，DoH 与 DHT mirror 共用。
+- `mpath-punch/src/port.rs`：新增 16-bit 端口位图；`sym.rs` / `dual.rs` 的约 800 端口喷射去重由 O(K^2) 降为 O(K)。
+- `mpath-punch/src/probe.rs`：`drive_tx` 每包先走 `try_send_to` 非阻塞路径，仅在背压时回退到 await。
+- `mpath-ctl/src/endpoint.rs`：移除从未接入的 `Yggdrasil` / `Mycelium` / `Veilid` 变体与构造函数，同步测试与 README。
+- `msync`：`json.rs` 与 `runner/mod.rs` 的单行 JSON 迁移到 `sonic-rs`。
+- 文档：修正 `mpath-nat/Cargo.toml` 的 NAT-PMP/UPnP 失真描述与关键词；修正 `mpath-core/src/lib.rs` 依赖列表。
+
+未纳入本批次（超出本分支正交范围或需跨 issue 协调）：
+
+- `mpath-punch` 未使用的 `ConePuncher` / `SymPuncher` / `PunchCoordinator` 仍被 `mpath-sim` 测试引用（032 范围），删除需与 032 同步。
+- `mpath-punch` `drive_rx` 的 `Box<dyn Future>` 每包重分配需改造 `AsyncLink` 接收接口，留待 037/038 统一处理。
+- `mpath-pubip` 的 `dht`/`mirror`/`netmon`/`doh` feature gate 与对外 API 收窄会波及 `mpath-boot`（037），未在本批次改动。
+- `mpath-ssh` 的 1 GiB Rekey 与 ProxyJump 直通已由既有实现覆盖；`StdioControlChannel` 自定义阻塞读线程无法在不改 `Read` 契约的前提下回收。
+- 全工作区 `clippy` 被 `mpath-qio` 既有 `absolute_paths` 报错阻断（非 030 范围）。

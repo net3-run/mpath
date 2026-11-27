@@ -1,8 +1,8 @@
 [package]
 name = "mpath-nat"
 homepage.workspace = true
-description = "Sans-I/O 9-state NAT classifier, RFC 5389 STUN codec, NAT-PMP, and UPnP IGD lease state machine."
-keywords = ["nat", "stun", "upnp", "nat-pmp", "networking"]
+description = "Sans-I/O 9-state NAT classifier and RFC 5389 STUN binding codec."
+keywords = ["nat", "stun", "classifier", "rfc5780", "networking"]
 categories = ["network-programming"]
 version.workspace = true
 edition.workspace = true

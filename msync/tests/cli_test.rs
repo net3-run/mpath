@@ -687,7 +687,7 @@ fn json_formatter_contains_all_required_fields() -> Void {
     "\"wire_bytes\":512",
     "\"compressed_bytes\":400",
     "\"reused_bytes\":256",
-    "\"throughput_mbps\":12.500",
+    "\"throughput_mbps\":12.5",
     "\"cc_mode\":\"highspeed\"",
     "\"ports_used\":4",
     "\"loss_retransmits\":1",
