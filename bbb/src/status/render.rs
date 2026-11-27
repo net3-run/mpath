@@ -16,7 +16,11 @@ fn human_dur(sec: u64) -> String {
   }
   let min = sec / 60;
   if min < 60 {
-    return format!("{min}m{}s", sec % 60);
+    // Drop the seconds component when it is exactly zero (`60s` reads as `1m`).
+    return match sec % 60 {
+      0 => format!("{min}m"),
+      rest => format!("{min}m{rest}s"),
+    };
   }
   let hour = min / 60;
   if hour < 24 {
