@@ -298,6 +298,8 @@ pub fn default_sock_path(override_opt: Option<&Path>) -> PathBuf {
   #[cfg(unix)]
   {
     // SAFETY: `geteuid()` is a pure process credential query.
+    // SAFETY: `geteuid` takes no arguments and cannot fail; it only reads the
+    // process credential.
     let uid = unsafe { libc::geteuid() };
     if let Some(xdg) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
       PathBuf::from(xdg).join(format!("bbb-p{DAEMON_PROTO_VER}-{uid}.sock"))
@@ -344,6 +346,8 @@ pub fn prepare_sock_dir(sock_path: &Path) -> Result<()> {
 fn secure_dir(path: &Path) -> Result<()> {
   use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+  // SAFETY: `geteuid` takes no arguments and cannot fail; it only reads the
+  // process credential.
   let uid = unsafe { libc::geteuid() };
   if !path.exists() {
     fs::create_dir_all(path)?;
@@ -691,6 +695,7 @@ fn pid_is_daemon(pid: u32, sock_path: &Path) -> bool {
   let sock = sock_path.to_string_lossy();
   #[cfg(target_os = "linux")]
   {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
     if pid_uid(pid) != Some(unsafe { libc::geteuid() }) {
       return false;
     }
@@ -704,6 +709,7 @@ fn pid_is_daemon(pid: u32, sock_path: &Path) -> bool {
   }
   #[cfg(all(unix, not(target_os = "linux")))]
   {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
     if pid_uid(pid) != Some(unsafe { libc::geteuid() }) {
       return false;
     }

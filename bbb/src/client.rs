@@ -3,6 +3,7 @@ use std::thread;
 use std::{
   cell::RefCell,
   env,
+  future::pending,
   io::{self, Read, Write},
   mem,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -809,7 +810,7 @@ async fn recover_with_candidate(
   let udp_fut = roam_obfs_udp(&srv_udp_li, key, ROAM_UDP_PUNCH_TIMEOUT);
   let tcp_fut = async {
     if tcp_sa_li.is_empty() {
-      return core::future::pending::<Option<_>>().await;
+      return pending::<Option<_>>().await;
     }
     sleep(ROAM_TCP_RACE_DELAY).await;
     dial_mux_tcp_any(&tcp_sa_li, key, ROAM_TCP_DIAL_TIMEOUT)

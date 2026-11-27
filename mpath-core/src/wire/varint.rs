@@ -1,6 +1,6 @@
 //! QUIC 2-bit prefix variable-length integer codec (RFC 9000 Section 16).
 
-use mpath_codec::{Reader, Writer};
+use mpath_codec::{Reader, Writer, varint::decode_quic};
 
 use crate::error::{Error, Result};
 
@@ -42,7 +42,7 @@ pub fn encode_varint(w: &mut Writer<'_>, v: u64) -> Result<()> {
 /// Decode an RFC 9000 2-bit VarInt from `r`.
 #[inline]
 pub fn decode_varint(r: &mut Reader<'_>) -> Result<u64> {
-  let (value, len) = mpath_codec::varint::decode_quic(r.rest())?;
+  let (value, len) = decode_quic(r.rest())?;
   r.skip(len)?;
   Ok(value)
 }

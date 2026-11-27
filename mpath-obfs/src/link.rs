@@ -2,6 +2,7 @@ use std::{
   cell::{Cell, RefCell},
   io::{Error as IoError, ErrorKind},
   marker::PhantomData,
+  ptr,
   rc::Rc,
   time::{SystemTime, UNIX_EPOCH},
 };
@@ -41,7 +42,7 @@ fn next_sender_id() -> u32 {
           .duration_since(UNIX_EPOCH)
           .map_or(0u64, |d| d.as_nanos() as u64);
         fallback[..8].copy_from_slice(&nanos.to_le_bytes());
-        fallback[8..].copy_from_slice(&(c as *const _ as usize as u64).to_le_bytes());
+        fallback[8..].copy_from_slice(&(ptr::from_ref(c) as usize as u64).to_le_bytes());
         let mixed =
           u32::try_from(hash64(&fallback, SENDER_SEED_DOMAIN)).unwrap_or(1) & SENDER_ID_MASK;
         mixed.max(1)

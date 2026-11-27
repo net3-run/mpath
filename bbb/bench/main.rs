@@ -63,12 +63,13 @@ fn hash_screen(acc: u64, screen: &Screen) -> u64 {
   );
   for row in screen.active_row_iter() {
     for cell in &row.cell_li {
+      let style = screen.style_of(cell);
       let mut buf = [0u8; 15];
       buf[..4].copy_from_slice(&(cell.ch as u32).to_be_bytes());
-      buf[4..8].copy_from_slice(&cell.fg.to_be_bytes());
-      buf[8..12].copy_from_slice(&cell.bg.to_be_bytes());
+      buf[4..8].copy_from_slice(&style.fg.to_be_bytes());
+      buf[8..12].copy_from_slice(&style.bg.to_be_bytes());
       buf[12..14].copy_from_slice(&cell.attr.to_be_bytes());
-      buf[14] = cell.width;
+      buf[14] = cell.width();
       h = mix_hash(h, &buf);
     }
   }

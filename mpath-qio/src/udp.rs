@@ -11,7 +11,7 @@ use mpath_link::{
 };
 use qio::{
   net::{NetCore, SockOpt, current_net_core},
-  udp::{BATCH_CAP, UdpPktMeta, UdpSock},
+  udp::{BATCH_CAP, UdpError as QioUdpError, UdpPktMeta, UdpSock},
 };
 
 use super::slab::SlabPage;
@@ -184,11 +184,11 @@ impl QioUdpLink {
 
 /// True when `bind_with_cfg` failed because the OS rejected large socket
 /// buffers or an optional tuning flag (not address-in-use or permission errors).
-fn is_opt_reject(err: &qio::udp::UdpError) -> bool {
+fn is_opt_reject(err: &QioUdpError) -> bool {
   // A policy rejection (pool count, port overflow, closed handle) is never
   // fixed by retrying with default buffer sizes.
   match err {
-    qio::udp::UdpError::Io(err) => is_opt_reject_io(*err),
+    QioUdpError::Io(err) => is_opt_reject_io(*err),
     _ => false,
   }
 }
