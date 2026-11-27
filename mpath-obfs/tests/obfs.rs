@@ -148,7 +148,7 @@ fn obfs_roundtrip_tamper_and_entropy() -> Result<()> {
   ];
   let key = ObfsKey::from_uuid(uuid);
   let wrong_key = ObfsKey::from_uuid([0xAA; 16]);
-  let plain = b"hello uuh multipath terminal!";
+  let plain = b"hello bbb multipath terminal!";
 
   let mut pkt1 = vec![0u8; OBFS_HDR_LEN + plain.len()];
   let n1 = key.seal_into(true, 0, plain, &mut pkt1)?;

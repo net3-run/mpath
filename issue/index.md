@@ -47,9 +47,10 @@
 | `010` | 广域网实机 `msync` vs `rsync` 多场景基准采集与每机 `work_root` 适配     | Done             | [010](./done/010_wan_bench_vs_rsync_and_ssh_cleanup_hardening.md)       |
 | `015` | SOTA DPLPMTUD 状态机与 `qio` IPv6 DF / `dont_frag_ok` 联动优化          | Done             | [015](./done/015_dplpmtud_and_qio_dont_frag.md)                         |
 | `019` | `mpath-obfs` 零加密 `ihash` 混淆层与 `mpath-core` 低延迟 Datagram/漫游  | Done             | [019](./done/019_mpath_obfs_and_core_datagram.md)                       |
-| `020` | `uuh-term` Sans-I/O 终端状态机、SSP 状态同步与自适应输入预测            | Done             | [020](./done/020_uuh_term_emulator_ssp_and_predict.md)                  |
+| `020` | `bbb-term` Sans-I/O 终端状态机、SSP 状态同步与自适应输入预测            | Done             | [020](./done/020_bbb_term_emulator_ssp_and_predict.md)                  |
 | `021` | `mpath-boot` 通用打洞提取、`mpath-qio` `QioMpMux` 与 `mpath-ssh` 跨平台 | Done             | [021](./done/021_mpath_boot_and_qio_mux.md)                             |
-| `022` | `uuh` 跨平台 PTY（Unix / Windows ConPTY）、本地 TTY 与守护 IPC          | Done             | [022](./done/022_uuh_pty_tty_and_ipc.md)                                |
+| `022` | `bbb` 跨平台 PTY（Unix / Windows ConPTY）、本地 TTY 与守护 IPC          | Done             | [022](./done/022_bbb_pty_tty_and_ipc.md)                                |
+| `023` | `bbb` 完整守护进程、客户端、SSH 启动、断网漫游与精确空闲退出            | Done             | [023](./done/023_bbb_daemon_client_and_roaming.md)                      |
 
 ### 待办 (`todo/`)
 
@@ -58,6 +59,5 @@
 | `016` | 修复 `Smooth` 拥塞模式失效、`Highspeed` Policer 解锁死代码与 GSO 合包 | `007`, `015`        | P0     | [016](./todo/016_cc_smooth_policer_fix_and_gso_run.md)                 |
 | `017` | 深度复用 `qio`、零拷贝热路径重构与死代码清理                          | `004`, `qio/179`    | P0     | [017](./todo/017_qio_reuse_zero_copy_hotpath_and_dead_code_cleanup.md) |
 | `018` | `~/.config/action` 多主机交叉编译调度与 `msync/bench` `bench.md` 改造 | `010`, `016`, `017` | P0     | [018](./todo/018_action_config_cross_compile_and_bench_md_pipeline.md) |
-| `023` | `uuh` 完整守护进程、客户端、SSH 启动、断网漫游与精确空闲退出          | `022`               | P0     | [023](./todo/023_uuh_daemon_client_and_roaming.md)                     |
-| `024` | `~/.config/action` 全平台实机测试与 `skill/bench.md` 性能基准评测     | `023`               | P0     | [024](./todo/024_cross_host_test_and_uuh_bench.md)                     |
+| `024` | `~/.config/action` 全平台实机测试与 `skill/bench.md` 性能基准评测     | `023`               | P0     | [024](./todo/024_cross_host_test_and_bbb_bench.md)                     |
 | `025` | 子代理代码规范审查重构与全仓库文档修订                                | `024`               | P0     | [025](./todo/025_code_review_and_docs.md)                              |

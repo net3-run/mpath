@@ -9,7 +9,9 @@ mod pool;
 mod punch;
 
 pub use error::{Error, Result};
-pub use obfs_boot::{boot_uuh_client, daemon_spray_obfs_punch, probe_obfs_udp};
+pub use obfs_boot::{
+  boot_bbb_client, boot_bbb_client_with_prep, daemon_spray_obfs_punch, probe_obfs_udp,
+};
 pub use pool::{
   BoundUdpPool, OVERLAY_INITIAL_MTU, PreparedDualPunch, SharedBootPool, bind_multi_lane_udp_pool,
   bind_pool_best_effort, build_loopback_profile, build_private_v4_profile_ports,

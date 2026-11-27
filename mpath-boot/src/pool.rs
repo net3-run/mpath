@@ -144,18 +144,18 @@ impl SharedBootPool {
     }
 
     let hint_ip = peer_visible_ip.and_then(discover_local_ip);
-    let mut prof = build_dual_profile_from_ports(
-      &self.udp_v4_port_li,
-      &self.udp_v6_port_li,
-      &self.priv_v4_port_li,
-      &self.priv_v6_port_li,
-      &[],
-      &[],
-      &self.snap,
-      &self.local_net,
+    let mut prof = build_dual_profile_from_ports(&DualPortSpec {
+      v4_port_li: &self.udp_v4_port_li,
+      v6_port_li: &self.udp_v6_port_li,
+      priv_v4_port_li: &self.priv_v4_port_li,
+      priv_v6_port_li: &self.priv_v6_port_li,
+      stun_v4_mapped: &[],
+      stun_v6_mapped: &[],
+      snap: &self.snap,
+      local_net: &self.local_net,
       hint_ip,
       nonce,
-    );
+    });
     if let Some(vis_ip) = peer_visible_ip {
       if is_public_ip(vis_ip) || vis_ip.is_loopback() {
         match vis_ip {
@@ -476,19 +476,32 @@ pub fn build_private_v6_profile_ports(
   }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_dual_profile_from_ports(
-  v4_port_li: &[u16],
-  v6_port_li: &[u16],
-  priv_v4_port_li: &[u16],
-  priv_v6_port_li: &[u16],
-  stun_v4_mapped: &[SocketAddr],
-  stun_v6_mapped: &[SocketAddr],
-  snap: &PubIpSnapshot,
-  local_net: &LocalNetInfo,
+struct DualPortSpec<'a> {
+  v4_port_li: &'a [u16],
+  v6_port_li: &'a [u16],
+  priv_v4_port_li: &'a [u16],
+  priv_v6_port_li: &'a [u16],
+  stun_v4_mapped: &'a [SocketAddr],
+  stun_v6_mapped: &'a [SocketAddr],
+  snap: &'a PubIpSnapshot,
+  local_net: &'a LocalNetInfo,
   hint_ip: Option<IpAddr>,
   nonce: u64,
-) -> DualStackProfile {
+}
+
+fn build_dual_profile_from_ports(spec: &DualPortSpec<'_>) -> DualStackProfile {
+  let DualPortSpec {
+    v4_port_li,
+    v6_port_li,
+    priv_v4_port_li,
+    priv_v6_port_li,
+    stun_v4_mapped,
+    stun_v6_mapped,
+    snap,
+    local_net,
+    hint_ip,
+    nonce,
+  } = *spec;
   let v4_prof = if v4_port_li.is_empty() {
     None
   } else {
@@ -646,18 +659,18 @@ pub async fn prepare_dual_stack_punch(
   let local_net = scan_local_iface_li();
   let hint_ip = peer_ip_hint.and_then(discover_local_ip);
 
-  let local_prof = build_dual_profile_from_ports(
-    &local_port_li(&pub_v4_li),
-    &local_port_li(&pub_v6_li),
-    &local_port_li(&pool.priv_v4_li),
-    &local_port_li(&pool.priv_v6_li),
-    &stun_v4_mapped,
-    &stun_v6_mapped,
-    &snap,
-    &local_net,
+  let local_prof = build_dual_profile_from_ports(&DualPortSpec {
+    v4_port_li: &local_port_li(&pub_v4_li),
+    v6_port_li: &local_port_li(&pub_v6_li),
+    priv_v4_port_li: &local_port_li(&pool.priv_v4_li),
+    priv_v6_port_li: &local_port_li(&pool.priv_v6_li),
+    stun_v4_mapped: &stun_v4_mapped,
+    stun_v6_mapped: &stun_v6_mapped,
+    snap: &snap,
+    local_net: &local_net,
     hint_ip,
     nonce,
-  );
+  });
 
   PreparedDualPunch {
     local_prof,

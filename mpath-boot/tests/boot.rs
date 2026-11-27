@@ -6,7 +6,7 @@ use std::{
 use aok::{OK, Result};
 use bytes::Bytes;
 use ctor::ctor;
-use mpath_boot::{SharedBootPool, boot_uuh_client, daemon_spray_obfs_punch};
+use mpath_boot::{SharedBootPool, boot_bbb_client, daemon_spray_obfs_punch};
 use mpath_core::{Error, MpConfig, Role};
 use mpath_link::LinkAddr;
 use mpath_nat::NatType;
@@ -54,7 +54,7 @@ fn shared_boot_pool_and_obfs_udp_plus_tcp_fallback() -> Result<()> {
     let srv_prof = boot_pool.build_profile(1, Some(Ipv4Addr::LOCALHOST.into()));
     let tcp_sa = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), tcp_port);
 
-    let (path_li, local_prof) = boot_uuh_client(
+    let (path_li, local_prof) = boot_bbb_client(
       1,
       false,
       &srv_prof,
@@ -93,7 +93,7 @@ fn shared_boot_pool_and_obfs_udp_plus_tcp_fallback() -> Result<()> {
       private_v4: None,
       private_v6: None,
     };
-    let (tcp_path_li, _) = boot_uuh_client(
+    let (tcp_path_li, _) = boot_bbb_client(
       1,
       true,
       &empty_prof,

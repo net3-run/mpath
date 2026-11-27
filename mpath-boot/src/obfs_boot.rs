@@ -21,7 +21,7 @@ use qio::{
 
 use crate::{
   Error, Result,
-  pool::{bind_multi_lane_udp_pool, prepare_dual_stack_punch},
+  pool::{PreparedDualPunch, bind_multi_lane_udp_pool, prepare_dual_stack_punch},
 };
 
 const PROBE_INTERVAL: Duration = Duration::from_millis(25);
@@ -218,24 +218,17 @@ async fn probe_one_udp_link(
   }
 }
 
-/// Client-side obfuscated bootstrap for `uuh`: prepares local 4-lane profile, probes UDP paths
-/// concurrently, and falls back to `dial_mux_tcp` when UDP fails or `tcp_only` is requested.
-pub async fn boot_uuh_client(
+/// Client-side obfuscated bootstrap for `bbb` reusing an already-prepared socket pool
+/// (`prep`) so previously punched NAT pinholes are preserved.
+pub async fn boot_bbb_client_with_prep(
+  prep: PreparedDualPunch,
   udp_port_cnt: usize,
   tcp_only: bool,
   remote_prof: &DualStackProfile,
   server_tcp_addr: Option<SocketAddr>,
-  peer_hint: Option<IpAddr>,
   key: ObfsKey,
   io_timeout: Duration,
-) -> Result<(
-  Vec<PunchedPath<ObfsLink<QioLink, SlabPage>>>,
-  DualStackProfile,
-)> {
-  let pool = bind_multi_lane_udp_pool(tcp_only, udp_port_cnt.max(1), peer_hint)?;
-  let prep = prepare_dual_stack_punch(pool, CLIENT_NONCE, peer_hint).await;
-  let local_prof = prep.local_prof.clone();
-
+) -> Result<Vec<PunchedPath<ObfsLink<QioLink, SlabPage>>>> {
   if !tcp_only {
     let mut dst_li = extract_cand_addrs(remote_prof);
     if dst_li.is_empty()
@@ -260,7 +253,7 @@ pub async fn boot_uuh_client(
     .await;
     dst_li.clear();
     if !punched.is_empty() {
-      return Ok((punched, local_prof));
+      return Ok(punched);
     }
   }
 
@@ -269,12 +262,39 @@ pub async fn boot_uuh_client(
   };
   let tcp_obfs = dial_mux_tcp(tcp_sa, key, io_timeout).await?;
   let wrapped = ObfsLink::new(QioLink::Tcp(tcp_obfs.into_inner()), key, true);
-  Ok((
-    vec![PunchedPath {
-      link: wrapped,
-      remote: LinkAddr::from_tcp_addr(tcp_sa),
-      rtt: Duration::from_millis(5),
-    }],
-    local_prof,
-  ))
+  Ok(vec![PunchedPath {
+    link: wrapped,
+    remote: LinkAddr::from_tcp_addr(tcp_sa),
+    rtt: Duration::from_millis(5),
+  }])
+}
+
+/// Client-side obfuscated bootstrap for `bbb`: prepares local 4-lane profile, probes UDP paths
+/// concurrently, and falls back to `dial_mux_tcp` when UDP fails or `tcp_only` is requested.
+pub async fn boot_bbb_client(
+  udp_port_cnt: usize,
+  tcp_only: bool,
+  remote_prof: &DualStackProfile,
+  server_tcp_addr: Option<SocketAddr>,
+  peer_hint: Option<IpAddr>,
+  key: ObfsKey,
+  io_timeout: Duration,
+) -> Result<(
+  Vec<PunchedPath<ObfsLink<QioLink, SlabPage>>>,
+  DualStackProfile,
+)> {
+  let pool = bind_multi_lane_udp_pool(tcp_only, udp_port_cnt.max(1), peer_hint)?;
+  let prep = prepare_dual_stack_punch(pool, CLIENT_NONCE, peer_hint).await;
+  let local_prof = prep.local_prof.clone();
+  let path_li = boot_bbb_client_with_prep(
+    prep,
+    udp_port_cnt,
+    tcp_only,
+    remote_prof,
+    server_tcp_addr,
+    key,
+    io_timeout,
+  )
+  .await?;
+  Ok((path_li, local_prof))
 }

@@ -105,6 +105,6 @@ host:
     arch: aarch64-apple-darwin
     target: aarch64-apple-darwin
     build_mode: remote
-    bin: target/release/msync
+    bin: target/aarch64-apple-darwin/release/msync
     inbound_udp: 0
     inbound_rsync: 0

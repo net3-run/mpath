@@ -11,6 +11,20 @@ const CLEAN_KEEP = 0,
   ERR_TIMEOUT = 6,
   RSYNC_SSH = 0,
   RSYNC_DAEMON = 1,
+  SSH_OPT_LI = [
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    'ConnectTimeout=20',
+    '-o',
+    'ServerAliveInterval=30',
+    '-o',
+    'ServerAliveCountMax=6',
+    '-o',
+    'ControlMaster=no',
+    '-o',
+    'ControlPath=none'
+  ],
   shQuote = (val) => "'" + String(val).replaceAll("'", "'\"'\"'") + "'",
   spawnProc = async (argv, timeout_ms) => {
     const proc = Bun.spawn(argv, {
@@ -59,9 +73,7 @@ const CLEAN_KEEP = 0,
     " | (base64 -d 2>/dev/null || base64 -D) | sh'",
   hostRun = async (host, cmd, timeout_ms = 180000) => {
     const { ssh } = host,
-      argv = ssh
-        ? ['ssh', '-n', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', ssh, remoteCmd(cmd)]
-        : ['bash', '-c', cmd],
+      argv = ssh ? ['ssh', '-n', ...SSH_OPT_LI, ssh, remoteCmd(cmd)] : ['bash', '-c', cmd],
       [code, stdout, stderr] = await spawnProc(argv, timeout_ms)
     return [code, stdout.trim(), stderr.trim()]
   },
@@ -78,13 +90,34 @@ const CLEAN_KEEP = 0,
       await hostMust(host, 'cp ' + shQuote(src_path) + ' ' + shQuote(dst_path), timeout_ms)
       return
     }
-    const [code, stdout, stderr] = await spawnProc(
-      ['scp', '-q', '-C', src_path, ssh + ':' + dst_path],
-      timeout_ms
-    )
-    if (code !== 0) {
-      throw [ERR_EXEC, id, 'scp ' + basename(src_path), code, stderr || stdout]
+    const is_gz = src_path.endsWith('.gz'),
+      ssh_opts = SSH_OPT_LI.map(shQuote).join(' '),
+      pipe_cmd = is_gz
+        ? 'cat ' +
+          shQuote(src_path) +
+          ' | ssh ' +
+          ssh_opts +
+          ' ' +
+          shQuote(ssh) +
+          ' ' +
+          shQuote("sh -c 'cat > " + dst_path + "'")
+        : 'gzip -1 -c ' +
+          shQuote(src_path) +
+          ' | ssh ' +
+          ssh_opts +
+          ' ' +
+          shQuote(ssh) +
+          ' ' +
+          shQuote("sh -c 'gzip -d -c > " + dst_path + "'")
+    let last_err = [ERR_EXEC, id, 'upload ' + basename(src_path), 1, '']
+    for (let attempt = 0; attempt < 2; ++attempt) {
+      const [code, stdout, stderr] = await spawnProc(['bash', '-c', pipe_cmd], timeout_ms)
+      if (code === 0) {
+        return
+      }
+      last_err = [ERR_EXEC, id, 'upload ' + basename(src_path), code, stderr || stdout]
     }
+    throw last_err
   },
   fileSha256 = async (host, path) => {
     const out = await hostMust(
@@ -311,6 +344,7 @@ export {
   ERR_TIMEOUT,
   RSYNC_DAEMON,
   RSYNC_SSH,
+  SSH_OPT_LI,
   benchCleanAll,
   fileSha256,
   hostClean,

@@ -148,9 +148,9 @@ dependencies = [
 
 [[package]]
 name = "anyhow"
-version = "1.0.104"
+version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "aok"
@@ -194,6 +194,57 @@ name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
+name = "bbb"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "aok",
+ "bbb-term",
+ "bytes",
+ "clap_args",
+ "ctor",
+ "ihash",
+ "libc",
+ "log",
+ "log_init",
+ "mpath-boot",
+ "mpath-codec",
+ "mpath-core",
+ "mpath-ctl",
+ "mpath-link",
+ "mpath-obfs",
+ "mpath-punch",
+ "mpath-qio",
+ "mpath-ssh",
+ "qio",
+ "qio_trait",
+ "rusty_alloc-api",
+ "sha2",
+ "signature",
+ "ssh-encoding",
+ "ssh-key",
+ "thiserror",
+ "uuid",
+ "windows-sys 0.61.2",
+ "x25519-dalek",
+]
+
+[[package]]
+name = "bbb-term"
+version = "0.1.0"
+dependencies = [
+ "aok",
+ "autozstd",
+ "bytes",
+ "criterion",
+ "ctor",
+ "log_init",
+ "mpath-codec",
+ "thiserror",
+ "unicode-width",
+]
 
 [[package]]
 name = "bcrypt-pbkdf"
@@ -319,9 +370,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.11.3"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02f0e023adb368345ce0ca6cdfc0f24a06554468d0e8503e14a0841de79bfa69"
+checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -394,9 +445,9 @@ dependencies = [
 
 [[package]]
 name = "clap"
-version = "4.6.9"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "844c5c0b65be192cb68d570cca1b21a6444431d24e39c084dc0336177015337c"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
 dependencies = [
  "clap_builder",
 ]
@@ -416,9 +467,9 @@ dependencies = [
 
 [[package]]
 name = "clap_builder"
-version = "4.6.7"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0797fb7aeb1406c84efac526901f7ec3ead2124f946b494e72879d4b54704d"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
  "anstream",
  "anstyle",
@@ -511,9 +562,9 @@ dependencies = [
 
 [[package]]
 name = "crc32fast"
-version = "1.5.5"
+version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
 ]
@@ -815,9 +866,9 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.15"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "futures-core"
@@ -898,9 +949,9 @@ dependencies = [
 
 [[package]]
 name = "globset"
-version = "0.4.21"
+version = "0.4.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f98b0d85522dc0a824cfebbc9594ff4a9b289c568bea0370319dfbdf20ccdd2d"
+checksum = "71217a07f20b48b4938c14203b77b610f8a7fa6762c3f75394a10c5f31e5aee0"
 dependencies = [
  "aho-corasick",
  "bstr",
@@ -951,9 +1002,9 @@ dependencies = [
 
 [[package]]
 name = "ignore"
-version = "0.4.34"
+version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "484be5657551d7868d67587df967fb4fcbe9d266a761cc855aaa148fda0b3cc7"
+checksum = "df0a7d5f105e76bda602bed0a44af048542d3c9af12ec35aaf16f106c6f34270"
 dependencies = [
  "crossbeam-deque",
  "globset",
@@ -1498,9 +1549,9 @@ dependencies = [
 
 [[package]]
 name = "mzstd"
-version = "0.2.15"
+version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9e2cbf4701c22a3f7573a7f01812d9e507a11862e13d85fbd23b5630691c88a"
+checksum = "eaf9510d327abddb48fd8fc048a039efa60e77103007f4d44c88b740ee031398"
 dependencies = [
  "borrowed-buf",
  "branches",
@@ -1958,7 +2009,6 @@ dependencies = [
  "libc",
  "qio_buf",
  "qio_trait",
- "thiserror",
 ]
 
 [[package]]
@@ -1993,6 +2043,7 @@ dependencies = [
  "qio_exec",
  "qio_fs",
  "qio_net",
+ "qio_sync",
  "qio_tcp",
  "qio_tls",
  "qio_trait",
@@ -2023,7 +2074,6 @@ version = "0.1.0"
 dependencies = [
  "qio_exec",
  "qio_slab",
- "qio_trait",
 ]
 
 [[package]]
@@ -2611,56 +2661,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
-name = "uuh"
-version = "0.1.0"
-dependencies = [
- "aok",
- "bytes",
- "clap_args",
- "ctor",
- "ihash",
- "libc",
- "log",
- "log_init",
- "mpath-boot",
- "mpath-codec",
- "mpath-core",
- "mpath-ctl",
- "mpath-link",
- "mpath-obfs",
- "mpath-punch",
- "mpath-qio",
- "mpath-ssh",
- "qio",
- "qio_trait",
- "rusty_alloc-api",
- "sha2",
- "signature",
- "ssh-encoding",
- "ssh-key",
- "thiserror",
- "uuh-term",
- "uuid",
- "windows-sys 0.61.2",
- "x25519-dalek",
-]
-
-[[package]]
-name = "uuh-term"
-version = "0.1.0"
-dependencies = [
- "aok",
- "autozstd",
- "bytes",
- "criterion",
- "ctor",
- "log_init",
- "mpath-codec",
- "thiserror",
- "unicode-width",
-]
-
-[[package]]
 name = "uuid"
 version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2972,18 +2972,18 @@ dependencies = [
 
 [[package]]
 name = "zerocopy"
-version = "0.8.64"
+version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed43f3060383c64b000f3c630550aebdfa9d3b76d48de32390483dd2cc7e0865"
+checksum = "cba8a86aee14fc8cc6c208af60854b3d4ab7185a9a369a12c648faa2716ff42a"
 dependencies = [
  "zerocopy-derive",
 ]
 
 [[package]]
 name = "zerocopy-derive"
-version = "0.8.64"
+version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5cbd820fe3e35fb38c83b6dc7e6b1618bc46e0cd10073ae94e8d52dc468d8b9"
+checksum = "f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94"
 dependencies = [
  "proc-macro2",
  "quote",
