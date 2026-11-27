@@ -211,12 +211,22 @@ impl SspHost {
     let prev_title = self.current.title_rev;
     let prev_cur = self.current.cursor;
     let prev_mode = self.current.mode;
+    let prev_mouse = self.current.mouse_mode;
+    let prev_cs = self.current.cursor_style;
+    let prev_kbd = self.current.kbd_flags();
+    let prev_mok = self.current.modify_other_keys;
+    let prev_osc = self.current.osc_seq;
     self.parser.feed(byte_li, &mut self.current, &mut reply);
     let changed = self.current.gen_ctr != prev_rev
       || self.current.bell_cnt != prev_bell
       || self.current.title_rev != prev_title
       || self.current.cursor != prev_cur
-      || self.current.mode != prev_mode;
+      || self.current.mode != prev_mode
+      || self.current.mouse_mode != prev_mouse
+      || self.current.cursor_style != prev_cs
+      || self.current.kbd_flags() != prev_kbd
+      || self.current.modify_other_keys != prev_mok
+      || self.current.osc_seq != prev_osc;
     if changed {
       self.cur_num = self.cur_num.saturating_add(1);
       if self.dirty_since.is_none() {

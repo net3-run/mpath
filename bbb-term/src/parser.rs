@@ -5,8 +5,14 @@ use crate::{
   grid::{Screen, term_mode},
 };
 
-const MAX_PARAM_CNT: usize = 16;
-const MAX_OSC_LEN: usize = 512;
+const MAX_PARAM_CNT: usize = 32;
+const MAX_OSC_LEN: usize = 128 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CsiParam {
+  val: u16,
+  is_sub: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VtState {
@@ -28,10 +34,11 @@ pub struct VtParser {
   utf8_buf: [u8; 4],
   utf8_len: u8,
   utf8_need: u8,
-  param_li: [u16; MAX_PARAM_CNT],
+  param_li: [CsiParam; MAX_PARAM_CNT],
   param_cnt: usize,
   cur_param: u16,
   has_cur_param: bool,
+  cur_is_sub: bool,
   private_prefix: u8,
   interm: u8,
   osc_buf: Vec<u8>,
@@ -52,10 +59,11 @@ impl VtParser {
       utf8_buf: [0; 4],
       utf8_len: 0,
       utf8_need: 0,
-      param_li: [0; MAX_PARAM_CNT],
+      param_li: [CsiParam::default(); MAX_PARAM_CNT],
       param_cnt: 0,
       cur_param: 0,
       has_cur_param: false,
+      cur_is_sub: false,
       private_prefix: 0,
       interm: 0,
       osc_buf: Vec::new(),
@@ -174,7 +182,11 @@ impl VtParser {
             self.has_cur_param = true;
             self.state = VtState::CsiParam;
           } else if b == b';' {
-            self.push_param(0);
+            self.push_param(0, false);
+            self.state = VtState::CsiParam;
+          } else if b == b':' {
+            self.push_param(0, false);
+            self.cur_is_sub = true;
             self.state = VtState::CsiParam;
           } else if (0x3C..=0x3F).contains(&b) {
             self.private_prefix = b;
@@ -185,8 +197,6 @@ impl VtParser {
           } else if (0x40..=0x7E).contains(&b) {
             self.exec_csi(b, screen, reply);
             self.state = VtState::Ground;
-          } else if b == b':' {
-            self.state = VtState::CsiIgnore;
           }
         }
         VtState::CsiParam => {
@@ -207,21 +217,29 @@ impl VtParser {
             } else {
               0
             };
-            self.push_param(val);
+            self.push_param(val, self.cur_is_sub);
             self.cur_param = 0;
             self.has_cur_param = false;
+            self.cur_is_sub = false;
+          } else if b == b':' {
+            let val = if self.has_cur_param {
+              self.cur_param
+            } else {
+              0
+            };
+            self.push_param(val, self.cur_is_sub);
+            self.cur_param = 0;
+            self.has_cur_param = false;
+            self.cur_is_sub = true;
           } else if (0x20..=0x2F).contains(&b) {
+            self.flush_cur_param();
             self.interm = b;
             self.state = VtState::CsiIntermediate;
           } else if (0x40..=0x7E).contains(&b) {
-            if self.has_cur_param {
-              self.push_param(self.cur_param);
-              self.cur_param = 0;
-              self.has_cur_param = false;
-            }
+            self.flush_cur_param();
             self.exec_csi(b, screen, reply);
             self.state = VtState::Ground;
-          } else if b == b':' || (0x3C..=0x3F).contains(&b) {
+          } else if (0x3C..=0x3F).contains(&b) {
             self.state = VtState::CsiIgnore;
           }
         }
@@ -231,6 +249,8 @@ impl VtParser {
             self.state = VtState::Escape;
           } else if b < 0x20 {
             Self::exec_c0(b, screen);
+          } else if (0x20..=0x2F).contains(&b) {
+            self.state = VtState::CsiIgnore;
           } else if (0x40..=0x7E).contains(&b) {
             self.exec_csi(b, screen, reply);
             self.state = VtState::Ground;
@@ -265,7 +285,7 @@ impl VtParser {
             self.state = VtState::Ground;
           } else if b == 0x1B {
             self.osc_esc = true;
-          } else if self.osc_buf.len() < MAX_OSC_LEN {
+          } else if b >= 0x20 && b != 0x7F && self.osc_buf.len() < MAX_OSC_LEN {
             self.osc_buf.push(b);
           }
         }
@@ -290,22 +310,38 @@ impl VtParser {
     self.param_cnt = 0;
     self.cur_param = 0;
     self.has_cur_param = false;
+    self.cur_is_sub = false;
     self.private_prefix = 0;
     self.interm = 0;
   }
 
   #[inline]
-  fn push_param(&mut self, val: u16) {
+  fn push_param(&mut self, val: u16, is_sub: bool) {
     if self.param_cnt < MAX_PARAM_CNT {
-      self.param_li[self.param_cnt] = val;
+      self.param_li[self.param_cnt] = CsiParam { val, is_sub };
       self.param_cnt += 1;
     }
   }
 
   #[inline]
+  fn flush_cur_param(&mut self) {
+    if self.has_cur_param || self.cur_is_sub {
+      let val = if self.has_cur_param {
+        self.cur_param
+      } else {
+        0
+      };
+      self.push_param(val, self.cur_is_sub);
+      self.cur_param = 0;
+      self.has_cur_param = false;
+      self.cur_is_sub = false;
+    }
+  }
+
+  #[inline]
   fn param_or(&self, idx: usize, default: u16) -> u16 {
-    if idx < self.param_cnt && self.param_li[idx] != 0 {
-      self.param_li[idx]
+    if idx < self.param_cnt && self.param_li[idx].val != 0 {
+      self.param_li[idx].val
     } else {
       default
     }
@@ -314,7 +350,7 @@ impl VtParser {
   #[inline]
   fn param_raw(&self, idx: usize) -> u16 {
     if idx < self.param_cnt {
-      self.param_li[idx]
+      self.param_li[idx].val
     } else {
       0
     }
@@ -360,67 +396,163 @@ impl VtParser {
 
   fn exec_osc(&mut self, screen: &mut Screen) {
     let raw = mem::take(&mut self.osc_buf);
-    let Some(sep) = raw.iter().position(|&b| b == b';') else {
-      return;
+    let (kind, body_opt) = match raw.iter().position(|&b| b == b';') {
+      Some(sep) => (&raw[..sep], Some(&raw[sep + 1..])),
+      None => (raw.as_slice(), None),
     };
-    let kind = &raw[..sep];
-    let body = &raw[sep + 1..];
-    if (kind == b"0" || kind == b"2")
-      && let Ok(title) = str::from_utf8(body)
-    {
-      screen.title.clear();
-      screen.title.push_str(title);
-      screen.title_rev = screen.title_rev.wrapping_add(1);
+    match kind {
+      b"0" | b"2" => {
+        if let Some(body) = body_opt
+          && let Ok(title) = str::from_utf8(body)
+        {
+          screen.title.clear();
+          screen.title.push_str(title);
+          screen.title_rev = screen.title_rev.wrapping_add(1);
+        }
+      }
+      b"112" if body_opt.is_none() => screen.push_osc(raw),
+      b"7" | b"8" | b"9" | b"133" if body_opt.is_some() => screen.push_osc(raw),
+      b"12" if body_opt.is_some_and(|b| b != b"?") => screen.push_osc(raw),
+      b"52" if body_opt.is_some_and(|b| b != b"?" && !b.ends_with(b";?")) => {
+        screen.push_osc(raw);
+      }
+      _ => {}
     }
   }
 
   fn exec_csi(&self, final_byte: u8, screen: &mut Screen, reply: &mut Vec<u8>) {
     if self.private_prefix == b'?' {
-      let enable = match final_byte {
-        b'h' => true,
-        b'l' => false,
-        _ => return,
-      };
-      for &param in self.param_li.iter().take(self.param_cnt) {
-        match param {
-          1 => screen.set_mode(term_mode::APP_CURSOR, enable),
-          6 => {
-            screen.set_mode(term_mode::ORIGIN, enable);
-            screen.move_to(0, 0, true);
-          }
-          7 => screen.set_mode(term_mode::AUTOWRAP, enable),
-          25 => screen.set_mode(term_mode::CURSOR_VISIBLE, enable),
-          47 => screen.set_alt_screen(enable, false),
-          1047 => screen.set_alt_screen(enable, true),
-          1049 => {
-            if enable {
-              screen.save_cursor();
-              screen.set_alt_screen(true, true);
+      if self.interm == b'$' && final_byte == b'p' {
+        let ps = self.param_raw(0);
+        let pm = match ps {
+          1 => u8::from(!screen.has_mode(term_mode::APP_CURSOR)) + 1,
+          6 => u8::from(!screen.has_mode(term_mode::ORIGIN)) + 1,
+          7 => u8::from(!screen.has_mode(term_mode::AUTOWRAP)) + 1,
+          25 => u8::from(!screen.has_mode(term_mode::CURSOR_VISIBLE)) + 1,
+          1000 | 1002 | 1003 => {
+            if screen.mouse_mode == ps {
+              1
             } else {
-              screen.set_alt_screen(false, false);
-              screen.restore_cursor();
+              2
             }
           }
-          1000 | 1002 | 1003 => {
-            screen.mouse_mode = if enable { param } else { 0 };
-          }
-          1004 => screen.set_mode(term_mode::FOCUS_EVENT, enable),
-          1006 => screen.set_mode(term_mode::SGR_MOUSE, enable),
-          2004 => screen.set_mode(term_mode::BRACKETED_PASTE, enable),
-          _ => {}
+          1004 => u8::from(!screen.has_mode(term_mode::FOCUS_EVENT)) + 1,
+          1006 => u8::from(!screen.has_mode(term_mode::SGR_MOUSE)) + 1,
+          1049 => u8::from(!screen.is_alt_screen()) + 1,
+          2004 => u8::from(!screen.has_mode(term_mode::BRACKETED_PASTE)) + 1,
+          2026 => u8::from(!screen.has_mode(term_mode::SYNC_OUTPUT)) + 1,
+          _ => 0,
+        };
+        reply.extend_from_slice(format!("\x1b[?{ps};{pm}$y").as_bytes());
+        return;
+      }
+      if self.interm != 0 {
+        return;
+      }
+      match final_byte {
+        b'u' => {
+          reply.extend_from_slice(format!("\x1b[?{}u", screen.kbd_flags()).as_bytes());
         }
+        b'm' if self.param_raw(0) == 4 => {
+          reply.extend_from_slice(format!("\x1b[>4;{}m", screen.modify_other_keys).as_bytes());
+        }
+        b'n' => match self.param_raw(0) {
+          5 => reply.extend_from_slice(b"\x1b[?0n"),
+          6 => {
+            let r = screen.cursor.row + 1;
+            let c = screen.cursor.col + 1;
+            reply.extend_from_slice(format!("\x1b[?{r};{c}R").as_bytes());
+          }
+          _ => {}
+        },
+        b'h' | b'l' => {
+          let enable = final_byte == b'h';
+          for p in self.param_li.iter().take(self.param_cnt) {
+            let param = p.val;
+            match param {
+              1 => screen.set_mode(term_mode::APP_CURSOR, enable),
+              6 => {
+                screen.set_mode(term_mode::ORIGIN, enable);
+                screen.move_to(0, 0, true);
+              }
+              7 => screen.set_mode(term_mode::AUTOWRAP, enable),
+              25 => screen.set_mode(term_mode::CURSOR_VISIBLE, enable),
+              47 => screen.set_alt_screen(enable, false),
+              1047 => screen.set_alt_screen(enable, true),
+              1049 => {
+                if enable {
+                  screen.save_cursor();
+                  screen.set_alt_screen(true, true);
+                } else {
+                  screen.set_alt_screen(false, false);
+                  screen.restore_cursor();
+                }
+              }
+              1000 | 1002 | 1003 => {
+                if enable {
+                  screen.mouse_mode = param;
+                } else if screen.mouse_mode == param {
+                  screen.mouse_mode = 0;
+                }
+              }
+              1004 => screen.set_mode(term_mode::FOCUS_EVENT, enable),
+              1006 => screen.set_mode(term_mode::SGR_MOUSE, enable),
+              2004 => screen.set_mode(term_mode::BRACKETED_PASTE, enable),
+              2026 => screen.set_mode(term_mode::SYNC_OUTPUT, enable),
+              _ => {}
+            }
+          }
+        }
+        _ => {}
       }
       return;
     }
 
     if self.private_prefix == b'>' {
-      if final_byte == b'c' && self.param_raw(0) == 0 {
-        reply.extend_from_slice(b"\x1b[>0;10;1c");
+      if self.interm != 0 {
+        return;
+      }
+      match final_byte {
+        b'c' if self.param_raw(0) == 0 => reply.extend_from_slice(b"\x1b[>0;10;1c"),
+        b'q' if self.param_raw(0) == 0 => reply.extend_from_slice(b"\x1bP>|bbb 0.1\x1b\\"),
+        b'u' => screen.push_kbd_flags(self.param_raw(0)),
+        b'm' if self.param_raw(0) == 4 => {
+          screen.modify_other_keys = self.param_raw(1).min(2) as u8;
+        }
+        _ => {}
+      }
+      return;
+    }
+
+    if self.private_prefix == b'<' {
+      if self.interm == 0 && final_byte == b'u' {
+        screen.pop_kbd_flags(self.param_or(0, 1));
+      }
+      return;
+    }
+
+    if self.private_prefix == b'=' {
+      if self.interm == 0 && final_byte == b'u' {
+        screen.update_kbd_flags(self.param_raw(0), self.param_or(1, 1));
       }
       return;
     }
 
     if self.private_prefix != 0 {
+      return;
+    }
+
+    if self.interm != 0 {
+      match (self.interm, final_byte) {
+        (b' ', b'q') => {
+          let style = self.param_raw(0);
+          if style <= 6 {
+            screen.cursor_style = style as u8;
+          }
+        }
+        (b'!', b'p') => screen.soft_reset(),
+        _ => {}
+      }
       return;
     }
 
@@ -497,6 +629,38 @@ impl VtParser {
       b'P' => screen.delete_chars(self.param_or(0, 1)),
       b'@' => screen.insert_chars(self.param_or(0, 1)),
       b'X' => screen.erase_chars(self.param_or(0, 1)),
+      b'b' => {
+        let ch = screen.last_ch;
+        let max_rep = screen.cols.saturating_mul(screen.rows);
+        let n = self.param_or(0, 1).min(max_rep);
+        for _ in 0..n {
+          screen.put_char(ch);
+        }
+      }
+      b'I' => {
+        screen.cursor.wrap_pending = false;
+        let n = self.param_or(0, 1);
+        let next = ((screen.cursor.col / 8).saturating_add(n)).saturating_mul(8);
+        screen.cursor.col = next.min(screen.cols - 1);
+      }
+      b'Z' => {
+        screen.cursor.wrap_pending = false;
+        let n = self.param_or(0, 1);
+        let col = screen.cursor.col;
+        let stop = if col % 8 == 0 {
+          col.saturating_sub(n.saturating_mul(8))
+        } else {
+          (col / 8).saturating_sub(n - 1).saturating_mul(8)
+        };
+        screen.cursor.col = stop;
+      }
+      b't' => {
+        if self.param_raw(0) == 18 {
+          let r = screen.rows;
+          let c = screen.cols;
+          reply.extend_from_slice(format!("\x1b[8;{r};{c}t").as_bytes());
+        }
+      }
       b'S' => {
         let n = self.param_or(0, 1);
         screen.scroll_up_range(screen.scroll_top, screen.scroll_bottom, n);
@@ -551,7 +715,14 @@ impl VtParser {
     }
     let mut i = 0usize;
     while i < self.param_cnt {
-      let p = self.param_li[i];
+      let p = self.param_li[i].val;
+      let mut sub_end = i + 1;
+      while sub_end < self.param_cnt && self.param_li[sub_end].is_sub {
+        sub_end += 1;
+      }
+      let sub_li = &self.param_li[i + 1..sub_end];
+      let mut next_i = sub_end;
+
       match p {
         0 => {
           screen.cursor.fg = Color::DEFAULT.0;
@@ -561,14 +732,26 @@ impl VtParser {
         1 => screen.cursor.attr |= attr::BOLD,
         2 => screen.cursor.attr |= attr::DIM,
         3 => screen.cursor.attr |= attr::ITALIC,
-        4 => screen.cursor.attr |= attr::UNDERLINE,
+        4 => {
+          let style = if let Some(first) = sub_li.first() {
+            (first.val as u8).min(attr::UL_DASHED)
+          } else {
+            attr::UL_SINGLE
+          };
+          screen.cursor.attr = attr::set_underline_style(screen.cursor.attr, style);
+        }
         5 | 6 => screen.cursor.attr |= attr::BLINK,
         7 => screen.cursor.attr |= attr::REVERSE,
         8 => screen.cursor.attr |= attr::HIDDEN,
         9 => screen.cursor.attr |= attr::STRIKE,
-        21 | 22 => screen.cursor.attr &= !(attr::BOLD | attr::DIM),
+        21 => {
+          screen.cursor.attr = attr::set_underline_style(screen.cursor.attr, attr::UL_DOUBLE);
+        }
+        22 => screen.cursor.attr &= !(attr::BOLD | attr::DIM),
         23 => screen.cursor.attr &= !attr::ITALIC,
-        24 => screen.cursor.attr &= !attr::UNDERLINE,
+        24 => {
+          screen.cursor.attr = attr::set_underline_style(screen.cursor.attr, attr::UL_NONE);
+        }
         25 => screen.cursor.attr &= !attr::BLINK,
         27 => screen.cursor.attr &= !attr::REVERSE,
         28 => screen.cursor.attr &= !attr::HIDDEN,
@@ -581,31 +764,70 @@ impl VtParser {
         100..=107 => screen.cursor.bg = Color::indexed((p - 100 + 8) as u8).0,
         38 | 48 => {
           let is_fg = p == 38;
-          if i + 2 < self.param_cnt && self.param_li[i + 1] == 5 {
-            let idx = (self.param_li[i + 2] & 0xFF) as u8;
-            let color = Color::indexed(idx).0;
+          let color_opt = if !sub_li.is_empty() {
+            if sub_li[0].val == 5 && sub_li.len() >= 2 {
+              Some(Color::indexed((sub_li[1].val & 0xFF) as u8).0)
+            } else if sub_li[0].val == 2 && sub_li.len() >= 5 {
+              Some(
+                Color::rgb(
+                  (sub_li[2].val & 0xFF) as u8,
+                  (sub_li[3].val & 0xFF) as u8,
+                  (sub_li[4].val & 0xFF) as u8,
+                )
+                .0,
+              )
+            } else if sub_li[0].val == 2 && sub_li.len() == 4 {
+              Some(
+                Color::rgb(
+                  (sub_li[1].val & 0xFF) as u8,
+                  (sub_li[2].val & 0xFF) as u8,
+                  (sub_li[3].val & 0xFF) as u8,
+                )
+                .0,
+              )
+            } else {
+              None
+            }
+          } else if i + 2 < self.param_cnt
+            && !self.param_li[i + 1].is_sub
+            && self.param_li[i + 1].val == 5
+          {
+            let idx = (self.param_li[i + 2].val & 0xFF) as u8;
+            next_i = i + 3;
+            Some(Color::indexed(idx).0)
+          } else if i + 4 < self.param_cnt
+            && !self.param_li[i + 1].is_sub
+            && self.param_li[i + 1].val == 2
+          {
+            let r = (self.param_li[i + 2].val & 0xFF) as u8;
+            let g = (self.param_li[i + 3].val & 0xFF) as u8;
+            let b = (self.param_li[i + 4].val & 0xFF) as u8;
+            next_i = i + 5;
+            Some(Color::rgb(r, g, b).0)
+          } else {
+            None
+          };
+          if let Some(color) = color_opt {
             if is_fg {
               screen.cursor.fg = color;
             } else {
               screen.cursor.bg = color;
             }
-            i += 2;
-          } else if i + 4 < self.param_cnt && self.param_li[i + 1] == 2 {
-            let r = (self.param_li[i + 2] & 0xFF) as u8;
-            let g = (self.param_li[i + 3] & 0xFF) as u8;
-            let b = (self.param_li[i + 4] & 0xFF) as u8;
-            let color = Color::rgb(r, g, b).0;
-            if is_fg {
-              screen.cursor.fg = color;
-            } else {
-              screen.cursor.bg = color;
+          }
+        }
+        58 => {
+          // Consume semicolon underline-color subparameters so `2`/`5` do not trigger dim/blink.
+          if sub_li.is_empty() && i + 1 < self.param_cnt && !self.param_li[i + 1].is_sub {
+            if self.param_li[i + 1].val == 5 && i + 2 < self.param_cnt {
+              next_i = i + 3;
+            } else if self.param_li[i + 1].val == 2 && i + 4 < self.param_cnt {
+              next_i = i + 5;
             }
-            i += 4;
           }
         }
         _ => {}
       }
-      i += 1;
+      i = next_i;
     }
   }
 }

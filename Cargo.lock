@@ -205,7 +205,6 @@ dependencies = [
  "bytes",
  "clap_args",
  "ctor",
- "ihash",
  "libc",
  "log",
  "log_init",
@@ -1291,8 +1290,7 @@ dependencies = [
  "blake3",
  "bytes",
  "ctor",
- "ihash",
- "log",
+ "fastrand",
  "log_init",
  "mpath-codec",
  "mpath-core",
@@ -1531,7 +1529,6 @@ dependencies = [
  "mpath-core",
  "mpath-ctl",
  "mpath-link",
- "mpath-nat",
  "mpath-pubip",
  "mpath-punch",
  "mpath-qio",
@@ -1906,7 +1903,6 @@ dependencies = [
  "qio_reactor",
  "qio_slab",
  "qio_trait",
- "thiserror",
 ]
 
 [[package]]
@@ -1950,7 +1946,6 @@ dependencies = [
  "qio_slab",
  "qio_trait",
  "qio_uring",
- "thiserror",
 ]
 
 [[package]]
@@ -2134,7 +2129,6 @@ dependencies = [
  "qio_queue",
  "qio_slab",
  "qio_trait",
- "thiserror",
 ]
 
 [[package]]

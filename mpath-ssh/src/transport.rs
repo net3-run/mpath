@@ -204,15 +204,19 @@ pub(crate) struct SshTransport {
 
 impl SshTransport {
   pub(crate) fn new(stream: TcpStream) -> Result<Self> {
-    let _ = stream.set_nodelay(true);
     let remote_ip = stream.peer_addr()?.ip();
+    Ok(Self::new_with_peer_ip(stream, remote_ip))
+  }
+
+  pub(crate) fn new_with_peer_ip(stream: TcpStream, remote_ip: IpAddr) -> Self {
+    let _ = stream.set_nodelay(true);
     let (rd, wr) = stream.into_split();
-    Ok(Self {
+    Self {
       rx: SshRx::new(rd),
       tx: SshTx::new(wr),
       remote_ip,
       session_id: Vec::new(),
-    })
+    }
   }
 
   pub(crate) async fn send_packet(&mut self, payload: &[u8]) -> Result<()> {

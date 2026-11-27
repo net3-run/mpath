@@ -6,6 +6,7 @@ import {
   ERR_TIMEOUT,
   fileSha256,
   hostMust,
+  hostMustStream,
   hostProcKill,
   hostRun,
   rsyncDaemonStart,
@@ -40,7 +41,7 @@ const jsonLastParse = (txt) => {
       tele = {}
     try {
       const t0 = performance.now(),
-        out = await hostMust(cli_host, cmd, timeout_ms)
+        out = await hostMustStream(cli_host, cmd, timeout_ms, label, 65000)
       wall_s = Number(((performance.now() - t0) / 1000).toFixed(3))
       tele = jsonLastParse(out)
       await Bun.sleep(150)
@@ -80,7 +81,7 @@ const jsonLastParse = (txt) => {
         udp_ports +
         ' --cc ' +
         cc +
-        ' --no-gitignore --json'
+        ' --no-gitignore --progress --stall-timeout 60 --json'
     await serveStart(dst_host, dst_root, dst_dir, udp_port, udp_ports, cc, clean_mode)
     const tele = await net3CmdExec(
         src_host,
@@ -448,7 +449,7 @@ const jsonLastParse = (txt) => {
         udp_ports +
         ' --cc ' +
         cc_default +
-        ' --no-gitignore --json'
+        ' --no-gitignore --progress --stall-timeout 60 --json'
     await hostMust(
       srv_host,
       'rm -rf ' +

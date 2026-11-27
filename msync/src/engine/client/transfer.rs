@@ -29,13 +29,15 @@ use crate::{
   space::{SyncScope, willow_to_rel_path},
 };
 
+const STALL_TIMEOUT_MARGIN: Duration = Duration::from_secs(2);
+
 pub(crate) fn transfer_io_timeout(cfg: &SyncConfig) -> Duration {
   if cfg.stall_timeout.is_zero() {
     cfg.io_timeout
   } else {
     cfg
       .io_timeout
-      .max(cfg.stall_timeout.saturating_add(Duration::from_secs(2)))
+      .max(cfg.stall_timeout.saturating_add(STALL_TIMEOUT_MARGIN))
   }
 }
 
@@ -152,7 +154,9 @@ pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
     let mut frame_li = ctx.try_recv_frame_batch(handle)?;
     if frame_li.is_empty() {
       if decompress_inflight.is_empty() {
-        frame_li = ctx.recv_frame_batch(handle, transfer_io_timeout(cfg)).await?;
+        frame_li = ctx
+          .recv_frame_batch(handle, transfer_io_timeout(cfg))
+          .await?;
       } else {
         let keep_cnt = decompress_inflight.len() - 1;
         let _ = ctx

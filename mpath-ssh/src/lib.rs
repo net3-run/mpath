@@ -25,7 +25,8 @@ pub use auth::SshAuthConfig;
 pub use cipher::CipherKind;
 pub use client::{SshClient, SshExecChannel};
 pub use config::{
-  RemoteSpec, SshConfigRule, SshTarget, load_ssh_config, parse_remote_spec, parse_ssh_config,
+  RemoteSpec, RequestTty, SshConfigRule, SshTarget, load_ssh_config, parse_jump_spec,
+  parse_remote_spec, parse_ssh_config, parse_ssh_config_in_dir,
 };
 pub use ctl::{CTL_PRELUDE, SshControlChannel, StdioControlChannel, shell_quote};
 pub use error::{Error, Result};

@@ -11,14 +11,15 @@ use std::{
 use bbb_term::{SspHost, UserAction, UserMsg};
 use bytes::Bytes;
 use mpath_boot::{
-  SERVER_GLARE_NONCE, SharedBootPool, bind_multi_lane_udp_pool, daemon_spray_obfs_punch,
-  local_port_li,
+  BootPortSpec, SERVER_GLARE_NONCE, SharedBootPool, TcpPunchCand, bind_multi_lane_udp_pool,
+  local_port_li, mux_daemon_spray, obfs_tcp_sim_open, prepare_dual_stack_punch, prepare_tcp_punch,
+  run_mux_sym_server_punch,
 };
 use mpath_codec::{Decode, Encode, Reader, Writer};
 use mpath_core::{MpConfig, StreamClass};
 use mpath_obfs::ObfsKey;
 use mpath_punch::{DualStackProfile, Either, select2};
-use mpath_qio::{MuxSessionHandle, QioMpMux, QioUdpLink, TcpListener};
+use mpath_qio::{MuxSessionHandle, QioMpMux, TcpListener};
 use qio::{
   chan::OneshotTx,
   net::current_net_core,
@@ -41,6 +42,8 @@ const SILENCE_DISCONNECT: Duration = Duration::from_secs(15);
 const WATCH_TICK: Duration = Duration::from_millis(100);
 const STUN_REFRESH_AGE: Duration = Duration::from_secs(300);
 const DEFAULT_DGRAM_MAX: usize = 1150;
+const HANDSHAKE_WAIT_MAX: Duration = Duration::from_secs(30);
+const TCP_SIM_OPEN_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Startup configuration for the per-user multi-session `bbb --daemon`.
 #[derive(Clone, Debug)]
@@ -61,7 +64,7 @@ pub struct DaemonReadyInfo {
 }
 
 struct DaemonState {
-  mux: QioMpMux,
+  mux: Rc<QioMpMux>,
   boot_pool: RefCell<SharedBootPool>,
   loopback_ip: Option<IpAddr>,
   tcp_v4_port: u16,
@@ -97,22 +100,6 @@ pub async fn run_daemon(
 ) -> Result<()> {
   prepare_sock_dir(&cfg.sock_path)?;
   let _ = fs::remove_file(&cfg.sock_path);
-
-  let pool = bind_multi_lane_udp_pool(
-    false,
-    usize::from(cfg.port_cnt).clamp(1, 8),
-    cfg.loopback_ip,
-  )?;
-  let pub_v4_port_li = local_port_li(&pool.pub_v4_li);
-  let pub_v6_port_li = local_port_li(&pool.pub_v6_li);
-  let priv_v4_port_li = local_port_li(&pool.priv_v4_li);
-  let priv_v6_port_li = local_port_li(&pool.priv_v6_li);
-
-  let mut all_udp_li: Vec<QioUdpLink> = Vec::new();
-  all_udp_li.extend(pool.pub_v4_li);
-  all_udp_li.extend(pool.pub_v6_li);
-  all_udp_li.extend(pool.priv_v4_li);
-  all_udp_li.extend(pool.priv_v6_li);
 
   let mut tcp_listener_li = Vec::new();
   let (tcp_v4_port, tcp_v6_port, tcp_port) = if let Some(ip) = cfg.loopback_ip {
@@ -150,19 +137,52 @@ pub async fn run_daemon(
     (v4_port, v6_port, v4_port)
   };
 
-  let mux = QioMpMux::new(all_udp_li, tcp_listener_li)?;
-  let udp_port_li = mux.udp_port_li();
+  let pool = bind_multi_lane_udp_pool(
+    false,
+    usize::from(cfg.port_cnt).clamp(1, 8),
+    cfg.loopback_ip,
+  )?;
+  let (all_udp_li, pub_v4_port_li, pub_v6_port_li, priv_v4_port_li, priv_v6_port_li, boot_pool) =
+    if cfg.loopback_ip.is_none() {
+      let prep = prepare_dual_stack_punch(pool, SERVER_GLARE_NONCE, None).await;
+      let boot = SharedBootPool::from_prepared(&prep, tcp_v4_port, tcp_v6_port);
+      let p4 = local_port_li(&prep.pub_v4_li);
+      let p6 = local_port_li(&prep.pub_v6_li);
+      let r4 = local_port_li(&prep.priv_v4_li);
+      let r6 = local_port_li(&prep.priv_v6_li);
+      let mut all = Vec::new();
+      all.extend(prep.pub_v4_li);
+      all.extend(prep.pub_v6_li);
+      all.extend(prep.priv_v4_li);
+      all.extend(prep.priv_v6_li);
+      (all, p4, p6, r4, r6, boot)
+    } else {
+      let p4 = local_port_li(&pool.pub_v4_li);
+      let p6 = local_port_li(&pool.pub_v6_li);
+      let r4 = local_port_li(&pool.priv_v4_li);
+      let r6 = local_port_li(&pool.priv_v6_li);
+      let boot = SharedBootPool::from_parts(
+        BootPortSpec {
+          udp_v4_port_li: p4.clone(),
+          udp_v6_port_li: p6.clone(),
+          priv_v4_port_li: r4.clone(),
+          priv_v6_port_li: r6.clone(),
+          tcp_v4_port,
+          tcp_v6_port,
+        },
+        Default::default(),
+        Default::default(),
+      );
+      let mut all = Vec::new();
+      all.extend(pool.pub_v4_li);
+      all.extend(pool.pub_v6_li);
+      all.extend(pool.priv_v4_li);
+      all.extend(pool.priv_v6_li);
+      (all, p4, p6, r4, r6, boot)
+    };
 
-  // Initialize boot pool immediately from local interface info (<1ms), then refresh STUN asynchronously.
-  let boot_pool = SharedBootPool::from_parts(
-    pub_v4_port_li.clone(),
-    pub_v6_port_li.clone(),
-    priv_v4_port_li.clone(),
-    priv_v6_port_li.clone(),
-    tcp_port,
-    Default::default(),
-    Default::default(),
-  );
+  let mux = Rc::new(QioMpMux::new(all_udp_li, tcp_listener_li)?);
+  let udp_port_li = mux.udp_port_li();
 
   let uds_listener = UnixListener::bind(current_net_core(), &cfg.sock_path)?;
   let pty_reactor = PtyReactor::new()?;
@@ -183,18 +203,19 @@ pub async fn run_daemon(
     let st = Rc::clone(&state);
     spawn_local(async move {
       loop {
-        let fresh = SharedBootPool::new(
-          pub_v4_port_li.clone(),
-          pub_v6_port_li.clone(),
-          priv_v4_port_li.clone(),
-          priv_v6_port_li.clone(),
-          tcp_port,
-        )
-        .await;
-        *st.boot_pool.borrow_mut() = fresh;
         if let Either::Left(()) = select2(st.stop.aborted(), sleep(STUN_REFRESH_AGE)).await {
           break;
         }
+        let fresh = SharedBootPool::new(BootPortSpec {
+          udp_v4_port_li: pub_v4_port_li.clone(),
+          udp_v6_port_li: pub_v6_port_li.clone(),
+          priv_v4_port_li: priv_v4_port_li.clone(),
+          priv_v6_port_li: priv_v6_port_li.clone(),
+          tcp_v4_port,
+          tcp_v6_port,
+        })
+        .await;
+        *st.boot_pool.borrow_mut() = fresh;
       }
     })
     .detach();
@@ -277,14 +298,24 @@ async fn handle_ipc_conn(state: Rc<DaemonState>, mut stream: UnixStream) {
           return;
         }
       }
+      IpcReq::TcpPunch {
+        uuid,
+        peer_visible_ip,
+        client_cand_byte_li,
+      } => {
+        let resp = handle_ipc_tcp_punch(&state, uuid, peer_visible_ip, &client_cand_byte_li).await;
+        if send_ipc(&mut stream, &resp).await.is_err() {
+          return;
+        }
+      }
     }
   }
 }
 
-fn encode_prof(prof: &DualStackProfile) -> Vec<u8> {
+fn encode_codec<T: Encode>(val: &T) -> Vec<u8> {
   let mut buf = vec![0u8; 4096];
   let mut w = Writer::new(&mut buf);
-  if prof.encode(&mut w).is_ok() {
+  if val.encode(&mut w).is_ok() {
     let n = w.position();
     buf.truncate(n);
     buf
@@ -293,9 +324,52 @@ fn encode_prof(prof: &DualStackProfile) -> Vec<u8> {
   }
 }
 
-fn decode_prof(raw: &[u8]) -> Result<DualStackProfile> {
+fn decode_codec<T: for<'de> Decode<'de>>(raw: &[u8]) -> Result<T> {
   let mut r = Reader::new(raw);
-  Ok(DualStackProfile::decode(&mut r)?)
+  Ok(T::decode(&mut r)?)
+}
+
+async fn handle_ipc_tcp_punch(
+  state: &Rc<DaemonState>,
+  uuid: [u8; 16],
+  peer_visible_ip: Option<IpAddr>,
+  client_cand_raw: &[u8],
+) -> IpcResp {
+  let cli_cand: TcpPunchCand = match decode_codec(client_cand_raw) {
+    Ok(c) => c,
+    Err(err) => {
+      return IpcResp::TcpPunchReady {
+        ok: false,
+        err_msg: err.to_string(),
+        server_cand_byte_li: Vec::new(),
+      };
+    }
+  };
+  let key = ObfsKey::from_uuid(uuid);
+  let sid = key.session_id();
+  let peer_ip = peer_visible_ip
+    .or(state.loopback_ip)
+    .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+  let prep = prepare_tcp_punch(peer_ip, SERVER_GLARE_NONCE).await;
+  let server_cand_byte_li = encode_codec(&prep.cand);
+
+  let mux = Rc::clone(&state.mux);
+  let local_bind = prep.local_bind;
+  let remote_li = cli_cand.addr_li;
+  spawn_local(async move {
+    if let Ok((tcp, ..)) =
+      obfs_tcp_sim_open(local_bind, &remote_li, key, false, TCP_SIM_OPEN_TIMEOUT).await
+    {
+      let _ = mux.attach_tcp_link(sid, tcp);
+    }
+  })
+  .detach();
+
+  IpcResp::TcpPunchReady {
+    ok: true,
+    err_msg: String::new(),
+    server_cand_byte_li,
+  }
 }
 
 fn create_daemon_session(
@@ -320,29 +394,52 @@ fn create_daemon_session(
         ok: false,
         err_msg: err.to_string(),
         server_prof_byte_li: Vec::new(),
-        tcp_port: 0,
+        tcp_v4_port: 0,
+        tcp_v6_port: 0,
       };
     }
   };
 
-  if !client_prof_raw.is_empty()
-    && let Ok(cli_prof) = decode_prof(client_prof_raw)
-  {
-    daemon_spray_obfs_punch(&state.mux, sid, &cli_prof);
-  }
-
-  let tcp_port = if peer_visible_ip.is_some_and(|ip| ip.is_ipv6()) && state.tcp_v6_port != 0 {
-    state.tcp_v6_port
-  } else if state.tcp_v4_port != 0 {
-    state.tcp_v4_port
-  } else {
-    state.tcp_v6_port
-  };
   let server_prof = {
     let bp = state.boot_pool.borrow();
     bp.build_profile(SERVER_GLARE_NONCE, peer_visible_ip.or(state.loopback_ip))
   };
-  let server_prof_byte_li = encode_prof(&server_prof);
+  let server_prof_byte_li = encode_codec(&server_prof);
+
+  if !client_prof_raw.is_empty()
+    && let Ok(cli_prof) = decode_codec::<DualStackProfile>(client_prof_raw)
+  {
+    mux_daemon_spray(&state.mux, sid, &server_prof, &cli_prof);
+    let spray_state = Rc::clone(state);
+    let srv_p = server_prof.clone();
+    let cli_p = cli_prof.clone();
+    spawn_local(async move {
+      // Repeat outbound punch bursts briefly so NAT pinholes stay open across ProxyJump SSH ack latency.
+      for delay_ms in [60u64, 140, 260, 420, 680] {
+        if let Either::Left(()) = select2(
+          spray_state.stop.aborted(),
+          sleep(Duration::from_millis(delay_ms)),
+        )
+        .await
+        {
+          break;
+        }
+        if !spray_state.mux.is_session_pending(sid) {
+          break;
+        }
+        mux_daemon_spray(&spray_state.mux, sid, &srv_p, &cli_p);
+      }
+    })
+    .detach();
+
+    let mux_sym = Rc::clone(&state.mux);
+    let srv_sym = server_prof;
+    let cli_sym = cli_prof;
+    spawn_local(async move {
+      run_mux_sym_server_punch(&mux_sym, key, &srv_sym, &cli_sym, Duration::from_secs(3)).await;
+    })
+    .detach();
+  }
 
   state.inc_session();
   let st = Rc::clone(state);
@@ -383,7 +480,8 @@ fn create_daemon_session(
             ok: false,
             err_msg: err.to_string(),
             server_prof_byte_li: Vec::new(),
-            tcp_port: 0,
+            tcp_v4_port: 0,
+            tcp_v6_port: 0,
           };
         }
       }
@@ -404,7 +502,8 @@ fn create_daemon_session(
           ok: false,
           err_msg: err.to_string(),
           server_prof_byte_li: Vec::new(),
-          tcp_port: 0,
+          tcp_v4_port: 0,
+          tcp_v6_port: 0,
         };
       }
     },
@@ -414,7 +513,8 @@ fn create_daemon_session(
     ok: true,
     err_msg: String::new(),
     server_prof_byte_li,
-    tcp_port,
+    tcp_v4_port: state.tcp_v4_port,
+    tcp_v6_port: state.tcp_v6_port,
   }
 }
 
@@ -428,8 +528,11 @@ async fn run_pty_session(
   idle_timeout_sec: u64,
 ) {
   let mut host = SspHost::new(col_cnt.max(1), row_cnt.max(1));
-  let mut last_contact = Instant::now();
+  let started_at = Instant::now();
+  let mut last_contact = started_at;
   let mut exit_at: Option<Instant> = None;
+  let mut established_exit_at: Option<Instant> = None;
+  let mut pty_done = false;
 
   loop {
     if state.stop.is_aborted() {
@@ -448,10 +551,15 @@ async fn run_pty_session(
       pty.terminate();
       break;
     }
-    if let Some(ex) = exit_at
-      && now.saturating_duration_since(ex) >= Duration::from_millis(600)
-    {
-      break;
+    if exit_at.is_some() {
+      if handle.is_established() {
+        let est_ex = *established_exit_at.get_or_insert(now);
+        if now.saturating_duration_since(est_ex) >= Duration::from_millis(800) {
+          break;
+        }
+      } else if now.saturating_duration_since(started_at) >= HANDSHAKE_WAIT_MAX {
+        break;
+      }
     }
 
     let disconnected = silence > SILENCE_DISCONNECT;
@@ -461,57 +569,84 @@ async fn run_pty_session(
       WATCH_TICK
     };
 
-    let dgram_fut = handle.recv_datagram();
-    let pty_fut = pty.recv();
-    let combined = select2(dgram_fut, pty_fut);
-    if let Ok(evt) = timeout(wait_dur, combined).await {
-      match evt {
-        Either::Left(Some(raw)) => {
-          last_contact = Instant::now();
-          let mut r = Reader::new(&raw);
-          if let Ok(msg) = UserMsg::decode(&mut r) {
-            for act in host.on_user_msg(&msg) {
-              match act {
-                UserAction::Input(bytes) => {
-                  let _ = pty.write(&bytes);
-                }
-                UserAction::Resize { col_cnt, row_cnt } => {
-                  let _ = pty.resize(col_cnt, row_cnt);
+    if pty_done {
+      if let Ok(dgram) = timeout(wait_dur, handle.recv_datagram()).await {
+        match dgram {
+          Some(raw) => {
+            last_contact = Instant::now();
+            let mut r = Reader::new(&raw);
+            if let Ok(msg) = UserMsg::decode(&mut r) {
+              for act in host.on_user_msg(&msg) {
+                match act {
+                  UserAction::Input(bytes) => {
+                    let _ = pty.write(&bytes);
+                  }
+                  UserAction::Resize { col_cnt, row_cnt } => {
+                    let _ = pty.resize(col_cnt, row_cnt);
+                  }
                 }
               }
             }
           }
+          None => break,
         }
-        Either::Left(None) => break,
-        Either::Right(Some(PtyEvent::Output(bytes))) => {
-          let reply = host.push_pty_bytes(&bytes, Instant::now());
-          if !reply.is_empty() {
-            let _ = pty.write(&reply);
-          }
-          while let Some(more) = pty.try_recv() {
-            match more {
-              PtyEvent::Output(b) => {
-                let rep = host.push_pty_bytes(&b, Instant::now());
-                if !rep.is_empty() {
-                  let _ = pty.write(&rep);
+      }
+    } else {
+      let dgram_fut = handle.recv_datagram();
+      let pty_fut = pty.recv();
+      let combined = select2(dgram_fut, pty_fut);
+      if let Ok(evt) = timeout(wait_dur, combined).await {
+        match evt {
+          Either::Left(Some(raw)) => {
+            last_contact = Instant::now();
+            let mut r = Reader::new(&raw);
+            if let Ok(msg) = UserMsg::decode(&mut r) {
+              for act in host.on_user_msg(&msg) {
+                match act {
+                  UserAction::Input(bytes) => {
+                    let _ = pty.write(&bytes);
+                  }
+                  UserAction::Resize { col_cnt, row_cnt } => {
+                    let _ = pty.resize(col_cnt, row_cnt);
+                  }
                 }
-              }
-              PtyEvent::Exit(code) => {
-                host.mark_exit(code, Instant::now());
-                exit_at = Some(Instant::now());
-                break;
               }
             }
           }
-        }
-        Either::Right(Some(PtyEvent::Exit(code))) => {
-          host.mark_exit(code, Instant::now());
-          exit_at = Some(Instant::now());
-        }
-        Either::Right(None) => {
-          if exit_at.is_none() {
-            host.mark_exit(0, Instant::now());
+          Either::Left(None) => break,
+          Either::Right(Some(PtyEvent::Output(bytes))) => {
+            let reply = host.push_pty_bytes(&bytes, Instant::now());
+            if !reply.is_empty() {
+              let _ = pty.write(&reply);
+            }
+            while let Some(more) = pty.try_recv() {
+              match more {
+                PtyEvent::Output(b) => {
+                  let rep = host.push_pty_bytes(&b, Instant::now());
+                  if !rep.is_empty() {
+                    let _ = pty.write(&rep);
+                  }
+                }
+                PtyEvent::Exit(code) => {
+                  host.mark_exit(code, Instant::now());
+                  exit_at = Some(Instant::now());
+                  pty_done = true;
+                  break;
+                }
+              }
+            }
+          }
+          Either::Right(Some(PtyEvent::Exit(code))) => {
+            host.mark_exit(code, Instant::now());
             exit_at = Some(Instant::now());
+            pty_done = true;
+          }
+          Either::Right(None) => {
+            pty_done = true;
+            if exit_at.is_none() {
+              host.mark_exit(0, Instant::now());
+              exit_at = Some(Instant::now());
+            }
           }
         }
       }
@@ -529,6 +664,20 @@ async fn run_pty_session(
   let _ = handle.close().await;
 }
 
+async fn drain_exec_peer_close(handle: &MuxSessionHandle, max_wait: Duration) {
+  let deadline = Instant::now() + max_wait;
+  loop {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+      break;
+    }
+    match timeout(rem, handle.recv()).await {
+      Ok(Some(_)) => {}
+      Ok(None) | Err(_) => break,
+    }
+  }
+}
+
 async fn run_exec_session(
   state: Rc<DaemonState>,
   _sid: u64,
@@ -536,13 +685,15 @@ async fn run_exec_session(
   mut exec: ExecSession,
   idle_timeout_sec: u64,
 ) {
-  let mut last_contact = Instant::now();
+  let started_at = Instant::now();
+  let mut last_contact = started_at;
   let mut out_stream: Option<u32> = None;
   let mut buffered_li: Vec<(Bytes, bool)> = Vec::new();
   let mut rx_decoder = ExecFrameDecoder::default();
   let mut exit_code_opt: Option<i32> = None;
+  let mut exec_done = false;
 
-  // Wait briefly or concurrently while running command for peer session establishment.
+  // Wait for peer session establishment even if short-lived command already exited.
   loop {
     if state.stop.is_aborted() {
       exec.terminate();
@@ -550,7 +701,10 @@ async fn run_exec_session(
     }
 
     if out_stream.is_none()
-      && let Ok(_) = handle.wait_established(Duration::from_millis(5)).await
+      && handle
+        .wait_established(Duration::from_millis(5))
+        .await
+        .is_ok()
       && let Ok(sid) = handle.open_stream(StreamClass::Highspeed, true).await
     {
       out_stream = Some(sid);
@@ -558,7 +712,7 @@ async fn run_exec_session(
         let _ = handle.send(sid, payload, fin).await;
       }
       if exit_code_opt.is_some() {
-        sleep(Duration::from_millis(80)).await;
+        drain_exec_peer_close(&handle, Duration::from_millis(3000)).await;
         break;
       }
     }
@@ -572,40 +726,76 @@ async fn run_exec_session(
       break;
     }
 
-    let exec_fut = exec.recv();
     let stream_fut = handle.recv();
     let dgram_fut = handle.recv_datagram();
     let net_fut = select2(stream_fut, dgram_fut);
 
-    match timeout(WATCH_TICK, select2(exec_fut, net_fut)).await {
-      Ok(Either::Left(Some(ExecEvent::Stdout(b)))) => {
-        let payload = ExecStreamFrame::Stdout(b).encode_bytes();
-        if let Some(sid) = out_stream {
-          let _ = handle.send(sid, payload, false).await;
-        } else {
-          buffered_li.push((payload, false));
-        }
-      }
-      Ok(Either::Left(Some(ExecEvent::Stderr(b)))) => {
-        let payload = ExecStreamFrame::Stderr(b).encode_bytes();
-        if let Some(sid) = out_stream {
-          let _ = handle.send(sid, payload, false).await;
-        } else {
-          buffered_li.push((payload, false));
-        }
-      }
-      Ok(Either::Left(Some(ExecEvent::Exit(code)))) => {
-        exit_code_opt = Some(code);
-        let payload = ExecStreamFrame::Exit(code).encode_bytes();
-        if let Some(sid) = out_stream {
-          let _ = handle.send(sid, payload, true).await;
-          sleep(Duration::from_millis(80)).await;
+    let net_evt = if exec_done {
+      if out_stream.is_none() {
+        if now.saturating_duration_since(started_at) >= HANDSHAKE_WAIT_MAX {
           break;
         }
-        buffered_li.push((payload, true));
+        let _ = timeout(WATCH_TICK, handle.wait_established(WATCH_TICK)).await;
+        continue;
       }
-      Ok(Either::Left(None)) => break,
-      Ok(Either::Right(Either::Left(Some(chunk)))) => {
+      if exit_code_opt.is_some() {
+        drain_exec_peer_close(&handle, Duration::from_millis(3000)).await;
+        break;
+      }
+      timeout(WATCH_TICK, net_fut).await.ok()
+    } else {
+      match timeout(WATCH_TICK, select2(exec.recv(), net_fut)).await {
+        Ok(Either::Left(Some(ExecEvent::Stdout(b)))) => {
+          let payload = ExecStreamFrame::Stdout(b).encode_bytes();
+          if let Some(sid) = out_stream {
+            let _ = handle.send(sid, payload, false).await;
+          } else {
+            buffered_li.push((payload, false));
+          }
+          None
+        }
+        Ok(Either::Left(Some(ExecEvent::Stderr(b)))) => {
+          let payload = ExecStreamFrame::Stderr(b).encode_bytes();
+          if let Some(sid) = out_stream {
+            let _ = handle.send(sid, payload, false).await;
+          } else {
+            buffered_li.push((payload, false));
+          }
+          None
+        }
+        Ok(Either::Left(Some(ExecEvent::Exit(code)))) => {
+          exit_code_opt = Some(code);
+          exec_done = true;
+          let payload = ExecStreamFrame::Exit(code).encode_bytes();
+          if let Some(sid) = out_stream {
+            let _ = handle.send(sid, payload, true).await;
+            drain_exec_peer_close(&handle, Duration::from_millis(3000)).await;
+            break;
+          }
+          buffered_li.push((payload, true));
+          None
+        }
+        Ok(Either::Left(None)) => {
+          exec_done = true;
+          if exit_code_opt.is_none() {
+            exit_code_opt = Some(1);
+            let payload = ExecStreamFrame::Exit(1).encode_bytes();
+            if let Some(sid) = out_stream {
+              let _ = handle.send(sid, payload, true).await;
+              drain_exec_peer_close(&handle, Duration::from_millis(3000)).await;
+              break;
+            }
+            buffered_li.push((payload, true));
+          }
+          None
+        }
+        Ok(Either::Right(ev)) => Some(ev),
+        Err(_) => None,
+      }
+    };
+
+    match net_evt {
+      Some(Either::Left(Some(chunk))) => {
         last_contact = Instant::now();
         rx_decoder.push(&chunk.data);
         while let Ok(Some(frame)) = rx_decoder.next_frame() {
@@ -618,12 +808,12 @@ async fn run_exec_session(
           }
         }
       }
-      Ok(Either::Right(Either::Left(None))) => break,
-      Ok(Either::Right(Either::Right(Some(_hb)))) => {
+      Some(Either::Left(None)) => break,
+      Some(Either::Right(Some(_hb))) => {
         last_contact = Instant::now();
       }
-      Ok(Either::Right(Either::Right(None))) => break,
-      Err(_) => {}
+      Some(Either::Right(None)) => break,
+      None => {}
     }
   }
   let _ = handle.close().await;

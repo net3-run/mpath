@@ -77,6 +77,21 @@ pub fn stdin_is_tty() -> bool {
   }
 }
 
+/// Non-runtime check whether local standard output refers to an interactive TTY.
+#[must_use]
+pub fn stdout_is_tty() -> bool {
+  #[cfg(unix)]
+  {
+    // SAFETY: pure descriptor check against standard output.
+    unsafe { libc::isatty(libc::STDOUT_FILENO) != 0 }
+  }
+  #[cfg(not(unix))]
+  {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal()
+  }
+}
+
 /// Enters raw mode on local stdin and prepares VT output handling.
 pub fn enter_raw_mode() -> Result<RawTtyGuard> {
   let driver = current_driver();

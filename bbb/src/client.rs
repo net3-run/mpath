@@ -9,8 +9,9 @@ use std::{
 use bbb_term::{PredictMode, PredictionEngine, Screen, SspClient, StatusBanner, render_ansi};
 use bytes::Bytes;
 use mpath_boot::{
-  CLIENT_GLARE_NONCE, bind_multi_lane_udp_pool, boot_bbb_client_with_prep,
-  prepare_dual_stack_punch, probe_obfs_udp,
+  BootCfg, BootConn, CLIENT_GLARE_NONCE, PreparedDualPunch, TcpPunchCand, bind_multi_lane_udp_pool,
+  boot_mux_client, dial_mux_tcp_any, extract_tcp_addr_li, extract_udp_addr_li, obfs_tcp_sim_open,
+  prepare_dual_stack_punch, prepare_tcp_punch, roam_obfs_udp,
 };
 use mpath_codec::{Decode, Encode, Reader, Writer};
 use mpath_core::{MpConfig, Role, StreamClass};
@@ -19,7 +20,7 @@ use mpath_link::{LinkAddr, LinkId};
 use mpath_obfs::{ObfsKey, ObfsLink};
 use mpath_punch::{DualStackProfile, Either, PunchedPath, select2};
 use mpath_qio::{QioLink, QioMpConn, QioUdpLink, SlabPage, dial_mux_tcp};
-use mpath_ssh::{SshAuthConfig, SshClient, SshControlChannel, SshTarget, shell_quote};
+use mpath_ssh::{RequestTty, SshAuthConfig, SshClient, SshControlChannel, SshTarget, shell_quote};
 use qio::{
   Runtime,
   chan::{AsyncRx, mpsc},
@@ -33,15 +34,16 @@ use crate::{
   cli::resolve_session_mode,
   ipc::SessionMode,
   proto::{
-    BbbSetupAck, BbbSetupReq, ExecFrameDecoder, ExecStreamFrame, MSG_BBB_SETUP, MSG_BBB_SETUP_ACK,
+    BbbSetupAck, BbbSetupReq, BbbTcpPunchAck, BbbTcpPunchReq, ExecFrameDecoder, ExecStreamFrame,
+    MSG_BBB_SETUP, MSG_BBB_SETUP_ACK, MSG_BBB_TCP_PUNCH, MSG_BBB_TCP_PUNCH_ACK,
   },
-  tty::{enter_raw_mode, local_tty_info, stdin_is_tty, watch_window_resize},
+  tty::{enter_raw_mode, local_tty_info, stdin_is_tty, stdout_is_tty, watch_window_resize},
 };
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 const BANNER_AFTER: Duration = Duration::from_secs(2);
-const ROAM_UDP_AFTER: Duration = Duration::from_secs(4);
-const FALLBACK_TCP_AFTER: Duration = Duration::from_secs(6);
+const ROAM_FIRST_WAIT: Duration = Duration::from_secs(2);
+const RECONNECT_BACKOFF_SEC_LI: &[u64] = &[2, 3, 5, 8, 10];
 const STDIN_READ_BUF: usize = 8192;
 
 type ObfsPunchedPath = PunchedPath<ObfsLink<QioLink, SlabPage>>;
@@ -80,10 +82,10 @@ pub struct DirectClientOpt {
   pub cmd_li: Vec<String>,
 }
 
-fn encode_prof(prof: &DualStackProfile) -> Vec<u8> {
+fn encode_codec<T: Encode>(val: &T) -> Vec<u8> {
   let mut buf = vec![0u8; 4096];
   let mut w = Writer::new(&mut buf);
-  if prof.encode(&mut w).is_ok() {
+  if val.encode(&mut w).is_ok() {
     let n = w.position();
     buf.truncate(n);
     buf
@@ -92,29 +94,9 @@ fn encode_prof(prof: &DualStackProfile) -> Vec<u8> {
   }
 }
 
-fn decode_prof(raw: &[u8]) -> Result<DualStackProfile> {
+fn decode_codec<T: for<'de> Decode<'de>>(raw: &[u8]) -> Result<T> {
   let mut r = Reader::new(raw);
-  Ok(DualStackProfile::decode(&mut r)?)
-}
-
-fn collect_udp_addrs(prof: &DualStackProfile, peer_hint: Option<IpAddr>) -> Vec<LinkAddr> {
-  let mut out = Vec::new();
-  for profile in [&prof.v4, &prof.v6, &prof.private_v4, &prof.private_v6]
-    .into_iter()
-    .flatten()
-  {
-    for c in &profile.candidate_li {
-      if c.addr.port_hint != 0 && !out.contains(&c.addr) {
-        out.push(c.addr);
-      }
-    }
-  }
-  if out.is_empty()
-    && let Some(ip) = peer_hint
-  {
-    let _ = ip;
-  }
-  out
+  Ok(T::decode(&mut r)?)
 }
 
 /// Runs the SSH-bootstrapped `bbb` client, returning the remote exit code.
@@ -134,17 +116,14 @@ pub fn run_ssh_client_with_target(target: &SshTarget, opt: &SshClientOpt) -> Res
   let uuid = *Uuid::new_v4().as_bytes();
   let key = ObfsKey::from_uuid(uuid);
   let in_is_tty = stdin_is_tty();
-  let mode_col_row = if opt.force_tty || (in_is_tty && opt.cmd_li.is_empty() && !opt.disable_tty) {
-    (80u16, 24u16)
-  } else {
-    (0u16, 0u16)
-  };
+  let out_is_tty = stdout_is_tty();
   let initial_mode = resolve_session_mode(
     opt.force_tty,
     opt.disable_tty,
+    target.request_tty,
     in_is_tty,
-    mode_col_row.0,
-    mode_col_row.1,
+    out_is_tty,
+    (80, 24),
     opt.cmd_li.clone(),
   );
 
@@ -161,34 +140,103 @@ pub fn run_ssh_client_with_target(target: &SshTarget, opt: &SshClientOpt) -> Res
       SessionMode::Exec { cmd_li } => SessionMode::Exec { cmd_li },
     };
 
-    let (conn, srv_udp_li, tcp_sa) = boot_ssh_bbb_conn(target, opt, key, mode.clone()).await?;
-    run_connected_client(conn, key, mode, opt.predict, srv_udp_li, tcp_sa).await
+    let (boot, srv_udp_li, tcp_sa_li) = boot_ssh_bbb_conn(target, opt, key, mode.clone()).await?;
+    let (conn, _boot_race, _) = boot.into_parts();
+    run_connected_client(conn, key, mode, opt.predict, srv_udp_li, tcp_sa_li).await
   })
 }
 
-/// Bootstraps a multipath `QioMpConn` over SSH (`bbb --serve-session`), then immediately
-/// closes and drops the SSH connection before returning the live multipath transport.
+async fn tcp_sim_open_over_ctl(
+  ctl: &SshControlChannel,
+  uuid: [u8; 16],
+  peer_ip: IpAddr,
+  key: ObfsKey,
+) -> Result<BootConn<ObfsLink<QioLink, SlabPage>>> {
+  let tcp_prep = prepare_tcp_punch(peer_ip, CLIENT_GLARE_NONCE).await;
+  let req = BbbTcpPunchReq {
+    uuid,
+    peer_visible_ip: Some(peer_ip),
+    cand_byte_li: encode_codec(&tcp_prep.cand),
+  };
+  ctl
+    .send(&ControlMsg::new(
+      MSG_BBB_TCP_PUNCH,
+      2,
+      encode_payload_vec(&req)?,
+    ))
+    .await?;
+  let ack_msg = timeout(Duration::from_secs(6), ctl.recv())
+    .await
+    .map_err(|_| Error::Timeout)??;
+  if ack_msg.kind != MSG_BBB_TCP_PUNCH_ACK {
+    return Err(Error::Cli(
+      "unexpected tcp punch acknowledgement from server".into(),
+    ));
+  }
+  let ack: BbbTcpPunchAck = decode_payload(&ack_msg.payload)?;
+  if !ack.ok {
+    return Err(Error::Remote(ack.err_msg));
+  }
+  let srv_cand: TcpPunchCand = decode_codec(&ack.cand_byte_li)?;
+  let (tcp, remote, rtt) = obfs_tcp_sim_open(
+    tcp_prep.local_bind,
+    &srv_cand.addr_li,
+    key,
+    true,
+    Duration::from_secs(6),
+  )
+  .await?;
+  let path = PunchedPath {
+    link: ObfsLink::new(QioLink::Tcp(tcp), key, true),
+    remote,
+    rtt,
+  };
+  let conn = QioMpConn::from_punched(
+    Role::Client,
+    vec![path],
+    MpConfig {
+      idle_timeout: Duration::ZERO,
+      ..Default::default()
+    },
+  )?;
+  conn.wait_established(Duration::from_secs(4)).await?;
+  Ok(BootConn::from_conn(conn))
+}
+
+/// Bootstraps a multipath [`BootConn`] over SSH (`bbb --serve-session`), keeping
+/// background punch lanes running for multipath hot-upgrade while closing SSH immediately.
 pub async fn boot_ssh_bbb_conn(
   target: &SshTarget,
   opt: &SshClientOpt,
   key: ObfsKey,
   mode: SessionMode,
 ) -> Result<(
-  QioMpConn<ObfsLink<QioLink, SlabPage>>,
+  BootConn<ObfsLink<QioLink, SlabPage>>,
   Vec<LinkAddr>,
-  Option<SocketAddr>,
+  Vec<SocketAddr>,
 )> {
   let uuid = *key.uuid();
   let ssh = SshClient::connect(target, &opt.auth_cfg).await?;
   let peer_ip = ssh.remote_ip();
 
-  let pool = bind_multi_lane_udp_pool(
-    opt.tcp_only,
-    usize::from(opt.port_cnt).clamp(1, 8),
-    Some(peer_ip),
-  )?;
-  let prep = prepare_dual_stack_punch(pool, CLIENT_GLARE_NONCE, Some(peer_ip)).await;
-  let client_prof_byte_li = encode_prof(&prep.local_prof);
+  let (prep, client_prof_byte_li) = if opt.tcp_only {
+    (
+      PreparedDualPunch {
+        local_prof: DualStackProfile::default(),
+        pub_v4_li: Vec::new(),
+        pub_v6_li: Vec::new(),
+        priv_v4_li: Vec::new(),
+        priv_v6_li: Vec::new(),
+      },
+      Vec::new(),
+    )
+  } else {
+    let pool =
+      bind_multi_lane_udp_pool(false, usize::from(opt.port_cnt).clamp(1, 8), Some(peer_ip))?;
+    let prep = prepare_dual_stack_punch(pool, CLIENT_GLARE_NONCE, Some(peer_ip)).await;
+    let prof_bytes = encode_codec(&prep.local_prof);
+    (prep, prof_bytes)
+  };
 
   let bin_cmd = if opt
     .remote_bin
@@ -242,47 +290,74 @@ pub async fn boot_ssh_bbb_conn(
     return Err(Error::Remote(ack.err_msg));
   }
 
-  // Close SSH immediately once daemon registered session and returned candidates.
-  let _ = ctl.close().await;
-  drop(ssh);
-
-  let server_prof = decode_prof(&ack.server_prof_byte_li)?;
-  let tcp_sa = (ack.tcp_port != 0).then(|| SocketAddr::new(peer_ip, ack.tcp_port));
-
-  let path_li = boot_bbb_client_with_prep(
-    prep,
-    usize::from(opt.port_cnt),
-    opt.tcp_only,
+  let server_prof: DualStackProfile = decode_codec(&ack.server_prof_byte_li)?;
+  let srv_udp_li = extract_udp_addr_li(&server_prof);
+  let tcp_sa_li = extract_tcp_addr_li(
     &server_prof,
-    tcp_sa,
-    key,
-    Duration::from_secs(5),
-  )
-  .await?;
-
-  let srv_udp_li = collect_udp_addrs(&server_prof, Some(peer_ip));
-  let conn = QioMpConn::from_punched(
-    Role::Client,
-    path_li,
-    MpConfig {
+    Some(peer_ip),
+    ack.tcp_v4_port,
+    ack.tcp_v6_port,
+  );
+  let boot_cfg = BootCfg {
+    port_cnt: usize::from(opt.port_cnt).clamp(1, 8),
+    tcp_conn_cnt: 1,
+    tcp_only: opt.tcp_only,
+    io_timeout: Duration::from_secs(4),
+    udp_punch_timeout: Duration::from_millis(2500),
+    mp_cfg: MpConfig {
       idle_timeout: Duration::ZERO,
       ..Default::default()
     },
-  )?;
-  conn.wait_established(Duration::from_secs(5)).await?;
-  Ok((conn, srv_udp_li, tcp_sa))
+  };
+
+  // Race 4-lane UDP punch (+ direct TCP fallback); keep SSH control channel open until
+  // handshake succeeds so asymmetric NATs can fall back cleanly to synchronized TCP sim-open.
+  let boot_res = match boot_mux_client(prep, server_prof, &tcp_sa_li, key, &boot_cfg).await {
+    Ok(boot) => match boot.conn.wait_established(Duration::from_secs(3)).await {
+      Ok(_) => Ok(boot),
+      Err(err) => {
+        boot.abort_race();
+        Err(err.into())
+      }
+    },
+    Err(err) => Err(err),
+  };
+
+  let final_boot = match boot_res {
+    Ok(boot) => boot,
+    Err(_) => {
+      if !opt.tcp_only
+        && let Ok(tcp_path) = dial_mux_tcp_any(&tcp_sa_li, key, Duration::from_secs(3)).await
+        && let Ok(conn) =
+          QioMpConn::from_punched(Role::Client, vec![tcp_path], boot_cfg.mp_cfg.clone())
+        && conn.wait_established(Duration::from_secs(3)).await.is_ok()
+      {
+        BootConn::from_conn(conn)
+      } else {
+        tcp_sim_open_over_ctl(&ctl, uuid, peer_ip, key).await?
+      }
+    }
+  };
+
+  // Close SSH immediately once multipath transport is established.
+  let _ = ctl.close().await;
+  drop(ssh);
+
+  Ok((final_boot, srv_udp_li, tcp_sa_li))
 }
 
 /// Connects directly to an existing daemon UDP/TCP endpoint (`--direct <ADDR> --uuid <HEX>`).
 pub fn run_direct_client(opt: DirectClientOpt) -> Result<i32> {
   let key = ObfsKey::from_uuid(opt.uuid);
   let in_is_tty = stdin_is_tty();
+  let out_is_tty = stdout_is_tty();
   let mode = resolve_session_mode(
     opt.force_tty,
     opt.disable_tty,
+    RequestTty::Auto,
     in_is_tty,
-    80,
-    24,
+    out_is_tty,
+    (80, 24),
     opt.cmd_li.clone(),
   );
 
@@ -299,7 +374,7 @@ pub fn run_direct_client(opt: DirectClientOpt) -> Result<i32> {
       SessionMode::Exec { cmd_li } => SessionMode::Exec { cmd_li },
     };
 
-    let (path_li, srv_udp_li, tcp_sa): (Vec<ObfsPunchedPath>, Vec<LinkAddr>, Option<SocketAddr>) =
+    let (path_li, srv_udp_li, tcp_sa_li): (Vec<ObfsPunchedPath>, Vec<LinkAddr>, Vec<SocketAddr>) =
       if opt.tcp_only {
         let tcp = dial_mux_tcp(opt.addr, key, Duration::from_secs(5)).await?;
         let wrapped = ObfsLink::new(QioLink::Tcp(tcp.into_inner()), key, true);
@@ -310,7 +385,7 @@ pub fn run_direct_client(opt: DirectClientOpt) -> Result<i32> {
             rtt: Duration::from_millis(2),
           }],
           Vec::new(),
-          Some(opt.addr),
+          vec![opt.addr],
         )
       } else {
         let udp = QioUdpLink::bind_with_id(
@@ -333,7 +408,7 @@ pub fn run_direct_client(opt: DirectClientOpt) -> Result<i32> {
             rtt: Duration::from_millis(2),
           }],
           vec![remote],
-          None,
+          Vec::new(),
         )
       };
 
@@ -346,89 +421,119 @@ pub fn run_direct_client(opt: DirectClientOpt) -> Result<i32> {
       },
     )?;
     conn.wait_established(Duration::from_secs(5)).await?;
-    run_connected_client(conn, key, mode, opt.predict, srv_udp_li, tcp_sa).await
+    run_connected_client(conn, key, mode, opt.predict, srv_udp_li, tcp_sa_li).await
   })
+}
+
+/// Escalating auto-reconnect backoff schedule in seconds after connection silence.
+#[must_use]
+pub fn reconnect_backoff_sec(attempt_cnt: u32) -> u64 {
+  let idx = usize::try_from(attempt_cnt).unwrap_or(usize::MAX);
+  *RECONNECT_BACKOFF_SEC_LI
+    .get(idx)
+    .unwrap_or_else(|| &RECONNECT_BACKOFF_SEC_LI[RECONNECT_BACKOFF_SEC_LI.len() - 1])
+}
+
+/// Formats the localized auto-reconnect countdown status banner.
+#[must_use]
+pub fn reconnect_banner_text(
+  silence: Duration,
+  attempt_cnt: u32,
+  next_retry_at: Option<Instant>,
+  reconnecting: bool,
+  now: Instant,
+) -> String {
+  if reconnecting {
+    return format!(
+      "bbb: 失联 {}s，正在重连 (第 {} 次)...",
+      silence.as_secs(),
+      attempt_cnt.max(1)
+    );
+  }
+  let rem_sec = next_retry_at
+    .map(|at| at.saturating_duration_since(now).as_secs_f64().ceil() as u64)
+    .unwrap_or(0)
+    .max(1);
+  format!(
+    "bbb: 失联 {}s，{}s 后自动重连 (第 {} 次)",
+    silence.as_secs(),
+    rem_sec,
+    attempt_cnt + 1
+  )
 }
 
 struct RoamTracker {
   key: ObfsKey,
   srv_udp_li: Vec<LinkAddr>,
-  tcp_sa: Option<SocketAddr>,
-  last_roam_try: Option<Instant>,
-  tried_tcp_for_outage: bool,
+  tcp_sa_li: Vec<SocketAddr>,
+  attempt_cnt: u32,
+  next_retry_at: Option<Instant>,
+  reconnecting: bool,
 }
 
 impl RoamTracker {
-  fn new(key: ObfsKey, srv_udp_li: Vec<LinkAddr>, tcp_sa: Option<SocketAddr>) -> Self {
+  fn new(key: ObfsKey, srv_udp_li: Vec<LinkAddr>, tcp_sa_li: Vec<SocketAddr>) -> Self {
     Self {
       key,
       srv_udp_li,
-      tcp_sa,
-      last_roam_try: None,
-      tried_tcp_for_outage: false,
+      tcp_sa_li,
+      attempt_cnt: 0,
+      next_retry_at: None,
+      reconnecting: false,
     }
   }
 
   fn reset(&mut self) {
-    self.last_roam_try = None;
-    self.tried_tcp_for_outage = false;
+    self.attempt_cnt = 0;
+    self.next_retry_at = None;
+    self.reconnecting = false;
   }
 
-  async fn poll_recovery(
-    &mut self,
-    conn: &QioMpConn<ObfsLink<QioLink, SlabPage>>,
-    silence: Duration,
-  ) {
-    if silence >= ROAM_UDP_AFTER
-      && !self.srv_udp_li.is_empty()
-      && self
-        .last_roam_try
-        .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
-    {
-      self.last_roam_try = Some(Instant::now());
-      let bind_sa = self
-        .srv_udp_li
-        .first()
-        .and_then(|a| a.to_socket_addr().ok())
-        .map(|sa| {
-          if sa.is_ipv6() {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-          } else {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-          }
-        });
-      if let Some(sa) = bind_sa
-        && let Ok(sock_li) = QioUdpLink::bind_pool(sa, 2)
-      {
-        let punched = probe_obfs_udp(
-          sock_li,
-          &self.srv_udp_li,
-          self.key,
-          true,
-          Duration::from_millis(800),
-          1,
-        )
-        .await;
-        if !punched.is_empty() {
-          let _ = conn.add_punched_path_li(punched);
-        }
+  fn status_banner(&mut self, silence: Duration, now: Instant) -> Option<StatusBanner> {
+    if silence < BANNER_AFTER {
+      return None;
+    }
+    if self.next_retry_at.is_none() {
+      self.next_retry_at = Some(now + ROAM_FIRST_WAIT);
+    }
+    Some(StatusBanner {
+      text: reconnect_banner_text(
+        silence,
+        self.attempt_cnt,
+        self.next_retry_at,
+        self.reconnecting,
+        now,
+      ),
+    })
+  }
+
+  fn due(&self, now: Instant) -> bool {
+    self.next_retry_at.is_some_and(|at| now >= at)
+  }
+
+  async fn poll_recovery(&mut self, conn: &QioMpConn<ObfsLink<QioLink, SlabPage>>) {
+    self.attempt_cnt = self.attempt_cnt.saturating_add(1);
+    self.reconnecting = true;
+
+    let mut recovered_udp = false;
+    if !self.srv_udp_li.is_empty() {
+      let punched = roam_obfs_udp(&self.srv_udp_li, self.key, Duration::from_millis(800)).await;
+      if !punched.is_empty() {
+        recovered_udp = !conn.add_punched_path_li(punched).is_empty();
       }
     }
 
-    if silence >= FALLBACK_TCP_AFTER
-      && !self.tried_tcp_for_outage
-      && let Some(sa) = self.tcp_sa
+    if !recovered_udp
+      && !self.tcp_sa_li.is_empty()
+      && let Ok(tcp_path) =
+        dial_mux_tcp_any(&self.tcp_sa_li, self.key, Duration::from_millis(1800)).await
     {
-      self.tried_tcp_for_outage = true;
-      if let Ok(tcp_obfs) = dial_mux_tcp(sa, self.key, Duration::from_secs(3)).await {
-        let wrapped = ObfsLink::new(QioLink::Tcp(tcp_obfs.into_inner()), self.key, true);
-        let _ = conn.add_punched_path(PunchedPath {
-          link: wrapped,
-          remote: LinkAddr::from_tcp_addr(sa),
-          rtt: Duration::from_millis(5),
-        });
-      }
+      let _ = conn.add_punched_path(tcp_path);
     }
+
+    self.reconnecting = false;
+    let wait_sec = reconnect_backoff_sec(self.attempt_cnt);
+    self.next_retry_at = Some(Instant::now() + Duration::from_secs(wait_sec));
   }
 }
 
@@ -438,26 +543,26 @@ async fn run_connected_client(
   mode: SessionMode,
   predict_mode: PredictMode,
   srv_udp_li: Vec<LinkAddr>,
-  tcp_sa: Option<SocketAddr>,
+  tcp_sa_li: Vec<SocketAddr>,
 ) -> Result<i32> {
   match mode {
     SessionMode::Pty {
       col_cnt,
       row_cnt,
-      cmd_li: _,
+      cmd_li,
     } => {
       run_pty_client(
         conn,
         key,
-        col_cnt,
-        row_cnt,
+        (col_cnt, row_cnt),
         predict_mode,
         srv_udp_li,
-        tcp_sa,
+        tcp_sa_li,
+        !cmd_li.is_empty(),
       )
       .await
     }
-    SessionMode::Exec { cmd_li: _ } => run_exec_client(conn, key, srv_udp_li, tcp_sa).await,
+    SessionMode::Exec { cmd_li: _ } => run_exec_client(conn, key, srv_udp_li, tcp_sa_li).await,
   }
 }
 
@@ -489,12 +594,13 @@ fn spawn_stdin_reader() -> AsyncRx<mpsc::Ring<Option<Bytes>>> {
 async fn run_pty_client(
   conn: QioMpConn<ObfsLink<QioLink, SlabPage>>,
   key: ObfsKey,
-  col_cnt: u16,
-  row_cnt: u16,
+  size: (u16, u16),
   predict_mode: PredictMode,
   srv_udp_li: Vec<LinkAddr>,
-  tcp_sa: Option<SocketAddr>,
+  tcp_sa_li: Vec<SocketAddr>,
+  print_on_exit: bool,
 ) -> Result<i32> {
+  let (col_cnt, row_cnt) = size;
   let _raw_guard = if stdin_is_tty() {
     Some(enter_raw_mode()?)
   } else {
@@ -512,10 +618,18 @@ async fn run_pty_client(
   let mut pred = PredictionEngine::new(predict_mode);
   let mut prev_view = Screen::new(col_cnt, row_cnt);
   let mut has_prev_view = false;
+  let mut ever_alt_screen = false;
   let mut ctrl_prefix_pending = false;
   let mut last_hb = Instant::now();
-  let mut roam = RoamTracker::new(key, srv_udp_li, tcp_sa);
+  let mut roam = RoamTracker::new(key, srv_udp_li, tcp_sa_li);
+  let mut last_banner_text: Option<String> = None;
+  let mut ever_kbd = false;
   let mut exit_code = 0i32;
+
+  // Notify server immediately on connect so idle/disconnect timers observe client liveness.
+  if let Some(pkt) = ssp.build_user_msg(true, Instant::now()) {
+    let _ = conn.try_send_datagram(pkt);
+  }
 
   loop {
     let now = Instant::now();
@@ -532,44 +646,68 @@ async fn run_pty_client(
     }
 
     let silence = now.saturating_duration_since(conn.last_recv_at());
-    if silence >= ROAM_UDP_AFTER {
-      roam.poll_recovery(&conn, silence).await;
+    let mut banner = roam.status_banner(silence, now);
+    if roam.due(now) {
+      if let Some(ref b) = banner
+        && last_banner_text.as_deref() != Some(b.text.as_str())
+      {
+        last_banner_text = Some(b.text.clone());
+      }
+      render_to_stdout(
+        &mut stdout,
+        &mut prev_view,
+        &mut has_prev_view,
+        ssp.screen(),
+        &pred,
+        Some(&StatusBanner {
+          text: reconnect_banner_text(silence, roam.attempt_cnt + 1, roam.next_retry_at, true, now),
+        }),
+      );
+      roam.poll_recovery(&conn).await;
+      let after = Instant::now();
+      let after_silence = after.saturating_duration_since(conn.last_recv_at());
+      banner = roam.status_banner(after_silence, after);
     }
 
-    let banner = if silence >= BANNER_AFTER {
-      Some(StatusBanner {
-        text: format!("bbb: Last contact {} s ago", silence.as_secs()),
-      })
-    } else {
-      None
-    };
-
-    // Wait up to 250ms so disconnect banner updates cleanly.
+    // Wait up to 250ms so disconnect countdown banner updates every second.
     let net_fut = conn.recv_datagram();
     let in_fut = select2(stdin_rx.recv(), win_rx.recv());
     if let Ok(ev) = timeout(Duration::from_millis(250), select2(net_fut, in_fut)).await {
       match ev {
         Either::Left(Some(frag)) => {
           roam.reset();
+          banner = None;
           if let Ok(Some(update)) = ssp.on_wire_fragment(&frag) {
+            ever_alt_screen |= ssp.screen().is_alt_screen();
+            ever_kbd |= ssp.screen().kbd_flags() != 0;
             let now = Instant::now();
             if let Some(ack_pkt) = ssp.build_user_msg(true, now) {
               last_hb = now;
               let _ = conn.try_send_datagram(ack_pkt);
             }
             pred.cull(ssp.screen(), update.echo_ack, now);
+            last_banner_text = None;
             render_to_stdout(
               &mut stdout,
               &mut prev_view,
               &mut has_prev_view,
               ssp.screen(),
               &pred,
-              banner.as_ref(),
+              None,
             );
             if let Some(code) = update.exit_code {
               exit_code = code;
               break;
             }
+          } else if last_banner_text.take().is_some() {
+            render_to_stdout(
+              &mut stdout,
+              &mut prev_view,
+              &mut has_prev_view,
+              ssp.screen(),
+              &pred,
+              None,
+            );
           }
         }
         Either::Left(None) => break,
@@ -607,6 +745,7 @@ async fn run_pty_client(
               last_hb = now;
               let _ = conn.try_send_datagram(pkt);
             }
+            last_banner_text = banner.as_ref().map(|b| b.text.clone());
             render_to_stdout(
               &mut stdout,
               &mut prev_view,
@@ -628,22 +767,65 @@ async fn run_pty_client(
         }
         Either::Right(Either::Right(Err(_))) => {}
       }
-    } else if banner.is_some() {
+    } else if let Some(ref b) = banner {
+      if last_banner_text.as_deref() != Some(b.text.as_str()) {
+        last_banner_text = Some(b.text.clone());
+        render_to_stdout(
+          &mut stdout,
+          &mut prev_view,
+          &mut has_prev_view,
+          ssp.screen(),
+          &pred,
+          Some(b),
+        );
+      }
+    } else if last_banner_text.take().is_some() {
       render_to_stdout(
         &mut stdout,
         &mut prev_view,
         &mut has_prev_view,
         ssp.screen(),
         &pred,
-        banner.as_ref(),
+        None,
       );
     }
   }
 
-  let _ = stdout.write_all(b"\x1b[?25h\x1b[0m\x1b[?1049l");
+  let _ = stdout.write_all(
+    b"\x1b[?2026l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[>4;0m",
+  );
+  if ever_kbd {
+    let _ = stdout.write_all(b"\x1b[=0;1u");
+  }
+  let _ = stdout.write_all(b"\x1b[?25h\x1b[0m\x1b[?1049l\x1b[0 q");
+  if print_on_exit && !ever_alt_screen && ssp.has_synced() {
+    print_primary_screen_lines(&mut stdout, ssp.screen());
+  }
   let _ = stdout.flush();
   let _ = conn.close().await;
   Ok(exit_code)
+}
+
+fn print_primary_screen_lines(stdout: &mut io::Stdout, screen: &Screen) {
+  let line_li: Vec<String> = screen
+    .active_row_li()
+    .iter()
+    .map(|row| {
+      row
+        .cell_li
+        .iter()
+        .filter(|c| !c.is_wide_cont())
+        .map(|c| c.ch)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+    })
+    .collect();
+  if let Some(last_idx) = line_li.iter().rposition(|s| !s.is_empty()) {
+    for line in &line_li[..=last_idx] {
+      let _ = writeln!(stdout, "{line}");
+    }
+  }
 }
 
 fn render_to_stdout(
@@ -671,7 +853,7 @@ async fn run_exec_client(
   conn: QioMpConn<ObfsLink<QioLink, SlabPage>>,
   key: ObfsKey,
   srv_udp_li: Vec<LinkAddr>,
-  tcp_sa: Option<SocketAddr>,
+  tcp_sa_li: Vec<SocketAddr>,
 ) -> Result<i32> {
   let in_stream = conn.open_stream(StreamClass::Highspeed, true).await?;
   let stdin_rx = spawn_stdin_reader();
@@ -679,7 +861,7 @@ async fn run_exec_client(
   let mut stderr = io::stderr();
   let mut decoder = ExecFrameDecoder::default();
   let mut last_hb = Instant::now();
-  let mut roam = RoamTracker::new(key, srv_udp_li, tcp_sa);
+  let mut roam = RoamTracker::new(key, srv_udp_li, tcp_sa_li);
   let mut stdin_done = false;
   let mut exit_code = 0i32;
 
@@ -690,8 +872,9 @@ async fn run_exec_client(
       let _ = conn.try_send_datagram(Bytes::from_static(b"HB"));
     }
     let silence = now.saturating_duration_since(conn.last_recv_at());
-    if silence >= ROAM_UDP_AFTER {
-      roam.poll_recovery(&conn, silence).await;
+    let _ = roam.status_banner(silence, now);
+    if roam.due(now) {
+      roam.poll_recovery(&conn).await;
     }
 
     let recv_fut = conn.recv();
@@ -800,7 +983,7 @@ pub async fn connect_direct_test_conn(
       ..Default::default()
     },
   )?;
-  conn.wait_established(Duration::from_secs(3)).await?;
+  conn.wait_established(Duration::from_secs(5)).await?;
   Ok(conn)
 }
 

@@ -24,7 +24,8 @@ use crate::{Error, Result};
 const MAX_CMD_ARG_CNT: usize = 256;
 const MAX_PROF_BYTE_CNT: usize = 64 * 1024;
 const MAX_IPC_FRAME_LEN: usize = 1024 * 1024;
-const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(4);
+const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(8);
+const DAEMON_PROTO_VER: u16 = 2;
 
 /// Execution mode requested for one session in the shared per-user daemon.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +119,11 @@ pub enum IpcReq {
     peer_visible_ip: Option<IpAddr>,
     client_prof_byte_li: Vec<u8>,
   },
+  TcpPunch {
+    uuid: [u8; 16],
+    peer_visible_ip: Option<IpAddr>,
+    client_cand_byte_li: Vec<u8>,
+  },
 }
 
 impl Encode for IpcReq {
@@ -137,6 +143,16 @@ impl Encode for IpcReq {
         w.u64_be(*idle_timeout_sec)?;
         encode_opt_ip(*peer_visible_ip, w)?;
         encode_slice(w, client_prof_byte_li, MAX_PROF_BYTE_CNT)
+      }
+      Self::TcpPunch {
+        uuid,
+        peer_visible_ip,
+        client_cand_byte_li,
+      } => {
+        w.u8(3)?;
+        w.buf(uuid)?;
+        encode_opt_ip(*peer_visible_ip, w)?;
+        encode_slice(w, client_cand_byte_li, MAX_PROF_BYTE_CNT)
       }
     }
   }
@@ -160,6 +176,16 @@ impl<'de> Decode<'de> for IpcReq {
           client_prof_byte_li,
         })
       }
+      3 => {
+        let uuid: [u8; 16] = r.array()?;
+        let peer_visible_ip = decode_opt_ip(r)?;
+        let client_cand_byte_li = decode_vec_bounded(r, MAX_PROF_BYTE_CNT)?;
+        Ok(Self::TcpPunch {
+          uuid,
+          peer_visible_ip,
+          client_cand_byte_li,
+        })
+      }
       _ => Err(CodecError::Enum),
     }
   }
@@ -175,7 +201,13 @@ pub enum IpcResp {
     ok: bool,
     err_msg: String,
     server_prof_byte_li: Vec<u8>,
-    tcp_port: u16,
+    tcp_v4_port: u16,
+    tcp_v6_port: u16,
+  },
+  TcpPunchReady {
+    ok: bool,
+    err_msg: String,
+    server_cand_byte_li: Vec<u8>,
   },
 }
 
@@ -190,13 +222,25 @@ impl Encode for IpcResp {
         ok,
         err_msg,
         server_prof_byte_li,
-        tcp_port,
+        tcp_v4_port,
+        tcp_v6_port,
       } => {
         w.u8(2)?;
         w.bool(*ok)?;
         err_msg.encode(w)?;
         encode_slice(w, server_prof_byte_li, MAX_PROF_BYTE_CNT)?;
-        w.u16_be(*tcp_port)
+        w.u16_be(*tcp_v4_port)?;
+        w.u16_be(*tcp_v6_port)
+      }
+      Self::TcpPunchReady {
+        ok,
+        err_msg,
+        server_cand_byte_li,
+      } => {
+        w.u8(3)?;
+        w.bool(*ok)?;
+        err_msg.encode(w)?;
+        encode_slice(w, server_cand_byte_li, MAX_PROF_BYTE_CNT)
       }
     }
   }
@@ -210,7 +254,13 @@ impl<'de> Decode<'de> for IpcResp {
         ok: r.bool()?,
         err_msg: String::decode(r)?,
         server_prof_byte_li: decode_vec_bounded(r, MAX_PROF_BYTE_CNT)?,
-        tcp_port: r.u16_be()?,
+        tcp_v4_port: r.u16_be()?,
+        tcp_v6_port: r.u16_be()?,
+      }),
+      3 => Ok(Self::TcpPunchReady {
+        ok: r.bool()?,
+        err_msg: String::decode(r)?,
+        server_cand_byte_li: decode_vec_bounded(r, MAX_PROF_BYTE_CNT)?,
       }),
       _ => Err(CodecError::Enum),
     }
@@ -228,9 +278,9 @@ pub fn default_sock_path(override_opt: Option<&Path>) -> PathBuf {
     // SAFETY: `geteuid()` is a pure process credential query.
     let uid = unsafe { libc::geteuid() };
     if let Some(xdg) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-      PathBuf::from(xdg).join(format!("bbb-{uid}.sock"))
+      PathBuf::from(xdg).join(format!("bbb-p{DAEMON_PROTO_VER}-{uid}.sock"))
     } else {
-      PathBuf::from(format!("/tmp/bbb-{uid}")).join("daemon.sock")
+      PathBuf::from(format!("/tmp/bbb-{uid}")).join(format!("daemon-p{DAEMON_PROTO_VER}.sock"))
     }
   }
   #[cfg(windows)]
@@ -239,7 +289,9 @@ pub fn default_sock_path(override_opt: Option<&Path>) -> PathBuf {
       .or_else(|| env::var_os("TEMP"))
       .map(PathBuf::from)
       .unwrap_or_else(|| PathBuf::from("."));
-    base.join("bbb").join("daemon.sock")
+    base
+      .join("bbb")
+      .join(format!("daemon-p{DAEMON_PROTO_VER}.sock"))
   }
 }
 

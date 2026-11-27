@@ -9,7 +9,7 @@ use std::{
   rc::Rc,
   result::Result as StdResult,
   str,
-  sync::mpsc::channel,
+  sync::mpsc::{RecvTimeoutError, channel},
   thread::{self, JoinHandle},
   time::{Duration, Instant},
 };
@@ -20,8 +20,11 @@ use aes_gcm::{
 };
 use aok::{OK, Result, anyhow};
 use bbb::{
-  cli::encode_uuid_hex,
-  client::{SshClientOpt, boot_ssh_bbb_conn, connect_direct_test_conn, roam_client_new_udp},
+  cli::{encode_uuid_hex, resolve_session_mode},
+  client::{
+    SshClientOpt, boot_ssh_bbb_conn, connect_direct_test_conn, reconnect_backoff_sec,
+    reconnect_banner_text, roam_client_new_udp,
+  },
   daemon::{DaemonCfg, DaemonReadyInfo, run_daemon},
   ipc::{IpcReq, IpcResp, SessionMode, recv_ipc, send_ipc},
   proto::{ExecFrameDecoder, ExecStreamFrame},
@@ -39,7 +42,7 @@ use mpath_link::{AsyncLink, LinkAddr};
 use mpath_obfs::{ObfsKey, ObfsLink};
 use mpath_punch::{Either, PunchedPath, select2};
 use mpath_qio::{LocalSlabPool, QioLink, QioMpConn, QioMpMux, QioUdpLink, SlabPage, dial_mux_tcp};
-use mpath_ssh::{HostKeyPolicy, SshAuthConfig, SshTarget};
+use mpath_ssh::{HostKeyPolicy, RequestTty, SshAuthConfig, SshTarget};
 use qio::{
   Runtime,
   buf::{AsyncReadRent, WriteRentExt},
@@ -68,7 +71,21 @@ struct TempDir(PathBuf);
 impl TempDir {
   fn new(label: &str) -> Result<Self> {
     let id = Uuid::new_v4().simple().to_string();
-    let dir = env::temp_dir().join(format!("bbb-e2e-{label}-{}-{id}", process::id()));
+    #[cfg(unix)]
+    let base = if Path::new("/tmp").is_dir() {
+      PathBuf::from("/tmp")
+    } else {
+      env::temp_dir()
+    };
+    #[cfg(not(unix))]
+    let base = env::temp_dir();
+    let short_id = &id[..8];
+    let dir = if cfg!(unix) {
+      base.join(format!("bbb-{}-{short_id}", process::id()))
+    } else {
+      base.join(format!("bbb-e2e-{label}-{}-{short_id}", process::id()))
+    };
+    let _ = label;
     fs::create_dir_all(&dir)?;
     Ok(Self(dir))
   }
@@ -111,9 +128,24 @@ fn spawn_test_daemon(
       .await
     })
   });
-  let info = rx
-    .recv_timeout(Duration::from_secs(5))
-    .map_err(|_| anyhow!("daemon startup timed out"))?;
+  let info = match rx.recv_timeout(Duration::from_secs(5)) {
+    Ok(info) => info,
+    Err(RecvTimeoutError::Disconnected) => {
+      let res = handle
+        .join()
+        .map_err(|_| anyhow!("daemon thread panicked before ready"))?;
+      return Err(anyhow!(
+        "daemon exited before ready on {}: {res:?}",
+        sock_path.display()
+      ));
+    }
+    Err(RecvTimeoutError::Timeout) => {
+      return Err(anyhow!(
+        "daemon startup timed out waiting for {}",
+        sock_path.display()
+      ));
+    }
+  };
   Ok((info, handle))
 }
 
@@ -204,10 +236,26 @@ fn locate_bbb_bin() -> Result<PathBuf> {
   }
   let cur = env::current_exe()?;
   let dir = cur.parent().expect("test parent");
-  let alt = dir
-    .parent()
-    .unwrap_or(dir)
-    .join(if cfg!(windows) { "bbb.exe" } else { "bbb" });
+  let bin_name = if cfg!(windows) { "bbb.exe" } else { "bbb" };
+  let sibling = dir.join(bin_name);
+  if sibling.is_file() {
+    return Ok(sibling);
+  }
+  let helper_pat = "_cli_helper";
+  if let Ok(rd) = fs::read_dir(dir) {
+    for entry in rd.flatten() {
+      let path = entry.path();
+      if path.is_file()
+        && path
+          .file_name()
+          .and_then(|n| n.to_str())
+          .is_some_and(|n| n.contains(helper_pat))
+      {
+        return Ok(path);
+      }
+    }
+  }
+  let alt = dir.parent().unwrap_or(dir).join(bin_name);
   if alt.is_file() {
     return Ok(alt);
   }
@@ -216,6 +264,10 @@ fn locate_bbb_bin() -> Result<PathBuf> {
     .status()?;
   assert!(st.success());
   Ok(alt)
+}
+
+fn pty_wait_dur() -> Duration {
+  Duration::from_secs(if cfg!(windows) { 15 } else { 5 })
 }
 
 fn pty_sh_mode(col_cnt: u16, row_cnt: u16) -> SessionMode {
@@ -233,7 +285,7 @@ fn pty_sh_mode(col_cnt: u16, row_cnt: u16) -> SessionMode {
 #[test]
 fn e2e_1_single_daemon_3_concurrent_uuid_sessions_shared_port() -> Result<()> {
   let tmp = TempDir::new("3sess")?;
-  let sock = tmp.path().join("daemon.sock");
+  let sock = tmp.path().join("s");
   let (info, _daemon_h) = spawn_test_daemon(sock.clone(), 2)?;
   assert_eq!(info.udp_port_li.len(), 1);
   let srv_udp_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.udp_port_li[0]);
@@ -249,7 +301,11 @@ fn e2e_1_single_daemon_3_concurrent_uuid_sessions_shared_port() -> Result<()> {
       &sock,
       uuid2,
       SessionMode::Exec {
-        cmd_li: vec!["echo exec-s2-isolated".to_string()],
+        cmd_li: vec![if cfg!(windows) {
+          "Write-Output 'exec-s2-isolated'".to_string()
+        } else {
+          "echo exec-s2-isolated".to_string()
+        }],
       },
       30,
     )
@@ -262,12 +318,26 @@ fn e2e_1_single_daemon_3_concurrent_uuid_sessions_shared_port() -> Result<()> {
     let mut ssp0 = SspClient::new(80, 24);
     let mut ssp1 = SspClient::new(80, 24);
 
-    send_pty_line(&c0, &mut ssp0, "export TAG_S0=only_zero; echo S0:$TAG_S0\n").await?;
-    send_pty_line(&c1, &mut ssp1, "echo S1_TAG:$TAG_S0:end\n").await?;
+    if cfg!(windows) {
+      send_pty_line(
+        &c0,
+        &mut ssp0,
+        "$env:TAG_S0='only_zero'; Write-Output ('S0:' + $env:TAG_S0)\r",
+      )
+      .await?;
+      send_pty_line(
+        &c1,
+        &mut ssp1,
+        "Write-Output ('S1_TAG:' + $env:TAG_S0 + ':end')\r",
+      )
+      .await?;
+    } else {
+      send_pty_line(&c0, &mut ssp0, "export TAG_S0=only_zero; echo S0:$TAG_S0\n").await?;
+      send_pty_line(&c1, &mut ssp1, "echo S1_TAG:$TAG_S0:end\n").await?;
+    }
 
-    wait_screen_contains(&c0, &mut ssp0, "S0:only_zero", Duration::from_secs(5)).await?;
-    let s1_txt =
-      wait_screen_contains(&c1, &mut ssp1, "S1_TAG::end", Duration::from_secs(5)).await?;
+    wait_screen_contains(&c0, &mut ssp0, "S0:only_zero", pty_wait_dur()).await?;
+    let s1_txt = wait_screen_contains(&c1, &mut ssp1, "S1_TAG::end", pty_wait_dur()).await?;
     assert!(
       !s1_txt.contains("only_zero"),
       "pty state leaked across sessions: {s1_txt}"
@@ -276,7 +346,7 @@ fn e2e_1_single_daemon_3_concurrent_uuid_sessions_shared_port() -> Result<()> {
     let mut dec = ExecFrameDecoder::default();
     let mut got_exec = String::new();
     let mut got_code = None;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + pty_wait_dur();
     while Instant::now() < deadline && got_code.is_none() {
       if let Ok(Some(ch)) = timeout(Duration::from_millis(200), c2.recv()).await {
         dec.push(&ch.data);
@@ -300,7 +370,7 @@ fn e2e_1_single_daemon_3_concurrent_uuid_sessions_shared_port() -> Result<()> {
 #[test]
 fn e2e_2_heartbeat_keepalive_disconnect_timeout_and_daemon_idle_exit() -> Result<()> {
   let tmp = TempDir::new("idle")?;
-  let sock = tmp.path().join("daemon.sock");
+  let sock = tmp.path().join("s");
   let (info, daemon_h) = spawn_test_daemon(sock.clone(), 1)?;
   let srv_udp_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.udp_port_li[0]);
 
@@ -319,8 +389,13 @@ fn e2e_2_heartbeat_keepalive_disconnect_timeout_and_daemon_idle_exit() -> Result
       }
     }
     // Session MUST still be alive!
-    send_pty_line(&conn, &mut ssp, "echo hb-$(echo kept)-alive\n").await?;
-    wait_screen_contains(&conn, &mut ssp, "hb-kept-alive", Duration::from_secs(4)).await?;
+    let cmd = if cfg!(windows) {
+      "Write-Output ('hb-' + 'kept' + '-alive')\r"
+    } else {
+      "echo hb-$(echo kept)-alive\n"
+    };
+    send_pty_line(&conn, &mut ssp, cmd).await?;
+    wait_screen_contains(&conn, &mut ssp, "hb-kept-alive", pty_wait_dur()).await?;
 
     // Now drop connection so heartbeats stop: server should clean up session (~1s) and then exit daemon (~1s).
     drop(conn);
@@ -346,7 +421,7 @@ fn e2e_2_heartbeat_keepalive_disconnect_timeout_and_daemon_idle_exit() -> Result
 #[test]
 fn e2e_3_udp_port_roaming_1rtt_preserves_shell_context() -> Result<()> {
   let tmp = TempDir::new("roam")?;
-  let sock = tmp.path().join("daemon.sock");
+  let sock = tmp.path().join("s");
   let (info, _daemon_h) = spawn_test_daemon(sock.clone(), 1)?;
   let srv_udp_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.udp_port_li[0]);
 
@@ -358,15 +433,24 @@ fn e2e_3_udp_port_roaming_1rtt_preserves_shell_context() -> Result<()> {
     let conn = connect_direct_test_conn(srv_udp_sa, key).await?;
     let mut ssp = SspClient::new(80, 24);
 
-    send_pty_line(&conn, &mut ssp, "export ROAM_CTX=preserved77\n").await?;
-    sleep(Duration::from_millis(150)).await;
+    if cfg!(windows) {
+      send_pty_line(&conn, &mut ssp, "$env:ROAM_CTX='preserved77'\r").await?;
+    } else {
+      send_pty_line(&conn, &mut ssp, "export ROAM_CTX=preserved77\n").await?;
+    }
+    sleep(Duration::from_millis(if cfg!(windows) { 500 } else { 150 })).await;
 
     // Simulate client network change onto a brand new random local UDP port.
     let new_port = roam_client_new_udp(&conn, srv_udp_sa, key)?;
     assert_ne!(new_port, 0);
 
-    send_pty_line(&conn, &mut ssp, "echo check:$ROAM_CTX\n").await?;
-    wait_screen_contains(&conn, &mut ssp, "check:preserved77", Duration::from_secs(5)).await?;
+    let check_cmd = if cfg!(windows) {
+      "Write-Output ('check:' + $env:ROAM_CTX)\r"
+    } else {
+      "echo check:$ROAM_CTX\n"
+    };
+    send_pty_line(&conn, &mut ssp, check_cmd).await?;
+    wait_screen_contains(&conn, &mut ssp, "check:preserved77", pty_wait_dur()).await?;
     conn.close().await?;
     OK
   })
@@ -375,7 +459,7 @@ fn e2e_3_udp_port_roaming_1rtt_preserves_shell_context() -> Result<()> {
 #[test]
 fn e2e_4_udp_blocked_falls_back_to_shared_tcp() -> Result<()> {
   let tmp = TempDir::new("tcp")?;
-  let sock = tmp.path().join("daemon.sock");
+  let sock = tmp.path().join("s");
   let (info, _daemon_h) = spawn_test_daemon(sock.clone(), 1)?;
   let srv_tcp_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.tcp_port);
 
@@ -399,11 +483,16 @@ fn e2e_4_udp_blocked_falls_back_to_shared_tcp() -> Result<()> {
         ..Default::default()
       },
     )?;
-    conn.wait_established(Duration::from_secs(3)).await?;
+    conn.wait_established(Duration::from_secs(5)).await?;
 
     let mut ssp = SspClient::new(80, 24);
-    send_pty_line(&conn, &mut ssp, "echo shared-$(echo tcp)-works\n").await?;
-    wait_screen_contains(&conn, &mut ssp, "shared-tcp-works", Duration::from_secs(5)).await?;
+    let cmd = if cfg!(windows) {
+      "Write-Output ('shared-' + 'tcp' + '-works')\r"
+    } else {
+      "echo shared-$(echo tcp)-works\n"
+    };
+    send_pty_line(&conn, &mut ssp, cmd).await?;
+    wait_screen_contains(&conn, &mut ssp, "shared-tcp-works", pty_wait_dur()).await?;
     conn.close().await?;
     OK
   })
@@ -557,15 +646,26 @@ fn e2e_5_lossy_15pct_150ms_ssp_prediction_and_ctrl_c() -> Result<()> {
     assert_ne!(view.active_row_li()[0].cell_li[0].attr & attr::UNDERLINE, 0);
 
     // Clear line and verify Ctrl-C interrupts noisy output without HoL stalling.
-    send_pty_line(
+    let spam_cmd = if cfg!(windows) {
+      "\x1bwhile ($true) { Write-Output ('SPAM:' + 'line') }\r"
+    } else {
+      "\x15while true; do echo SPAM:$(echo line); done\n"
+    };
+    send_pty_line(&cli, &mut ssp, spam_cmd).await?;
+    wait_screen_contains(&cli, &mut ssp, "SPAM:line", pty_wait_dur()).await?;
+    let after_cmd = if cfg!(windows) {
+      "\x03\rWrite-Output ('after-' + 'ctrlc' + '-ok')\r"
+    } else {
+      "\x03\necho after-$(echo ctrlc)-ok\n"
+    };
+    send_pty_line(&cli, &mut ssp, after_cmd).await?;
+    wait_screen_contains(
       &cli,
       &mut ssp,
-      "\x15while true; do echo SPAM:$(echo line); done\n",
+      "after-ctrlc-ok",
+      Duration::from_secs(if cfg!(windows) { 15 } else { 8 }),
     )
     .await?;
-    wait_screen_contains(&cli, &mut ssp, "SPAM:line", Duration::from_secs(6)).await?;
-    send_pty_line(&cli, &mut ssp, "\x03\necho after-$(echo ctrlc)-ok\n").await?;
-    wait_screen_contains(&cli, &mut ssp, "after-ctrlc-ok", Duration::from_secs(8)).await?;
 
     proxy_stop.abort();
     let _ = proxy_rx.await;
@@ -781,7 +881,7 @@ impl ControlChannel for ChannelCtl {
 #[test]
 fn e2e_6_embedded_ssh_bootstrap_closes_ssh_and_pty_continues() -> Result<()> {
   let tmp = TempDir::new("ssh-e2e")?;
-  let sock = tmp.path().join("daemon.sock");
+  let sock = tmp.path().join("s");
   let (_info, _daemon_h) = spawn_test_daemon(sock.clone(), 1)?;
 
   let cli_key = PrivateKey::from(Ed25519Keypair::from_seed(&[3u8; 32]));
@@ -986,6 +1086,8 @@ fn e2e_6_embedded_ssh_bootstrap_closes_ssh_and_pty_continues() -> Result<()> {
       identity_li: vec![cli_key_path],
       host_key_policy: HostKeyPolicy::Insecure,
       known_hosts_path: None,
+      proxy_jump_li: Vec::new(),
+      request_tty: RequestTty::Auto,
     };
     let opt = SshClientOpt {
       user: Some("test".to_string()),
@@ -1005,8 +1107,9 @@ fn e2e_6_embedded_ssh_bootstrap_closes_ssh_and_pty_continues() -> Result<()> {
       disable_tty: false,
       cmd_li: Vec::new(),
     };
-    let (conn, _srv_udp_li, _tcp_sa) =
+    let (boot, _srv_udp_li, _tcp_sa_li) =
       boot_ssh_bbb_conn(&target, &opt, key, pty_sh_mode(80, 24)).await?;
+    let conn = &boot.conn;
 
     // SSH MUST close cleanly while bbb terminal session remains alive over multipath UDP!
     for _ in 0..20 {
@@ -1021,14 +1124,13 @@ fn e2e_6_embedded_ssh_bootstrap_closes_ssh_and_pty_continues() -> Result<()> {
     );
 
     let mut ssp = SspClient::new(80, 24);
-    send_pty_line(&conn, &mut ssp, "echo alive-after-$(echo ssh)-closed\n").await?;
-    wait_screen_contains(
-      &conn,
-      &mut ssp,
-      "alive-after-ssh-closed",
-      Duration::from_secs(5),
-    )
-    .await?;
+    let alive_cmd = if cfg!(windows) {
+      "Write-Output ('alive-after-' + 'ssh' + '-closed')\r"
+    } else {
+      "echo alive-after-$(echo ssh)-closed\n"
+    };
+    send_pty_line(conn, &mut ssp, alive_cmd).await?;
+    wait_screen_contains(conn, &mut ssp, "alive-after-ssh-closed", pty_wait_dur()).await?;
     conn.close().await?;
     OK
   })
@@ -1038,7 +1140,7 @@ fn e2e_6_embedded_ssh_bootstrap_closes_ssh_and_pty_continues() -> Result<()> {
 fn e2e_7_cli_ssh_style_oneshot_exec_stdout_stderr_stdin_eof_and_exit() -> Result<()> {
   let bbb_bin = locate_bbb_bin()?;
   let tmp = TempDir::new("exec-cli")?;
-  let sock = tmp.path().join("daemon.sock");
+  let sock = tmp.path().join("s");
   let (info, _daemon_h) = spawn_test_daemon(sock.clone(), 2)?;
   let srv_udp_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.udp_port_li[0]);
 
@@ -1068,9 +1170,21 @@ fn e2e_7_cli_ssh_style_oneshot_exec_stdout_stderr_stdin_eof_and_exit() -> Result
     ])
     .stdin(Stdio::null())
     .output()?;
-  assert_eq!(out_a.status.code(), Some(42));
-  assert!(String::from_utf8_lossy(&out_a.stdout).contains("exec-out-line"));
-  assert!(String::from_utf8_lossy(&out_a.stderr).contains("exec-err-line"));
+  let out_stdout = String::from_utf8_lossy(&out_a.stdout);
+  let out_stderr = String::from_utf8_lossy(&out_a.stderr);
+  assert_eq!(
+    out_a.status.code(),
+    Some(42),
+    "stdout={out_stdout:?} stderr={out_stderr:?}"
+  );
+  assert!(
+    out_stdout.contains("exec-out-line"),
+    "stdout={out_stdout:?}"
+  );
+  assert!(
+    out_stderr.contains("exec-err-line"),
+    "stderr={out_stderr:?}"
+  );
 
   // 7b. Piped binary stdin + EOF (`cat`), exact byte passthrough.
   #[cfg(unix)]
@@ -1103,4 +1217,173 @@ fn e2e_7_cli_ssh_style_oneshot_exec_stdout_stderr_stdin_eof_and_exit() -> Result
     assert_eq!(out_b.stdout, payload);
   }
   OK
+}
+
+#[test]
+fn e2e_8_tty_mode_roam_countdown_and_preexited_sessions() -> Result<()> {
+  // 8a. RequestTty + resolve_session_mode interactive vs piped matrix.
+  assert!(matches!(
+    resolve_session_mode(
+      false,
+      false,
+      RequestTty::Auto,
+      true,
+      true,
+      (80, 24),
+      vec!["/home/winix/.tmux_default".into()],
+    ),
+    SessionMode::Pty { .. }
+  ));
+  assert!(matches!(
+    resolve_session_mode(
+      false,
+      false,
+      RequestTty::Auto,
+      true,
+      false,
+      (80, 24),
+      vec!["ls".into()],
+    ),
+    SessionMode::Exec { .. }
+  ));
+  assert!(matches!(
+    resolve_session_mode(
+      false,
+      false,
+      RequestTty::Yes,
+      true,
+      false,
+      (80, 24),
+      vec!["ls".into()],
+    ),
+    SessionMode::Pty { .. }
+  ));
+  assert!(matches!(
+    resolve_session_mode(
+      false,
+      false,
+      RequestTty::No,
+      true,
+      true,
+      (80, 24),
+      Vec::new()
+    ),
+    SessionMode::Exec { .. }
+  ));
+  assert!(matches!(
+    resolve_session_mode(
+      true,
+      false,
+      RequestTty::No,
+      false,
+      false,
+      (80, 24),
+      vec!["cmd".into()],
+    ),
+    SessionMode::Pty { .. }
+  ));
+
+  // 8b. Reconnect backoff schedule & localized countdown formatting.
+  assert_eq!(reconnect_backoff_sec(0), 2);
+  assert_eq!(reconnect_backoff_sec(1), 3);
+  assert_eq!(reconnect_backoff_sec(2), 5);
+  assert_eq!(reconnect_backoff_sec(3), 8);
+  assert_eq!(reconnect_backoff_sec(4), 10);
+  assert_eq!(reconnect_backoff_sec(9), 10);
+
+  let now = Instant::now();
+  let waiting = reconnect_banner_text(
+    Duration::from_secs(3),
+    1,
+    Some(now + Duration::from_millis(1200)),
+    false,
+    now,
+  );
+  assert!(waiting.contains("失联 3s"), "waiting={waiting}");
+  assert!(waiting.contains("2s 后自动重连"), "waiting={waiting}");
+  assert!(waiting.contains("第 2 次"), "waiting={waiting}");
+
+  let active = reconnect_banner_text(Duration::from_secs(5), 2, None, true, now);
+  assert!(active.contains("正在重连 (第 2 次)"), "active={active}");
+
+  // 8c. Pre-exited fast Exec and PTY sessions survive delayed client connection.
+  let tmp = TempDir::new("preexit")?;
+  let sock = tmp.path().join("s");
+  let (info, _daemon_h) = spawn_test_daemon(sock.clone(), 2)?;
+  let srv_udp_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.udp_port_li[0]);
+
+  Runtime::new()?.block_on(async move {
+    let uuid_exec = [0xC1u8; 16];
+    ipc_create_session(
+      &sock,
+      uuid_exec,
+      SessionMode::Exec {
+        cmd_li: vec!["echo preexit-exec-ok; exit 7".to_string()],
+      },
+      30,
+    )
+    .await?;
+    // Simulate WAN punch delay so child exits BEFORE client UDP connect begins.
+    sleep(Duration::from_millis(350)).await;
+    let conn = connect_direct_test_conn(srv_udp_sa, ObfsKey::from_uuid(uuid_exec)).await?;
+    let mut decoder = ExecFrameDecoder::default();
+    let mut out_buf = Vec::new();
+    let mut got_code = None;
+    while let Some(chunk) = conn.recv().await {
+      decoder.push(&chunk.data);
+      while let Some(frame) = decoder.next_frame()? {
+        match frame {
+          ExecStreamFrame::Stdout(b) => out_buf.extend_from_slice(&b),
+          ExecStreamFrame::Exit(code) => {
+            got_code = Some(code);
+            break;
+          }
+          _ => {}
+        }
+      }
+      if got_code.is_some() {
+        break;
+      }
+    }
+    assert_eq!(got_code, Some(7));
+    assert!(String::from_utf8_lossy(&out_buf).contains("preexit-exec-ok"));
+    conn.close().await?;
+
+    #[cfg(unix)]
+    {
+      let uuid_pty = [0xC2u8; 16];
+      ipc_create_session(
+        &sock,
+        uuid_pty,
+        SessionMode::Pty {
+          col_cnt: 80,
+          row_cnt: 24,
+          cmd_li: vec!["echo preexit-pty-ok; exit 9".to_string()],
+        },
+        30,
+      )
+      .await?;
+      sleep(Duration::from_millis(750)).await;
+      let pconn = connect_direct_test_conn(srv_udp_sa, ObfsKey::from_uuid(uuid_pty)).await?;
+      let mut ssp = SspClient::new(80, 24);
+      let mut pty_exit = None;
+      let deadline = Instant::now() + Duration::from_secs(5);
+      while Instant::now() < deadline {
+        if let Some(hb) = ssp.build_user_msg(true, Instant::now()) {
+          let _ = pconn.try_send_datagram(hb);
+        }
+        if let Ok(Some(frag)) = timeout(Duration::from_millis(100), pconn.recv_datagram()).await
+          && let Ok(Some(up)) = ssp.on_wire_fragment(&frag)
+          && let Some(code) = up.exit_code
+        {
+          pty_exit = Some(code);
+          break;
+        }
+      }
+      assert_eq!(pty_exit, Some(9));
+      assert!(screen_text(ssp.screen()).contains("preexit-pty-ok"));
+      pconn.close().await?;
+    }
+    OK
+  })
 }

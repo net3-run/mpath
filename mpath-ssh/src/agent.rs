@@ -125,7 +125,9 @@ mod imp {
 #[cfg(not(unix))]
 mod imp {
   use super::AgentIdentity;
-  use crate::{Error, Result};
+  #[cfg(not(windows))]
+  use crate::Error;
+  use crate::Result;
 
   #[cfg(windows)]
   mod win_pipe {

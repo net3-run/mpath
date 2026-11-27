@@ -9,11 +9,13 @@ use unicode_width::UnicodeWidthChar;
 use crate::{
   cell::{Cell, Color, Row, attr},
   error::{Error, Result},
-  grid::{Screen, term_mode},
+  grid::{MAX_OSC_QUEUE, Screen, term_mode},
 };
 
 const MAX_ROW_RUN: usize = 4096;
 const MAX_PATCH_ROW: usize = 2048;
+const MAX_OSC_BATCH: usize = 16;
+const MAX_OSC_ITEM_LEN: usize = 128 * 1024;
 
 /// Run-length encoded contiguous segment of cells sharing `(fg, bg, attr)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,12 +129,46 @@ pub struct FrameDiff {
   pub cursor_fg: u32,
   pub cursor_bg: u32,
   pub cursor_attr: u16,
+  pub cursor_style: u8,
   pub mode: u16,
   pub mouse_mode: u16,
+  pub kbd_flags: u16,
+  pub modify_other_keys: u8,
   pub bell_cnt: u32,
   pub title_opt: Option<String>,
+  pub osc_li: Vec<(u64, Vec<u8>)>,
   pub scroll_opt: Option<ScrollHint>,
   pub patch_li: Vec<RowPatch>,
+}
+
+fn encode_osc_li(osc_li: &[(u64, Vec<u8>)], w: &mut Writer<'_>) -> CodecResult<()> {
+  let cnt = osc_li.len().min(MAX_OSC_BATCH);
+  w.u16_be(cnt as u16)?;
+  for (seq, raw) in osc_li.iter().take(cnt) {
+    w.u64_be(*seq)?;
+    let len = u32::try_from(raw.len()).map_err(|_| CodecError::BufferFull)?;
+    w.u32_be(len)?;
+    w.buf(raw)?;
+  }
+  Ok(())
+}
+
+fn decode_osc_li(r: &mut Reader<'_>) -> CodecResult<Vec<(u64, Vec<u8>)>> {
+  let cnt = usize::from(r.u16_be()?);
+  if cnt > MAX_OSC_BATCH {
+    return Err(CodecError::BufferFull);
+  }
+  let mut out = Vec::with_capacity(cnt);
+  for _ in 0..cnt {
+    let seq = r.u64_be()?;
+    let len = usize::try_from(r.u32_be()?).map_err(|_| CodecError::Truncated)?;
+    if len > MAX_OSC_ITEM_LEN {
+      return Err(CodecError::BufferFull);
+    }
+    let raw = r.take(len)?.to_vec();
+    out.push((seq, raw));
+  }
+  Ok(out)
 }
 
 impl Encode for FrameDiff {
@@ -144,10 +180,14 @@ impl Encode for FrameDiff {
     w.u32_be(self.cursor_fg)?;
     w.u32_be(self.cursor_bg)?;
     w.u16_be(self.cursor_attr)?;
+    w.u8(self.cursor_style)?;
     w.u16_be(self.mode)?;
     w.u16_be(self.mouse_mode)?;
+    w.u16_be(self.kbd_flags)?;
+    w.u8(self.modify_other_keys)?;
     w.u32_be(self.bell_cnt)?;
     self.title_opt.encode(w)?;
+    encode_osc_li(&self.osc_li, w)?;
     self.scroll_opt.encode(w)?;
     encode_slice(w, &self.patch_li, MAX_PATCH_ROW)
   }
@@ -163,10 +203,14 @@ impl<'de> Decode<'de> for FrameDiff {
       cursor_fg: r.u32_be()?,
       cursor_bg: r.u32_be()?,
       cursor_attr: r.u16_be()?,
+      cursor_style: r.u8()?,
       mode: r.u16_be()?,
       mouse_mode: r.u16_be()?,
+      kbd_flags: r.u16_be()?,
+      modify_other_keys: r.u8()?,
       bell_cnt: r.u32_be()?,
       title_opt: Option::<String>::decode(r)?,
+      osc_li: decode_osc_li(r)?,
       scroll_opt: Option::<ScrollHint>::decode(r)?,
       patch_li: decode_vec_bounded(r, MAX_PATCH_ROW)?,
     })
@@ -355,6 +399,14 @@ pub fn diff_screen(base: Option<&Screen>, next: &Screen) -> FrameDiff {
     None => None,
   };
 
+  let base_osc_seq = base.map_or(0, |p| p.osc_seq);
+  let osc_li: Vec<(u64, Vec<u8>)> = next
+    .osc_li
+    .iter()
+    .filter(|(seq, _)| *seq > base_osc_seq)
+    .cloned()
+    .collect();
+
   FrameDiff {
     cols: next.cols,
     rows: next.rows,
@@ -363,10 +415,14 @@ pub fn diff_screen(base: Option<&Screen>, next: &Screen) -> FrameDiff {
     cursor_fg: next.cursor.fg,
     cursor_bg: next.cursor.bg,
     cursor_attr: next.cursor.attr,
+    cursor_style: next.cursor_style,
     mode: next.mode,
     mouse_mode: next.mouse_mode,
+    kbd_flags: next.kbd_flags(),
+    modify_other_keys: next.modify_other_keys,
     bell_cnt: next.bell_cnt,
     title_opt,
+    osc_li,
     scroll_opt,
     patch_li,
   }
@@ -382,11 +438,23 @@ pub fn apply_diff(screen: &mut Screen, diff: &FrameDiff) -> Result<()> {
   }
   screen.mode = diff.mode;
   screen.mouse_mode = diff.mouse_mode;
+  screen.cursor_style = diff.cursor_style.min(6);
+  screen.set_kbd_flags(diff.kbd_flags);
+  screen.modify_other_keys = diff.modify_other_keys.min(2);
   screen.bell_cnt = diff.bell_cnt;
   if let Some(ref title) = diff.title_opt {
     screen.title.clear();
     screen.title.push_str(title);
     screen.title_rev = screen.title_rev.wrapping_add(1);
+  }
+  for (seq, raw) in &diff.osc_li {
+    if *seq > screen.osc_seq {
+      screen.osc_seq = *seq;
+      screen.osc_li.push_back((*seq, raw.clone()));
+      while screen.osc_li.len() > MAX_OSC_QUEUE {
+        screen.osc_li.pop_front();
+      }
+    }
   }
   if let Some(hint) = diff.scroll_opt {
     screen.scroll_up_range(0, screen.rows - 1, hint.lines);
@@ -444,7 +512,6 @@ fn push_sgr(out: &mut String, cur: (u32, u32, u16), next: (u32, u32, u16)) {
     (attr::BOLD, "1"),
     (attr::DIM, "2"),
     (attr::ITALIC, "3"),
-    (attr::UNDERLINE, "4"),
     (attr::BLINK, "5"),
     (attr::REVERSE, "7"),
     (attr::HIDDEN, "8"),
@@ -453,6 +520,16 @@ fn push_sgr(out: &mut String, cur: (u32, u32, u16), next: (u32, u32, u16)) {
     if (added & flag) != 0 {
       sep(out);
       out.push_str(code);
+    }
+  }
+  let eff_ul = attr::underline_style(eff_attr);
+  let new_ul = attr::underline_style(new_attr);
+  if new_ul != eff_ul && new_ul != 0 {
+    sep(out);
+    if new_ul == attr::UL_SINGLE {
+      out.push('4');
+    } else {
+      let _ = write!(out, "4:{new_ul}");
     }
   }
   if fg != eff_fg && fg != 0 {
@@ -496,21 +573,31 @@ fn push_sgr(out: &mut String, cur: (u32, u32, u16), next: (u32, u32, u16)) {
 
 /// Renders minimal ANSI/ECMA-48 escape sequence transforming `prev` into `next`.
 pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
-  let mut buf = String::with_capacity(1024);
-
+  // Emit one-shot non-cell side effects (bell, window title, OSC passthrough) before BSU/ESU.
   if let Some(p) = prev
     && p.bell_cnt != next.bell_cnt
   {
-    buf.push('\x07');
+    out.push(0x07);
   }
-
   let title_changed = match prev {
     Some(p) => p.title != next.title,
     None => !next.title.is_empty(),
   };
   if title_changed {
-    let _ = write!(buf, "\x1b]0;{}\x07", next.title);
+    out.extend_from_slice(b"\x1b]0;");
+    out.extend_from_slice(next.title.as_bytes());
+    out.push(0x07);
   }
+  let prev_osc_seq = prev.map_or(0, |p| p.osc_seq);
+  for (seq, raw) in &next.osc_li {
+    if *seq > prev_osc_seq {
+      out.extend_from_slice(b"\x1b]");
+      out.extend_from_slice(raw);
+      out.push(0x07);
+    }
+  }
+
+  let mut buf = String::with_capacity(1024);
 
   let full_redraw = match prev {
     Some(p) => {
@@ -599,7 +686,7 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
     }
   }
 
-  // Sync modes (cursor, app_cursor, bracketed paste, mouse).
+  // Sync modes (app_cursor, app_keypad, bracketed paste, focus, mouse, kbd, cursor style).
   let prev_mode = prev.map_or(0, |p| p.mode);
   let prev_mouse = prev.map_or(0, |p| p.mouse_mode);
   if full_redraw || (prev_mode & term_mode::APP_CURSOR) != (next.mode & term_mode::APP_CURSOR) {
@@ -607,6 +694,13 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
       "\x1b[?1h"
     } else {
       "\x1b[?1l"
+    });
+  }
+  if full_redraw || (prev_mode & term_mode::APP_KEYPAD) != (next.mode & term_mode::APP_KEYPAD) {
+    buf.push_str(if next.has_mode(term_mode::APP_KEYPAD) {
+      "\x1b="
+    } else {
+      "\x1b>"
     });
   }
   if full_redraw
@@ -618,18 +712,52 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
       "\x1b[?2004l"
     });
   }
-  if full_redraw || prev_mouse != next.mouse_mode {
+  if full_redraw || (prev_mode & term_mode::FOCUS_EVENT) != (next.mode & term_mode::FOCUS_EVENT) {
+    buf.push_str(if next.has_mode(term_mode::FOCUS_EVENT) {
+      "\x1b[?1004h"
+    } else {
+      "\x1b[?1004l"
+    });
+  }
+  if full_redraw
+    || prev_mouse != next.mouse_mode
+    || (prev_mode & term_mode::SGR_MOUSE) != (next.mode & term_mode::SGR_MOUSE)
+  {
     if next.mouse_mode == 0 {
       buf.push_str("\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l");
     } else {
-      let _ = write!(buf, "\x1b[?{}h", next.mouse_mode);
-      if next.has_mode(term_mode::SGR_MOUSE) {
-        buf.push_str("\x1b[?1006h");
+      if prev_mouse != 0 && prev_mouse != next.mouse_mode {
+        let _ = write!(buf, "\x1b[?{}l", prev_mouse);
       }
+      let _ = write!(buf, "\x1b[?{}h", next.mouse_mode);
+      buf.push_str(if next.has_mode(term_mode::SGR_MOUSE) {
+        "\x1b[?1006h"
+      } else {
+        "\x1b[?1006l"
+      });
     }
   }
+  let prev_kbd = prev.map_or(0, Screen::kbd_flags);
+  let next_kbd = next.kbd_flags();
+  if prev_kbd != next_kbd || (full_redraw && next_kbd != 0) {
+    let _ = write!(buf, "\x1b[={next_kbd};1u");
+  }
+  let prev_mok = prev.map_or(0, |p| p.modify_other_keys);
+  if prev_mok != next.modify_other_keys || (full_redraw && next.modify_other_keys != 0) {
+    let _ = write!(buf, "\x1b[>4;{}m", next.modify_other_keys);
+  }
+  let prev_cs = prev.map_or(0, |p| p.cursor_style);
+  if prev_cs != next.cursor_style || (full_redraw && next.cursor_style != 0) {
+    let _ = write!(buf, "\x1b[{} q", next.cursor_style);
+  }
 
-  let _ = write!(buf, "\x1b[{};{}H", next.cursor.row + 1, next.cursor.col + 1);
+  let cursor_moved = full_redraw
+    || cur_x != -1
+    || cur_y != -1
+    || prev.is_none_or(|p| p.cursor.row != next.cursor.row || p.cursor.col != next.cursor.col);
+  if cursor_moved {
+    let _ = write!(buf, "\x1b[{};{}H", next.cursor.row + 1, next.cursor.col + 1);
+  }
   if full_redraw
     || (prev_mode & term_mode::CURSOR_VISIBLE) != (next.mode & term_mode::CURSOR_VISIBLE)
   {
@@ -640,5 +768,10 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
     });
   }
   push_sgr(&mut buf, cur_sgr, (0, 0, 0));
-  out.extend_from_slice(buf.as_bytes());
+
+  if !buf.is_empty() {
+    out.extend_from_slice(b"\x1b[?2026h");
+    out.extend_from_slice(buf.as_bytes());
+    out.extend_from_slice(b"\x1b[?2026l");
+  }
 }

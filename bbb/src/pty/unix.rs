@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::mem::zeroed;
 use std::{
   cell::Cell,
   collections::VecDeque,
@@ -19,6 +21,8 @@ use libc::{
   execvp, fcntl, fork, grantpt, ioctl, kill, open, pipe, poll, pollfd, posix_openpt, read, setenv,
   setsid, unlockpt, waitpid, winsize, write,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use libc::{IUTF8, TCSANOW, tcgetattr, tcsetattr, termios};
 use qio::chan::{AsyncRx, MTx, TrySendErr, mpsc};
 
 use super::{PtyEvent, PtySpec};
@@ -299,6 +303,8 @@ fn spawn_pty_child(master_fd: RawFd, slave_path: &CString, spec: &PtySpec<'_>) -
   let shell_c = CString::new(shell.as_str()).map_err(|e| Error::Pty(e.to_string()))?;
   let term_key = CString::new("TERM").map_err(|e| Error::Pty(e.to_string()))?;
   let term_val = CString::new(spec.term).map_err(|e| Error::Pty(e.to_string()))?;
+  let colorterm_key = CString::new("COLORTERM").map_err(|e| Error::Pty(e.to_string()))?;
+  let colorterm_val = CString::new("truecolor").map_err(|e| Error::Pty(e.to_string()))?;
 
   let mut arg_c_li: Vec<CString> = Vec::new();
   if spec.cmd_li.is_empty() {
@@ -343,6 +349,14 @@ fn spawn_pty_child(master_fd: RawFd, slave_path: &CString, spec: &PtySpec<'_>) -
       }
       let _ = ioctl(slave_fd, TIOCSCTTY as _, 0 as c_int);
       let _ = ioctl(slave_fd, TIOCSWINSZ, &raw const ws);
+      #[cfg(any(target_os = "linux", target_os = "macos"))]
+      {
+        let mut tio: termios = zeroed();
+        if tcgetattr(slave_fd, &raw mut tio) == 0 {
+          tio.c_iflag |= IUTF8;
+          let _ = tcsetattr(slave_fd, TCSANOW, &raw const tio);
+        }
+      }
       let _ = dup2(slave_fd, 0);
       let _ = dup2(slave_fd, 1);
       let _ = dup2(slave_fd, 2);
@@ -350,6 +364,7 @@ fn spawn_pty_child(master_fd: RawFd, slave_path: &CString, spec: &PtySpec<'_>) -
         let _ = close(slave_fd);
       }
       let _ = setenv(term_key.as_ptr(), term_val.as_ptr(), 1);
+      let _ = setenv(colorterm_key.as_ptr(), colorterm_val.as_ptr(), 1);
       let _ = execvp(shell_c.as_ptr(), argv_ptr_li.as_ptr());
       _exit(127);
     }

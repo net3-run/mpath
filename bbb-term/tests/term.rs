@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use aok::{OK, Result};
 use bbb_term::{
   Color, PredictMode, PredictionEngine, Screen, SspClient, SspHost, StatusBanner, UserAction,
-  UserMsg, VtParser, apply_diff, attr, diff_screen, render_ansi,
+  UserMsg, VtParser, apply_diff, attr, diff_screen, render_ansi, term_mode,
 };
 use ctor::ctor;
 use mpath_codec::{Decode, Reader};
@@ -259,5 +259,171 @@ fn ssp_user_msg_retransmit_no_dup_and_host_base_snap() -> Result<()> {
   assert_eq!(last_up.expect("f2").echo_ack, s2);
   // Client diffed from snap 0 -> clean "Y" with zero ghost "X".
   assert_eq!(row_text(cli.screen(), 0), "Y");
+  OK
+}
+
+#[test]
+fn vt_decscusr_colon_sgr_decrqm_kitty_osc_and_predict_csi() -> Result<()> {
+  let mut host = SspHost::new(40, 10);
+  let mut cli = SspClient::new(40, 10);
+  let mut prev = Screen::new(40, 10);
+  let t0 = Instant::now();
+
+  // 1. Standalone DECSCUSR `\e[6 q` (beam cursor) triggers dirty frame sync and renders `\e[6 q`.
+  let reply = host.push_pty_bytes(b"\x1b[6 q", t0);
+  assert!(reply.is_empty());
+  assert_eq!(host.current_screen().cursor_style, 6);
+  let f1_li = host.poll_frame_li(t0 + Duration::from_millis(20), 1024, false);
+  assert!(!f1_li.is_empty());
+  for f in &f1_li {
+    let _ = cli.on_wire_fragment(f)?;
+  }
+  assert_eq!(cli.screen().cursor_style, 6);
+  let mut ansi1 = Vec::new();
+  render_ansi(Some(&prev), cli.screen(), &mut ansi1);
+  let s1 = String::from_utf8(ansi1)?;
+  assert!(s1.starts_with("\x1b[?2026h"));
+  assert!(s1.ends_with("\x1b[?2026l"));
+  assert!(s1.contains("\x1b[6 q"));
+  prev = cli.screen().clone();
+
+  // Identical state emits zero bytes.
+  let mut empty_ansi = Vec::new();
+  render_ansi(Some(&prev), cli.screen(), &mut empty_ansi);
+  assert!(empty_ansi.is_empty());
+
+  // Switching beam -> steady block (`\x1b[2 q`) -> default (`\x1b[ q`).
+  host.push_pty_bytes(b"\x1b[2 q", t0 + Duration::from_millis(30));
+  for f in host.poll_frame_li(t0 + Duration::from_millis(50), 1024, false) {
+    let _ = cli.on_wire_fragment(&f)?;
+  }
+  assert_eq!(cli.screen().cursor_style, 2);
+  let mut ansi2 = Vec::new();
+  render_ansi(Some(&prev), cli.screen(), &mut ansi2);
+  assert!(String::from_utf8(ansi2)?.contains("\x1b[2 q"));
+  prev = cli.screen().clone();
+
+  host.push_pty_bytes(b"\x1b[ q", t0 + Duration::from_millis(60));
+  for f in host.poll_frame_li(t0 + Duration::from_millis(80), 1024, false) {
+    let _ = cli.on_wire_fragment(&f)?;
+  }
+  assert_eq!(cli.screen().cursor_style, 0);
+  let mut ansi3 = Vec::new();
+  render_ansi(Some(&prev), cli.screen(), &mut ansi3);
+  assert!(String::from_utf8(ansi3)?.contains("\x1b[0 q"));
+  prev = cli.screen().clone();
+
+  // 2. Colon SGR (`4:3` curly underline, `38:2::R:G:B`, `58:2::R:G:B`), `CSI 21 m` double underline.
+  host.push_pty_bytes(
+    b"\x1b[4:3;38:2::255:128:0;58:2::0:255:0mHi\x1b[0m\x1b[21mD\x1b[0m",
+    t0 + Duration::from_millis(90),
+  );
+  for f in host.poll_frame_li(t0 + Duration::from_millis(110), 1024, true) {
+    let _ = cli.on_wire_fragment(&f)?;
+  }
+  let row0 = &cli.screen().active_row_li()[0];
+  assert_eq!(row0.cell_li[0].ch, 'H');
+  assert_eq!(row0.cell_li[0].fg, Color::rgb(255, 128, 0).0);
+  assert_eq!(attr::underline_style(row0.cell_li[0].attr), attr::UL_CURLY);
+  assert_eq!(row0.cell_li[0].attr & (attr::DIM | attr::BLINK), 0);
+  assert_eq!(attr::underline_style(row0.cell_li[2].attr), attr::UL_DOUBLE);
+  let mut ansi_sgr = Vec::new();
+  render_ansi(Some(&prev), cli.screen(), &mut ansi_sgr);
+  let sgr_str = String::from_utf8(ansi_sgr)?;
+  assert!(sgr_str.contains("4:3"));
+  assert!(sgr_str.contains("38;2;255;128;0"));
+  assert!(sgr_str.contains("4:2"));
+  // Re-parse emitted ANSI into a fresh screen to verify roundtrip fidelity.
+  let mut replay_screen = prev.clone();
+  let mut replay_parser = VtParser::new();
+  let mut replay_reply = Vec::new();
+  replay_parser.feed(sgr_str.as_bytes(), &mut replay_screen, &mut replay_reply);
+  assert_eq!(replay_screen.active_row_li()[0].cell_li, row0.cell_li);
+  prev = cli.screen().clone();
+
+  // 3. One-shot OSC 52 write / OSC 133 / OSC 112 passthrough deduplication (OSC 52 query blocked).
+  host.push_pty_bytes(
+    b"\x1b]52;c;aGVsbG8=\x07\x1b]52;c;?\x07\x1b]133;A\x07\x1b]112\x07",
+    t0 + Duration::from_millis(120),
+  );
+  for f in host.poll_frame_li(t0 + Duration::from_millis(140), 4096, true) {
+    let _ = cli.on_wire_fragment(&f)?;
+  }
+  let mut ansi_osc = Vec::new();
+  render_ansi(Some(&prev), cli.screen(), &mut ansi_osc);
+  let osc_str = String::from_utf8(ansi_osc)?;
+  assert!(osc_str.contains("\x1b]52;c;aGVsbG8=\x07"));
+  assert!(!osc_str.contains("\x1b]52;c;?\x07"));
+  assert!(osc_str.contains("\x1b]133;A\x07"));
+  assert!(osc_str.contains("\x1b]112\x07"));
+  prev = cli.screen().clone();
+  // Next frame does NOT re-emit previously seen OSCs.
+  host.push_pty_bytes(b"!", t0 + Duration::from_millis(150));
+  for f in host.poll_frame_li(t0 + Duration::from_millis(170), 4096, true) {
+    let _ = cli.on_wire_fragment(&f)?;
+  }
+  let mut ansi_no_dup = Vec::new();
+  render_ansi(Some(&prev), cli.screen(), &mut ansi_no_dup);
+  assert!(!String::from_utf8(ansi_no_dup)?.contains("52;c;aGVsbG8="));
+
+  // 4. Parser features: REP (`CSI b`), CHT/CBT tabs (`I`/`Z`), DECSTR (`! p`), DECRQM,
+  // Kitty keyboard, modifyOtherKeys, XTVERSION, XTWINOPS, FOCUS_EVENT, APP_KEYPAD, mouse fix.
+  let mut parser = VtParser::new();
+  let mut scr = Screen::new(20, 6);
+  let mut out_rep = Vec::new();
+  parser.feed(b"a\x1b[4b", &mut scr, &mut out_rep);
+  assert_eq!(row_text(&scr, 0), "aaaaa");
+
+  parser.feed(b"\x1b[I", &mut scr, &mut out_rep);
+  assert_eq!(scr.cursor.col, 8);
+  parser.feed(b"\x1b[Z", &mut scr, &mut out_rep);
+  assert_eq!(scr.cursor.col, 0);
+
+  let mut q_rep = Vec::new();
+  parser.feed(
+    b"\x1b[?2004h\x1b[?2026h\x1b[?2004$p\x1b[?2026$p\x1b[>5u\x1b[?u\x1b[>4;2m\x1b[?4m\x1b[>0q\x1b[18t",
+    &mut scr,
+    &mut q_rep,
+  );
+  let q_str = String::from_utf8(q_rep)?;
+  assert!(q_str.contains("\x1b[?2004;1$y"));
+  assert!(q_str.contains("\x1b[?2026;1$y"));
+  assert!(q_str.contains("\x1b[?5u"));
+  assert!(q_str.contains("\x1b[>4;2m"));
+  assert!(q_str.contains("\x1bP>|bbb 0.1\x1b\\"));
+  assert!(q_str.contains("\x1b[8;6;20t"));
+
+  // Focus, keypad, mouse mode reset guard (`1002h` + `1000l` keeps `1002`).
+  let mut m_rep = Vec::new();
+  parser.feed(
+    b"\x1b[?1004h\x1b=\x1b[?1002h\x1b[?1000l\x1b[?1006h",
+    &mut scr,
+    &mut m_rep,
+  );
+  assert!(scr.has_mode(term_mode::FOCUS_EVENT | term_mode::APP_KEYPAD | term_mode::SGR_MOUSE));
+  assert_eq!(scr.mouse_mode, 1002);
+  let mut mode_ansi = Vec::new();
+  render_ansi(None, &scr, &mut mode_ansi);
+  let mode_str = String::from_utf8(mode_ansi)?;
+  assert!(mode_str.contains("\x1b[?1004h"));
+  assert!(mode_str.contains("\x1b="));
+  assert!(mode_str.contains("\x1b[?1002h"));
+  assert!(mode_str.contains("\x1b[?1006h"));
+  assert!(mode_str.contains("\x1b[=5;1u"));
+  assert!(mode_str.contains("\x1b[>4;2m"));
+
+  // DECSTR clears cursor_style & kbd flags without erasing screen text.
+  parser.feed(b"\x1b[6 q\x1b[!p", &mut scr, &mut m_rep);
+  assert_eq!(scr.cursor_style, 0);
+  assert_eq!(scr.kbd_flags(), 0);
+  assert_eq!(row_text(&scr, 0), "aaaaa");
+
+  // 5. PredictionEngine consumes multi-byte CSI/mouse/Kitty/paste sequences cleanly.
+  let mut pred = PredictionEngine::new(PredictMode::Always);
+  let base = Screen::new(40, 6);
+  pred.on_user_bytes(b"\x1b[<0;10;5M\x1b[3~\x1b[1;5C\x1b[200~", &base, 1, t0);
+  let mut pview = base.clone();
+  pred.apply_overlay(&mut pview, None, t0);
+  assert_eq!(row_text(&pview, 0), "");
   OK
 }

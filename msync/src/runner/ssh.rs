@@ -119,7 +119,11 @@ pub fn run_ssh_sync_with_target(
   rt.block_on(async move {
     let client = SshClient::connect(target, auth_cfg).await?;
     let peer_ip = client.remote_ip();
-    let cmd = format!("{} --server", shell_quote(&remote_bin));
+    let cmd = format!(
+      "{} --server --stall-timeout {}",
+      shell_quote(&remote_bin),
+      common.stall_timeout_secs
+    );
     let chan = client.exec(&cmd).await?;
     let ep = PeerEndpoint::ssh(format!("{}@{}", target.user, target.host).as_bytes());
     let ctl = match SshControlChannel::handshake(chan, ep, remote_bin.clone()).await {
@@ -237,6 +241,10 @@ pub fn run_client_stdio(opt: ClientStdioOpt) -> Result<SyncStats> {
   };
   let mut cfg = build_sync_config(&root, subdir, &opt.common);
   cfg.mode = mode;
+  // `client-stdio --json` writes its JSON payload to stderr; suppress progress unless `-P`.
+  if opt.common.json && !opt.common.progress {
+    cfg.progress = false;
+  }
 
   let mut secret = [0u8; 32];
   getrandom::fill(&mut secret)?;

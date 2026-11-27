@@ -1,6 +1,11 @@
+use std::collections::VecDeque;
+
 use unicode_width::UnicodeWidthChar;
 
 use crate::cell::{Cell, Row, attr};
+
+const MAX_KBD_STACK: usize = 16;
+pub(crate) const MAX_OSC_QUEUE: usize = 16;
 
 /// Terminal mode bitflags synchronized across host and client.
 pub mod term_mode {
@@ -13,6 +18,7 @@ pub mod term_mode {
   pub const BRACKETED_PASTE: u16 = 1 << 6;
   pub const FOCUS_EVENT: u16 = 1 << 7;
   pub const SGR_MOUSE: u16 = 1 << 8;
+  pub const SYNC_OUTPUT: u16 = 1 << 9;
   pub const DEFAULT_FLAGS: u16 = AUTOWRAP | CURSOR_VISIBLE;
 }
 
@@ -35,15 +41,22 @@ pub struct Screen {
   pub primary_li: Vec<Row>,
   pub alt_li: Vec<Row>,
   pub cursor: Cursor,
+  pub cursor_style: u8,
   pub saved_primary: Cursor,
   pub saved_alt: Cursor,
   pub scroll_top: u16,
   pub scroll_bottom: u16,
   pub mode: u16,
   pub mouse_mode: u16,
+  pub kbd_primary_li: Vec<u16>,
+  pub kbd_alt_li: Vec<u16>,
+  pub modify_other_keys: u8,
   pub title: String,
   pub title_rev: u64,
+  pub osc_seq: u64,
+  pub osc_li: VecDeque<(u64, Vec<u8>)>,
   pub bell_cnt: u32,
+  pub last_ch: char,
   pub gen_ctr: u64,
 }
 
@@ -61,16 +74,102 @@ impl Screen {
       primary_li,
       alt_li,
       cursor: Cursor::default(),
+      cursor_style: 0,
       saved_primary: Cursor::default(),
       saved_alt: Cursor::default(),
       scroll_top: 0,
       scroll_bottom: rows - 1,
       mode: term_mode::DEFAULT_FLAGS,
       mouse_mode: 0,
+      kbd_primary_li: Vec::new(),
+      kbd_alt_li: Vec::new(),
+      modify_other_keys: 0,
       title: String::new(),
       title_rev: 0,
+      osc_seq: 0,
+      osc_li: VecDeque::new(),
       bell_cnt: 0,
+      last_ch: ' ',
       gen_ctr: 1,
+    }
+  }
+
+  fn active_kbd_li(&self) -> &[u16] {
+    if self.is_alt_screen() {
+      &self.kbd_alt_li
+    } else {
+      &self.kbd_primary_li
+    }
+  }
+
+  fn active_kbd_li_mut(&mut self) -> &mut Vec<u16> {
+    if self.is_alt_screen() {
+      &mut self.kbd_alt_li
+    } else {
+      &mut self.kbd_primary_li
+    }
+  }
+
+  /// Active Kitty keyboard protocol enhancement flags for the current screen.
+  #[must_use]
+  #[inline]
+  pub fn kbd_flags(&self) -> u16 {
+    self.active_kbd_li().last().copied().unwrap_or(0)
+  }
+
+  /// Replaces the active Kitty keyboard flags (used by diff application).
+  pub fn set_kbd_flags(&mut self, flags: u16) {
+    let stack = self.active_kbd_li_mut();
+    if stack.is_empty() {
+      if flags != 0 {
+        stack.push(flags);
+      }
+    } else if let Some(top) = stack.last_mut() {
+      *top = flags;
+    }
+  }
+
+  /// Pushes Kitty keyboard flags (`CSI > flags u`) onto the active screen stack.
+  pub fn push_kbd_flags(&mut self, flags: u16) {
+    let stack = self.active_kbd_li_mut();
+    if stack.len() >= MAX_KBD_STACK {
+      stack.remove(0);
+    }
+    stack.push(flags);
+  }
+
+  /// Pops `cnt` entries from the active Kitty keyboard stack (`CSI < cnt u`).
+  pub fn pop_kbd_flags(&mut self, cnt: u16) {
+    let stack = self.active_kbd_li_mut();
+    let keep = stack.len().saturating_sub(usize::from(cnt.max(1)));
+    stack.truncate(keep);
+  }
+
+  /// Updates Kitty keyboard flags (`CSI = flags ; mode u`).
+  pub fn update_kbd_flags(&mut self, flags: u16, mode: u16) {
+    let stack = self.active_kbd_li_mut();
+    let cur = stack.last().copied().unwrap_or(0);
+    let next = match mode {
+      1 => flags,
+      2 => cur | flags,
+      3 => cur & !flags,
+      _ => return,
+    };
+    if stack.is_empty() {
+      if next != 0 {
+        stack.push(next);
+      }
+    } else if let Some(top) = stack.last_mut() {
+      *top = next;
+    }
+  }
+
+  /// Appends one bounded one-shot OSC payload to the passthrough queue.
+  pub fn push_osc(&mut self, payload: Vec<u8>) {
+    self.osc_seq = self.osc_seq.wrapping_add(1);
+    self.osc_li.push_back((self.osc_seq, payload));
+    while self.osc_li.len() > MAX_OSC_QUEUE {
+      self.osc_li.pop_front();
     }
   }
 
@@ -198,12 +297,34 @@ impl Screen {
       row.reset(Cell::BLANK, rev);
     }
     self.cursor = Cursor::default();
+    self.cursor_style = 0;
     self.saved_primary = Cursor::default();
     self.saved_alt = Cursor::default();
     self.scroll_top = 0;
     self.scroll_bottom = self.rows - 1;
     self.mode = term_mode::DEFAULT_FLAGS;
     self.mouse_mode = 0;
+    self.kbd_primary_li.clear();
+    self.kbd_alt_li.clear();
+    self.modify_other_keys = 0;
+    self.last_ch = ' ';
+  }
+
+  /// Soft terminal reset (DECSTR `CSI ! p`) preserving cell contents.
+  pub fn soft_reset(&mut self) {
+    self.cursor.fg = 0;
+    self.cursor.bg = 0;
+    self.cursor.attr = 0;
+    self.cursor.wrap_pending = false;
+    self.cursor_style = 0;
+    self.saved_primary = Cursor::default();
+    self.saved_alt = Cursor::default();
+    self.scroll_top = 0;
+    self.scroll_bottom = self.rows - 1;
+    self.mode = (self.mode & term_mode::ALT_SCREEN) | term_mode::DEFAULT_FLAGS;
+    self.mouse_mode = 0;
+    self.modify_other_keys = 0;
+    self.active_kbd_li_mut().clear();
   }
 
   pub fn save_cursor(&mut self) {
@@ -308,6 +429,7 @@ impl Screen {
     if w == 0 {
       return;
     }
+    self.last_ch = ch;
     let width = if w >= 2 { 2u8 } else { 1u8 };
     if self.cursor.wrap_pending {
       if self.has_mode(term_mode::AUTOWRAP) {

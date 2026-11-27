@@ -31,12 +31,27 @@ fn locate_bbb_bin() -> Result<PathBuf> {
   }
   let cur = env::current_exe()?;
   let dir = cur.parent().expect("test binary parent dir");
-  let candidate = dir.join(if cfg!(windows) { "bbb.exe" } else { "bbb" });
+  let bin_name = if cfg!(windows) { "bbb.exe" } else { "bbb" };
+  let candidate = dir.join(bin_name);
   if candidate.is_file() {
     return Ok(candidate);
   }
+  let helper_pat = "_cli_helper";
+  if let Ok(rd) = fs::read_dir(dir) {
+    for entry in rd.flatten() {
+      let path = entry.path();
+      if path.is_file()
+        && path
+          .file_name()
+          .and_then(|n| n.to_str())
+          .is_some_and(|n| n.contains(helper_pat))
+      {
+        return Ok(path);
+      }
+    }
+  }
   let target_parent = dir.parent().unwrap_or(dir);
-  let alt = target_parent.join(if cfg!(windows) { "bbb.exe" } else { "bbb" });
+  let alt = target_parent.join(bin_name);
   if alt.is_file() {
     return Ok(alt);
   }
@@ -144,10 +159,18 @@ fn exec_session_piped_stdin_stdout_stderr_and_exit() -> Result<()> {
 #[test]
 fn concurrent_5way_ipc_spawns_single_daemon() -> Result<()> {
   let bbb_bin = locate_bbb_bin()?;
-  let temp_dir = env::temp_dir().join(format!("bbb-ipc-test-{}", process::id()));
+  #[cfg(unix)]
+  let base = if Path::new("/tmp").is_dir() {
+    PathBuf::from("/tmp")
+  } else {
+    env::temp_dir()
+  };
+  #[cfg(not(unix))]
+  let base = env::temp_dir();
+  let temp_dir = base.join(format!("bbb-ipc-{}", process::id()));
   let _ = fs::remove_dir_all(&temp_dir);
   fs::create_dir_all(&temp_dir)?;
-  let sock_path = temp_dir.join("daemon.sock");
+  let sock_path = temp_dir.join("s");
 
   let res = Runtime::new()?.block_on(async {
     let pid_li = Rc::new(RefCell::new(Vec::new()));

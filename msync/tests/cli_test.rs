@@ -1,26 +1,35 @@
 use std::{
   cell::Cell,
-  env::temp_dir,
+  env::{temp_dir, var_os},
   fs,
   net::{SocketAddr, UdpSocket},
   path::{Path, PathBuf},
   process::{Command as ProcessCommand, id as process_id},
   sync::mpsc::{Receiver, channel},
   thread,
-  time::{Duration, SystemTime, UNIX_EPOCH},
+  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use aok::{OK, Void, anyhow};
+use aok::{Error as AokError, OK, Void, anyhow};
 use autozstd::Level;
+use bytes::Bytes;
 use clap_args::{ArgAction, arg, clap::Command};
 use mpath_cc::CongestionMode;
+use mpath_core::{MpConfig, StreamClass};
+use mpath_link::LinkAddr;
+use mpath_qio::QioMpListener;
 use mpath_ssh::HostKeyPolicy;
 use msync::{
-  ConflictPolicy, Error, PayloadDigest, Result as MsyncResult, SyncStats,
+  CatalogEntry, ConflictPolicy, Entry, Error, PROTO_VERSION, Path as WillowPath, PayloadDigest,
+  Result as MsyncResult, SeedPolicy, StandaloneSecretAuth, StreamFrameMux, SyncAuth, SyncConfig,
+  SyncFrame, SyncStats, Timestamp, build_io_runtime, chunk_bytes,
   cli::{CommandOpt, CommonOpt, CompressMode, PushOpt, ServeOpt, build_cli, parse_match},
+  encode_manifest_list, encode_wire_frame,
   json::format_stat_json,
+  run_pull,
   runner::{build_sync_config, resolve_peer_addr_li, run_push_cmd, run_serve_notify},
 };
+use qio::{spawn_local, time::sleep};
 
 #[ctor::ctor(unsafe)]
 fn _log_init() {
@@ -694,6 +703,9 @@ fn json_formatter_contains_all_required_fields() -> Void {
 #[test]
 fn binary_smoke_version_and_help() -> Void {
   let bin = env!("CARGO_BIN_EXE_msync");
+  if var_os("CARGO").is_none() && !Path::new(bin).is_file() {
+    return OK;
+  }
   for flag in ["-V", "--version", "--vv", "--help"] {
     let out = ProcessCommand::new(bin).arg(flag).output()?;
     assert!(
@@ -703,6 +715,182 @@ fn binary_smoke_version_and_help() -> Void {
       String::from_utf8_lossy(&out.stderr)
     );
     assert!(!out.stdout.is_empty(), "expected stdout output for {flag}");
+  }
+  OK
+}
+
+#[test]
+fn stall_timeout_flag_parses_and_defaults() -> Void {
+  let root = TempDir::new("stall-cli")?;
+  let CommandOpt::Push(def_push) = parse_argv(&["msync", "push", "src", "127.0.0.1:60000"])? else {
+    return Err(anyhow!("expected push opt"));
+  };
+  assert_eq!(def_push.common.stall_timeout_secs, 60);
+  let def_cfg = build_sync_config(root.path(), None, &def_push.common);
+  assert_eq!(def_cfg.stall_timeout, Duration::from_secs(60));
+
+  let CommandOpt::Pull(custom_pull) = parse_argv(&[
+    "msync",
+    "pull",
+    "127.0.0.1:60000",
+    "dst",
+    "--stall-timeout",
+    "15",
+  ])?
+  else {
+    return Err(anyhow!("expected pull opt"));
+  };
+  assert_eq!(custom_pull.common.stall_timeout_secs, 15);
+  assert_eq!(
+    build_sync_config(root.path(), None, &custom_pull.common).stall_timeout,
+    Duration::from_secs(15)
+  );
+
+  let CommandOpt::Push(zero_push) = parse_argv(&[
+    "msync",
+    "push",
+    "src",
+    "127.0.0.1:60000",
+    "--stall-timeout",
+    "0",
+  ])?
+  else {
+    return Err(anyhow!("expected push opt"));
+  };
+  assert_eq!(zero_push.common.stall_timeout_secs, 0);
+  assert_eq!(
+    build_sync_config(root.path(), None, &zero_push.common).stall_timeout,
+    Duration::ZERO
+  );
+  OK
+}
+
+#[test]
+fn stall_watchdog_aborts_frozen_transfer() -> Void {
+  let dst_dir = TempDir::new("stall-dst")?;
+  let rt = build_io_runtime(false)?;
+  let started = Instant::now();
+
+  let res = rt.block_on(async {
+    let listener = QioMpListener::plan(
+      "127.0.0.1:0".parse().expect("valid"),
+      1,
+      MpConfig::default(),
+    )
+    .accept()
+    .await?;
+    let bound = listener
+      .local_addr_li()
+      .first()
+      .ok_or_else(|| anyhow!("missing listener address"))?
+      .to_socket_addr()?;
+
+    let srv_task = spawn_local(async move {
+      let srv_auth = StandaloneSecretAuth::with_node_seed(b"stall-secret", b"stall-srv");
+      listener.wait_established(Duration::from_secs(5)).await?;
+      let handle = listener.handle();
+      let ctrl_tx = handle.open_stream(StreamClass::Control, true).await?;
+      let srv_nonce = [0x42u8; 32];
+      let srv_subspace = srv_auth.local_subspace();
+
+      let challenge = encode_wire_frame(&SyncFrame::AuthChallenge {
+        version: PROTO_VERSION,
+        subspace: srv_subspace,
+        nonce: srv_nonce,
+      })?;
+      handle.send(ctrl_tx, challenge, false).await?;
+
+      let mut mux = StreamFrameMux::new();
+      let mut client_nonce = None;
+      while client_nonce.is_none() {
+        let Some(chunk) = handle.recv().await else {
+          return Err::<(), AokError>(anyhow!("eof before handshake"));
+        };
+        for frame in mux.push(chunk.stream, &chunk.data)? {
+          if let SyncFrame::HandshakeReq {
+            client_nonce: cn, ..
+          } = frame
+          {
+            client_nonce = Some(cn);
+          }
+        }
+      }
+
+      let ack = encode_wire_frame(&SyncFrame::HandshakeAck {
+        accepted: true,
+        server_subspace: srv_subspace,
+        server_proof: srv_auth.make_hello_proof(&client_nonce.expect("nonce"))?,
+        seed_policy: SeedPolicy::GroupOnly,
+        reason: String::new(),
+      })?;
+      handle.send(ctrl_tx, ack, false).await?;
+
+      let mut sent_manifest = false;
+      while !sent_manifest {
+        let Some(chunk) = handle.recv().await else {
+          return Err(anyhow!("eof before rbsr"));
+        };
+        for frame in mux.push(chunk.stream, &chunk.data)? {
+          if let SyncFrame::RbsrRangeReq { req_id, .. } = frame {
+            let (digest, chunk_li) = chunk_bytes(&[0xabu8; 65_536]);
+            let entry = Entry::new(
+              srv_subspace,
+              WillowPath::parse("stall.bin")?,
+              Timestamp::new(1),
+              65_536,
+              digest,
+            );
+            let meta = CatalogEntry::live(entry, 65_536, chunk_li).to_sync_meta();
+            let manifest = encode_manifest_list(&[meta])?;
+            let batch = encode_wire_frame(&SyncFrame::ManifestBatch {
+              batch_id: 1,
+              is_last: true,
+              comp_type: 0,
+              payload: Bytes::from(manifest),
+            })?;
+            handle.send(ctrl_tx, batch, false).await?;
+
+            let resp = encode_wire_frame(&SyncFrame::RbsrRangeResp {
+              req_id,
+              matched: false,
+              subslice_li: Vec::new(),
+            })?;
+            handle.send(ctrl_tx, resp, false).await?;
+            sent_manifest = true;
+          }
+        }
+      }
+
+      // Hold the connection open without answering ChunkNeed so the client stalls.
+      sleep(Duration::from_secs(10)).await;
+      Ok(())
+    });
+
+    let mut cfg = SyncConfig::new(dst_dir.path().to_path_buf());
+    cfg.port_cnt = 1;
+    cfg.worker_cnt = 1;
+    cfg.pin_cpu = false;
+    cfg.progress = true;
+    cfg.io_timeout = Duration::from_secs(30);
+    cfg.stall_timeout = Duration::from_secs(2);
+
+    let cli_auth = StandaloneSecretAuth::with_node_seed(b"stall-secret", b"stall-cli");
+    let out = run_pull(vec![LinkAddr::from_socket_addr(bound)], cfg, cli_auth).await;
+    srv_task.abort();
+    Ok::<_, AokError>(out)
+  })?;
+
+  let elapsed = started.elapsed();
+  match res {
+    Err(err @ Error::Stalled { idle_secs, .. }) => {
+      assert!(idle_secs >= 2, "expected idle_secs >= 2, got {idle_secs}");
+      assert_eq!(err.exit_code(), 4);
+      assert!(
+        elapsed < Duration::from_secs(8),
+        "stall watchdog took too long: {elapsed:?}"
+      );
+    }
+    other => return Err(anyhow!("expected Error::Stalled, got {other:?}")),
   }
   OK
 }

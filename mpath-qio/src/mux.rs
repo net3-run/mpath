@@ -220,7 +220,18 @@ impl MuxEntry {
     src: LinkAddr,
     now: Instant,
   ) -> Option<usize> {
-    let idx16 = u16::try_from(udp_idx).ok()?;
+    self.register_udp_path_with_id(udp_idx, udp_idx, link, src, now)
+  }
+
+  fn register_udp_path_with_id(
+    &mut self,
+    map_idx: usize,
+    id_hint: usize,
+    link: Rc<QioUdpLink>,
+    src: LinkAddr,
+    now: Instant,
+  ) -> Option<usize> {
+    let idx16 = u16::try_from(id_hint).ok()?;
     let meta = link.meta();
     let mtu = meta.mtu.saturating_sub(OBFS_HDR_LEN as u16);
     self.session.register_peer_addr(src);
@@ -231,7 +242,7 @@ impl MuxEntry {
     if path_id == self.bind_li.len() {
       self.bind_li.push((MuxTarget::Udp { link }, src));
     }
-    self.udp_path_map.insert((udp_idx, src), path_id);
+    self.udp_path_map.insert((map_idx, src), path_id);
     Some(path_id)
   }
 
@@ -654,6 +665,12 @@ impl MuxSessionHandle {
     self.handle.close().await
   }
 
+  /// Returns `true` once the session handshake completed and the connection is active.
+  #[must_use]
+  pub fn is_established(&self) -> bool {
+    self.view.state() == 1
+  }
+
   /// Waits until client completes handshake on this session.
   pub async fn wait_established(&self, dur: Duration) -> Result<u32> {
     timeout(dur, async {
@@ -739,6 +756,12 @@ impl QioMpMux {
     Ok(Self { inner })
   }
 
+  /// Bound local UDP socket addresses across all shared UDP sockets.
+  #[must_use]
+  pub fn udp_addr_li(&self) -> Vec<LinkAddr> {
+    self.inner.udp_li.iter().map(|l| *l.local()).collect()
+  }
+
   /// Bound local UDP ports across all shared UDP sockets.
   #[must_use]
   pub fn udp_port_li(&self) -> Vec<u16> {
@@ -767,6 +790,17 @@ impl QioMpMux {
     self.inner.entry_map.borrow().len()
   }
 
+  /// Returns `true` while `session_id` is registered and still completing handshake.
+  #[must_use]
+  pub fn is_session_pending(&self, session_id: u64) -> bool {
+    self
+      .inner
+      .entry_map
+      .borrow()
+      .get(&session_id)
+      .is_some_and(|e| !e.session.is_active())
+  }
+
   /// Registers a new server-side session keyed by `key.session_id()`.
   pub fn register(&self, key: ObfsKey, cfg: MpConfig) -> Result<MuxSessionHandle> {
     let sid = key.session_id();
@@ -774,7 +808,9 @@ impl QioMpMux {
       return Err(Error::Conv);
     }
     let now = Instant::now();
-    let mut session = MpSession::new(Role::Server, cfg, self.udp_port_li(), now)?;
+    // Punched or inbound routes are attached dynamically per peer endpoint; do not advertise
+    // mixed-family local UDP ports inside HelloAck.
+    let mut session = MpSession::new(Role::Server, cfg, Vec::new(), now)?;
     session.mark_expanded();
     let (cmd_tx, cmd_rx, chunk_tx, chunk_rx, dgram_tx, dgram_rx, ..) = shard_pair_full();
     let view = Rc::new(ConnView::new());
@@ -808,6 +844,63 @@ impl QioMpMux {
       view,
       mux: Rc::downgrade(&self.inner),
     })
+  }
+
+  /// Attaches an already-connected obfuscation-ready TCP stream (e.g. from synchronized
+  /// TCP simultaneous open) to an active registered session and pumps inbound frames.
+  pub fn attach_tcp_link(&self, session_id: u64, link: TcpLink) -> Result<usize> {
+    let link_rc = Rc::new(link);
+    let path_id = {
+      let mut map = self.inner.entry_map.borrow_mut();
+      let Some(entry) = map.get_mut(&session_id) else {
+        return Err(Error::Conv);
+      };
+      entry
+        .attach_tcp_path(Rc::clone(&link_rc), Instant::now())
+        .ok_or(Error::NoPath)?
+    };
+    self.inner.wake();
+    let inner_c = Rc::clone(&self.inner);
+    spawn_local(async move {
+      spawn_mux_tcp_rx(inner_c, session_id, path_id, link_rc).await;
+    })
+    .detach();
+    Ok(path_id)
+  }
+
+  /// Attaches a session-dedicated punched UDP socket (e.g. from symmetric NAT spray on
+  /// the server host) directly into `session_id` and pumps inbound obfuscated datagrams.
+  pub fn attach_udp_link(
+    &self,
+    session_id: u64,
+    link: QioUdpLink,
+    remote: LinkAddr,
+  ) -> Result<usize> {
+    let link_rc = Rc::new(link);
+    let (path_id, map_idx) = {
+      let mut map = self.inner.entry_map.borrow_mut();
+      let Some(entry) = map.get_mut(&session_id) else {
+        return Err(Error::Conv);
+      };
+      let map_idx = 0x4000usize.saturating_add(entry.bind_li.len());
+      let path_id = entry
+        .register_udp_path_with_id(
+          map_idx,
+          map_idx,
+          Rc::clone(&link_rc),
+          remote,
+          Instant::now(),
+        )
+        .ok_or(Error::NoPath)?;
+      (path_id, map_idx)
+    };
+    self.inner.wake();
+    let inner_c = Rc::clone(&self.inner);
+    spawn_local(async move {
+      spawn_mux_session_udp_rx(inner_c, session_id, map_idx, path_id, link_rc).await;
+    })
+    .detach();
+    Ok(path_id)
   }
 
   /// Force-removes a session (for disconnect timeout cleanup).
@@ -1095,7 +1188,10 @@ async fn handle_mux_tcp_conn(inner: Rc<MuxInner>, link: TcpLink) {
     return;
   };
   inner.wake();
+  spawn_mux_tcp_rx(inner, sid, path_id, link_rc).await;
+}
 
+async fn spawn_mux_tcp_rx(inner: Rc<MuxInner>, sid: u64, path_id: usize, link_rc: Rc<TcpLink>) {
   // Pump inbound obfuscated frames on this attached TCP connection until closed or unregistered.
   let mut stop_fut = pin!(inner.stop.aborted());
   loop {
@@ -1125,5 +1221,61 @@ async fn handle_mux_tcp_conn(inner: Rc<MuxInner>, link: TcpLink) {
     }
     inner.pool.put(page);
     inner.wake();
+  }
+}
+
+async fn spawn_mux_session_udp_rx(
+  inner: Rc<MuxInner>,
+  sid: u64,
+  map_idx: usize,
+  default_path_id: usize,
+  link_rc: Rc<QioUdpLink>,
+) {
+  let mut stop_fut = pin!(inner.stop.aborted());
+  let cap = (usize::from(link_rc.meta().mtu).max(1600) + OBFS_HDR_LEN + 64).max(2048);
+  loop {
+    let Some(mut page) = inner.pool.take_for(cap) else {
+      break;
+    };
+    let rx_fut = link_rc.recv_from(page);
+    let (res, returned) = match select2(stop_fut.as_mut(), rx_fut).await {
+      Either::Left(()) => break,
+      Either::Right(pair) => pair,
+    };
+    page = returned;
+    match res {
+      Ok((n, src)) => {
+        page.truncate(n);
+        let deliver_res = {
+          let mut map = inner.entry_map.borrow_mut();
+          let Some(entry) = map.get_mut(&sid) else {
+            inner.pool.put(page);
+            break;
+          };
+          if let Ok(plain) = entry.key.open_in_place(page.as_mut_slice()) {
+            let pid = entry
+              .udp_path_map
+              .get(&(map_idx, src))
+              .copied()
+              .unwrap_or(default_path_id);
+            let mut arena = inner.rx_arena.borrow_mut();
+            entry.deliver_plain(pid, plain, &mut arena, Instant::now());
+          }
+          true
+        };
+        inner.pool.put(page);
+        if !deliver_res {
+          break;
+        }
+        inner.wake();
+      }
+      Err(ref e) if e.is_would_block() => {
+        inner.pool.put(page);
+      }
+      Err(_) => {
+        inner.pool.put(page);
+        break;
+      }
+    }
   }
 }

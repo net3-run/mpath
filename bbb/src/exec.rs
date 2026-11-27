@@ -235,7 +235,11 @@ fn reap_exec_child(
 fn build_exec_command(cmd_li: &[String]) -> Command {
   #[cfg(unix)]
   {
-    let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    let shell = if cmd_li.is_empty() {
+      env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
+    } else {
+      "/bin/sh".to_string()
+    };
     let mut cmd = Command::new(shell);
     if !cmd_li.is_empty() {
       cmd.arg("-c").arg(cmd_li.join(" "));
@@ -244,11 +248,14 @@ fn build_exec_command(cmd_li: &[String]) -> Command {
   }
   #[cfg(windows)]
   {
+    let ps_opt = ["pwsh.exe", "powershell.exe"]
+      .into_iter()
+      .find(|bin| find_win_bin(bin));
     if cmd_li.is_empty() {
       let shell = env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
       Command::new(shell)
-    } else if find_win_bin("pwsh.exe") {
-      let mut cmd = Command::new("pwsh.exe");
+    } else if let Some(ps) = ps_opt {
+      let mut cmd = Command::new(ps);
       cmd.args(["-NoLogo", "-NonInteractive", "-Command", &cmd_li.join(" ")]);
       cmd
     } else {

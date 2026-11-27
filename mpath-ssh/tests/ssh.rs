@@ -12,8 +12,8 @@ use hmac::{Hmac, Mac};
 use mpath_codec::{Decode, Encode as MpathCodecEncode, Reader, Writer};
 use mpath_ctl::{ControlChannel, ControlMsg, EndpointKind, PeerEndpoint};
 use mpath_ssh::{
-  CipherKind, Error, HostKeyPolicy, RemoteSpec, SshAuthConfig, SshClient, SshControlChannel,
-  SshTarget, StdioControlChannel, parse_remote_spec, verify_known_host,
+  CipherKind, Error, HostKeyPolicy, RemoteSpec, RequestTty, SshAuthConfig, SshClient,
+  SshControlChannel, SshTarget, StdioControlChannel, parse_remote_spec, verify_known_host,
 };
 use qio::{
   Runtime,
@@ -28,7 +28,7 @@ use ssh_encoding::{
   Encode, LineEnding,
   base64::{Base64, Encoding},
 };
-use ssh_key::{PrivateKey, private::Ed25519Keypair};
+use ssh_key::{PrivateKey, private::Ed25519Keypair, rand_core::OsRng};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
 
 #[ctor::ctor(unsafe)]
@@ -561,6 +561,11 @@ Host sea* !sea-bad
   User deploy
   Port 2222
   StrictHostKeyChecking accept-new
+  RequestTTY yes
+Host tty-force
+  RequestTTY force
+Host tty-no
+  RequestTTY no
 Match host * exec "true"
   StrictHostKeyChecking no
   User poisoned
@@ -571,12 +576,51 @@ Match host * exec "true"
   assert_eq!(t1.user, "deploy");
   assert_eq!(t1.port, 2222);
   assert_eq!(t1.host_key_policy, HostKeyPolicy::AcceptNew);
+  assert_eq!(t1.request_tty, RequestTty::Yes);
   let t2 = SshTarget::resolve_with_rules("sea-bad", Some("z"), None, None, None, &rules);
   assert_eq!(t2.hostname, "sea-bad");
   assert_eq!(t2.user, "z");
   assert_eq!(t2.port, 22);
+  assert_eq!(t2.request_tty, RequestTty::Auto);
+  let t_force = SshTarget::resolve_with_rules("tty-force", None, None, None, None, &rules);
+  assert_eq!(t_force.request_tty, RequestTty::Force);
+  let t_no = SshTarget::resolve_with_rules("tty-no", None, None, None, None, &rules);
+  assert_eq!(t_no.request_tty, RequestTty::No);
   let t3 = SshTarget::resolve_with_rules("other.host", None, None, None, None, &rules);
   assert_eq!(t3.user, "global_user");
+  assert!(t3.proxy_jump_li.is_empty());
+
+  // Verify recursive Include expansion, first-match-wins precedence, and ProxyJump parsing.
+  let cfg_dir = temp_path("ssh-include");
+  let sub_dir = cfg_dir.join("ssh");
+  fs::create_dir_all(&sub_dir)?;
+  fs::write(
+    sub_dir.join("hosts"),
+    "Host sea\n  HostName 39.99.138.87\n  User root\nHost 6t\n  HostName 100.102.111.50\n  ProxyJump n1\nHost jump2\n  HostName 10.0.0.5\n  ProxyJump u1@bastion1:2222, [2001:db8::9]:2200\n",
+  )?;
+  let main_cfg = format!("Include {}/*\nHost *\n  User fallback\n", sub_dir.display());
+  let inc_rules = mpath_ssh::parse_ssh_config_in_dir(&main_cfg, Some(&cfg_dir));
+  let t_6t = SshTarget::resolve_with_rules("6t", None, None, None, None, &inc_rules);
+  assert_eq!(t_6t.hostname, "100.102.111.50");
+  assert_eq!(t_6t.user, "fallback");
+  assert_eq!(t_6t.proxy_jump_li, vec!["n1".to_string()]);
+  let t_j2 = SshTarget::resolve_with_rules("jump2", None, None, None, None, &inc_rules);
+  assert_eq!(
+    t_j2.proxy_jump_li,
+    vec![
+      "u1@bastion1:2222".to_string(),
+      "[2001:db8::9]:2200".to_string()
+    ]
+  );
+  assert_eq!(
+    mpath_ssh::parse_jump_spec("u1@bastion1:2222"),
+    (Some("u1".to_string()), "bastion1".to_string(), Some(2222))
+  );
+  assert_eq!(
+    mpath_ssh::parse_jump_spec("[2001:db8::9]:2200"),
+    (None, "2001:db8::9".to_string(), Some(2200))
+  );
+  let _ = fs::remove_dir_all(&cfg_dir);
   OK
 }
 
@@ -687,6 +731,8 @@ fn mock_ssh_kex_both_ciphers_ctl_and_exit_127() -> Void {
         identity_li: Vec::new(),
         host_key_policy: HostKeyPolicy::Insecure,
         known_hosts_path: None,
+        proxy_jump_li: Vec::new(),
+        request_tty: RequestTty::Auto,
       };
       let mut auth = SshAuthConfig::default();
       auth.inline_key_li = vec![client_pem.clone()];
@@ -769,6 +815,8 @@ fn strict_kex_rejects_pre_newkeys_ignore_and_validates_alias_hostname() -> Void 
       identity_li: Vec::new(),
       host_key_policy: HostKeyPolicy::Insecure,
       known_hosts_path: None,
+      proxy_jump_li: Vec::new(),
+      request_tty: RequestTty::Auto,
     };
     let auth = SshAuthConfig::default();
     let err = match SshClient::connect(&target, &auth).await {
@@ -814,6 +862,8 @@ fn strict_kex_rejects_pre_newkeys_ignore_and_validates_alias_hostname() -> Void 
       identity_li: Vec::new(),
       host_key_policy: HostKeyPolicy::AcceptNew,
       known_hosts_path: Some(kh.clone()),
+      proxy_jump_li: Vec::new(),
+      request_tty: RequestTty::Auto,
     };
     let alias_err = match SshClient::connect(&alias_target, &auth).await {
       Ok(_) => panic!("alias resolving to mismatched known hostname must fail"),
@@ -824,4 +874,66 @@ fn strict_kex_rejects_pre_newkeys_ignore_and_validates_alias_hostname() -> Void 
     let _ = fs::remove_file(&kh);
     OK
   })
+}
+
+#[test]
+fn known_hosts_multi_algorithm_and_revoked_marker() -> Void {
+  use ssh_key::{Algorithm, EcdsaCurve};
+
+  let kh = temp_path("multi-algo-known-hosts");
+  let ed_ok = PrivateKey::from(Ed25519Keypair::from_seed(&[41u8; 32]));
+  let ed_bad = PrivateKey::from(Ed25519Keypair::from_seed(&[42u8; 32]));
+  let ed_revoked = PrivateKey::from(Ed25519Keypair::from_seed(&[43u8; 32]));
+  let ecdsa_other = PrivateKey::random(
+    &mut OsRng,
+    Algorithm::Ecdsa {
+      curve: EcdsaCurve::NistP256,
+    },
+  )?;
+
+  fs::write(
+    &kh,
+    format!(
+      "multi.example {}\n\
+       multi.example {}\n\
+       @revoked multi.example {}\n",
+      ecdsa_other.public_key().to_openssh()?,
+      ed_ok.public_key().to_openssh()?,
+      ed_revoked.public_key().to_openssh()?,
+    ),
+  )?;
+
+  // Matching ed25519 succeeds even when ECDSA and another key's @revoked line are present.
+  verify_known_host(
+    "multi.example",
+    22,
+    ed_ok.public_key(),
+    Some(&kh),
+    HostKeyPolicy::Strict,
+  )?;
+
+  // Same algorithm (ed25519) with wrong key still fails with HostKeyMismatch.
+  let bad_err = verify_known_host(
+    "multi.example",
+    22,
+    ed_bad.public_key(),
+    Some(&kh),
+    HostKeyPolicy::Strict,
+  )
+  .expect_err("wrong key of matching algorithm must fail");
+  assert!(matches!(bad_err, Error::HostKeyMismatch { .. }));
+
+  // Presenting the explicitly @revoked key must fail with HostKeyMismatch.
+  let rev_err = verify_known_host(
+    "multi.example",
+    22,
+    ed_revoked.public_key(),
+    Some(&kh),
+    HostKeyPolicy::Strict,
+  )
+  .expect_err("revoked key must fail");
+  assert!(matches!(rev_err, Error::HostKeyMismatch { .. }));
+
+  let _ = fs::remove_file(&kh);
+  OK
 }

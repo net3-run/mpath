@@ -2,7 +2,7 @@ use std::{net::SocketAddr, path::PathBuf};
 
 use bbb_term::PredictMode;
 use clap_args::clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
-use mpath_ssh::HostKeyPolicy;
+use mpath_ssh::{HostKeyPolicy, RequestTty};
 
 use crate::{Error, Result, ipc::SessionMode};
 
@@ -289,30 +289,35 @@ pub fn parse_matches(m: &ArgMatches) -> Result<CliMode> {
   })
 }
 
-/// Resolves SSH-compatible PTY vs non-interactive Exec session mode.
+/// Resolves SSH/Mosh-compatible PTY vs non-interactive Exec session mode.
 #[must_use]
 pub fn resolve_session_mode(
   force_tty: bool,
   disable_tty: bool,
+  request_tty: RequestTty,
   in_is_tty: bool,
-  col_cnt: u16,
-  row_cnt: u16,
+  out_is_tty: bool,
+  size: (u16, u16),
   cmd_li: Vec<String>,
 ) -> SessionMode {
-  if force_tty {
-    SessionMode::Pty {
-      col_cnt: col_cnt.max(1),
-      row_cnt: row_cnt.max(1),
-      cmd_li,
-    }
-  } else if disable_tty || !cmd_li.is_empty() || !in_is_tty {
-    SessionMode::Exec { cmd_li }
+  let (col_cnt, row_cnt) = size;
+  let want_pty = if force_tty || request_tty == RequestTty::Force {
+    true
+  } else if disable_tty || request_tty == RequestTty::No {
+    false
+  } else if request_tty == RequestTty::Yes {
+    in_is_tty
   } else {
+    in_is_tty && out_is_tty
+  };
+  if want_pty {
     SessionMode::Pty {
       col_cnt: col_cnt.max(1),
       row_cnt: row_cnt.max(1),
       cmd_li,
     }
+  } else {
+    SessionMode::Exec { cmd_li }
   }
 }
 

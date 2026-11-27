@@ -1,5 +1,5 @@
 #!/usr/bin/env -S bun
-import { chmod, copyFile, mkdir, rename } from 'node:fs/promises'
+import { chmod, copyFile, lstat, mkdir, rename } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, posix, resolve } from 'node:path'
 import { confLoad } from '@i18n.site/rs.action/conf/load.js'
@@ -107,6 +107,29 @@ const BBB_DIR = import.meta.dirname,
     if (target) args.push('--target', target)
     const env_map = { ...process.env, ...local_host.env }
     delete env_map.RUSTC_WRAPPER
+    // `ring` invokes `clang` (not `clang-cl`) on Windows, which rejects `/imsvc`.
+    if (target === TARGET_WIN_ARM64 || target === TARGET_WIN_X64) {
+      env_map.CC_PREFER_CLANG_CL_OVER_MSVC = '0'
+      if (
+        target === TARGET_WIN_ARM64 &&
+        env_map.CFLAGS_aarch64_pc_windows_msvc?.includes('/imsvc')
+      ) {
+        env_map.CC_aarch64_pc_windows_msvc = 'clang'
+        env_map.CFLAGS_aarch64_pc_windows_msvc = env_map.CFLAGS_aarch64_pc_windows_msvc.replaceAll(
+          '/imsvc ',
+          '-isystem '
+        )
+      } else if (
+        target === TARGET_WIN_X64 &&
+        env_map.CFLAGS_x86_64_pc_windows_msvc?.includes('/imsvc')
+      ) {
+        env_map.CC_x86_64_pc_windows_msvc = 'clang'
+        env_map.CFLAGS_x86_64_pc_windows_msvc = env_map.CFLAGS_x86_64_pc_windows_msvc.replaceAll(
+          '/imsvc ',
+          '-isystem '
+        )
+      }
+    }
     console.log('[build:local] target=' + (target || 'native'))
     const [code, stdout, stderr] = await spawnCmd(args, env_map, REPO_ROOT)
     if (code !== 0) {
@@ -115,11 +138,24 @@ const BBB_DIR = import.meta.dirname,
     return localArtifactPath(target)
   },
   treeTarZstSync = async (src_dir, host, dst_dir) => {
+    const [ls_code, ls_out, ls_err] = await spawnCmd(
+      ['git', 'ls-files', '-z', '-co', '--exclude-standard'],
+      process.env,
+      src_dir
+    )
+    if (ls_code !== 0) {
+      throw [ERR_BUILD, host.name, 'git ls-files ' + src_dir, ls_code, ls_err || ls_out]
+    }
+    const rel_li = ls_out.split('\0').filter(Boolean),
+      keep_li = []
+    for (const rel of rel_li) {
+      const st = await lstat(join(src_dir, rel)).catch(() => null)
+      if (st && st.isFile() && !st.isSymbolicLink()) keep_li.push(rel)
+    }
     const cmd =
         'cd ' +
         shQuote(src_dir) +
-        ' && git ls-files -z -co --exclude-standard' +
-        ' | tar --null -T - -cf - | zstd -q -T0 -c' +
+        ' && tar --null -T - -cf - | zstd -q -T0 -c' +
         ' | ssh -o BatchMode=yes -o ConnectTimeout=' +
         SSH_CONNECT_SEC +
         ' ' +
@@ -137,7 +173,12 @@ const BBB_DIR = import.meta.dirname,
                 ' -xf -'
             )
         ),
-      [code, stdout, stderr] = await spawnCmd(['bash', '-c', cmd])
+      [code, stdout, stderr] = await spawnCmd(
+        ['bash', '-c', cmd],
+        process.env,
+        src_dir,
+        Buffer.from(keep_li.join('\0') + '\0', 'utf8')
+      )
     if (code !== 0) {
       throw [ERR_BUILD, host.name, 'sync ' + src_dir, code, stderr || stdout]
     }
@@ -182,6 +223,7 @@ const BBB_DIR = import.meta.dirname,
     const win_setup = builder.distro === 'windows' ? winLldFallbackLines() : [],
       build_script = [
         'set -eu',
+        'ulimit -n 8192 2>/dev/null || ulimit -n 4096 2>/dev/null || true',
         'export PATH="$HOME/.cargo/bin:/opt/rust/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"',
         ...envExportLineLi(builder.env),
         ...win_setup,
@@ -196,18 +238,24 @@ const BBB_DIR = import.meta.dirname,
     }
     await mkdir(CACHE_DIR, { recursive: true })
     const remote_art = remote_mpath + '/' + rel_bin,
-      [p_code, p_out, p_err] = await spawnCmd([
-        'scp',
-        '-q',
-        '-o',
-        'BatchMode=yes',
-        '-o',
-        'ConnectTimeout=' + SSH_CONNECT_SEC,
-        builder.ssh + ':' + remote_art,
-        cache_bin + '.tmp'
-      ])
+      pull_cmd =
+        'ssh -o BatchMode=yes -o ConnectTimeout=' +
+        SSH_CONNECT_SEC +
+        ' ' +
+        shQuote(builder.ssh) +
+        ' ' +
+        shQuote(
+          'sh -c ' +
+            shQuote(
+              'export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" && zstd -q -c ' +
+                shQuote(remote_art)
+            )
+        ) +
+        ' | zstd -d -q -c > ' +
+        shQuote(cache_bin + '.tmp'),
+      [p_code, p_out, p_err] = await spawnCmd(['bash', '-c', pull_cmd])
     if (p_code !== 0) {
-      throw [ERR_BUILD, builder.name, 'scp pull ' + remote_art, p_code, p_err || p_out]
+      throw [ERR_BUILD, builder.name, 'zstd pull ' + remote_art, p_code, p_err || p_out]
     }
     await chmod(cache_bin + '.tmp', MODE_EXEC)
     await rename(cache_bin + '.tmp', cache_bin)
@@ -215,32 +263,28 @@ const BBB_DIR = import.meta.dirname,
     return cache_bin
   },
   uploadFile = async (local_path, host, remote_path) => {
-    const use_zstd = host.distro !== 'macos',
-      cmd = use_zstd
-        ? 'zstd -q -c ' +
-          shQuote(local_path) +
-          ' | ssh -o BatchMode=yes -o ConnectTimeout=' +
-          SSH_CONNECT_SEC +
-          ' ' +
-          shQuote(host.ssh) +
-          ' ' +
+    const cmd =
+      'zstd -q -c ' +
+      shQuote(local_path) +
+      ' | ssh -o BatchMode=yes -o ConnectTimeout=' +
+      SSH_CONNECT_SEC +
+      ' ' +
+      shQuote(host.ssh) +
+      ' ' +
+      shQuote(
+        'sh -c ' +
           shQuote(
-            'sh -c ' +
-              shQuote(
-                'export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" && zstd -d -q -c > ' +
-                  shQuote(remote_path)
-              )
+            'export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" && zstd -d -q -c > ' +
+              shQuote(remote_path)
           )
-        : 'scp -q -C -o BatchMode=yes -o ConnectTimeout=' +
-          SSH_CONNECT_SEC +
-          ' ' +
-          shQuote(local_path) +
-          ' ' +
-          shQuote(host.ssh + ':' + remote_path),
-      [code, stdout, stderr] = await spawnCmd(['bash', '-c', cmd])
-    if (code !== 0) {
-      throw [ERR_DEPLOY, host.name, 'upload ' + remote_path, code, stderr || stdout]
+      )
+    let last_res = [255, '', '']
+    for (let attempt = 0; attempt < MAX_SSH_TRY; ++attempt) {
+      last_res = await spawnCmd(['bash', '-c', cmd])
+      if (last_res[0] === 0) return
+      if (attempt + 1 < MAX_SSH_TRY) await Bun.sleep(500)
     }
+    throw [ERR_DEPLOY, host.name, 'upload ' + remote_path, last_res[0], last_res[2] || last_res[1]]
   },
   installLocal = async (local_path) => {
     const dir = join(homedir(), '.local/bin'),

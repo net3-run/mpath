@@ -15,7 +15,7 @@ use log::debug;
 use manifest::{apply_manifest_entry_li, apply_tombstone};
 use mpath_core::StreamClass;
 use mpath_link::AsyncLink;
-use mpath_qio::{QioMpConn, SlabPage};
+use mpath_qio::{MpShardHandle, QioMpConn, SlabPage};
 use qio::time::timeout;
 
 use crate::{
@@ -24,8 +24,8 @@ use crate::{
   catalog::CatalogEntry,
   engine::{
     SyncConfig, SyncStats,
-    client::decompress_manifest,
-    common::{MAX_RX_PIPELINE, PackApply, TransferCtx},
+    client::{decompress_manifest, transfer_io_timeout},
+    common::{MAX_RX_PIPELINE, PackApply, ProgressHandle, TransferCtx, run_opt_stall},
   },
   ignore::IgnoreConfig,
   pipeline::ComputePool,
@@ -42,6 +42,44 @@ const MAX_DEFERRED_PACK_BYTE_CNT: usize = 24 * 1024 * 1024;
 struct DeferredPack {
   entry_li: Vec<(PackBatchEntry, Bytes)>,
   byte_cnt: usize,
+}
+
+/// Upper bound on buffered out-of-order pack frames waiting for their manifest.
+const SERVER_WAIT_SLICE: Duration = Duration::from_secs(2);
+
+async fn recv_server_frame_li<L: AsyncLink<SlabPage> + 'static>(
+  ctx: &mut TransferCtx,
+  handle: &MpShardHandle,
+  conn: &QioMpConn<L>,
+  cfg: &SyncConfig,
+  progress: Option<&ProgressHandle>,
+) -> Result<Vec<(u32, SyncFrame)>> {
+  let wait_to = if progress.is_some() {
+    transfer_io_timeout(cfg)
+  } else {
+    cfg.io_timeout
+  };
+  let wait_slice = wait_to.min(SERVER_WAIT_SLICE);
+  let telemetry = conn.telemetry();
+  let mut last_bytes = telemetry.total_byte();
+  let mut last_active = Instant::now();
+  loop {
+    match run_opt_stall(progress, ctx.recv_frame_batch(handle, wait_slice)).await {
+      Ok(li) => return Ok(li),
+      Err(Error::Timeout) => {
+        let cur_bytes = telemetry.total_byte();
+        if cur_bytes > last_bytes {
+          last_bytes = cur_bytes;
+          last_active = Instant::now();
+          continue;
+        }
+        if last_active.elapsed() >= wait_to {
+          return Err(Error::Timeout);
+        }
+      }
+      Err(err) => return Err(err),
+    }
+  }
 }
 
 /// Runs one authenticated server-side sync session over an established or
@@ -120,6 +158,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     auth: &auth,
     session: &session,
   };
+  let mut progress: Option<ProgressHandle> = None;
 
   // 3. Main server loop.
   'session: loop {
@@ -135,7 +174,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
         break li;
       }
       if decompress_inflight.is_empty() {
-        match ctx.recv_frame_batch(handle, cfg.io_timeout).await {
+        match recv_server_frame_li(&mut ctx, handle, &conn, &cfg, progress.as_ref()).await {
           Ok(li) => break li,
           Err(Error::UnexpectedEof) => break 'session,
           Err(err) => return Err(err),
@@ -190,19 +229,30 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           selection,
         } => {
           dirty = true;
-          let queued_small = handle_chunk_need(
-            &mut ctx,
-            &peer,
-            cfg.seed_policy,
-            &mut req_stream_map,
-            &mut small_need_li,
-            ChunkNeedReq {
-              req_id,
-              path,
-              expected_root,
-              stream_class,
-              selection,
-            },
+          if progress.is_none() && (cfg.progress || !cfg.stall_timeout.is_zero()) {
+            progress = Some(ProgressHandle::spawn(
+              &conn,
+              0,
+              cfg.progress,
+              cfg.stall_timeout,
+            ));
+          }
+          let queued_small = run_opt_stall(
+            progress.as_ref(),
+            handle_chunk_need(
+              &mut ctx,
+              &peer,
+              cfg.seed_policy,
+              &mut req_stream_map,
+              &mut small_need_li,
+              ChunkNeedReq {
+                req_id,
+                path,
+                expected_root,
+                stream_class,
+                selection,
+              },
+            ),
           )
           .await?;
           if queued_small && idx >= frame_li.len() && small_need_li.len() < 512 {
@@ -387,15 +437,27 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     }
 
     if !small_need_li.is_empty() {
-      flush_small_need(
-        &mut ctx,
-        &conn,
-        high_tx,
-        smooth_tx,
-        small_need_li,
-        &mut next_batch_id,
+      run_opt_stall(
+        progress.as_ref(),
+        flush_small_need(
+          &mut ctx,
+          &conn,
+          high_tx,
+          smooth_tx,
+          small_need_li,
+          &mut next_batch_id,
+        ),
       )
       .await?;
+    }
+
+    if dirty && progress.is_none() && (cfg.progress || !cfg.stall_timeout.is_zero()) {
+      progress = Some(ProgressHandle::spawn(
+        &conn,
+        0,
+        cfg.progress,
+        cfg.stall_timeout,
+      ));
     }
 
     if done_received
@@ -403,6 +465,9 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
       && pending_small_push_set.is_empty()
       && deferred_pack_li.is_empty()
     {
+      if let Some(prog) = progress.take() {
+        prog.finish().await;
+      }
       for entry in ctx.catalog.iter_prefix(&scope.area.path_prefix) {
         if entry.tombstone {
           dirty = true;
@@ -440,6 +505,10 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
       }
       break;
     }
+  }
+
+  if let Some(prog) = progress.take() {
+    prog.finish().await;
   }
 
   let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

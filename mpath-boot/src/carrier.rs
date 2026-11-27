@@ -1,0 +1,78 @@
+use mpath_link::AsyncLink;
+use mpath_obfs::{ObfsKey, ObfsLink};
+use mpath_punch::PunchHost;
+use mpath_qio::{ObfsPunchHost, QioLink, QioPunchHost, QioUdpLink, SlabPage, TcpLink};
+
+/// Carrier adapter parameterizing hole punching and transport setup over
+/// either plain links ([`PlainCarrier`]) or `ihash`-obfuscated links ([`ObfsCarrier`]).
+pub trait BootCarrier: Clone + 'static {
+  type Link: AsyncLink<SlabPage> + 'static;
+  type Host: PunchHost<Buf = SlabPage, Link = Self::Link>;
+
+  fn make_host(&self) -> Self::Host;
+  fn wrap_udp(&self, link: QioUdpLink) -> Self::Link;
+  fn wrap_tcp(&self, link: TcpLink) -> Self::Link;
+}
+
+/// Standard unencrypted `QioLink` carrier used by `msync` and general callers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlainCarrier;
+
+impl BootCarrier for PlainCarrier {
+  type Link = QioLink;
+  type Host = QioPunchHost;
+
+  fn make_host(&self) -> Self::Host {
+    QioPunchHost::new()
+  }
+
+  fn wrap_udp(&self, link: QioUdpLink) -> Self::Link {
+    QioLink::Udp(link)
+  }
+
+  fn wrap_tcp(&self, link: TcpLink) -> Self::Link {
+    QioLink::Tcp(link)
+  }
+}
+
+/// Zero-encryption `ihash` obfuscated carrier used by `bbb` and shared-port mux sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObfsCarrier {
+  key: ObfsKey,
+  dir_client: bool,
+}
+
+impl ObfsCarrier {
+  #[must_use]
+  pub const fn client(key: ObfsKey) -> Self {
+    Self {
+      key,
+      dir_client: true,
+    }
+  }
+
+  #[must_use]
+  pub const fn server(key: ObfsKey) -> Self {
+    Self {
+      key,
+      dir_client: false,
+    }
+  }
+}
+
+impl BootCarrier for ObfsCarrier {
+  type Link = ObfsLink<QioLink, SlabPage>;
+  type Host = ObfsPunchHost;
+
+  fn make_host(&self) -> Self::Host {
+    ObfsPunchHost::new(self.key, self.dir_client)
+  }
+
+  fn wrap_udp(&self, link: QioUdpLink) -> Self::Link {
+    ObfsLink::new(QioLink::Udp(link), self.key, self.dir_client)
+  }
+
+  fn wrap_tcp(&self, link: TcpLink) -> Self::Link {
+    ObfsLink::new(QioLink::Tcp(link), self.key, self.dir_client)
+  }
+}

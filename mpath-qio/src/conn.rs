@@ -70,6 +70,54 @@ impl<L: AsyncLink<SlabPage> + 'static> QioMpPathAdder<L> {
   }
 }
 
+/// Lightweight non-owning telemetry reader for background progress monitors.
+pub struct QioMpTelemetry<L: AsyncLink<SlabPage>> {
+  core: Weak<Core<L>>,
+}
+
+impl<L: AsyncLink<SlabPage>> Clone for QioMpTelemetry<L> {
+  fn clone(&self) -> Self {
+    Self {
+      core: Weak::clone(&self.core),
+    }
+  }
+}
+
+impl<L: AsyncLink<SlabPage> + 'static> QioMpTelemetry<L> {
+  fn sum_path(&self, mut read: impl FnMut(&MpSession, usize) -> u64) -> u64 {
+    self
+      .core
+      .upgrade()
+      .map(|core| {
+        let session = core.session.borrow();
+        (0..session.path_cnt()).fold(0u64, |acc, id| acc.saturating_add(read(&session, id)))
+      })
+      .unwrap_or(0)
+  }
+
+  /// Returns total cumulative ACKed TX bytes across all live paths.
+  #[must_use]
+  pub fn path_delivered_total(&self) -> u64 {
+    self.sum_path(|session, id| session.path_delivered(id))
+  }
+
+  /// Returns total accepted inbound payload bytes across all live paths.
+  #[must_use]
+  pub fn path_rx_total(&self) -> u64 {
+    self.sum_path(|session, id| session.path_rx_byte(id))
+  }
+
+  /// Returns combined delivered TX + accepted RX payload bytes in a single lock pass.
+  #[must_use]
+  pub fn total_byte(&self) -> u64 {
+    self.sum_path(|session, id| {
+      session
+        .path_delivered(id)
+        .saturating_add(session.path_rx_byte(id))
+    })
+  }
+}
+
 /// Connection handle; the driver task keeps running until closed.
 pub struct QioMpConn<L: AsyncLink<SlabPage>> {
   handle: MpShardHandle,
@@ -206,6 +254,14 @@ impl<L: AsyncLink<SlabPage> + 'static> QioMpConn<L> {
           .collect()
       })
       .unwrap_or_default()
+  }
+
+  /// Returns a non-owning telemetry reader usable inside detached tasks.
+  #[must_use]
+  pub fn telemetry(&self) -> QioMpTelemetry<L> {
+    QioMpTelemetry {
+      core: Weak::clone(&self.core),
+    }
   }
 
   /// Waits until the handshake completes, bounded by `dur`.

@@ -10,14 +10,17 @@ use mpath_core::StreamClass;
 use mpath_link::AsyncLink;
 use mpath_qio::{QioMpConn, SlabPage};
 use plan::plan_sync;
-pub(crate) use transfer::{decompress_manifest, map_remote_error};
+pub(crate) use transfer::{decompress_manifest, map_remote_error, transfer_io_timeout};
 use transfer::{execute_pull, execute_push};
 
 use crate::{
   Error, Result,
   auth::SyncAuth,
   catalog::CatalogEntry,
-  engine::{SyncConfig, SyncStats, common::TransferCtx},
+  engine::{
+    SyncConfig, SyncStats,
+    common::{ProgressHandle, TransferCtx},
+  },
   ignore::IgnoreConfig,
   model::{AreaSlice, Path as WillowPath},
   pipeline::{ComputePool, is_valid_sync_rel},
@@ -297,8 +300,34 @@ pub async fn run_client_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     }
     (file_cnt, logical_byte_cnt, root_digest)
   } else {
-    execute_pull(&mut ctx, &conn, ctrl_tx, &cfg, local_subspace, &mut plan).await?;
-    let totals = execute_push(&mut ctx, &conn, ctrl_tx, high_tx, &cfg, &scope, &plan).await?;
+    let mut progress = if cfg.progress || !cfg.stall_timeout.is_zero() {
+      Some(ProgressHandle::spawn(
+        &conn,
+        plan.planned_byte_cnt(),
+        cfg.progress,
+        cfg.stall_timeout,
+      ))
+    } else {
+      None
+    };
+    let totals = match progress {
+      Some(ref prog) => {
+        prog
+          .race_stall(async {
+            execute_pull(&mut ctx, &conn, ctrl_tx, &cfg, local_subspace, &mut plan).await?;
+            execute_push(&mut ctx, &conn, ctrl_tx, high_tx, &cfg, &scope, &plan).await
+          })
+          .await
+      }
+      None => {
+        execute_pull(&mut ctx, &conn, ctrl_tx, &cfg, local_subspace, &mut plan).await?;
+        execute_push(&mut ctx, &conn, ctrl_tx, high_tx, &cfg, &scope, &plan).await
+      }
+    };
+    if let Some(prog) = progress.take() {
+      prog.finish().await;
+    }
+    let totals = totals?;
     ctx.save_local_state().await?;
     totals
   };

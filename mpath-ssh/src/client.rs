@@ -1,22 +1,25 @@
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
-  future::poll_fn,
-  net::{IpAddr, SocketAddr, ToSocketAddrs},
+  future::{Future, poll_fn},
+  net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
+  pin::Pin,
   rc::Rc,
   task::{Poll, Waker},
 };
 
 use qio::{
+  buf::{AsyncReadRent, WriteRentExt},
   dns::{self, DnsCfg, Resolver, interleave_addr_li, race_connect, race_resolve},
   net::{NetCore, try_current_net_core},
-  tcp::TcpStream,
+  spawn_local,
+  tcp::{TcpListener, TcpStream},
 };
 
 use crate::{
   Error, Result,
   auth::{SshAuthConfig, authenticate},
-  config::SshTarget,
+  config::{SshTarget, parse_jump_spec},
   kex::perform_kex,
   transport::{SshRx, SshRxLock, SshTransport, SshTxLock},
   wire::{SshBuf, SshReader},
@@ -117,10 +120,68 @@ pub struct SshClient {
 }
 
 impl SshClient {
-  /// Connects over `qio::tcp::TcpStream`, completes KEX/host-key check, and authenticates.
+  /// Connects over `qio::tcp::TcpStream` (honoring any `ProxyJump` hops), completes KEX/host-key check,
+  /// and authenticates.
   pub async fn connect(target: &SshTarget, auth: &SshAuthConfig) -> Result<Self> {
-    let stream = connect_tcp(&target.hostname, target.port).await?;
-    Self::connect_stream(stream, target, auth).await
+    Self::connect_with_depth(target, auth, 0).await
+  }
+
+  fn connect_with_depth<'a>(
+    target: &'a SshTarget,
+    auth: &'a SshAuthConfig,
+    depth: usize,
+  ) -> Pin<Box<dyn Future<Output = Result<Self>> + 'a>> {
+    Box::pin(async move {
+      if depth > 8 {
+        return Err(Error::Config("ssh ProxyJump chain exceeded 8 hops".into()));
+      }
+      if target.proxy_jump_li.is_empty() {
+        let stream = connect_tcp(&target.hostname, target.port).await?;
+        return Self::connect_stream(stream, target, auth).await;
+      }
+
+      let mut jump_iter = target.proxy_jump_li.iter();
+      let first_spec = jump_iter
+        .next()
+        .ok_or_else(|| Error::Config("empty ProxyJump list".into()))?;
+      let (j_user, j_host, j_port) = parse_jump_spec(first_spec);
+      let first_target = SshTarget::resolve(
+        &j_host,
+        j_user.as_deref(),
+        j_port,
+        None,
+        Some(target.host_key_policy),
+      );
+      let mut cur_jump = Rc::new(Self::connect_with_depth(&first_target, auth, depth + 1).await?);
+
+      for hop_spec in jump_iter {
+        let (h_user, h_host, h_port) = parse_jump_spec(hop_spec);
+        let hop_target = SshTarget::resolve(
+          &h_host,
+          h_user.as_deref(),
+          h_port,
+          None,
+          Some(target.host_key_policy),
+        );
+        let stream = bridge_direct_tcpip(cur_jump, &hop_target.hostname, hop_target.port).await?;
+        let peer_ip = hop_target.hostname.parse::<IpAddr>().unwrap_or_else(|_| {
+          first_target
+            .hostname
+            .parse::<IpAddr>()
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        });
+        cur_jump =
+          Rc::new(Self::connect_stream_with_peer_ip(stream, peer_ip, &hop_target, auth).await?);
+      }
+
+      let target_stream =
+        bridge_direct_tcpip(Rc::clone(&cur_jump), &target.hostname, target.port).await?;
+      let peer_ip = target
+        .hostname
+        .parse::<IpAddr>()
+        .unwrap_or_else(|_| cur_jump.remote_ip());
+      Self::connect_stream_with_peer_ip(target_stream, peer_ip, target, auth).await
+    })
   }
 
   /// Handshakes over an already-connected `qio::tcp::TcpStream`.
@@ -130,8 +191,7 @@ impl SshClient {
     auth: &SshAuthConfig,
   ) -> Result<Self> {
     let mut transport = SshTransport::new(stream)?;
-    perform_kex(&mut transport, target).await?;
-    authenticate(&mut transport, target, auth).await?;
+    Self::finish_handshake(&mut transport, target, auth).await?;
     let (rx, tx, remote_ip, _session_id) = transport.split();
     Ok(Self {
       rx,
@@ -139,6 +199,109 @@ impl SshClient {
       remote_ip,
       next_chan_id: Cell::new(0),
     })
+  }
+
+  /// Handshakes over a pre-connected/tunneled `TcpStream` while preserving the logical target IP.
+  pub async fn connect_stream_with_peer_ip(
+    stream: TcpStream,
+    peer_ip: IpAddr,
+    target: &SshTarget,
+    auth: &SshAuthConfig,
+  ) -> Result<Self> {
+    let mut transport = SshTransport::new_with_peer_ip(stream, peer_ip);
+    Self::finish_handshake(&mut transport, target, auth).await?;
+    let (rx, tx, remote_ip, _session_id) = transport.split();
+    Ok(Self {
+      rx,
+      tx,
+      remote_ip,
+      next_chan_id: Cell::new(0),
+    })
+  }
+
+  async fn finish_handshake(
+    transport: &mut SshTransport,
+    target: &SshTarget,
+    auth: &SshAuthConfig,
+  ) -> Result<()> {
+    perform_kex(transport, target).await?;
+    authenticate(transport, target, auth).await
+  }
+
+  /// Opens an RFC 4254 §7.2 `"direct-tcpip"` forwarding channel towards `dst_host:dst_port`.
+  pub async fn open_direct_tcpip(&self, dst_host: &str, dst_port: u16) -> Result<SshExecChannel> {
+    let local_id = self.next_chan_id.get();
+    self.next_chan_id.set(local_id.wrapping_add(1));
+    let mut open = SshBuf::with_msg(SSH_MSG_CHANNEL_OPEN);
+    open.str("direct-tcpip");
+    open.u32(local_id);
+    open.u32(INIT_WINDOW_BYTE);
+    open.u32(MAX_PACKET_BYTE);
+    open.str(dst_host);
+    open.u32(u32::from(dst_port));
+    open.str("127.0.0.1");
+    open.u32(0);
+    {
+      let mut tx = self.tx.lock().await;
+      tx.send_packet(open.as_slice()).await?;
+    }
+
+    let (remote_id, remote_win, remote_max_pkt) = loop {
+      let pkt = recv_non_conn_packet(&self.rx, &self.tx).await?;
+      match pkt.first().copied() {
+        Some(SSH_MSG_CHANNEL_OPEN_CONFIRMATION) => {
+          let mut r = SshReader::new(&pkt[1..]);
+          let rec_id = r.u32()?;
+          if rec_id != local_id {
+            continue;
+          }
+          let sender_id = r.u32()?;
+          let init_win = r.u32()?;
+          let max_pkt = r.u32()?;
+          break (sender_id, init_win, max_pkt.max(1024));
+        }
+        Some(SSH_MSG_CHANNEL_OPEN_FAILURE) => {
+          let mut r = SshReader::new(&pkt[1..]);
+          let rec_id = r.u32()?;
+          if rec_id != local_id {
+            continue;
+          }
+          let code = r.u32()?;
+          let desc = r.str().unwrap_or("direct-tcpip rejected").to_string();
+          return Err(Error::ChannelRejected { code, desc });
+        }
+        _ => continue,
+      }
+    };
+
+    let state = Rc::new(RefCell::new(ChanState {
+      remote_win,
+      eof: false,
+      closed: false,
+      sent_eof: false,
+      sent_close: false,
+      exit_status: None,
+      stderr: String::new(),
+      win_waiter_li: VecDeque::new(),
+    }));
+    let reader = SshExecReader {
+      rx: self.rx.clone(),
+      tx: self.tx.clone(),
+      remote_ip: self.remote_ip,
+      local_id,
+      remote_id,
+      local_win: INIT_WINDOW_BYTE,
+      state: Rc::clone(&state),
+    };
+    let writer = SshExecWriter {
+      rx: self.rx.clone(),
+      tx: self.tx.clone(),
+      local_id,
+      remote_id,
+      remote_max_pkt,
+      state,
+    };
+    Ok(SshExecChannel { reader, writer })
   }
 
   /// Resolved peer IP address of the underlying TCP connection.
@@ -513,6 +676,57 @@ impl SshExecChannel {
   pub(crate) fn split(self) -> (SshExecReader, SshExecWriter) {
     (self.reader, self.writer)
   }
+}
+
+async fn bridge_direct_tcpip(
+  jump: Rc<SshClient>,
+  dst_host: &str,
+  dst_port: u16,
+) -> Result<TcpStream> {
+  let core = try_current_net_core()
+    .ok_or_else(|| Error::Protocol("ProxyJump requires a qio Runtime".into()))?;
+  let direct_chan = jump.open_direct_tcpip(dst_host, dst_port).await?;
+  let listener = TcpListener::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))?;
+  let bridge_addr = listener.local_addr()?;
+  let (mut chan_rd, mut chan_wr) = direct_chan.split();
+  spawn_local(async move {
+    let Ok((srv_stream, _)) = listener.accept().await else {
+      return;
+    };
+    let _ = srv_stream.set_nodelay(true);
+    let (mut tcp_rd, mut tcp_wr) = srv_stream.into_split();
+    let t_tx = spawn_local(async move {
+      let mut buf = vec![0u8; 16 * 1024];
+      loop {
+        let (res, b) = AsyncReadRent::read(&mut tcp_rd, buf).await;
+        buf = b;
+        let Ok(n) = res else {
+          break;
+        };
+        if n == 0 {
+          let _ = chan_wr.send_eof().await;
+          break;
+        }
+        if chan_wr.write_stdin(&buf[..n]).await.is_err() {
+          break;
+        }
+      }
+      let _ = chan_wr.close().await;
+    });
+    let t_rx = spawn_local(async move {
+      while let Ok(Some(chunk)) = chan_rd.read_stdout_chunk().await {
+        let (res, _) = tcp_wr.write_all(chunk).await;
+        if res.is_err() {
+          break;
+        }
+      }
+    });
+    let _ = t_tx.await;
+    let _ = t_rx.await;
+    drop(jump);
+  })
+  .detach();
+  Ok(TcpStream::connect(core, bridge_addr).await?)
 }
 
 async fn dispatch_channel_pkt(

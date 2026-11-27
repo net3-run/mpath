@@ -93,7 +93,8 @@ const corpusPy = (corpus_dir, src_msync, src_core) =>
         120000
       )
     }
-    const [s1_sha, s2_sha, s3_sha, s4_sha, s5_sha] = await Promise.all([
+    const [corpus_sha, s1_sha, s2_sha, s3_sha, s4_sha, s5_sha] = await Promise.all([
+      treeSha256(local_host, corpus_dir),
       fileSha256(local_host, corpus_dir + '/s1_incomp.tar.xz'),
       fileSha256(local_host, corpus_dir + '/s2_comp.tar'),
       treeSha256(local_host, corpus_dir + '/s3_many_small'),
@@ -103,6 +104,7 @@ const corpusPy = (corpus_dir, src_msync, src_core) =>
     return {
       corpus_dir,
       bundle_path,
+      corpus_sha,
       digest_map: {
         s1_xz: s1_sha,
         s2_tar: s2_sha,

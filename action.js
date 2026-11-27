@@ -6,8 +6,15 @@ export const test = {
     'mpath-ctl',
     'mpath-link',
     'mpath-nat',
+    'mpath-obfs',
     'mpath-punch',
-    'mpath-sim'
+    'mpath-qio',
+    'mpath-boot',
+    'mpath-ssh',
+    'mpath-sim',
+    'msync',
+    'bbb-term',
+    'bbb'
   ]
 }
 

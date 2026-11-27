@@ -12,7 +12,6 @@ homepage.workspace = true
 [dependencies]
 bytes = "1.12.2"
 clap_args = { version = "0.1.9", features = ["macro"] }
-ihash.workspace = true
 log = "0.4.35"
 log_init = "0.1.40"
 mpath-boot = { version = "0.1.0", path = "../mpath-boot" }
@@ -33,6 +32,10 @@ bbb-term = { version = "0.1.0", path = "../bbb-term" }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "cli_helper"
+harness = false
 
 [dev-dependencies]
 aes-gcm = "0.10.3"

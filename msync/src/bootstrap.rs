@@ -2,25 +2,20 @@ use std::{
   env, fs,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
   path::{Component, Path as FsPath, PathBuf},
+  time::Duration,
 };
 
 use autozstd::Level;
 use mpath_boot::{
-  CLIENT_GLARE_NONCE, MSG_TCP_PUNCH_REQ, SERVER_GLARE_NONCE, accept_server_tcp,
-  bind_multi_lane_udp_pool, client_tcp_punch, dial_server_tcp, inject_hint_into_profile,
-  local_port_li, prepare_dual_stack_punch, recv_ctl_kind, run_dual_udp_negotiation,
-  server_tcp_punch,
+  BootCfg, CLIENT_GLARE_NONCE, PeerBootSpec, PlainCarrier, bind_multi_lane_udp_pool,
+  boot_client_p2p, boot_server_p2p, local_port_li, prepare_dual_stack_punch, recv_ctl_kind,
 };
 use mpath_cc::CongestionMode;
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, decode_vec_bounded,
   encode_slice,
 };
-use mpath_core::Role;
 use mpath_ctl::{ControlChannel, ControlMsg, decode_payload, encode_payload_vec};
-use mpath_pubip::is_public_ip;
-use mpath_punch::{Either, select2};
-use mpath_qio::QioMpConn;
 use qio::{net::current_net_core, tcp::TcpListener};
 
 use crate::{
@@ -37,8 +32,6 @@ use crate::{
 pub const MSG_SYNC_SETUP: u16 = 0x8100;
 /// Control message confirming bound UDP/TCP ports from the server side.
 pub const MSG_SYNC_SETUP_ACK: u16 = 0x8101;
-/// Client asks the server to enter synchronized TCP simultaneous open.
-pub const MSG_SYNC_TCP_PUNCH_REQ: u16 = MSG_TCP_PUNCH_REQ;
 
 const MAX_EXCLUDE_RULE_CNT: usize = 1024;
 const DOMAIN_PUNCH_TOKEN: &str = "mpath/sync-punch-token/v1";
@@ -257,7 +250,8 @@ fn normalize_lexical(path: &FsPath) -> Result<PathBuf> {
   let mut out = PathBuf::new();
   for comp in path.components() {
     match comp {
-      Component::Prefix(_) | Component::ParentDir => return Err(Error::PathEscape),
+      Component::ParentDir => return Err(Error::PathEscape),
+      Component::Prefix(prefix) => out.push(prefix.as_os_str()),
       Component::RootDir => out.push(comp.as_os_str()),
       Component::CurDir => {}
       Component::Normal(seg) => out.push(seg),
@@ -297,8 +291,14 @@ pub fn resolve_server_root(base_root: &FsPath, requested: &str) -> Result<PathBu
   let expanded = expand_tilde(requested)?;
   if expanded
     .components()
-    .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+    .any(|c| matches!(c, Component::ParentDir))
   {
+    return Err(Error::PathEscape);
+  }
+  let has_prefix = expanded
+    .components()
+    .any(|c| matches!(c, Component::Prefix(_)));
+  if (expanded.has_root() || has_prefix) && !expanded.is_absolute() {
     return Err(Error::PathEscape);
   }
 
@@ -309,7 +309,8 @@ pub fn resolve_server_root(base_root: &FsPath, requested: &str) -> Result<PathBu
     if norm_req.starts_with(&norm_base) {
       norm_req
     } else if let Some(ref cbase) = canon_base
-      && norm_req.starts_with(cbase)
+      && (norm_req.starts_with(cbase)
+        || canonicalize_deepest_ancestor(&norm_req).is_some_and(|anc| anc.starts_with(cbase)))
     {
       norm_req
     } else {
@@ -370,54 +371,34 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
   let port_cnt = usize::from(req.port_cnt).clamp(1, MAX_UDP_PORT_CNT);
   let tcp_cnt = usize::from(req.tcp_conn_cnt).clamp(1, MAX_TCP_CONN_CNT);
   let tok = punch_session_token(&req.secret);
-  let (path_li, punch_race) = if req.tcp_only {
-    (None, None)
+  let expected_tok = derive_key(DOMAIN_TCP_AUTH, &req.secret);
+  apply_setup_req(&mut cfg, &req)?;
+
+  let prep_opt = if req.tcp_only {
+    None
   } else {
     let hint_ip = peer_ip.or(req.peer_visible_ip);
     let pool = bind_multi_lane_udp_pool(false, port_cnt, hint_ip)?;
-    let prep = prepare_dual_stack_punch(pool, CLIENT_GLARE_NONCE, hint_ip).await;
-    run_dual_udp_negotiation(
-      ctl,
-      prep,
-      peer_ip.map(|ip| (ip, ack.udp_port_li.as_slice())),
-      tok,
-      cfg.io_timeout,
-    )
-    .await?
+    Some(prepare_dual_stack_punch(pool, CLIENT_GLARE_NONCE, hint_ip).await)
   };
-
-  let final_path_li = match path_li {
-    Some(found) => found,
-    None => {
-      let Some(rip) = peer_ip else {
-        return Err(Error::Protocol);
-      };
-      if ack.tcp_port == 0 {
-        return Err(Error::Timeout);
-      }
-      let expected_tok = derive_key(DOMAIN_TCP_AUTH, &req.secret);
-      match dial_server_tcp(
-        SocketAddr::new(rip, ack.tcp_port),
-        tcp_cnt,
-        cfg.io_timeout,
-        expected_tok,
-      )
-      .await
-      {
-        Ok(found) => found,
-        Err(_) => client_tcp_punch(ctl, rip, ack.tcp_port, tok, cfg.io_timeout).await?,
-      }
-    }
+  let boot_cfg = BootCfg {
+    port_cnt,
+    tcp_conn_cnt: tcp_cnt,
+    tcp_only: req.tcp_only,
+    io_timeout: cfg.io_timeout,
+    udp_punch_timeout: Duration::from_millis(2500),
+    mp_cfg: cfg.mp.clone(),
   };
-
-  apply_setup_req(&mut cfg, &req)?;
-
-  let conn = QioMpConn::from_punched(Role::Client, final_path_li, cfg.mp.clone())?;
-  let _punch_race_guard = punch_race;
-  if let Some(ref race) = _punch_race_guard {
-    race.attach_conn(&conn);
-  }
+  let peer = PeerBootSpec {
+    peer_ip,
+    peer_udp_port_li: ack.udp_port_li,
+    peer_tcp_port: ack.tcp_port,
+    session_token: tok,
+    tcp_auth_tok: expected_tok,
+  };
+  let boot = boot_client_p2p(ctl, PlainCarrier, prep_opt, &peer, &boot_cfg).await?;
   let auth = StandaloneSecretAuth::from_raw_secret(req.secret, b"msync-client");
+  let (conn, _race_guard, _) = boot.into_parts();
   run_client_conn(conn, cfg, auth).await
 }
 
@@ -498,120 +479,33 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
     .await?;
 
   let tok = punch_session_token(&req.secret);
-  let (path_li, punch_race) = if req.tcp_only {
-    (None, None)
-  } else {
-    let mut prep = prepare_dual_stack_punch(pool, SERVER_GLARE_NONCE, req.peer_visible_ip).await;
-    if let Some(vis_ip) = req.peer_visible_ip {
-      if is_public_ip(vis_ip) || vis_ip.is_loopback() {
-        let port_li = match vis_ip {
-          IpAddr::V4(_) => local_port_li(&prep.pub_v4_li),
-          IpAddr::V6(_) => local_port_li(&prep.pub_v6_li),
-        };
-        let prof = match vis_ip {
-          IpAddr::V4(_) => &mut prep.local_prof.v4,
-          IpAddr::V6(_) => &mut prep.local_prof.v6,
-        };
-        inject_hint_into_profile(prof, vis_ip, &port_li, SERVER_GLARE_NONCE, 90, true);
-      } else {
-        let port_li = match vis_ip {
-          IpAddr::V4(_) => local_port_li(&prep.priv_v4_li),
-          IpAddr::V6(_) => local_port_li(&prep.priv_v6_li),
-        };
-        let prof = match vis_ip {
-          IpAddr::V4(_) => &mut prep.local_prof.private_v4,
-          IpAddr::V6(_) => &mut prep.local_prof.private_v6,
-        };
-        inject_hint_into_profile(prof, vis_ip, &port_li, SERVER_GLARE_NONCE, 100, false);
-      }
-    }
-    run_dual_udp_negotiation(ctl, prep, None, tok, base_cfg.io_timeout).await?
+  let expected_tok = derive_key(DOMAIN_TCP_AUTH, &req.secret);
+  let tcp_cnt = base_cfg.tcp_conn_cnt.clamp(1, MAX_TCP_CONN_CNT);
+  let boot_cfg = BootCfg {
+    port_cnt: base_cfg.port_cnt,
+    tcp_conn_cnt: tcp_cnt,
+    tcp_only: req.tcp_only,
+    io_timeout: base_cfg.io_timeout,
+    udp_punch_timeout: Duration::from_millis(2500),
+    mp_cfg: base_cfg.mp.clone(),
   };
-
-  let final_path_li = match path_li {
-    Some(found) => found,
-    None => {
-      let expected_tok = derive_key(DOMAIN_TCP_AUTH, &req.secret);
-      let tcp_cnt = base_cfg.tcp_conn_cnt.clamp(1, MAX_TCP_CONN_CNT);
-      let direct_fut = accept_server_tcp(tcp_listener, tcp_cnt, base_cfg.io_timeout, expected_tok);
-      let req_fut = recv_ctl_kind(ctl, MSG_SYNC_TCP_PUNCH_REQ, base_cfg.io_timeout);
-      match select2(direct_fut, req_fut).await {
-        Either::Left(res) => res?,
-        Either::Right(req_res) => {
-          req_res?;
-          let peer_ip = req
-            .peer_visible_ip
-            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-          server_tcp_punch(ctl, peer_ip, tok, base_cfg.io_timeout).await?
-        }
-      }
-    }
+  let peer = PeerBootSpec {
+    peer_ip: req.peer_visible_ip,
+    peer_udp_port_li: Vec::new(),
+    peer_tcp_port: 0,
+    session_token: tok,
+    tcp_auth_tok: expected_tok,
   };
-
-  let conn = QioMpConn::from_punched(Role::Server, final_path_li, base_cfg.mp.clone())?;
-  if let Some(race) = punch_race {
-    race.attach_conn(&conn);
-  }
+  let boot = boot_server_p2p(
+    ctl,
+    PlainCarrier,
+    (!req.tcp_only).then_some(pool),
+    tcp_listener,
+    &peer,
+    &boot_cfg,
+  )
+  .await?;
   let auth = StandaloneSecretAuth::from_raw_secret(req.secret, b"msync-server");
+  let (conn, _race_guard, _) = boot.into_parts();
   serve_conn(conn, base_cfg, auth).await
-}
-
-#[cfg(test)]
-mod tests {
-  use std::net::Ipv4Addr;
-
-  use mpath_boot::{
-    OVERLAY_INITIAL_MTU, bind_pool_best_effort, build_private_v4_profile_ports,
-    build_private_v6_profile_ports,
-  };
-  use mpath_link::{AsyncLink, LinkAddr};
-  use qio::Runtime;
-
-  use super::*;
-
-  #[test]
-  fn private_profiles_and_loopback_fast_path_stay_separate() -> Result<()> {
-    Runtime::new()?.block_on(async {
-      let lo: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-      let lo_pool = bind_multi_lane_udp_pool(false, 1, Some(lo))?;
-      let lo_prep = prepare_dual_stack_punch(lo_pool, 7, Some(lo)).await;
-      assert!(lo_prep.local_prof.v4.is_some());
-      assert!(lo_prep.local_prof.v6.is_none());
-      assert!(lo_prep.local_prof.private_v4.is_none());
-      assert!(lo_prep.local_prof.private_v6.is_none());
-
-      let v4_li = bind_pool_best_effort(IpAddr::V4(Ipv4Addr::LOCALHOST), 1, OVERLAY_INITIAL_MTU);
-      assert_eq!(v4_li[0].meta().mtu, OVERLAY_INITIAL_MTU);
-      let ov4 = Ipv4Addr::new(100, 64, 10, 2);
-      let lan4 = Ipv4Addr::new(192, 168, 1, 50);
-      let pub4_hint = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
-      let p4 =
-        build_private_v4_profile_ports(&local_port_li(&v4_li), &[ov4], &[lan4], Some(pub4_hint), 9)
-          .ok_or(Error::Protocol)?;
-      assert_eq!(p4.candidate_li.len(), 2);
-      let port = v4_li[0]
-        .local()
-        .to_socket_addr()
-        .map_err(|_| Error::Protocol)?
-        .port();
-      assert_eq!(
-        p4.candidate_li[0].addr,
-        LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V4(ov4), port))
-      );
-      assert_eq!(
-        p4.candidate_li[1].addr,
-        LinkAddr::from_socket_addr(SocketAddr::new(IpAddr::V4(lan4), port))
-      );
-
-      let v6_li = bind_pool_best_effort(IpAddr::V6(Ipv6Addr::LOCALHOST), 1, OVERLAY_INITIAL_MTU);
-      if let Some(link6) = v6_li.first() {
-        assert_eq!(link6.meta().mtu, OVERLAY_INITIAL_MTU);
-        let ov6 = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
-        let p6 = build_private_v6_profile_ports(&local_port_li(&v6_li), &[ov6], None, 11)
-          .ok_or(Error::Protocol)?;
-        assert_eq!(p6.candidate_li.len(), 1);
-      }
-      Ok(())
-    })
-  }
 }

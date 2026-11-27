@@ -16,8 +16,17 @@ use qio::{JoinHandle, spawn_local, sync::Notify, time::sleep};
 use crate::{Error, Result};
 
 const PROGRESS_TICK: Duration = Duration::from_secs(1);
+const MIN_DT_SECS: f64 = 0.001;
 const EWMA_ALPHA: f64 = 0.35;
 const EWMA_IDLE_DECAY: f64 = 0.85;
+const BYTES_PER_KIB: u64 = 1024;
+const BYTES_PER_MIB: u64 = BYTES_PER_KIB * BYTES_PER_KIB;
+const BYTES_PER_GIB: u64 = BYTES_PER_MIB * BYTES_PER_KIB;
+const BITS_PER_BYTE: f64 = 8.0;
+const MEGABIT_DIVISOR: f64 = 1_000_000.0;
+const SECS_PER_MIN: u64 = 60;
+const SECS_PER_HOUR: u64 = 3600;
+const LINE_BUF_CAP: usize = 128;
 
 /// Snapshot rendered onto each 1-second non-interactive or `-P` progress line.
 #[derive(Clone, Copy, Debug)]
@@ -59,12 +68,13 @@ impl ProgressHandle {
       stalled: Cell::new(None),
       printed_tty: Cell::new(false),
     });
-    let conn_bg = conn.clone();
+    let telemetry = conn.telemetry();
     let bg_inner = Rc::clone(&inner);
     let is_tty = io::stderr().is_terminal();
 
     let task = spawn_local(async move {
-      let mut prev_bytes = measure_net_bytes(&conn_bg);
+      let base_bytes = telemetry.total_byte();
+      let mut prev_bytes = 0u64;
       let mut prev_at = Instant::now();
       let mut last_progress = prev_at;
       let mut ewma_bps = 0.0f64;
@@ -74,10 +84,13 @@ impl ProgressHandle {
           break;
         }
         let now = Instant::now();
-        let dt_secs = now.saturating_duration_since(prev_at).as_secs_f64().max(0.001);
+        let dt_secs = now
+          .saturating_duration_since(prev_at)
+          .as_secs_f64()
+          .max(MIN_DT_SECS);
         prev_at = now;
 
-        let net_bytes = measure_net_bytes(&conn_bg);
+        let net_bytes = telemetry.total_byte().saturating_sub(base_bytes);
         let delta = net_bytes.saturating_sub(prev_bytes);
         prev_bytes = net_bytes;
 
@@ -114,7 +127,7 @@ impl ProgressHandle {
         if !stall_timeout.is_zero() && idle >= stall_timeout {
           flush_tty_newline(&bg_inner);
           bg_inner.stalled.set(Some((idle.as_secs(), net_bytes)));
-          bg_inner.stall_notify.notify_waiters();
+          bg_inner.stall_notify.notify_waiter_li();
           break;
         }
       }
@@ -169,7 +182,7 @@ impl ProgressHandle {
 
   fn signal_stop(&self) {
     self.inner.stopped.set(true);
-    self.inner.stop_notify.notify_waiters();
+    self.inner.stop_notify.notify_waiter_li();
   }
 }
 
@@ -181,10 +194,7 @@ impl Drop for ProgressHandle {
 }
 
 /// Runs `fut` with optional stall watchdog protection.
-pub(crate) async fn run_opt_stall<F, T>(
-  progress: Option<&ProgressHandle>,
-  fut: F,
-) -> Result<T>
+pub(crate) async fn run_opt_stall<F, T>(progress: Option<&ProgressHandle>, fut: F) -> Result<T>
 where
   F: Future<Output = Result<T>>,
 {
@@ -192,12 +202,6 @@ where
     Some(handle) => handle.race_stall(fut).await,
     None => fut.await,
   }
-}
-
-fn measure_net_bytes<L: AsyncLink<SlabPage> + 'static>(conn: &QioMpConn<L>) -> u64 {
-  let tx: u64 = conn.path_delivered_li().into_iter().sum();
-  let rx: u64 = conn.path_rx_byte_li().into_iter().sum();
-  tx.saturating_add(rx)
 }
 
 async fn wait_tick_or_stop(tick: Duration, inner: &ProgressInner) -> bool {
@@ -237,30 +241,31 @@ fn flush_tty_newline(inner: &ProgressInner) {
 /// Formats byte counts cleanly for progress output.
 #[must_use]
 pub(crate) fn format_bytes(bytes: u64) -> String {
-  const KIB: f64 = 1024.0;
-  const MIB: f64 = KIB * 1024.0;
-  const GIB: f64 = MIB * 1024.0;
   let val = bytes as f64;
-  if bytes < 1024 {
+  if bytes < BYTES_PER_KIB {
     format!("{bytes} B")
-  } else if bytes < 1024 * 1024 {
-    format!("{:.1} KiB", val / KIB)
-  } else if bytes < 1024 * 1024 * 1024 {
-    format!("{:.2} MiB", val / MIB)
+  } else if bytes < BYTES_PER_MIB {
+    format!("{:.1} KiB", val / BYTES_PER_KIB as f64)
+  } else if bytes < BYTES_PER_GIB {
+    format!("{:.2} MiB", val / BYTES_PER_MIB as f64)
   } else {
-    format!("{:.2} GiB", val / GIB)
+    format!("{:.2} GiB", val / BYTES_PER_GIB as f64)
   }
 }
 
 /// Formats ETA seconds into compact `s`, `m:ss`, or `h:mm` strings.
 #[must_use]
 pub(crate) fn format_eta(secs: u64) -> String {
-  if secs < 60 {
+  if secs < SECS_PER_MIN {
     format!("{secs}s")
-  } else if secs < 3600 {
-    format!("{}m{:02}s", secs / 60, secs % 60)
+  } else if secs < SECS_PER_HOUR {
+    format!("{}m{:02}s", secs / SECS_PER_MIN, secs % SECS_PER_MIN)
   } else {
-    format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    format!(
+      "{}h{:02}m",
+      secs / SECS_PER_HOUR,
+      (secs % SECS_PER_HOUR) / SECS_PER_MIN
+    )
   }
 }
 
@@ -269,10 +274,10 @@ pub(crate) fn format_eta(secs: u64) -> String {
 pub(crate) fn format_progress_line(sample: &ProgressSample, stall_timeout: Duration) -> String {
   let transferred = format_bytes(sample.transferred_bytes);
   let delta = format_bytes(sample.delta_bytes);
-  let mbps = (sample.speed_bytes_per_sec * 8.0) / 1_000_000.0;
-  let mibs = sample.speed_bytes_per_sec / (1024.0 * 1024.0);
+  let mbps = (sample.speed_bytes_per_sec * BITS_PER_BYTE) / MEGABIT_DIVISOR;
+  let mibs = sample.speed_bytes_per_sec / BYTES_PER_MIB as f64;
 
-  let mut out = String::with_capacity(128);
+  let mut out = String::with_capacity(LINE_BUF_CAP);
   if sample.planned_bytes > 0 {
     let total = format_bytes(sample.planned_bytes);
     let _ = write!(out, "[msync] transferred={transferred} / {total}");

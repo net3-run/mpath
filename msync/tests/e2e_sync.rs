@@ -1,6 +1,6 @@
 use std::{
   cell::Cell,
-  env::temp_dir,
+  env::{temp_dir, var_os},
   fs,
   io::{BufRead, BufReader, Error as IoError, ErrorKind, Read, Write},
   net::{
@@ -23,7 +23,9 @@ use aok::{OK, Void, anyhow};
 use mpath_cc::CongestionMode;
 use mpath_codec::{Decode, Encode, Reader, Writer};
 use mpath_ctl::{ControlChannel, ControlMsg, Error as CtlError, PeerEndpoint};
-use mpath_ssh::{CipherKind, HostKeyPolicy, SshAuthConfig, SshTarget, StdioControlChannel};
+use mpath_ssh::{
+  CipherKind, HostKeyPolicy, RequestTty, SshAuthConfig, SshTarget, StdioControlChannel,
+};
 use msync::{
   ConflictPolicy, Result as MsyncResult, SyncConfig, SyncMode, SyncSetupReq, SyncStats,
   bootstrap_client_over_ctl, bootstrap_server_over_ctl,
@@ -382,6 +384,9 @@ fn make_varied_payload(total: usize, seed: u64) -> Vec<u8> {
 #[test]
 fn binary_serve_once_push_pull_sync_and_json_output() -> Void {
   let bin = env!("CARGO_BIN_EXE_msync");
+  if var_os("CARGO").is_none() && !Path::new(bin).is_file() {
+    return OK;
+  }
   let srv_dir = TempDir::new("bin-srv")?;
   let push_dir = TempDir::new("bin-push")?;
   let pull_dir = TempDir::new("bin-pull")?;
@@ -1383,6 +1388,8 @@ fn ssh_control_plane_e2e_sync_and_missing_bin_hint() -> Void {
       identity_li: Vec::new(),
       host_key_policy: HostKeyPolicy::Insecure,
       known_hosts_path: None,
+      proxy_jump_li: Vec::new(),
+      request_tty: RequestTty::Auto,
     };
     let mut auth = SshAuthConfig::default();
     auth.inline_key_li = vec![client_pem.clone()];

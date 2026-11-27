@@ -1,5 +1,6 @@
 use std::{
   env, fs,
+  mem::take,
   path::{Path, PathBuf},
 };
 
@@ -17,6 +18,18 @@ pub enum RemoteSpec {
   },
 }
 
+const MAX_INCLUDE_DEPTH: usize = 8;
+
+/// OpenSSH `RequestTTY` directive value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RequestTty {
+  #[default]
+  Auto,
+  No,
+  Yes,
+  Force,
+}
+
 /// Resolved SSH connection target after applying `~/.ssh/config` rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshTarget {
@@ -27,6 +40,8 @@ pub struct SshTarget {
   pub identity_li: Vec<PathBuf>,
   pub host_key_policy: HostKeyPolicy,
   pub known_hosts_path: Option<PathBuf>,
+  pub proxy_jump_li: Vec<String>,
+  pub request_tty: RequestTty,
 }
 
 /// One `Host ...` stanza from an OpenSSH configuration file.
@@ -38,6 +53,8 @@ pub struct SshConfigRule {
   pub port: Option<u16>,
   pub identity_li: Vec<PathBuf>,
   pub strict_host_key: Option<HostKeyPolicy>,
+  pub proxy_jump: Option<String>,
+  pub request_tty: Option<RequestTty>,
 }
 
 /// Parses `user@host:path`, `[ipv6]:path`, `host:path`, or local paths cleanly.
@@ -138,18 +155,42 @@ fn split_host_port(raw: &str) -> (String, Option<u16>) {
   (raw.to_string(), None)
 }
 
-/// Parses OpenSSH config text into ordered [`SshConfigRule`] stanzas.
+/// Parses OpenSSH config text into ordered [`SshConfigRule`] stanzas, resolving any `Include`
+/// directives relative to `~/.ssh` when present.
 #[must_use]
 pub fn parse_ssh_config(txt: &str) -> Vec<SshConfigRule> {
-  let mut rule_li = Vec::new();
-  let mut cur: Option<SshConfigRule> = Some(SshConfigRule {
-    pattern_li: vec!["*".to_string()],
+  let base_dir = home_dir().map(|h| h.join(".ssh"));
+  parse_ssh_config_in_dir(txt, base_dir.as_deref())
+}
+
+/// Parses OpenSSH config text, resolving relative `Include` globs against `ssh_dir_opt`.
+#[must_use]
+pub fn parse_ssh_config_in_dir(txt: &str, ssh_dir_opt: Option<&Path>) -> Vec<SshConfigRule> {
+  let mut visited = Vec::new();
+  parse_ssh_config_inner(txt, ssh_dir_opt, 0, &mut visited)
+}
+
+fn new_host_rule(pattern_li: Vec<String>) -> SshConfigRule {
+  SshConfigRule {
+    pattern_li,
     hostname: None,
     user: None,
     port: None,
     identity_li: Vec::new(),
     strict_host_key: None,
-  });
+    proxy_jump: None,
+    request_tty: None,
+  }
+}
+
+fn parse_ssh_config_inner(
+  txt: &str,
+  ssh_dir_opt: Option<&Path>,
+  depth: usize,
+  visited: &mut Vec<PathBuf>,
+) -> Vec<SshConfigRule> {
+  let mut rule_li = Vec::new();
+  let mut cur: Option<SshConfigRule> = Some(new_host_rule(vec!["*".to_string()]));
   let mut pre_global: Option<SshConfigRule> = None;
   let mut in_match = false;
   let mut seen_host = false;
@@ -173,14 +214,9 @@ pub fn parse_ssh_config(txt: &str) -> Vec<SshConfigRule> {
       }
       seen_host = true;
       in_match = false;
-      cur = Some(SshConfigRule {
-        pattern_li: val.split_whitespace().map(str::to_string).collect(),
-        hostname: None,
-        user: None,
-        port: None,
-        identity_li: Vec::new(),
-        strict_host_key: None,
-      });
+      cur = Some(new_host_rule(
+        val.split_whitespace().map(str::to_string).collect(),
+      ));
       continue;
     }
     if lower == "match" {
@@ -195,6 +231,31 @@ pub fn parse_ssh_config(txt: &str) -> Vec<SshConfigRule> {
       in_match = true;
       continue;
     }
+    if lower == "include" && !in_match {
+      if seen_host && let Some(prev) = cur.take() {
+        rule_li.push(prev);
+      }
+      if depth < MAX_INCLUDE_DEPTH {
+        for pat in split_include_patterns(val) {
+          for inc_path in expand_include_pattern(&pat, ssh_dir_opt) {
+            let key_path = fs::canonicalize(&inc_path).unwrap_or(inc_path);
+            if visited.contains(&key_path) {
+              continue;
+            }
+            visited.push(key_path.clone());
+            if let Ok(inc_txt) = fs::read_to_string(&key_path) {
+              rule_li.extend(parse_ssh_config_inner(
+                &inc_txt,
+                ssh_dir_opt.or_else(|| key_path.parent()),
+                depth + 1,
+                visited,
+              ));
+            }
+          }
+        }
+      }
+      continue;
+    }
     if in_match {
       continue;
     }
@@ -206,11 +267,28 @@ pub fn parse_ssh_config(txt: &str) -> Vec<SshConfigRule> {
       "user" if rule.user.is_none() => rule.user = Some(val.to_string()),
       "port" if rule.port.is_none() => rule.port = val.parse::<u16>().ok(),
       "identityfile" => rule.identity_li.push(expand_tilde(val)),
+      "proxyjump" if rule.proxy_jump.is_none() => {
+        let v = if val.eq_ignore_ascii_case("none") {
+          String::new()
+        } else {
+          val.to_string()
+        };
+        rule.proxy_jump = Some(v);
+      }
       "stricthostkeychecking" if rule.strict_host_key.is_none() => {
         rule.strict_host_key = match val.to_ascii_lowercase().as_str() {
           "no" | "off" => Some(HostKeyPolicy::Insecure),
           "accept-new" => Some(HostKeyPolicy::AcceptNew),
           "yes" | "ask" => Some(HostKeyPolicy::Strict),
+          _ => None,
+        };
+      }
+      "requesttty" if rule.request_tty.is_none() => {
+        rule.request_tty = match val.to_ascii_lowercase().as_str() {
+          "no" => Some(RequestTty::No),
+          "yes" => Some(RequestTty::Yes),
+          "force" => Some(RequestTty::Force),
+          "auto" => Some(RequestTty::Auto),
           _ => None,
         };
       }
@@ -230,17 +308,95 @@ pub fn parse_ssh_config(txt: &str) -> Vec<SshConfigRule> {
   rule_li
 }
 
-/// Loads rules from `~/.ssh/config` if readable.
+fn split_include_patterns(val: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut cur = String::new();
+  let mut in_quote = false;
+  for ch in val.chars() {
+    if ch == '"' {
+      in_quote = !in_quote;
+    } else if ch.is_whitespace() && !in_quote {
+      if !cur.is_empty() {
+        out.push(take(&mut cur));
+      }
+    } else {
+      cur.push(ch);
+    }
+  }
+  if !cur.is_empty() {
+    out.push(cur);
+  }
+  out
+}
+
+fn expand_include_pattern(raw_pat: &str, ssh_dir_opt: Option<&Path>) -> Vec<PathBuf> {
+  let expanded = expand_tilde(raw_pat);
+  let full_pat = if expanded.is_absolute() {
+    expanded
+  } else if let Some(base) = ssh_dir_opt {
+    base.join(expanded)
+  } else {
+    expanded
+  };
+  let Some(pat_str) = full_pat.to_str() else {
+    return Vec::new();
+  };
+  if !pat_str.contains('*') && !pat_str.contains('?') {
+    return full_pat.is_file().then_some(full_pat).into_iter().collect();
+  }
+  let Some(parent) = full_pat.parent() else {
+    return Vec::new();
+  };
+  let Some(file_pat) = full_pat.file_name().and_then(|s| s.to_str()) else {
+    return Vec::new();
+  };
+  let Ok(dir_rd) = fs::read_dir(parent) else {
+    return Vec::new();
+  };
+  let mut match_li = Vec::new();
+  for entry in dir_rd.flatten() {
+    let p = entry.path();
+    let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+      continue;
+    };
+    if name.starts_with('.') && !file_pat.starts_with('.') {
+      continue;
+    }
+    if wildcard_match(file_pat, &name) && p.is_file() {
+      match_li.push(p);
+    }
+  }
+  match_li.sort();
+  match_li
+}
+
+/// Loads rules from `~/.ssh/config` (recursively expanding `Include` files) if readable.
 #[must_use]
 pub fn load_ssh_config() -> Vec<SshConfigRule> {
   let Some(home) = home_dir() else {
     return Vec::new();
   };
-  let path = home.join(".ssh/config");
-  match fs::read_to_string(path) {
-    Ok(txt) => parse_ssh_config(&txt),
+  let ssh_dir = home.join(".ssh");
+  let path = ssh_dir.join("config");
+  match fs::read_to_string(&path) {
+    Ok(txt) => {
+      let mut visited = vec![fs::canonicalize(&path).unwrap_or(path)];
+      parse_ssh_config_inner(&txt, Some(&ssh_dir), 0, &mut visited)
+    }
     Err(_) => Vec::new(),
   }
+}
+
+/// Parses one `ProxyJump` hop `[user@]host[:port]` (handling `[ipv6]:port`).
+#[must_use]
+pub fn parse_jump_spec(raw: &str) -> (Option<String>, String, Option<u16>) {
+  let trimmed = raw.trim();
+  let (user, host_port) = match trimmed.rsplit_once('@') {
+    Some((u, hp)) if !u.is_empty() && !hp.is_empty() => (Some(u.to_string()), hp),
+    _ => (None, trimmed),
+  };
+  let (host, port) = split_host_port(host_port);
+  (user, host, port)
 }
 
 impl SshTarget {
@@ -279,6 +435,8 @@ impl SshTarget {
     let mut port: Option<u16> = None;
     let mut identity_li = Vec::new();
     let mut policy: Option<HostKeyPolicy> = None;
+    let mut proxy_jump: Option<String> = None;
+    let mut request_tty: Option<RequestTty> = None;
 
     for rule in rule_li {
       if !rule_matches(&rule.pattern_li, host) {
@@ -301,7 +459,21 @@ impl SshTarget {
       if policy.is_none() {
         policy = rule.strict_host_key;
       }
+      if proxy_jump.is_none() {
+        proxy_jump = rule.proxy_jump.clone();
+      }
+      if request_tty.is_none() {
+        request_tty = rule.request_tty;
+      }
     }
+
+    let proxy_jump_li: Vec<String> = proxy_jump
+      .unwrap_or_default()
+      .split(',')
+      .map(str::trim)
+      .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+      .map(str::to_string)
+      .collect();
 
     if let Some(id_path) = identity_override {
       identity_li.insert(0, id_path.to_path_buf());
@@ -335,6 +507,8 @@ impl SshTarget {
         .or(policy)
         .unwrap_or(HostKeyPolicy::AcceptNew),
       known_hosts_path,
+      proxy_jump_li,
+      request_tty: request_tty.unwrap_or(RequestTty::Auto),
     }
   }
 }

@@ -65,6 +65,41 @@ pub mod attr {
   pub const STRIKE: u16 = 1 << 7;
   /// Marks the trailing spacer cell of a 2-column wide glyph.
   pub const WIDE_CONT: u16 = 1 << 8;
+  /// Bit offset for extended underline style (`CSI 4:Pm m`) in bits `9..=11`.
+  pub const UL_STYLE_SHIFT: u16 = 9;
+  pub const UL_STYLE_MASK: u16 = 0b111 << UL_STYLE_SHIFT;
+
+  pub const UL_NONE: u8 = 0;
+  pub const UL_SINGLE: u8 = 1;
+  pub const UL_DOUBLE: u8 = 2;
+  pub const UL_CURLY: u8 = 3;
+  pub const UL_DOTTED: u8 = 4;
+  pub const UL_DASHED: u8 = 5;
+
+  /// Extracts normalized underline style (`UL_NONE`..=`UL_DASHED`) from packed `attr`.
+  #[must_use]
+  #[inline]
+  pub const fn underline_style(a: u16) -> u8 {
+    if (a & UNDERLINE) == 0 {
+      UL_NONE
+    } else {
+      let s = ((a & UL_STYLE_MASK) >> UL_STYLE_SHIFT) as u8;
+      if s == 0 { UL_SINGLE } else { s }
+    }
+  }
+
+  /// Packs an extended underline style (`0..=5`) into `attr` while keeping `UNDERLINE` compatible.
+  #[must_use]
+  #[inline]
+  pub const fn set_underline_style(a: u16, style: u8) -> u16 {
+    let base = a & !(UNDERLINE | UL_STYLE_MASK);
+    match style {
+      UL_NONE => base,
+      UL_SINGLE => base | UNDERLINE,
+      2..=5 => base | UNDERLINE | ((style as u16) << UL_STYLE_SHIFT),
+      _ => base | UNDERLINE,
+    }
+  }
 }
 
 /// Cache-line-compact terminal cell (16 bytes, 4 cells per 64-byte cache line).

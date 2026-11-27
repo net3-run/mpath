@@ -12,6 +12,10 @@ use crate::ipc::{SessionMode, decode_opt_ip, encode_opt_ip};
 pub const MSG_BBB_SETUP: u16 = 0x8200;
 /// `MPCTL1` message id returning daemon UDP/TCP candidates to the client.
 pub const MSG_BBB_SETUP_ACK: u16 = 0x8201;
+/// `MPCTL1` message id requesting synchronized TCP simultaneous open over SSH.
+pub const MSG_BBB_TCP_PUNCH: u16 = 0x8202;
+/// `MPCTL1` message id returning daemon TCP simultaneous-open candidates.
+pub const MSG_BBB_TCP_PUNCH_ACK: u16 = 0x8203;
 
 const MAX_PROF_BYTE_CNT: usize = 64 * 1024;
 const MAX_EXEC_FRAME_LEN: usize = 16 * 1024 * 1024;
@@ -55,13 +59,14 @@ impl<'de> Decode<'de> for BbbSetupReq {
   }
 }
 
-/// Server-to-client acknowledgement carrying daemon NAT profile and shared TCP port.
+/// Server-to-client acknowledgement carrying daemon NAT profile and shared IPv4/IPv6 TCP ports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BbbSetupAck {
   pub ok: bool,
   pub err_msg: String,
   pub server_prof_byte_li: Vec<u8>,
-  pub tcp_port: u16,
+  pub tcp_v4_port: u16,
+  pub tcp_v6_port: u16,
 }
 
 impl Encode for BbbSetupAck {
@@ -69,7 +74,8 @@ impl Encode for BbbSetupAck {
     w.bool(self.ok)?;
     self.err_msg.encode(w)?;
     encode_slice(w, &self.server_prof_byte_li, MAX_PROF_BYTE_CNT)?;
-    w.u16_be(self.tcp_port)
+    w.u16_be(self.tcp_v4_port)?;
+    w.u16_be(self.tcp_v6_port)
   }
 }
 
@@ -79,7 +85,60 @@ impl<'de> Decode<'de> for BbbSetupAck {
       ok: r.bool()?,
       err_msg: String::decode(r)?,
       server_prof_byte_li: decode_vec_bounded(r, MAX_PROF_BYTE_CNT)?,
-      tcp_port: r.u16_be()?,
+      tcp_v4_port: r.u16_be()?,
+      tcp_v6_port: r.u16_be()?,
+    })
+  }
+}
+
+/// Client-to-server request initiating synchronized TCP simultaneous open over `MPCTL1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BbbTcpPunchReq {
+  pub uuid: [u8; 16],
+  pub peer_visible_ip: Option<IpAddr>,
+  pub cand_byte_li: Vec<u8>,
+}
+
+impl Encode for BbbTcpPunchReq {
+  fn encode(&self, w: &mut Writer<'_>) -> CodecResult<()> {
+    w.buf(&self.uuid)?;
+    encode_opt_ip(self.peer_visible_ip, w)?;
+    encode_slice(w, &self.cand_byte_li, MAX_PROF_BYTE_CNT)
+  }
+}
+
+impl<'de> Decode<'de> for BbbTcpPunchReq {
+  fn decode(r: &mut Reader<'de>) -> CodecResult<Self> {
+    Ok(Self {
+      uuid: r.array()?,
+      peer_visible_ip: decode_opt_ip(r)?,
+      cand_byte_li: decode_vec_bounded(r, MAX_PROF_BYTE_CNT)?,
+    })
+  }
+}
+
+/// Server-to-client reply returning server TCP simultaneous-open candidates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BbbTcpPunchAck {
+  pub ok: bool,
+  pub err_msg: String,
+  pub cand_byte_li: Vec<u8>,
+}
+
+impl Encode for BbbTcpPunchAck {
+  fn encode(&self, w: &mut Writer<'_>) -> CodecResult<()> {
+    w.bool(self.ok)?;
+    self.err_msg.encode(w)?;
+    encode_slice(w, &self.cand_byte_li, MAX_PROF_BYTE_CNT)
+  }
+}
+
+impl<'de> Decode<'de> for BbbTcpPunchAck {
+  fn decode(r: &mut Reader<'de>) -> CodecResult<Self> {
+    Ok(Self {
+      ok: r.bool()?,
+      err_msg: String::decode(r)?,
+      cand_byte_li: decode_vec_bounded(r, MAX_PROF_BYTE_CNT)?,
     })
   }
 }

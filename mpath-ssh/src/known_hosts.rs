@@ -83,6 +83,7 @@ pub(crate) fn verify_known_host_pair(
   if path.exists() {
     let raw = fs::read_to_string(path)?;
     let mut matched = false;
+    let mut mismatch_host: Option<String> = None;
     for item in KnownHosts::new(&raw) {
       let Ok(entry) = item else {
         continue;
@@ -93,25 +94,29 @@ pub(crate) fn verify_known_host_pair(
       };
       let mismatch_label = host_label(matched_h, port);
       if entry.marker() == Some(&Marker::Revoked) {
-        return Err(Error::HostKeyMismatch {
-          host: mismatch_label,
-          actual: fp,
-        });
+        if entry.public_key().key_data() == server_key.key_data() {
+          return Err(Error::HostKeyMismatch {
+            host: mismatch_label,
+            actual: fp,
+          });
+        }
+        continue;
       }
       if entry.marker() == Some(&Marker::CertAuthority) {
         continue;
       }
       if entry.public_key().key_data() == server_key.key_data() {
         matched = true;
-      } else {
-        return Err(Error::HostKeyMismatch {
-          host: mismatch_label,
-          actual: fp,
-        });
+      } else if entry.public_key().algorithm() == server_key.algorithm() && mismatch_host.is_none()
+      {
+        mismatch_host = Some(mismatch_label);
       }
     }
     if matched {
       return Ok(());
+    }
+    if let Some(host) = mismatch_host {
+      return Err(Error::HostKeyMismatch { host, actual: fp });
     }
   }
 

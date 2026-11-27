@@ -38,13 +38,22 @@ pub struct PreparedDualPunch {
   pub priv_v6_li: Vec<QioUdpLink>,
 }
 
+/// Port inventory shared by [`SharedBootPool::new`] and [`SharedBootPool::from_parts`].
+#[derive(Clone, Debug, Default)]
+pub struct BootPortSpec {
+  pub udp_v4_port_li: Vec<u16>,
+  pub udp_v6_port_li: Vec<u16>,
+  pub priv_v4_port_li: Vec<u16>,
+  pub priv_v6_port_li: Vec<u16>,
+  pub tcp_v4_port: u16,
+  pub tcp_v6_port: u16,
+}
+
 /// Cached STUN and local-interface view reused across shared daemon sessions (<0.1ms setup).
 pub struct SharedBootPool {
-  udp_v4_port_li: Vec<u16>,
-  udp_v6_port_li: Vec<u16>,
-  priv_v4_port_li: Vec<u16>,
-  priv_v6_port_li: Vec<u16>,
-  tcp_port: u16,
+  port_spec: BootPortSpec,
+  stun_v4_mapped: Vec<SocketAddr>,
+  stun_v6_mapped: Vec<SocketAddr>,
   snap: PubIpSnapshot,
   local_net: LocalNetInfo,
   refreshed_at: Instant,
@@ -52,21 +61,59 @@ pub struct SharedBootPool {
 
 impl SharedBootPool {
   /// Initializes cached public/local interface metadata from pre-bound shared ports.
-  pub async fn new(
-    udp_v4_port_li: Vec<u16>,
-    udp_v6_port_li: Vec<u16>,
-    priv_v4_port_li: Vec<u16>,
-    priv_v6_port_li: Vec<u16>,
-    tcp_port: u16,
-  ) -> Self {
+  pub async fn new(port_spec: BootPortSpec) -> Self {
     let snap = fast_pubip_snapshot().await;
     let local_net = scan_local_iface_li();
     Self {
-      udp_v4_port_li,
-      udp_v6_port_li,
-      priv_v4_port_li,
-      priv_v6_port_li,
-      tcp_port,
+      port_spec,
+      stun_v4_mapped: Vec::new(),
+      stun_v6_mapped: Vec::new(),
+      snap,
+      local_net,
+      refreshed_at: Instant::now(),
+    }
+  }
+
+  /// Creates an instance directly from a startup [`PreparedDualPunch`], preserving NAT-mapped ports.
+  #[must_use]
+  pub fn from_prepared(prep: &PreparedDualPunch, tcp_v4_port: u16, tcp_v6_port: u16) -> Self {
+    let stun_v4_mapped = prep
+      .local_prof
+      .v4
+      .as_ref()
+      .map(|p| {
+        p.candidate_li
+          .iter()
+          .filter(|c| c.reflexive)
+          .filter_map(|c| c.addr.to_socket_addr().ok())
+          .collect()
+      })
+      .unwrap_or_default();
+    let stun_v6_mapped = prep
+      .local_prof
+      .v6
+      .as_ref()
+      .map(|p| {
+        p.candidate_li
+          .iter()
+          .filter(|c| c.reflexive)
+          .filter_map(|c| c.addr.to_socket_addr().ok())
+          .collect()
+      })
+      .unwrap_or_default();
+    let local_net = scan_local_iface_li();
+    let snap = current_pubip().unwrap_or_default();
+    Self {
+      port_spec: BootPortSpec {
+        udp_v4_port_li: local_port_li(&prep.pub_v4_li),
+        udp_v6_port_li: local_port_li(&prep.pub_v6_li),
+        priv_v4_port_li: local_port_li(&prep.priv_v4_li),
+        priv_v6_port_li: local_port_li(&prep.priv_v6_li),
+        tcp_v4_port,
+        tcp_v6_port,
+      },
+      stun_v4_mapped,
+      stun_v6_mapped,
       snap,
       local_net,
       refreshed_at: Instant::now(),
@@ -75,21 +122,11 @@ impl SharedBootPool {
 
   /// Creates an instance from pre-seeded snapshot (useful for deterministic unit tests).
   #[must_use]
-  pub fn from_parts(
-    udp_v4_port_li: Vec<u16>,
-    udp_v6_port_li: Vec<u16>,
-    priv_v4_port_li: Vec<u16>,
-    priv_v6_port_li: Vec<u16>,
-    tcp_port: u16,
-    snap: PubIpSnapshot,
-    local_net: LocalNetInfo,
-  ) -> Self {
+  pub fn from_parts(port_spec: BootPortSpec, snap: PubIpSnapshot, local_net: LocalNetInfo) -> Self {
     Self {
-      udp_v4_port_li,
-      udp_v6_port_li,
-      priv_v4_port_li,
-      priv_v6_port_li,
-      tcp_port,
+      port_spec,
+      stun_v4_mapped: Vec::new(),
+      stun_v6_mapped: Vec::new(),
       snap,
       local_net,
       refreshed_at: Instant::now(),
@@ -98,7 +135,12 @@ impl SharedBootPool {
 
   #[must_use]
   pub const fn tcp_port(&self) -> u16 {
-    self.tcp_port
+    self.port_spec.tcp_v4_port
+  }
+
+  #[must_use]
+  pub const fn tcp_v6_port(&self) -> u16 {
+    self.port_spec.tcp_v6_port
   }
 
   /// Refreshes cached public IP and interface info if stale past `max_age`.
@@ -120,7 +162,13 @@ impl SharedBootPool {
       let (v4, v6) = match vis_ip {
         IpAddr::V4(_) => {
           let mut cand_li = Vec::new();
-          push_ip_ports(&mut cand_li, vis_ip, &self.udp_v4_port_li, 120, false);
+          push_ip_ports(
+            &mut cand_li,
+            vis_ip,
+            &self.port_spec.udp_v4_port_li,
+            120,
+            false,
+          );
           (
             (!cand_li.is_empty()).then(|| PunchProfile::new(NatType::FullCone, 0, nonce, cand_li)),
             None,
@@ -128,7 +176,13 @@ impl SharedBootPool {
         }
         IpAddr::V6(_) => {
           let mut cand_li = Vec::new();
-          push_ip_ports(&mut cand_li, vis_ip, &self.udp_v6_port_li, 120, false);
+          push_ip_ports(
+            &mut cand_li,
+            vis_ip,
+            &self.port_spec.udp_v6_port_li,
+            120,
+            false,
+          );
           (
             None,
             (!cand_li.is_empty()).then(|| PunchProfile::new(NatType::FullCone, 0, nonce, cand_li)),
@@ -145,12 +199,12 @@ impl SharedBootPool {
 
     let hint_ip = peer_visible_ip.and_then(discover_local_ip);
     let mut prof = build_dual_profile_from_ports(&DualPortSpec {
-      v4_port_li: &self.udp_v4_port_li,
-      v6_port_li: &self.udp_v6_port_li,
-      priv_v4_port_li: &self.priv_v4_port_li,
-      priv_v6_port_li: &self.priv_v6_port_li,
-      stun_v4_mapped: &[],
-      stun_v6_mapped: &[],
+      v4_port_li: &self.port_spec.udp_v4_port_li,
+      v6_port_li: &self.port_spec.udp_v6_port_li,
+      priv_v4_port_li: &self.port_spec.priv_v4_port_li,
+      priv_v6_port_li: &self.port_spec.priv_v6_port_li,
+      stun_v4_mapped: &self.stun_v4_mapped,
+      stun_v6_mapped: &self.stun_v6_mapped,
       snap: &self.snap,
       local_net: &self.local_net,
       hint_ip,
@@ -159,19 +213,29 @@ impl SharedBootPool {
     if let Some(vis_ip) = peer_visible_ip {
       if is_public_ip(vis_ip) || vis_ip.is_loopback() {
         match vis_ip {
-          IpAddr::V4(_) => {
-            inject_hint_into_profile(&mut prof.v4, vis_ip, &self.udp_v4_port_li, nonce, 100, true)
-          }
-          IpAddr::V6(_) => {
-            inject_hint_into_profile(&mut prof.v6, vis_ip, &self.udp_v6_port_li, nonce, 100, true)
-          }
+          IpAddr::V4(_) => inject_hint_into_profile(
+            &mut prof.v4,
+            vis_ip,
+            &self.port_spec.udp_v4_port_li,
+            nonce,
+            100,
+            true,
+          ),
+          IpAddr::V6(_) => inject_hint_into_profile(
+            &mut prof.v6,
+            vis_ip,
+            &self.port_spec.udp_v6_port_li,
+            nonce,
+            100,
+            true,
+          ),
         }
       } else {
         match vis_ip {
           IpAddr::V4(_) => inject_hint_into_profile(
             &mut prof.private_v4,
             vis_ip,
-            &self.priv_v4_port_li,
+            &self.port_spec.priv_v4_port_li,
             nonce,
             100,
             false,
@@ -179,7 +243,7 @@ impl SharedBootPool {
           IpAddr::V6(_) => inject_hint_into_profile(
             &mut prof.private_v6,
             vis_ip,
-            &self.priv_v6_port_li,
+            &self.port_spec.priv_v6_port_li,
             nonce,
             100,
             false,
@@ -386,24 +450,87 @@ pub async fn reflect_pool_stun(
   (restored, mapped_li)
 }
 
-/// Obtains a fast public IP snapshot (reusing global cache if already populated).
+/// Obtains a fast public IP + NAT posture snapshot (reusing global cache if already populated).
 pub async fn fast_pubip_snapshot() -> PubIpSnapshot {
   if let Some(snap) = current_pubip()
     && (snap.v4.is_some() || snap.v6.is_some())
+    && (snap.nat_v4 != NatType::Unknown || snap.nat_v6 != NatType::Unknown)
   {
     return snap;
   }
   let fast_cfg = PubIpCfg {
-    probe_timeout: Duration::from_millis(1200),
+    probe_timeout: Duration::from_millis(450),
+    enable_doh: false,
+    enable_dht: false,
     enable_mirror_cold_start: false,
+    enable_nat_classify: true,
     raced_cfg: HedgedCfg {
-      total_timeout: Duration::from_millis(1000),
-      attempt_timeout: Duration::from_millis(650),
+      total_timeout: Duration::from_millis(400),
+      attempt_timeout: Duration::from_millis(300),
       ..HedgedCfg::default()
     },
     ..PubIpCfg::default()
   };
   PubIpService::new(fast_cfg).probe_once().await
+}
+
+/// Extracts all unique candidate UDP addresses across the four dual-stack lanes.
+#[must_use]
+pub fn extract_udp_addr_li(prof: &DualStackProfile) -> Vec<LinkAddr> {
+  let mut out = Vec::new();
+  for profile in [&prof.v4, &prof.v6, &prof.private_v4, &prof.private_v6]
+    .into_iter()
+    .flatten()
+  {
+    for c in &profile.candidate_li {
+      if c.addr.port_hint != 0 && !out.contains(&c.addr) {
+        out.push(c.addr);
+      }
+    }
+  }
+  out
+}
+
+/// Collects unique candidate TCP socket addresses pairing `peer_ip` and all
+/// unique IPs advertised in `prof` with `tcp_v4_port` / `tcp_v6_port`.
+#[must_use]
+pub fn extract_tcp_addr_li(
+  prof: &DualStackProfile,
+  peer_ip: Option<IpAddr>,
+  tcp_v4_port: u16,
+  tcp_v6_port: u16,
+) -> Vec<SocketAddr> {
+  let mut out = Vec::new();
+  let mut push_ip = |ip: IpAddr| {
+    let port = if ip.is_ipv6() {
+      tcp_v6_port
+    } else {
+      tcp_v4_port
+    };
+    if port == 0 {
+      return;
+    }
+    let sa = SocketAddr::new(ip, port);
+    if !out.contains(&sa) {
+      out.push(sa);
+    }
+  };
+  if let Some(ip) = peer_ip {
+    push_ip(ip);
+  }
+  for profile in [&prof.v4, &prof.v6, &prof.private_v4, &prof.private_v6]
+    .into_iter()
+    .flatten()
+  {
+    for c in &profile.candidate_li {
+      if let Ok(sa) = c.addr.to_socket_addr()
+        && !sa.ip().is_unspecified()
+      {
+        push_ip(sa.ip());
+      }
+    }
+  }
+  out
 }
 
 #[must_use]

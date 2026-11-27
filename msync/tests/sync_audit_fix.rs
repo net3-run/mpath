@@ -503,7 +503,7 @@ fn chunk_selection_bitmask_rejects_oversized_and_mismatched_masks() -> Void {
 
 #[test]
 fn reserved_names_case_insensitive_and_symlink_escape_rejected() -> Void {
-  use msync::{is_reserved_name, rel_to_fs_path};
+  use msync::is_reserved_name;
 
   assert!(is_reserved_name(".git"));
   assert!(is_reserved_name(".GIT"));
@@ -518,6 +518,8 @@ fn reserved_names_case_insensitive_and_symlink_escape_rejected() -> Void {
   #[cfg(unix)]
   {
     use std::os::unix::fs::symlink;
+
+    use msync::rel_to_fs_path;
 
     let root = TempDir::new("sym-root")?;
     let outside = TempDir::new("sym-out")?;

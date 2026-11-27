@@ -77,6 +77,7 @@ pub struct PredictionEngine {
   utf8_need: u8,
   esc_pending: bool,
   csi_pending: bool,
+  csi_has_param: bool,
   prediction_epoch: u64,
   confirmed_epoch: u64,
   cell_li: VecDeque<PredictedCell>,
@@ -99,6 +100,7 @@ impl PredictionEngine {
       utf8_need: 0,
       esc_pending: false,
       csi_pending: false,
+      csi_has_param: false,
       prediction_epoch: 1,
       confirmed_epoch: 0,
       cell_li: VecDeque::new(),
@@ -140,6 +142,7 @@ impl PredictionEngine {
     self.cursor_li.clear();
     self.esc_pending = false;
     self.csi_pending = false;
+    self.csi_has_param = false;
     self.utf8_len = 0;
     self.utf8_need = 0;
     self.prediction_epoch = self.confirmed_epoch.saturating_add(1);
@@ -171,7 +174,7 @@ impl PredictionEngine {
       self.reset();
     }
     if self.mode != PredictMode::Experimental
-      && (base.is_alt_screen() || base.has_mode(term_mode::APP_CURSOR))
+      && (base.is_alt_screen() || base.has_mode(term_mode::APP_CURSOR) || base.kbd_flags() != 0)
     {
       self.reset();
       return;
@@ -200,10 +203,16 @@ impl PredictionEngine {
       }
 
       if self.csi_pending {
+        if (0x20..=0x3F).contains(&b) {
+          self.csi_has_param = true;
+          continue;
+        }
         self.csi_pending = false;
+        let has_param = self.csi_has_param;
+        self.csi_has_param = false;
         let (mut r, mut c) = self.current_cursor(base);
         match b {
-          b'C' => {
+          b'C' if !has_param => {
             if c + 1 < base.cols {
               c += 1;
             }
@@ -215,7 +224,7 @@ impl PredictionEngine {
               created_at: now,
             });
           }
-          b'D' => {
+          b'D' if !has_param => {
             c = c.saturating_sub(1);
             self.cursor_li.push_back(PredictedCursor {
               row: r,
@@ -225,7 +234,7 @@ impl PredictionEngine {
               created_at: now,
             });
           }
-          b'~' => {}
+          b'~' | b'u' | b'M' | b'm' | b'I' | b'O' => {}
           _ => {
             r = base.cursor.row;
             let _ = r;
@@ -239,6 +248,7 @@ impl PredictionEngine {
         self.esc_pending = false;
         if b == b'[' || b == b'O' {
           self.csi_pending = true;
+          self.csi_has_param = false;
         } else {
           self.become_tentative();
         }
@@ -415,7 +425,9 @@ impl PredictionEngine {
   pub fn apply_overlay(&self, view: &mut Screen, banner_opt: Option<&StatusBanner>, now: Instant) {
     if self.is_active()
       && (self.mode == PredictMode::Experimental
-        || (!view.is_alt_screen() && !view.has_mode(term_mode::APP_CURSOR)))
+        || (!view.is_alt_screen()
+          && !view.has_mode(term_mode::APP_CURSOR)
+          && view.kbd_flags() == 0))
     {
       let cols = view.cols;
       let rows_len = view.rows;

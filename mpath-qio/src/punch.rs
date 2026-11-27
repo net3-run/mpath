@@ -8,6 +8,7 @@ use mpath_core::Error as CoreError;
 use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkId, LinkMeta, Result as LinkResult, RxMeta,
 };
+use mpath_obfs::{ObfsKey, ObfsLink};
 use mpath_punch::{Error as PunchError, PunchHost, Result as PunchResult};
 use qio::time::sleep;
 
@@ -201,5 +202,74 @@ impl PunchHost for QioPunchHost {
       QioLink::Udp(udp) => udp.set_ttl(ttl).map_err(map_core_err),
       QioLink::Tcp(_) => Ok(()),
     }
+  }
+}
+
+/// Zero-encryption `ihash` obfuscated [`PunchHost`] reusing [`QioPunchHost`],
+/// enabling every `mpath-punch` strategy (`Cone`, `SymToCone`, `BothEasySym`, `TcpPuncher`)
+/// to run transparently over [`ObfsLink`].
+pub struct ObfsPunchHost {
+  inner: QioPunchHost,
+  key: ObfsKey,
+  dir_client: bool,
+}
+
+impl ObfsPunchHost {
+  #[must_use]
+  pub fn new(key: ObfsKey, dir_client: bool) -> Self {
+    Self {
+      inner: QioPunchHost::new(),
+      key,
+      dir_client,
+    }
+  }
+}
+
+impl PunchHost for ObfsPunchHost {
+  type Buf = SlabPage;
+  type Link = ObfsLink<QioLink, SlabPage>;
+
+  fn alloc_buf(&self) -> SlabPage {
+    self.inner.alloc_buf()
+  }
+
+  fn recycle_buf(&self, buf: SlabPage) {
+    self.inner.recycle_buf(buf);
+  }
+
+  async fn bind_udp(&self, local: &LinkAddr) -> PunchResult<Self::Link> {
+    let link = self.inner.bind_udp(local).await?;
+    Ok(ObfsLink::new(link, self.key, self.dir_client))
+  }
+
+  async fn bind_udp_pool(&self, local: &LinkAddr, cnt: usize) -> PunchResult<Vec<Self::Link>> {
+    let li = self.inner.bind_udp_pool(local, cnt).await?;
+    Ok(
+      li.into_iter()
+        .map(|link| ObfsLink::new(link, self.key, self.dir_client))
+        .collect(),
+    )
+  }
+
+  async fn tcp_sim_open(
+    &self,
+    local: &LinkAddr,
+    remote: &LinkAddr,
+    dur: Duration,
+  ) -> PunchResult<Self::Link> {
+    let link = self.inner.tcp_sim_open(local, remote, dur).await?;
+    Ok(ObfsLink::new(link, self.key, self.dir_client))
+  }
+
+  async fn sleep(&self, dur: Duration) {
+    self.inner.sleep(dur).await;
+  }
+
+  fn now(&self) -> Instant {
+    self.inner.now()
+  }
+
+  fn set_ttl(&self, link: &Self::Link, ttl: u32) -> PunchResult<()> {
+    self.inner.set_ttl(link.inner(), ttl)
   }
 }

@@ -9,6 +9,8 @@ const CLEAN_KEEP = 0,
   ERR_HASH = 2,
   ERR_CLEAN = 4,
   ERR_TIMEOUT = 6,
+  ERR_STALL = 9,
+  STALL_TIMEOUT_MS = 60000,
   RSYNC_SSH = 0,
   RSYNC_DAEMON = 1,
   SSH_OPT_LI = [
@@ -64,6 +66,111 @@ const CLEAN_KEEP = 0,
       }
     }
   },
+  pipeStreamRead = async (stream, onChunk) => {
+    const reader = stream.getReader(),
+      dec = new TextDecoder()
+    let buf = ''
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) {
+        break
+      }
+      const text = dec.decode(value, { stream: true })
+      buf += text
+      onChunk?.(text)
+    }
+    const tail = dec.decode()
+    if (tail) {
+      buf += tail
+      onChunk?.(tail)
+    }
+    return buf
+  },
+  spawnStreamProc = async (argv, timeout_ms, label = '', stall_ms = STALL_TIMEOUT_MS) => {
+    const proc = Bun.spawn(argv, {
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe'
+    })
+    let timer,
+      stall_timer,
+      last_inc_ms = Date.now(),
+      err_tail = ''
+    const onStderrChunk = (chunk) => {
+        err_tail += chunk
+        for (;;) {
+          const nl = err_tail.indexOf('\n')
+          if (nl < 0) {
+            break
+          }
+          const line = err_tail.slice(0, nl).trimEnd()
+          err_tail = err_tail.slice(nl + 1)
+          if (!line) {
+            continue
+          }
+          if (label) {
+            process.stderr.write('[' + label + '] ' + line + '\n')
+          } else {
+            process.stderr.write(line + '\n')
+          }
+          const is_zero_delta = line.includes('[msync]') && line.includes('delta=+0 B')
+          if (!is_zero_delta && (line.includes('[msync]') || line.startsWith('msync ok'))) {
+            last_inc_ms = Date.now()
+          }
+        }
+      },
+      timeout_p =
+        timeout_ms > 0
+          ? new Promise((_, reject) => {
+              timer = setTimeout(() => {
+                proc.kill(9)
+                reject([ERR_TIMEOUT, argv.join(' '), 'timeout after ' + timeout_ms + 'ms'])
+              }, timeout_ms)
+            })
+          : null,
+      stall_p =
+        stall_ms > 0
+          ? new Promise((_, reject) => {
+              stall_timer = setInterval(() => {
+                const idle_ms = Date.now() - last_inc_ms
+                if (idle_ms >= stall_ms) {
+                  proc.kill(9)
+                  reject([
+                    ERR_STALL,
+                    label || argv.join(' '),
+                    'no incremental data for ' + Math.round(idle_ms / 1000) + 's'
+                  ])
+                }
+              }, 1000)
+            })
+          : null,
+      io_p = Promise.all([
+        pipeStreamRead(proc.stdout),
+        pipeStreamRead(proc.stderr, onStderrChunk),
+        proc.exited
+      ]),
+      race_li = [io_p]
+    if (timeout_p) {
+      race_li.push(timeout_p)
+    }
+    if (stall_p) {
+      race_li.push(stall_p)
+    }
+    try {
+      const [stdout, stderr, code] = await Promise.race(race_li)
+      if (err_tail.trim()) {
+        onStderrChunk('\n')
+      }
+      return [code, stdout, stderr]
+    } finally {
+      if (timer) {
+        clearTimeout(timer)
+      }
+      if (stall_timer) {
+        clearInterval(stall_timer)
+      }
+    }
+  },
   remoteCmd = (cmd) =>
     "sh -c 'printf %s " +
     Buffer.from(
@@ -79,6 +186,31 @@ const CLEAN_KEEP = 0,
   },
   hostMust = async (host, cmd, timeout_ms = 180000) => {
     const [code, stdout, stderr] = await hostRun(host, cmd, timeout_ms)
+    if (code !== 0) {
+      throw [ERR_EXEC, host.id, cmd, code, stderr || stdout]
+    }
+    return stdout
+  },
+  hostRunStream = async (
+    host,
+    cmd,
+    timeout_ms = 180000,
+    label = host.id,
+    stall_ms = STALL_TIMEOUT_MS
+  ) => {
+    const { ssh } = host,
+      argv = ssh ? ['ssh', '-n', ...SSH_OPT_LI, ssh, remoteCmd(cmd)] : ['bash', '-c', cmd],
+      [code, stdout, stderr] = await spawnStreamProc(argv, timeout_ms, label, stall_ms)
+    return [code, stdout.trim(), stderr.trim()]
+  },
+  hostMustStream = async (
+    host,
+    cmd,
+    timeout_ms = 180000,
+    label = host.id,
+    stall_ms = STALL_TIMEOUT_MS
+  ) => {
+    const [code, stdout, stderr] = await hostRunStream(host, cmd, timeout_ms, label, stall_ms)
     if (code !== 0) {
       throw [ERR_EXEC, host.id, cmd, code, stderr || stdout]
     }
@@ -341,16 +473,20 @@ export {
   ERR_CLEAN,
   ERR_EXEC,
   ERR_HASH,
+  ERR_STALL,
   ERR_TIMEOUT,
   RSYNC_DAEMON,
   RSYNC_SSH,
   SSH_OPT_LI,
+  STALL_TIMEOUT_MS,
   benchCleanAll,
   fileSha256,
   hostClean,
   hostMust,
+  hostMustStream,
   hostProcKill,
   hostRun,
+  hostRunStream,
   rsyncDaemonStart,
   rsyncDaemonStop,
   scpSend,
@@ -359,5 +495,6 @@ export {
   shQuote,
   shaAssert,
   spawnProc,
+  spawnStreamProc,
   treeSha256
 }

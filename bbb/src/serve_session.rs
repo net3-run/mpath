@@ -7,13 +7,18 @@ use qio::{Runtime, time::timeout};
 use crate::{
   Error, Result,
   ipc::{IpcReq, IpcResp, default_sock_path, ensure_daemon_connected, recv_ipc, send_ipc},
-  proto::{BbbSetupAck, BbbSetupReq, MSG_BBB_SETUP, MSG_BBB_SETUP_ACK},
+  proto::{
+    BbbSetupAck, BbbSetupReq, BbbTcpPunchAck, BbbTcpPunchReq, MSG_BBB_SETUP, MSG_BBB_SETUP_ACK,
+    MSG_BBB_TCP_PUNCH, MSG_BBB_TCP_PUNCH_ACK,
+  },
 };
 
 const SERVE_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+const TCP_PUNCH_CTL_WAIT: Duration = Duration::from_secs(8);
 
 /// Runs `bbb --serve-session` over stdio `MPCTL1`: forwards setup to the local per-user
-/// daemon, relays candidate ports back to the SSH client, and exits immediately so SSH closes.
+/// daemon, relays candidate ports back to the SSH client, optionally relays synchronized
+/// TCP simultaneous open if UDP + direct TCP both fail, and exits immediately once client closes SSH.
 pub async fn serve_session_over_ctl<C: ControlChannel>(
   ctl: &C,
   sock_override: Option<&PathBuf>,
@@ -36,41 +41,105 @@ pub async fn serve_session_over_ctl<C: ControlChannel>(
     daemon_idle_sec.to_string(),
   ];
 
-  let mut stream = ensure_daemon_connected(&sock_path, &extra_args).await?;
-  send_ipc(
-    &mut stream,
-    &IpcReq::CreateSession {
-      uuid: req.uuid,
-      mode: req.mode,
-      idle_timeout_sec: req.idle_timeout_sec,
-      peer_visible_ip: req.peer_visible_ip,
-      client_prof_byte_li: req.client_prof_byte_li,
-    },
-  )
-  .await?;
-  let resp: IpcResp = recv_ipc(&mut stream).await?;
-  let ack = match resp {
-    IpcResp::SessionCreated {
-      ok,
-      err_msg,
-      server_prof_byte_li,
-      tcp_port,
-    } => BbbSetupAck {
-      ok,
-      err_msg,
-      server_prof_byte_li,
-      tcp_port,
-    },
-    IpcResp::Pong { .. } => {
-      return Err(Error::Ipc(
-        "unexpected Ping response during CreateSession".into(),
-      ));
+  let mut stream_opt = None;
+  let setup_res: Result<BbbSetupAck> = async {
+    let mut stream = ensure_daemon_connected(&sock_path, &extra_args).await?;
+    send_ipc(
+      &mut stream,
+      &IpcReq::CreateSession {
+        uuid: req.uuid,
+        mode: req.mode,
+        idle_timeout_sec: req.idle_timeout_sec,
+        peer_visible_ip: req.peer_visible_ip,
+        client_prof_byte_li: req.client_prof_byte_li,
+      },
+    )
+    .await?;
+    let resp: IpcResp = recv_ipc(&mut stream).await?;
+    stream_opt = Some(stream);
+    match resp {
+      IpcResp::SessionCreated {
+        ok,
+        err_msg,
+        server_prof_byte_li,
+        tcp_v4_port,
+        tcp_v6_port,
+      } => Ok(BbbSetupAck {
+        ok,
+        err_msg,
+        server_prof_byte_li,
+        tcp_v4_port,
+        tcp_v6_port,
+      }),
+      other => Err(Error::Ipc(format!(
+        "unexpected IPC response during CreateSession: {other:?}"
+      ))),
     }
+  }
+  .await;
+
+  let (ack, res) = match setup_res {
+    Ok(ack) => (ack, Ok(())),
+    Err(err) => (
+      BbbSetupAck {
+        ok: false,
+        err_msg: err.to_string(),
+        server_prof_byte_li: Vec::new(),
+        tcp_v4_port: 0,
+        tcp_v6_port: 0,
+      },
+      Err(err),
+    ),
   };
   let ack_bytes = encode_payload_vec(&ack)?;
   ctl
     .send(&ControlMsg::new(MSG_BBB_SETUP_ACK, msg.req_id, ack_bytes))
     .await?;
+  if res.is_err() || !ack.ok {
+    return res;
+  }
+
+  // On happy paths client closes SSH immediately (`ctl.recv()` returns Err and we exit at once).
+  // Only if BOTH UDP and direct TCP failed does client send `MSG_BBB_TCP_PUNCH`.
+  if let Some(mut stream) = stream_opt
+    && let Ok(Ok(next_msg)) = timeout(TCP_PUNCH_CTL_WAIT, ctl.recv()).await
+    && next_msg.kind == MSG_BBB_TCP_PUNCH
+  {
+    let req: BbbTcpPunchReq = decode_payload(&next_msg.payload)?;
+    send_ipc(
+      &mut stream,
+      &IpcReq::TcpPunch {
+        uuid: req.uuid,
+        peer_visible_ip: req.peer_visible_ip,
+        client_cand_byte_li: req.cand_byte_li,
+      },
+    )
+    .await?;
+    let ack = match recv_ipc::<IpcResp>(&mut stream).await? {
+      IpcResp::TcpPunchReady {
+        ok,
+        err_msg,
+        server_cand_byte_li,
+      } => BbbTcpPunchAck {
+        ok,
+        err_msg,
+        cand_byte_li: server_cand_byte_li,
+      },
+      other => BbbTcpPunchAck {
+        ok: false,
+        err_msg: format!("unexpected IPC response during TcpPunch: {other:?}"),
+        cand_byte_li: Vec::new(),
+      },
+    };
+    let ack_bytes = encode_payload_vec(&ack)?;
+    let _ = ctl
+      .send(&ControlMsg::new(
+        MSG_BBB_TCP_PUNCH_ACK,
+        next_msg.req_id,
+        ack_bytes,
+      ))
+      .await;
+  }
   Ok(())
 }
 
