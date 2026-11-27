@@ -4,6 +4,7 @@ use std::{
   cell::RefCell,
   env,
   io::{self, Read, Write},
+  mem,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
   path::PathBuf,
   rc::Rc,
@@ -51,10 +52,11 @@ use crate::{
     MSG_BBB_SETUP, MSG_BBB_SETUP_ACK, MSG_BBB_TCP_PUNCH, MSG_BBB_TCP_PUNCH_ACK, decode_vered,
     encode_vered,
   },
-  reconnect::{ReconnectCtx, reconnect_over_ssh},
+  reconnect::{ReconnectCtx, reconnect_over_ssh, spawn_tcp_lane},
   status::{ClientKind, ClientPhase, ClientPub, PubCtx},
   tty::{
-    ClientSignal, enter_raw_mode, local_tty_info, stdin_is_tty, stdout_is_tty, watch_client_signals,
+    ClientSignal, enter_raw_mode, local_tty_info, stdin_is_tty, stdout_is_tty, watch_client_resume,
+    watch_client_signals,
   },
 };
 
@@ -160,8 +162,13 @@ pub fn run_ssh_client_with_target(target: &SshTarget, opt: &SshClientOpt) -> Res
       SessionMode::Exec { cmd_li } => SessionMode::Exec { cmd_li },
     };
 
-    let (boot, srv_udp_li, tcp_sa_li) = boot_ssh_bbb_conn(target, opt, key, mode.clone()).await?;
+    let (boot, srv_udp_li, tcp_sa_li, ctl, _peer_ip) =
+      boot_ssh_bbb_conn(target, opt, key, mode.clone()).await?;
     let (conn, _boot_race, _) = boot.into_parts();
+    // Keep the reliable carriers warm from the start, not only after punched UDP dies.
+    if !opt.tcp_only {
+      spawn_tcp_lane(conn.path_adder(), &tcp_sa_li, key);
+    }
     let stat_ctx = PubCtx {
       sock_path: default_sock_path(opt.sock.as_deref()),
       uuid,
@@ -185,6 +192,9 @@ pub fn run_ssh_client_with_target(target: &SshTarget, opt: &SshClientOpt) -> Res
       tcp_only: opt.tcp_only,
       mode: mode.clone(),
     }));
+    // The bootstrap control channel is disposable once the session is handed off; the daemon
+    // session must never depend on sshd staying alive.
+    let _ = ctl.close().await;
     run_connected_client(
       conn,
       SessionIo {
@@ -259,7 +269,9 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Bootstraps a multipath [`BootConn`] over SSH (`bbb --serve-session`), keeping
-/// background punch lanes running for multipath hot-upgrade while closing SSH immediately.
+/// background punch lanes running for multipath hot-upgrade. The returned control channel is
+/// disposable: the caller closes it once the session is handed off, so no sshd child outlives
+/// the bootstrap and roaming recovery always re-authenticates from scratch.
 pub async fn boot_ssh_bbb_conn(
   target: &SshTarget,
   opt: &SshClientOpt,
@@ -269,6 +281,8 @@ pub async fn boot_ssh_bbb_conn(
   BootConn<ObfsLink<QioLink, SlabPage>>,
   Vec<LinkAddr>,
   Vec<SocketAddr>,
+  Rc<SshControlChannel>,
+  IpAddr,
 )> {
   let uuid = *key.uuid();
   let port_cnt = usize::from(opt.port_cnt).clamp(1, 8);
@@ -338,6 +352,8 @@ pub async fn boot_ssh_bbb_conn(
     tcp_only: opt.tcp_only,
     peer_visible_ip: Some(peer_ip),
     client_prof_byte_li,
+    // First contact with this uuid: nothing to reuse, the daemon owns session creation.
+    rebootstrap: false,
   };
   ctl
     .send(&ControlMsg::new(
@@ -425,11 +441,9 @@ pub async fn boot_ssh_bbb_conn(
     }
   };
 
-  // Close SSH immediately once multipath transport is established.
-  let _ = ctl.close().await;
-  drop(ssh);
-
-  Ok((final_boot, srv_udp_li, tcp_sa_li))
+  // The control channel stays open: it is the only path that survives when punched UDP dies,
+  // and a live channel turns roaming recovery into one round trip instead of a full SSH login.
+  Ok((final_boot, srv_udp_li, tcp_sa_li, Rc::new(ctl), peer_ip))
 }
 
 /// Connects directly to an existing daemon UDP/TCP endpoint (`--direct <ADDR> --uuid <HEX>`).
@@ -507,6 +521,9 @@ pub fn run_direct_client(opt: DirectClientOpt) -> Result<i32> {
       },
     )?;
     conn.wait_established(Duration::from_secs(5)).await?;
+    if !opt.tcp_only {
+      spawn_tcp_lane(conn.path_adder(), &tcp_sa_li, key);
+    }
     let stat_ctx = PubCtx {
       sock_path: default_sock_path(None),
       uuid: opt.uuid,
@@ -529,6 +546,14 @@ pub fn run_direct_client(opt: DirectClientOpt) -> Result<i32> {
     .await
   })
 }
+
+/// Shown when recovery proves the peer no longer holds this session.
+pub const RECONNECT_LOST_TEXT: &str =
+  "bbb: 远端会话已不存在（守护进程重启或超时回收），请按 Ctrl-C 后重新连接";
+
+/// One recovery attempt result delivered to the session loop.
+const ROAM_DONE_FINISHED: u8 = 0;
+const ROAM_DONE_LOST: u8 = 1;
 
 /// Escalating auto-reconnect backoff schedule in seconds after connection silence.
 #[must_use]
@@ -582,6 +607,8 @@ struct RoamTracker {
   force_at: Option<Instant>,
   /// Diagnostic hook: skip the stale-candidate lanes so only the SSH bootstrap can recover.
   skip_cand: bool,
+  /// Set when the peer reported that the session is gone: retrying cannot help.
+  give_up: bool,
 }
 
 /// Peer candidates captured at bootstrap and refreshed after each SSH re-bootstrap.
@@ -622,6 +649,7 @@ impl RoamTracker {
         .and_then(|raw| raw.parse::<u64>().ok())
         .map(|sec| Instant::now() + Duration::from_secs(sec)),
       skip_cand: env::var_os(ROAM_TEST_ENV_SSH_ONLY).is_some(),
+      give_up: false,
     }
   }
 
@@ -650,9 +678,15 @@ impl RoamTracker {
     self.attempt_cnt = 0;
     self.next_retry_at = None;
     self.reconnecting = false;
+    self.give_up = false;
   }
 
   fn status_banner(&mut self, silence: Duration, now: Instant) -> Option<StatusBanner> {
+    if self.give_up {
+      return Some(StatusBanner {
+        text: RECONNECT_LOST_TEXT.to_owned(),
+      });
+    }
     if silence < BANNER_AFTER {
       return None;
     }
@@ -671,7 +705,7 @@ impl RoamTracker {
   }
 
   fn due(&self, now: Instant) -> bool {
-    if self.reconnecting {
+    if self.reconnecting || self.give_up {
       return false;
     }
     if self.force_at.is_some_and(|at| now >= at) {
@@ -688,7 +722,7 @@ impl RoamTracker {
   fn start_recovery(
     &mut self,
     adder: QioMpPathAdder<ObfsLink<QioLink, SlabPage>>,
-    done_tx: MAsyncTx<mpsc::Ring<()>>,
+    done_tx: MAsyncTx<mpsc::Ring<u8>>,
   ) {
     if self.reconnecting {
       return;
@@ -713,13 +747,21 @@ impl RoamTracker {
           return;
         };
         match reconnect_over_ssh(&ctx, key).await {
-          Ok(found) => {
+          Ok(mut found) => {
+            let tcp_sa_li = mem::take(&mut found.tcp_sa_li);
             {
               let mut c = cand.borrow_mut();
-              c.srv_udp_li = found.srv_udp_li;
-              c.tcp_sa_li = found.tcp_sa_li;
+              c.srv_udp_li = mem::take(&mut found.srv_udp_li);
+              c.tcp_sa_li = tcp_sa_li.clone();
             }
-            let _ = adder.add_punched_path_li(found.path_li);
+            if found.recreated {
+              // The peer rebuilt the session, so every existing path belongs to a dead
+              // conversation: report it instead of adding lanes that can never come up.
+              let _ = done_tx.send(ROAM_DONE_LOST).await;
+              return;
+            }
+            let _ = adder.add_punched_path_li(mem::take(&mut found.path_li));
+            spawn_tcp_lane(adder.clone(), &tcp_sa_li, key);
           }
           Err(err) => log::warn!("bbb roam: ssh re-bootstrap failed: {err}"),
         }
@@ -727,12 +769,17 @@ impl RoamTracker {
       if timeout(ROAM_ATTEMPT_TIMEOUT, attempt).await.is_err() {
         log::warn!("bbb roam: recovery attempt timed out after {ROAM_ATTEMPT_TIMEOUT:?}");
       }
-      let _ = done_tx.send(()).await;
+      let _ = done_tx.send(ROAM_DONE_FINISHED).await;
     }));
   }
 
-  fn on_attempt_finished(&mut self, now: Instant) {
+  fn on_attempt_finished(&mut self, now: Instant, outcome: u8) {
     self.reconnecting = false;
+    if outcome == ROAM_DONE_LOST {
+      self.give_up = true;
+      self.next_retry_at = None;
+      return;
+    }
     self.active_task = None;
     let wait_sec = reconnect_backoff_sec(self.attempt_cnt);
     self.next_retry_at = Some(now + Duration::from_secs(wait_sec));
@@ -953,6 +1000,7 @@ async fn run_pty_client(
 
   let (stdin_rx, stdin_task) = spawn_stdin_reader()?;
   let (sig_tx, sig_rx) = mpsc::bounded_async(16);
+  let resume_task = spawn_local(watch_client_resume(sig_tx.clone()));
   let sig_task = spawn_local(watch_client_signals(sig_tx));
   let (roam_done_tx, roam_done_rx) = mpsc::bounded_async(8);
 
@@ -1080,8 +1128,8 @@ async fn run_pty_client(
           }
         }
         Either::Left(Either::Left(None)) => break,
-        Either::Left(Either::Right(Ok(()))) => {
-          roam.on_attempt_finished(Instant::now());
+        Either::Left(Either::Right(Ok(outcome))) => {
+          roam.on_attempt_finished(Instant::now(), outcome);
         }
         Either::Left(Either::Right(Err(_))) => {}
         Either::Right(Either::Left(Ok(Some(raw_bytes)))) => {
@@ -1206,6 +1254,7 @@ async fn run_pty_client(
     }
   }
 
+  resume_task.abort();
   sig_task.abort();
   if let Some(task) = stdin_task {
     task.abort();
@@ -1289,6 +1338,7 @@ async fn run_exec_client(
   let in_stream = conn.open_stream(StreamClass::Highspeed, true).await?;
   let (stdin_rx, stdin_task) = spawn_stdin_reader()?;
   let (sig_tx, sig_rx) = mpsc::bounded_async(8);
+  let resume_task = spawn_local(watch_client_resume(sig_tx.clone()));
   let sig_task = spawn_local(watch_client_signals(sig_tx));
   let (roam_done_tx, roam_done_rx) = mpsc::bounded_async(8);
 
@@ -1341,8 +1391,8 @@ async fn run_exec_client(
           Either::Left(Either::Left(None)) => break,
           Either::Left(Either::Right(Either::Left(Some(_)))) => roam.reset(),
           Either::Left(Either::Right(Either::Left(None))) => break,
-          Either::Left(Either::Right(Either::Right(Ok(())))) => {
-            roam.on_attempt_finished(Instant::now());
+          Either::Left(Either::Right(Either::Right(Ok(outcome)))) => {
+            roam.on_attempt_finished(Instant::now(), outcome);
           }
           Either::Left(Either::Right(Either::Right(Err(_)))) => {}
           Either::Right(Ok(ClientSignal::Terminate)) => {
@@ -1367,8 +1417,8 @@ async fn run_exec_client(
           Either::Left(Either::Left(None)) => break,
           Either::Left(Either::Right(Either::Left(Some(_)))) => roam.reset(),
           Either::Left(Either::Right(Either::Left(None))) => break,
-          Either::Left(Either::Right(Either::Right(Ok(())))) => {
-            roam.on_attempt_finished(Instant::now());
+          Either::Left(Either::Right(Either::Right(Ok(outcome)))) => {
+            roam.on_attempt_finished(Instant::now(), outcome);
           }
           Either::Left(Either::Right(Either::Right(Err(_)))) => {}
           Either::Right(Either::Left(Ok(Some(bytes)))) => {
@@ -1396,6 +1446,7 @@ async fn run_exec_client(
     }
   }
 
+  resume_task.abort();
   sig_task.abort();
   if let Some(task) = stdin_task {
     task.abort();

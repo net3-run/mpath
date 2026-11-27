@@ -357,6 +357,7 @@ async fn handle_ipc_conn(state: Rc<DaemonState>, mut stream: UnixStream) {
         idle_timeout_sec,
         peer_visible_ip,
         client_prof_byte_li,
+        rebootstrap,
       } => {
         let resp = create_daemon_session(
           &state,
@@ -365,6 +366,7 @@ async fn handle_ipc_conn(state: Rc<DaemonState>, mut stream: UnixStream) {
           idle_timeout_sec,
           peer_visible_ip,
           &client_prof_byte_li,
+          rebootstrap,
         );
         if send_ipc(&mut stream, &resp).await.is_err() {
           return;
@@ -479,6 +481,7 @@ fn create_daemon_session(
   idle_timeout_sec: u64,
   peer_visible_ip: Option<IpAddr>,
   client_prof_raw: &[u8],
+  rebootstrap: bool,
 ) -> IpcResp {
   let key = ObfsKey::from_uuid(uuid);
   let sid = key.session_id();
@@ -498,6 +501,7 @@ fn create_daemon_session(
       server_prof_byte_li,
       tcp_v4_port: state.tcp_v4_port,
       tcp_v6_port: state.tcp_v6_port,
+      recreated: false,
     };
   }
 
@@ -515,6 +519,7 @@ fn create_daemon_session(
         server_prof_byte_li: Vec::new(),
         tcp_v4_port: 0,
         tcp_v6_port: 0,
+        recreated: false,
       };
     }
   };
@@ -560,6 +565,7 @@ fn create_daemon_session(
             server_prof_byte_li: Vec::new(),
             tcp_v4_port: 0,
             tcp_v6_port: 0,
+            recreated: false,
           };
         }
       }
@@ -582,6 +588,7 @@ fn create_daemon_session(
           server_prof_byte_li: Vec::new(),
           tcp_v4_port: 0,
           tcp_v6_port: 0,
+          recreated: false,
         };
       }
     },
@@ -593,6 +600,8 @@ fn create_daemon_session(
     server_prof_byte_li,
     tcp_v4_port: state.tcp_v4_port,
     tcp_v6_port: state.tcp_v6_port,
+    // A re-bootstrap that had to register a new session invalidates the peer's old paths.
+    recreated: rebootstrap,
   }
 }
 

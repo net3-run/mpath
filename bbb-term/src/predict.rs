@@ -20,9 +20,24 @@ const GLITCH_REPAIR_MIN_INTERVAL: Duration = Duration::from_millis(150);
 const GLITCH_REPAIR_CNT: u32 = 10;
 const MAX_PREDICT_CELL_CNT: usize = 256;
 const MAX_PREDICT_CURSOR_CNT: usize = 256;
+/// Kitty keyboard flag "report all keys as escape codes" (bit 3). Only this flag turns
+/// plain typing into escape sequences, so only it makes local echo unpredictable: the
+/// milder flags (disambiguate, event types, alternate keys) keep sending literal text,
+/// and modern fish enables exactly those (`CSI = 5 u`) on every prompt.
+const KITTY_ESC_KEY_FLAG: u16 = 1 << 3;
 /// Matrix-style status bar: black glyphs on bright green.
 const BANNER_FG: u8 = 0;
 const BANNER_BG: u8 = 10;
+
+/// Whether a typed character can be inferred from the raw input byte stream.
+///
+/// A full-screen app, application-cursor mode or Kitty escape-code reporting all hide the
+/// literal text from us, so prediction has to stay off; anything else is safe to echo.
+fn echo_visible(screen: &Screen) -> bool {
+  !screen.is_alt_screen()
+    && !screen.has_mode(term_mode::APP_CURSOR)
+    && screen.kbd_flags() & KITTY_ESC_KEY_FLAG == 0
+}
 
 /// User-selectable local echo prediction policy (matches Mosh `--predict`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -223,9 +238,7 @@ impl PredictionEngine {
       self.last_width = base.cols;
       self.reset();
     }
-    if self.mode != PredictMode::Experimental
-      && (base.is_alt_screen() || base.has_mode(term_mode::APP_CURSOR) || base.kbd_flags() != 0)
-    {
+    if self.mode != PredictMode::Experimental && !echo_visible(base) {
       self.reset();
       return;
     }
@@ -497,11 +510,7 @@ impl PredictionEngine {
   }
 
   fn can_overlay_predictions(&self, screen: &Screen) -> bool {
-    self.is_active()
-      && (self.mode == PredictMode::Experimental
-        || (!screen.is_alt_screen()
-          && !screen.has_mode(term_mode::APP_CURSOR)
-          && screen.kbd_flags() == 0))
+    self.is_active() && (self.mode == PredictMode::Experimental || echo_visible(screen))
   }
 
   /// Returns whether applying predictions or status banner would mutate `base`.

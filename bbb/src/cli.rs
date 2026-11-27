@@ -190,8 +190,8 @@ pub fn build_cli(cmd: Command) -> Command {
       Arg::new("predict")
         .long("predict")
         .value_name("MODE")
-        .default_value("adaptive")
-        .help("Local echo prediction: adaptive, always, never, experimental"),
+        .default_value("always")
+        .help("Local echo prediction: always, adaptive, never, experimental"),
     )
     .arg(
       Arg::new("ports")
@@ -265,7 +265,7 @@ pub fn parse_matches(m: &ArgMatches) -> Result<CliMode> {
   let predict = match m
     .get_one::<String>("predict")
     .map(String::as_str)
-    .unwrap_or("adaptive")
+    .unwrap_or("always")
   {
     "adaptive" => PredictMode::Adaptive,
     "always" => PredictMode::Always,

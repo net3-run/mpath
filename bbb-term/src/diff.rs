@@ -1427,7 +1427,6 @@ fn append_sgr_params(
     sep(out);
     out.push(b'0');
   } else {
-    let eff_ul = attr::underline_style(eff_attr);
     let new_ul = attr::underline_style(new_attr);
     if (clear_selective & (attr::BOLD | attr::DIM)) != 0
       && (new_attr & (attr::BOLD | attr::DIM)) == 0
@@ -1447,7 +1446,11 @@ fn append_sgr_params(
         out.extend_from_slice(code);
       }
     }
-    if eff_ul != 0 && new_ul == 0 {
+    // The caller may have already stripped the underline bits from `eff` (selective mode
+    // zeroes them), so decide from `clear_selective`; relying on `eff_ul` left the whole
+    // sequence empty and turned it into a plain `\x1b[m`, which resets the colors that the
+    // following cells still assume are active.
+    if (clear_selective & (attr::UNDERLINE | attr::UL_STYLE_MASK)) != 0 && new_ul == 0 {
       sep(out);
       out.extend_from_slice(b"24");
     }
@@ -1582,7 +1585,7 @@ fn push_sgr(out: &mut Vec<u8>, cur: (u32, u32, u16), next: (u32, u32, u16)) {
   append_sgr_params(out, eff_sel, next, false, clear_mask, clear_fg, clear_bg);
   let sel_len = out.len() - sel_start;
 
-  if sel_len < full_len {
+  if sel_len < full_len && sel_len != 0 {
     out.copy_within(sel_start..sel_start + sel_len, start);
     out.truncate(start + sel_len);
   } else {

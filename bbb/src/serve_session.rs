@@ -52,6 +52,7 @@ pub async fn serve_session_over_ctl<C: ControlChannel>(
         idle_timeout_sec: req.idle_timeout_sec,
         peer_visible_ip: req.peer_visible_ip,
         client_prof_byte_li: req.client_prof_byte_li,
+        rebootstrap: req.rebootstrap,
       },
     )
     .await?;
@@ -64,12 +65,14 @@ pub async fn serve_session_over_ctl<C: ControlChannel>(
         server_prof_byte_li,
         tcp_v4_port,
         tcp_v6_port,
+        recreated,
       } => Ok(BbbSetupAck {
         ok,
         err_msg,
         server_prof_byte_li,
         tcp_v4_port,
         tcp_v6_port,
+        recreated,
       }),
       other => Err(Error::Ipc(format!(
         "unexpected IPC response during CreateSession: {other:?}"
@@ -87,6 +90,7 @@ pub async fn serve_session_over_ctl<C: ControlChannel>(
         server_prof_byte_li: Vec::new(),
         tcp_v4_port: 0,
         tcp_v6_port: 0,
+        recreated: false,
       },
       Err(err),
     ),

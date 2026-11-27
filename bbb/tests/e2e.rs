@@ -166,6 +166,7 @@ async fn ipc_create_session(
       idle_timeout_sec,
       peer_visible_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
       client_prof_byte_li: Vec::new(),
+      rebootstrap: false,
     },
   )
   .await?;
@@ -1104,9 +1105,12 @@ fn e2e_6_embedded_ssh_bootstrap_closes_ssh_and_pty_continues() -> Result<()> {
       disable_tty: false,
       cmd_li: Vec::new(),
     };
-    let (boot, _srv_udp_li, _tcp_sa_li) =
+    let (boot, _srv_udp_li, _tcp_sa_li, ctl, _peer_ip) =
       boot_ssh_bbb_conn(&target, &opt, key, pty_sh_mode(80, 24)).await?;
     let conn = &boot.conn;
+    // The client drops the bootstrap channel right after handoff; the session must not depend
+    // on sshd staying alive.
+    let _ = ctl.close().await;
 
     // SSH MUST close cleanly while bbb terminal session remains alive over multipath UDP!
     for _ in 0..20 {

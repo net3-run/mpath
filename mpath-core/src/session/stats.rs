@@ -117,8 +117,14 @@ impl MpSession {
       }
       let high = &path.lane[0];
       let smooth = &path.lane[1];
-      st.cwnd += high.cwnd() + smooth.cwnd();
-      st.inflight += high.inflight() + smooth.inflight();
+      st.cwnd = st
+        .cwnd
+        .saturating_add(high.cwnd())
+        .saturating_add(smooth.cwnd());
+      st.inflight = st
+        .inflight
+        .saturating_add(high.inflight())
+        .saturating_add(smooth.inflight());
       st.delivery_rate_bps += path.sensor.bw_bps();
       st.pacing_rate_bps = st.pacing_rate_bps.saturating_add(high.pacing_rate());
       let p_srtt = path.sensor.srtt();

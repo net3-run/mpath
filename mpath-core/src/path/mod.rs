@@ -505,6 +505,8 @@ pub struct LinkPath {
   pub ipv6: bool,
   pub activate_try_cnt: u8,
   pub pto_backoff: u8,
+  /// Last per-lane keepalive emission, used to keep this LANE's NAT binding warm.
+  pub(crate) lane_ka_at_ns: u64,
   pub validated: bool,
   pub(crate) lost_head: u8,
   pub(crate) reordered_cnt: u8,
@@ -574,6 +576,7 @@ impl LinkPath {
       activate_at_ns: UNSET_NS,
       activate_try_cnt: 0,
       pto_backoff: 0,
+      lane_ka_at_ns: stamp,
       validated: false,
       rx_unverified: 0,
       tx_unverified: 0,

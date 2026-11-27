@@ -486,6 +486,19 @@ pub(crate) fn next_timer(session: &MpSession, now: Instant) -> Option<Instant> {
     {
       push!(abs_instant(session.base, at_ns));
     }
+    if session.is_active() && path.state.is_live() {
+      // Wake up when this lane's own keepalive becomes due, so standby lanes stay warm.
+      let ka_ns = u64::try_from(session.cfg.keepalive.as_nanos()).unwrap_or(u64::MAX);
+      let last_activity = if path.rcv.last_recv_ns == UNSET_NS {
+        path.lane_ka_at_ns
+      } else {
+        path.rcv.last_recv_ns.min(path.lane_ka_at_ns)
+      };
+      let due_ns = last_activity.saturating_add(ka_ns);
+      if due_ns < UNSET_NS - 1 {
+        push!(abs_instant(session.base, due_ns));
+      }
+    }
   }
   for class in [
     StreamClass::Control,

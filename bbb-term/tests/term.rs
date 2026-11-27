@@ -729,3 +729,65 @@ fn scroll_histogram_up_down_decstbm_and_blank_screen_roundtrip() -> Result<()> {
   assert!(big_diff.patch_li.is_empty());
   OK
 }
+
+/// Regression: clearing an attribute (e.g. tmux dropping underline on the rest of its status
+/// line) used to emit a bare `ESC[m`. That is a *full* SGR reset, so every following cell lost
+/// the gray foreground and background the renderer believed were still active.
+#[test]
+fn attribute_clear_keeps_color_state() -> Result<()> {
+  let status =
+    b"\x1b[38;5;240;40mprojectstar \x1b[4m0:fish*\x1b[24m 1:fish  2:fish\x1b[39m 2026-11-28";
+  let mut src = Screen::new(100, 3);
+  let mut parser = VtParser::new();
+  let mut reply = Vec::new();
+  parser.feed(status, &mut src, &mut reply);
+
+  let mut ansi = Vec::new();
+  render_ansi(None, &src, &mut ansi);
+  assert!(
+    !ansi.windows(3).any(|w| w == b"\x1b[m"),
+    "renderer must not emit a parameterless SGR: {:?}",
+    String::from_utf8_lossy(&ansi)
+  );
+
+  let mut replayed = Screen::new(100, 3);
+  VtParser::new().feed(&ansi, &mut replayed, &mut reply);
+  for (a, b) in replayed.active_row_iter().zip(src.active_row_iter()) {
+    assert_eq!(a.cell_li, b.cell_li, "cell state diverged after replay");
+  }
+  OK
+}
+
+/// Modern fish enables Kitty keyboard flags (`ESC[=5u`) at every prompt. Those flags keep
+/// sending literal text, so local echo prediction must stay on; only the "all keys as escape
+/// codes" flag makes typed text unobservable.
+#[test]
+fn prediction_survives_kitty_keyboard_flags() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut reply = Vec::new();
+  let mut base = Screen::new(40, 6);
+  parser.feed(b"~\xe2\x9d\xaf \x1b[=5u", &mut base, &mut reply);
+  assert_eq!(base.kbd_flags(), 5);
+
+  let mut pred = PredictionEngine::new(PredictMode::Always);
+  pred.update_srtt(Duration::from_micros(170));
+  let now = Instant::now();
+  pred.on_user_bytes(b"ls", &base, 1, now);
+  assert!(
+    pred.has_overlay(&base, None),
+    "prediction must overlay with flags 5"
+  );
+
+  // "Report all keys as escape codes" hides the text, so prediction has to stand down.
+  let mut esc = Screen::new(40, 6);
+  parser.feed(b"\x1b[=8u", &mut esc, &mut reply);
+  assert_eq!(esc.kbd_flags(), 8);
+  let mut pred2 = PredictionEngine::new(PredictMode::Always);
+  pred2.update_srtt(Duration::from_micros(170));
+  pred2.on_user_bytes(b"ls", &esc, 1, now);
+  assert!(
+    !pred2.has_overlay(&esc, None),
+    "escape-code keys cannot be predicted"
+  );
+  OK
+}

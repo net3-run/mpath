@@ -186,6 +186,7 @@ fn bootstrap_payload_is_version_prefixed_and_strict() -> Result<()> {
     server_prof_byte_li: vec![1, 2, 3, 4],
     tcp_v4_port: 40_000,
     tcp_v6_port: 40_001,
+    recreated: false,
   };
   let raw = encode_vered(&ack)?;
   assert_eq!(Reader::new(&raw).varint()?, PROTO_VER);

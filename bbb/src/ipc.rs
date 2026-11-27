@@ -129,6 +129,8 @@ pub enum IpcReq {
     idle_timeout_sec: u64,
     peer_visible_ip: Option<IpAddr>,
     client_prof_byte_li: Vec<u8>,
+    /// Set by a roaming client re-bootstrapping an established session.
+    rebootstrap: bool,
   },
   TcpPunch {
     uuid: [u8; 16],
@@ -147,13 +149,15 @@ impl Encode for IpcReq {
         idle_timeout_sec,
         peer_visible_ip,
         client_prof_byte_li,
+        rebootstrap,
       } => {
         w.u8(2)?;
         w.buf(uuid)?;
         mode.encode(w)?;
         w.u64_be(*idle_timeout_sec)?;
         encode_opt_ip(*peer_visible_ip, w)?;
-        encode_slice(w, client_prof_byte_li, MAX_PROF_BYTE_CNT)
+        encode_slice(w, client_prof_byte_li, MAX_PROF_BYTE_CNT)?;
+        w.bool(*rebootstrap)
       }
       Self::TcpPunch {
         uuid,
@@ -179,12 +183,14 @@ impl<'de> Decode<'de> for IpcReq {
         let idle_timeout_sec = r.u64_be()?;
         let peer_visible_ip = decode_opt_ip(r)?;
         let client_prof_byte_li = decode_vec_bounded(r, MAX_PROF_BYTE_CNT)?;
+        let rebootstrap = r.bool()?;
         Ok(Self::CreateSession {
           uuid,
           mode,
           idle_timeout_sec,
           peer_visible_ip,
           client_prof_byte_li,
+          rebootstrap,
         })
       }
       3 => {
@@ -214,6 +220,8 @@ pub enum IpcResp {
     server_prof_byte_li: Vec<u8>,
     tcp_v4_port: u16,
     tcp_v6_port: u16,
+    /// True when a re-bootstrap created a fresh session instead of reusing a live one.
+    recreated: bool,
   },
   TcpPunchReady {
     ok: bool,
@@ -235,13 +243,15 @@ impl Encode for IpcResp {
         server_prof_byte_li,
         tcp_v4_port,
         tcp_v6_port,
+        recreated,
       } => {
         w.u8(2)?;
         w.bool(*ok)?;
         err_msg.encode(w)?;
         encode_slice(w, server_prof_byte_li, MAX_PROF_BYTE_CNT)?;
         w.u16_be(*tcp_v4_port)?;
-        w.u16_be(*tcp_v6_port)
+        w.u16_be(*tcp_v6_port)?;
+        w.bool(*recreated)
       }
       Self::TcpPunchReady {
         ok,
@@ -267,6 +277,7 @@ impl<'de> Decode<'de> for IpcResp {
         server_prof_byte_li: decode_vec_bounded(r, MAX_PROF_BYTE_CNT)?,
         tcp_v4_port: r.u16_be()?,
         tcp_v6_port: r.u16_be()?,
+        recreated: r.bool()?,
       }),
       3 => Ok(Self::TcpPunchReady {
         ok: r.bool()?,

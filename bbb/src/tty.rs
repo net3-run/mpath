@@ -1,8 +1,11 @@
-use std::io::{IsTerminal, stdin, stdout};
 #[cfg(not(unix))]
 use std::time::Duration;
 #[cfg(windows)]
 use std::{io, os::windows::io::AsRawHandle};
+use std::{
+  io::{IsTerminal, stdin, stdout},
+  time::{Duration as StdDuration, Instant, SystemTime},
+};
 
 #[cfg(unix)]
 use libc::{STDIN_FILENO, STDOUT_FILENO};
@@ -10,6 +13,7 @@ use qio::{
   chan::{MAsyncTx, mpsc},
   rt::{PlatDriver, current_driver},
   signal::Signal,
+  time::sleep as time_sleep,
   tty::{TtyDriver, TtyInfo},
 };
 #[cfg(not(unix))]
@@ -24,6 +28,11 @@ use windows_sys::Win32::{
 };
 
 use crate::Result;
+
+/// How often the suspend detector compares wall-clock and monotonic time.
+const RESUME_POLL: StdDuration = StdDuration::from_millis(500);
+/// Wall-clock drift beyond this while the monotonic clock barely moved means the machine slept.
+const RESUME_GAP: StdDuration = StdDuration::from_millis(700);
 
 /// Asynchronous local client control signals delivered by the terminal/process signal watcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,14 +135,13 @@ fn enable_win_vt_out(h: HANDLE) -> Option<(HANDLE, u32)> {
   None
 }
 
-/// Watches terminal resize, resume (`SIGCONT`), and shutdown signals (`SIGTERM`/`SIGHUP`).
+/// Watches terminal resize and shutdown signals (`SIGTERM`/`SIGHUP`).
 pub async fn watch_client_signals(tx: MAsyncTx<mpsc::Ring<ClientSignal>>) {
   #[cfg(unix)]
   {
     let set = SignalKind::WindowResize.as_set()
       | SignalKind::Terminate.as_set()
-      | SignalKind::Hangup.as_set()
-      | SignalKind::Continue.as_set();
+      | SignalKind::Hangup.as_set();
     let Ok(sig) = Signal::open_supported(current_driver(), set) else {
       return;
     };
@@ -148,11 +156,6 @@ pub async fn watch_client_signals(tx: MAsyncTx<mpsc::Ring<ClientSignal>>) {
               .await
               .is_err()
           {
-            break;
-          }
-        }
-        SignalKind::Continue => {
-          if tx.send(ClientSignal::Redraw).await.is_err() {
             break;
           }
         }
@@ -192,6 +195,26 @@ pub async fn watch_client_signals(tx: MAsyncTx<mpsc::Ring<ClientSignal>>) {
       {
         break;
       }
+    }
+  }
+}
+
+/// Emits [`ClientSignal::Redraw`] after the machine resumes from sleep.
+///
+/// The monotonic clock freezes while suspended but the wall clock does not, so a wall-clock jump
+/// that the monotonic clock does not share means the terminal was left stale (and any session
+/// keepalive may have expired). A cheap poll avoids depending on `SIGCONT`, which is not exposed
+/// on every platform.
+pub async fn watch_client_resume(tx: MAsyncTx<mpsc::Ring<ClientSignal>>) {
+  let mut prev = (SystemTime::now(), Instant::now());
+  loop {
+    time_sleep(RESUME_POLL).await;
+    let cur = (SystemTime::now(), Instant::now());
+    let wall = cur.0.duration_since(prev.0).unwrap_or_default();
+    let mono = cur.1.saturating_duration_since(prev.1);
+    prev = cur;
+    if wall.saturating_sub(mono) > RESUME_GAP && tx.send(ClientSignal::Redraw).await.is_err() {
+      return;
     }
   }
 }

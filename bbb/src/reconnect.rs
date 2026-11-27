@@ -8,8 +8,9 @@
 //! exchange fresh punch profiles, and hands the resulting lanes back to the live session.
 
 use std::{
-  net::{IpAddr, SocketAddr},
+  net::{IpAddr, Ipv4Addr, SocketAddr},
   path::PathBuf,
+  rc::Rc,
   time::Duration,
 };
 
@@ -23,11 +24,11 @@ use mpath_ctl::{ControlChannel, ControlMsg, PeerEndpoint};
 use mpath_link::LinkAddr;
 use mpath_obfs::{ObfsKey, ObfsLink};
 use mpath_punch::{DualStackProfile, PunchedPath};
-use mpath_qio::{QioLink, SlabPage};
+use mpath_qio::{QioLink, QioMpPathAdder, SlabPage};
 use mpath_ssh::{
   HostKeyPolicy, SshAuthConfig, SshClient, SshControlChannel, SshTarget, shell_quote,
 };
-use qio::time::timeout;
+use qio::{spawn_local, time::timeout};
 
 use crate::{
   Error, Result,
@@ -37,6 +38,38 @@ use crate::{
     MSG_BBB_TCP_PUNCH, MSG_BBB_TCP_PUNCH_ACK, decode_vered, encode_vered,
   },
 };
+
+/// Standby lane budget: one TCP connection per peer endpoint (IPv4 and IPv6).
+pub const TCP_LANE_MAX: usize = 2;
+/// Direct dial budget for a background standby lane.
+const TCP_LANE_DIAL_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Establishes TCP standby lanes toward the peer's shared TCP ports.
+///
+/// TCP is a reliable carrier, so the scheduler parks these lanes in `Standby` and only sends
+/// on them when no healthy UDP path fits. Creating them during a *healthy* bootstrap, instead
+/// of only after UDP has already failed, removes the punch cost from the failover path and
+/// makes the full carrier set visible in `bbb --status`.
+pub fn spawn_tcp_lane(
+  adder: QioMpPathAdder<ObfsLink<QioLink, SlabPage>>,
+  tcp_sa_li: &[SocketAddr],
+  key: ObfsKey,
+) {
+  for sa in tcp_sa_li.iter().copied().take(TCP_LANE_MAX) {
+    let adder = adder.clone();
+    spawn_local(async move {
+      match dial_mux_tcp_any(&[sa], key, TCP_LANE_DIAL_TIMEOUT).await {
+        Ok(path) => {
+          if let Err(err) = adder.add_punched_path(path) {
+            log::debug!("bbb: tcp standby lane {sa} rejected: {err}");
+          }
+        }
+        Err(err) => log::debug!("bbb: tcp standby lane {sa} unavailable: {err}"),
+      }
+    })
+    .detach();
+  }
+}
 
 /// One punched lane ready to be added to a live session.
 pub type ReconnectPath = PunchedPath<ObfsLink<QioLink, SlabPage>>;
@@ -76,34 +109,49 @@ pub struct Recovered {
   pub path_li: Vec<ReconnectPath>,
   pub srv_udp_li: Vec<LinkAddr>,
   pub tcp_sa_li: Vec<SocketAddr>,
+  /// True when the peer had lost the session, so the existing paths can never carry traffic.
+  pub recreated: bool,
 }
 
 /// Opens a fresh SSH control channel and recovers lanes toward the peer.
 ///
 /// Bounded by the caller: a black-holed network must not leave a recovery task pinned forever.
 pub async fn reconnect_over_ssh(ctx: &ReconnectCtx, key: ObfsKey) -> Result<Recovered> {
-  let target = ctx.target();
-  let ssh = SshClient::connect(&target, &ctx.auth_cfg).await?;
-  let peer_ip = ssh.remote_ip();
-  let mut remote_cmd = shell_quote_bin(&ctx.remote_bin);
-  remote_cmd.push_str(" --serve-session");
-  if let Some(ref sock) = ctx.sock {
-    remote_cmd.push_str(&format!(" --sock {}", shell_quote(&sock.to_string_lossy())));
-  }
-  remote_cmd.push_str(&format!(
-    " --ports {} --daemon-idle {}",
-    ctx.port_cnt, ctx.daemon_idle_sec
-  ));
-  let chan = ssh.exec(&remote_cmd).await?;
-  let ep = PeerEndpoint::ssh(format!("{}@{}", target.user, ctx.host).as_bytes());
-  let ctl = SshControlChannel::handshake(chan, ep, ctx.remote_bin.clone()).await?;
+  // A recovery always pays for a fresh SSH login: the control channel from the bootstrap is
+  // closed as soon as the session is handed off, so a bbb session never keeps an sshd child
+  // (or a TCP connection that a hostile NAT may have silently killed) alive for its lifetime.
+  let (ctl, peer_ip) = {
+    let target = ctx.target();
+    let ssh = SshClient::connect(&target, &ctx.auth_cfg).await?;
+    let peer_ip = ssh.remote_ip();
+    let mut remote_cmd = shell_quote_bin(&ctx.remote_bin);
+    remote_cmd.push_str(" --serve-session");
+    if let Some(ref sock) = ctx.sock {
+      remote_cmd.push_str(&format!(" --sock {}", shell_quote(&sock.to_string_lossy())));
+    }
+    remote_cmd.push_str(&format!(
+      " --ports {} --daemon-idle {}",
+      ctx.port_cnt, ctx.daemon_idle_sec
+    ));
+    let chan = ssh.exec(&remote_cmd).await?;
+    let ep = PeerEndpoint::ssh(format!("{}@{}", target.user, ctx.host).as_bytes());
+    let ctl = SshControlChannel::handshake(chan, ep, ctx.remote_bin.clone()).await?;
+    (Rc::new(ctl), peer_ip)
+  };
 
   let prep_opt = if ctx.tcp_only {
     None
   } else {
     let pool = bind_multi_lane_udp_pool(false, usize::from(ctx.port_cnt).clamp(1, 8), None)?;
-    let mut prep = prepare_dual_stack_punch(pool, CLIENT_GLARE_NONCE, None).await;
-    inject_peer_hint_into_prepared(&mut prep, peer_ip, CLIENT_GLARE_NONCE);
+    let hint = if peer_ip.is_unspecified() {
+      None
+    } else {
+      Some(peer_ip)
+    };
+    let mut prep = prepare_dual_stack_punch(pool, CLIENT_GLARE_NONCE, hint).await;
+    if !peer_ip.is_unspecified() {
+      inject_peer_hint_into_prepared(&mut prep, peer_ip, CLIENT_GLARE_NONCE);
+    }
     Some(prep)
   };
   let client_prof_byte_li = match prep_opt {
@@ -117,8 +165,13 @@ pub async fn reconnect_over_ssh(ctx: &ReconnectCtx, key: ObfsKey) -> Result<Reco
     idle_timeout_sec: ctx.timeout_sec,
     port_cnt: ctx.port_cnt,
     tcp_only: ctx.tcp_only,
-    peer_visible_ip: Some(peer_ip),
+    peer_visible_ip: if peer_ip.is_unspecified() {
+      None
+    } else {
+      Some(peer_ip)
+    },
     client_prof_byte_li,
+    rebootstrap: true,
   };
   ctl
     .send(&ControlMsg::new(MSG_BBB_SETUP, 3, encode_vered(&req)?))
@@ -137,7 +190,11 @@ pub async fn reconnect_over_ssh(ctx: &ReconnectCtx, key: ObfsKey) -> Result<Reco
   let srv_udp_li = mpath_boot::extract_udp_addr_li(&server_prof);
   let tcp_sa_li = mpath_boot::extract_tcp_addr_li(
     &server_prof,
-    Some(peer_ip),
+    if peer_ip.is_unspecified() {
+      None
+    } else {
+      Some(peer_ip)
+    },
     ack.tcp_v4_port,
     ack.tcp_v6_port,
   );
@@ -173,9 +230,7 @@ pub async fn reconnect_over_ssh(ctx: &ReconnectCtx, key: ObfsKey) -> Result<Reco
   } else {
     path_li
   };
-  // The bootstrap channel is disposable once lanes exist; a later roam reopens SSH again.
   let _ = ctl.close().await;
-  drop(ssh);
 
   if path_li.is_empty() {
     return Err(Error::Timeout);
@@ -184,6 +239,7 @@ pub async fn reconnect_over_ssh(ctx: &ReconnectCtx, key: ObfsKey) -> Result<Reco
     path_li,
     srv_udp_li,
     tcp_sa_li,
+    recreated: ack.recreated,
   })
 }
 
@@ -194,6 +250,11 @@ async fn tcp_fallback(
   tcp_sa_li: &[SocketAddr],
   key: ObfsKey,
 ) -> Result<Vec<ReconnectPath>> {
+  let peer_ip = if peer_ip.is_unspecified() {
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+  } else {
+    peer_ip
+  };
   if !tcp_sa_li.is_empty()
     && let Ok(path) = dial_mux_tcp_any(tcp_sa_li, key, TCP_DIAL_TIMEOUT).await
   {

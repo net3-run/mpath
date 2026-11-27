@@ -137,6 +137,7 @@ pub(crate) fn poll_transmit<S: TxSink>(
   flush_activate(session, &mut txo, now, now_ns);
   let mut budget = LaneBudget::new(session.path_li.len());
   flush_keepalive(session, &mut txo, now, now_ns, &mut budget);
+  flush_lane_keepalive(session, &mut txo, now, now_ns);
   collect_pto(session, now, now_ns);
   collect_deadline_reinject(session, now, now_ns);
   flush_rtx(session, &mut txo, now, now_ns, &mut budget);
@@ -418,6 +419,54 @@ fn flush_keepalive<S: TxSink>(
   let frame_li = [Frame::Ping(ts)];
   if session.send_control_packet(path_id, PacketKind::Ping, &frame_li, now, Some(txo)) {
     session.note_ping(now);
+  }
+}
+
+/// Keeps every live lane's NAT binding warm and its RTT fresh.
+///
+/// The session keepalive only pings the single best path, so standby lanes go silent and
+/// their NAT mappings expire; a later failover then lands on a cold, unusable lane. One tiny
+/// `Ping` per idle lane per `cfg.keepalive` keeps the fallback immediately usable and gives
+/// the scheduler a fresh per-lane RTT sample.
+fn flush_lane_keepalive<S: TxSink>(
+  session: &mut MpSession,
+  txo: &mut TxOut<S>,
+  now: Instant,
+  now_ns: u64,
+) {
+  if !session.is_active() {
+    return;
+  }
+  let ka_ns = u64::try_from(session.cfg.keepalive.as_nanos()).unwrap_or(u64::MAX);
+  let ts = session.ts_us(now) & !PING_ECHO_BIT;
+  for path_id in 0..session.path_li.len() {
+    if txo.blocked() {
+      return;
+    }
+    let due = {
+      let Some(path) = session.path_li.get(path_id) else {
+        continue;
+      };
+      if !path.state.is_live() {
+        continue;
+      }
+      let last_activity = if path.rcv.last_recv_ns == UNSET_NS {
+        path.lane_ka_at_ns
+      } else {
+        path.rcv.last_recv_ns.min(path.lane_ka_at_ns)
+      };
+      now_ns.saturating_sub(last_activity) >= ka_ns
+    };
+    if !due {
+      continue;
+    }
+    let frame_li = [Frame::Ping(ts)];
+    // Budget exhaustion leaves the timestamp untouched so the next tick retries.
+    if session.send_control_packet(path_id, PacketKind::Ping, &frame_li, now, Some(txo))
+      && let Some(path) = session.path_li.get_mut(path_id)
+    {
+      path.lane_ka_at_ns = now_ns;
+    }
   }
 }
 

@@ -15,7 +15,7 @@ use crate::{
 ///
 /// Bump whenever [`BbbSetupReq`], [`BbbSetupAck`], or the punch payload layout changes so that
 /// a stale client or remote binary reports a version skew instead of a bare decode error.
-pub const PROTO_VER: u64 = 3;
+pub const PROTO_VER: u64 = 4;
 
 /// Encodes `val` behind the [`PROTO_VER`] varint used by the `MPCTL1` bootstrap.
 pub fn encode_vered<T: Encode>(val: &T) -> CodecResult<Vec<u8>> {
@@ -66,6 +66,9 @@ pub struct BbbSetupReq {
   pub tcp_only: bool,
   pub peer_visible_ip: Option<IpAddr>,
   pub client_prof_byte_li: Vec<u8>,
+  /// Set when an established session re-bootstraps after losing every path, so the daemon can
+  /// tell "reuse my session" apart from "first connect".
+  pub rebootstrap: bool,
 }
 
 impl Encode for BbbSetupReq {
@@ -76,7 +79,8 @@ impl Encode for BbbSetupReq {
     w.u16_be(self.port_cnt)?;
     w.bool(self.tcp_only)?;
     encode_opt_ip(self.peer_visible_ip, w)?;
-    encode_slice(w, &self.client_prof_byte_li, MAX_PROF_BYTE_CNT)
+    encode_slice(w, &self.client_prof_byte_li, MAX_PROF_BYTE_CNT)?;
+    w.bool(self.rebootstrap)
   }
 }
 
@@ -90,6 +94,7 @@ impl<'de> Decode<'de> for BbbSetupReq {
       tcp_only: r.bool()?,
       peer_visible_ip: decode_opt_ip(r)?,
       client_prof_byte_li: decode_vec_bounded(r, MAX_PROF_BYTE_CNT)?,
+      rebootstrap: r.bool()?,
     })
   }
 }
@@ -102,6 +107,9 @@ pub struct BbbSetupAck {
   pub server_prof_byte_li: Vec<u8>,
   pub tcp_v4_port: u16,
   pub tcp_v6_port: u16,
+  /// True when a re-bootstrap had to create a new server session: the peer's existing paths
+  /// belong to a dead conversation and can never carry traffic again.
+  pub recreated: bool,
 }
 
 impl Encode for BbbSetupAck {
@@ -110,7 +118,8 @@ impl Encode for BbbSetupAck {
     self.err_msg.encode(w)?;
     encode_slice(w, &self.server_prof_byte_li, MAX_PROF_BYTE_CNT)?;
     w.u16_be(self.tcp_v4_port)?;
-    w.u16_be(self.tcp_v6_port)
+    w.u16_be(self.tcp_v6_port)?;
+    w.bool(self.recreated)
   }
 }
 
@@ -122,6 +131,7 @@ impl<'de> Decode<'de> for BbbSetupAck {
       server_prof_byte_li: decode_vec_bounded(r, MAX_PROF_BYTE_CNT)?,
       tcp_v4_port: r.u16_be()?,
       tcp_v6_port: r.u16_be()?,
+      recreated: r.bool()?,
     })
   }
 }

@@ -231,6 +231,7 @@ fn create_session_is_idempotent_for_a_roaming_client() -> Result<()> {
       idle_timeout_sec: 60,
       peer_visible_ip: None,
       client_prof_byte_li: Vec::new(),
+      rebootstrap: false,
     };
     send_ipc(&mut stream, &req).await?;
     let first = match recv_ipc::<IpcResp>(&mut stream).await? {
