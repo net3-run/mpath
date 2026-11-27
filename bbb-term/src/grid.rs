@@ -1,8 +1,4 @@
-use std::{
-  collections::VecDeque,
-  mem,
-  rc::Rc,
-};
+use std::{collections::VecDeque, mem, rc::Rc};
 
 use unicode_width::UnicodeWidthChar;
 
@@ -11,24 +7,24 @@ use crate::cell::{Cell, Row, attr, shared_blank_row};
 const MAX_KBD_STACK: usize = 16;
 pub(crate) const MAX_OSC_QUEUE: usize = 16;
 
-/// Display width of a non-ASCII `char` without the full `unicode-width` range search.
+/// Whether `ch` is a CJK ideograph, i.e. one of the code points that are always two columns wide.
 ///
-/// CJK ideographs (the overwhelming majority of wide characters in practice) are all width 2, and
-/// the range test is a couple of compares instead of a binary search over the width tables.
+/// Answering from the block ranges is a couple of compares instead of the binary search
+/// `unicode-width` does over its tables, and ideographs are the overwhelming majority of wide
+/// characters in practice.
 #[inline]
-fn wide_width_fast(ch: char) -> Option<u8> {
-  match ch {
-    '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{20000}'..='\u{2FFFD}'
-    | '\u{30000}'..='\u{3FFFD}' => Some(2),
-    _ => None,
-  }
+fn is_wide_ideograph(ch: char) -> bool {
+  matches!(
+    ch,
+    '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{20000}'..='\u{2FFFD}' | '\u{30000}'..='\u{3FFFD}'
+  )
 }
 
 /// Width bucket (`0` = ignore, `1` = narrow, `2` = wide) used by the write paths.
 #[inline]
 fn width_bucket(ch: char) -> u8 {
-  if let Some(w) = wide_width_fast(ch) {
-    return w;
+  if is_wide_ideograph(ch) {
+    return 2;
   }
   match ch.width() {
     None | Some(0) => 0,
@@ -148,7 +144,7 @@ impl RowBuf {
   /// Only rows this buffer alone references can be taken (`Rc::strong_count == 1`); anything shared
   /// is left alone and the caller falls back to the shared blank template.
   fn take_owned_li(&mut self, cnt: usize, cols: u16, rev: u64, fallback: &Rc<Row>) -> Vec<Rc<Row>> {
-    let mut owned_li = Vec::new();
+    let mut owned_li = Vec::with_capacity(cnt);
     for logical in 0..cnt {
       let p = self.phys(logical);
       if Rc::strong_count(&self.row_li[p]) != 1 {
@@ -221,9 +217,7 @@ impl RowBuf {
       };
       for logical in 0..shift {
         let p = self.phys(logical);
-        self.row_li[p] = recycled_li
-          .pop()
-          .unwrap_or_else(|| Rc::clone(&replacement));
+        self.row_li[p] = recycled_li.pop().unwrap_or_else(|| Rc::clone(&replacement));
       }
       self.head = self.phys(shift);
       return;
@@ -265,9 +259,7 @@ impl RowBuf {
       };
       for logical in 0..shift {
         let p = self.phys(logical);
-        self.row_li[p] = recycled_li
-          .pop()
-          .unwrap_or_else(|| Rc::clone(&replacement));
+        self.row_li[p] = recycled_li.pop().unwrap_or_else(|| Rc::clone(&replacement));
       }
       return;
     }

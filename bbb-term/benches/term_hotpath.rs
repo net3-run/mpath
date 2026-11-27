@@ -33,6 +33,20 @@ fn bench_term(c: &mut Criterion) {
       black_box(screen.gen_ctr);
     });
   });
+  // `SspHost` keeps the previously sent screen alive while a frame is in flight, and those row
+  // handles are exactly what the scroll recycling has to skip, so measure that state too.
+  parse_grp.bench_function("mixed_ansi_utf8_snapshot_held_200x60", |b| {
+    let mut parser = VtParser::new();
+    let mut screen = Screen::new(200, 60);
+    let mut reply = Vec::new();
+    b.iter(|| {
+      reply.clear();
+      let snapshot = screen.clone();
+      parser.feed(black_box(&sample), &mut screen, &mut reply);
+      black_box(&snapshot);
+      black_box(screen.gen_ctr);
+    });
+  });
   parse_grp.finish();
 
   let mut parser = VtParser::new();

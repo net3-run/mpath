@@ -7,7 +7,7 @@ use aok::{OK, Result};
 use bbb_term::{
   Color, HostFrame, PredictMode, PredictionEngine, Screen, SspClient, SspHost, StatusBanner,
   UserAction, UserEvent, UserMsg, VtParser, attr, decode_apply_diff, encode_diff_into,
-  encode_diff_to_vec, render_ansi, term_mode,
+  encode_diff_to_vec, render_ansi, shared_blank_row, term_mode,
 };
 use ctor::ctor;
 use mpath_codec::{Decode, Encode, Reader, Writer};
@@ -1146,12 +1146,22 @@ fn scroll_recycles_rows_instead_of_cloning_blank_template() -> Result<()> {
   // template makes the next write clone a full row (~3 KiB at 200 columns), which dominated parse
   // throughput, so the scroll paths take ownership of the rows they push out and reuse them.
   const ROWS: u16 = 4;
+  // Keep the width-8 template cached: with a different width cached the template would be uniquely
+  // owned, and a row that was never recycled would pass the refcount check below.
+  let template = shared_blank_row(8);
   let mut parser = VtParser::new();
   let mut screen = Screen::new(8, ROWS);
   let mut reply = Vec::new();
   // Wrapped lines so the rows that later get recycled carry a wrap flag.
-  parser.feed(b"0123456789abcdef\r\n0123456789abcdef\r\n", &mut screen, &mut reply);
-  assert!(screen.row(1).wrapped, "precondition: the wrapped flag is set");
+  parser.feed(
+    b"0123456789abcdef\r\n0123456789abcdef\r\n",
+    &mut screen,
+    &mut reply,
+  );
+  assert!(
+    screen.row(1).wrapped,
+    "precondition: the wrapped flag is set"
+  );
   for idx in 0..64u32 {
     parser.feed(format!("r{idx:02}\r\n").as_bytes(), &mut screen, &mut reply);
   }
@@ -1167,11 +1177,20 @@ fn scroll_recycles_rows_instead_of_cloning_blank_template() -> Result<()> {
     );
   }
   // The trailing linefeed scrolled the last line up, leaving the cursor row blank.
-  let visible = [row_text(&screen, 0), row_text(&screen, 1), row_text(&screen, 2), row_text(&screen, 3)];
+  let visible = [
+    row_text(&screen, 0),
+    row_text(&screen, 1),
+    row_text(&screen, 2),
+    row_text(&screen, 3),
+  ];
   assert_eq!(
     visible,
     ["r61", "r62", "r63", ""],
     "scrolled rows keep their content in order"
+  );
+  assert!(
+    Rc::strong_count(&template) > 1,
+    "precondition: the blank template is shared, so a shared blank row is detectable"
   );
 
   // Reverse index / insert-line scrolls the other way and must recycle as well.

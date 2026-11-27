@@ -118,6 +118,24 @@
 距 §2/§3 的 2 GiB/s 目标仍差 5 倍，剩下的大头是每字节成本本身（`put_ascii_run` 逐格 `Cell::new`、
 每字符一次 `row_mut`、SGR 数字解析），需要 8 B `Cell` + 模板化批量填充 + LUT DFA 才能跨过。
 
+### 已完成（审查回合：回收路径的正确性验证与基准补测）
+
+子代理逐条核对了 `take_owned_li`/`width_bucket`/`set_wide_pair`，结论与实测：
+
+- **正确性**：`scroll_up` 先取后转 head、`scroll_down` 先转 head 后取，两处槽位一致；`shift == 0/n`、
+  非空 `fill`（带背景 `erase`）、行宽不符均正确回退；`[occ..]` 恒为 BLANK 的不变式成立（模糊测试通过）。
+  `rows_equal_rc` **没有**“同 rev 即相等”快路径（rev 只喂 `changed_cnt >= 2` 启发式），
+  所以回收行把 `rev` 置为当前 gen 不会误判两行相同。
+- **宽度快路径**：对全部 `0..=0x10FFFF` 码点与 `unicode-width 0.2.3` 逐一对比，桶差异为 0。
+- **测试加固**：测试开头钉住 `shared_blank_row(8)`，否则缓存被别的宽度替换后模板可能自身唯一，
+  断言会空转通过；同时断言模板确实被共享。临时禁用回收后测试仍会在 `left: 3, right: 1` 处失败。
+- **`ssp.rs` 在途快照不影响收益**（补测排除的疑问）：`SspHost::sent_li` 持有 `screen.clone()` 的浅拷贝，
+  但那只让“快照时刻存在的行”计数 ≥ 2；一屏之内的输出就会把它们全部滚出，稳态回收照常生效。
+  新增基准 `vt_parse/mixed_ansi_utf8_snapshot_held_200x60`（每次 `b.iter` 前持有一个 `screen.clone()`）：
+  **672 µs，与无快照的 678 µs 持平**。
+- **试过但撤回**：把 CSI 数字串改成“寄存器内整段累加、末尾写回”反而慢 5%（短数字串上双循环的
+  分支预测代价更高），已回退，保持原逐字节实现。
+
 ### 已完成（§4 的清理与 ANSI/SSP 极简部分，已完成项）
 
 - **删除死代码约 500 行**：`CellRun`/`RowPatch`/`FrameDiff`/`diff_screen`/`apply_diff` 及其专属辅助已移除

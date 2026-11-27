@@ -268,9 +268,10 @@ impl Row {
   /// Writes a wide head cell at `col` plus its continuation cell at `col + 1`.
   ///
   /// One occupancy update and one fingerprint invalidation instead of two, which is the hot path
-  /// for CJK text.
+  /// for CJK text. Callers must guarantee `col + 1` is inside the row, as `set_cell` does.
   #[inline]
   pub fn set_wide_pair(&mut self, col: usize, head: Cell, cont: Cell) {
+    debug_assert!(col + 1 < self.cell_li.len(), "wide pair must fit the row");
     self.cell_li[col] = head;
     self.cell_li[col + 1] = cont;
     self.occ = self.occ.max((col + 2) as u16);
