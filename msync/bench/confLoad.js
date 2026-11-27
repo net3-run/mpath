@@ -13,12 +13,13 @@ const BENCH_DIR = import.meta.dirname,
     const n = Number(val)
     return Number.isFinite(n) && n > 0 ? n : fallback
   },
-  hostParse = (id, raw) => ({
+  hostParse = (id, raw, default_work_root) => ({
     id,
     ssh: raw.ssh ?? '',
     ip: raw.ip ?? '',
     arch: raw.arch ?? '',
     target: raw.target ?? '',
+    work_root: raw.work_root || default_work_root,
     bin_path: resolve(REPO_ROOT, raw.bin ?? 'target/release/msync'),
     inbound_udp: asBool(raw.inbound_udp),
     inbound_rsync: asBool(raw.inbound_rsync),
@@ -63,13 +64,16 @@ const BENCH_DIR = import.meta.dirname,
     const txt = await read(conf_path),
       raw = ntLoad(txt) ?? {},
       raw_host = raw.host ?? {},
-      host_li = Object.entries(raw_host).map(([id, item]) => hostParse(id, item)),
+      default_work_root = raw.work_root ?? '/tmp/msync-bench',
+      host_li = Object.entries(raw_host).map(([id, item]) =>
+        hostParse(id, item, default_work_root)
+      ),
       host_map = Object.fromEntries(host_li.map((item) => [item.id, item])),
       { pair_li, blocked_li } = pairListBuild(host_li, host_map)
     return {
       bench_dir: BENCH_DIR,
       repo_root: REPO_ROOT,
-      work_root: raw.work_root ?? '/tmp/msync-bench',
+      work_root: default_work_root,
       udp_port: asNum(raw.udp_port, 60000),
       udp_ports: asNum(raw.udp_ports, 4),
       rsync_port: asNum(raw.rsync_port, 60050),

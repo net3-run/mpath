@@ -34,7 +34,8 @@ const jsonLastParse = (txt) => {
     ).catch(() => [0, '', ''])
     return log_out || log_err
   },
-  net3CmdExec = async (cli_host, srv_host, work_root, cmd, timeout_ms, label, pkill_pat) => {
+  net3CmdExec = async (cli_host, srv_host, cmd, timeout_ms, label, pkill_pat) => {
+    const srv_root = srv_host.work_root
     let wall_s = 0,
       tele = {}
     try {
@@ -44,13 +45,13 @@ const jsonLastParse = (txt) => {
       tele = jsonLastParse(out)
       await Bun.sleep(150)
     } catch (err) {
-      const srv_log = await logRead(srv_host, work_root + '/srv.log')
+      const srv_log = await logRead(srv_host, srv_root + '/srv.log')
       throw Array.isArray(err) ? [...err, srv_log] : [ERR_EXEC, label, String(err), srv_log]
     } finally {
       // Always reclaim the client push/pull and the remote server, including
       // timeout and exec-error paths.
       await hostProcKill(cli_host, pkill_pat)
-      await serveStop(srv_host, work_root)
+      await serveStop(srv_host, srv_root)
     }
     return { wall_s, ...tele }
   },
@@ -65,12 +66,12 @@ const jsonLastParse = (txt) => {
     cc,
     clean_mode
   ) => {
-    const { work_root, udp_port, udp_ports, timeout_ms } = conf,
-      { id: src_id } = src_host,
-      { id: dst_id, ip } = dst_host,
+    const { udp_port, udp_ports, timeout_ms } = conf,
+      { id: src_id, work_root: src_root } = src_host,
+      { id: dst_id, ip, work_root: dst_root } = dst_host,
       label = 'msync ' + src_id + '->' + dst_id + ' ' + basename(src_path),
       cmd =
-        shQuote(work_root + '/bin/msync') +
+        shQuote(src_root + '/bin/msync') +
         ' push ' +
         shQuote(src_path) +
         ' ' +
@@ -80,11 +81,10 @@ const jsonLastParse = (txt) => {
         ' --cc ' +
         cc +
         ' --no-gitignore --json'
-    await serveStart(dst_host, work_root, dst_dir, udp_port, udp_ports, cc, clean_mode)
+    await serveStart(dst_host, dst_root, dst_dir, udp_port, udp_ports, cc, clean_mode)
     const tele = await net3CmdExec(
         src_host,
         dst_host,
-        work_root,
         cmd,
         timeout_ms,
         label,
@@ -108,11 +108,12 @@ const jsonLastParse = (txt) => {
     expected_sha,
     cc
   ) => {
-    const { work_root } = conf,
-      corpus_dir = work_root + '/corpus',
-      src_work = work_root + '/inc_n3/' + tag,
+    const src_root = src_host.work_root,
+      dst_root = dst_host.work_root,
+      corpus_dir = src_root + '/corpus',
+      src_work = src_root + '/inc_n3/' + tag,
       inc_file = src_work + '/inc.tar',
-      dst_dir = work_root + '/n3_dst/' + tag + '/' + tag + '_' + new_name
+      dst_dir = dst_root + '/n3_dst/' + tag + '/' + tag + '_' + new_name
     await hostMust(
       src_host,
       'rm -rf ' +
@@ -149,8 +150,8 @@ const jsonLastParse = (txt) => {
     return tele
   },
   rsyncTarget = (dst_host, conf, use_ssh, sub_dir) => {
-    const { work_root, rsync_port } = conf,
-      { ip, rsync_host, id } = dst_host
+    const { rsync_port } = conf,
+      { ip, rsync_host, id, work_root } = dst_host
     if (use_ssh) {
       return [
         '-e ' + shQuote('ssh -o BatchMode=yes -o StrictHostKeyChecking=no'),
@@ -171,7 +172,7 @@ const jsonLastParse = (txt) => {
     dst_dir,
     label
   }) => {
-    const { work_root, rsync_timeout_ms } = conf,
+    const { rsync_timeout_ms } = conf,
       [ssh_opt, remote] = rsyncTarget(dst_host, conf, use_ssh, sub_dir),
       cmd =
         'rsync ' +
@@ -197,7 +198,7 @@ const jsonLastParse = (txt) => {
         return { wall_s: null, timeout_s: Math.round(rsync_timeout_ms / 1000) }
       }
       if (!use_ssh) {
-        const daemon_log = await logRead(dst_host, work_root + '/rsyncd.log')
+        const daemon_log = await logRead(dst_host, dst_host.work_root + '/rsyncd.log')
         throw Array.isArray(err) ? [...err, daemon_log] : [ERR_EXEC, label, String(err), daemon_log]
       }
       throw err
@@ -217,7 +218,7 @@ const jsonLastParse = (txt) => {
     expected_sha,
     kind
   ) => {
-    const dst_dir = conf.work_root + '/r_dst/' + sub_dir,
+    const dst_dir = dst_host.work_root + '/r_dst/' + sub_dir,
       src_arg = kind === KIND_DIR ? shQuote(src_path + '/') : shQuote(src_path),
       label = 'rsync ' + flags + ' ' + src_host.id + '->' + dst_host.id + ' ' + basename(src_path)
     await hostMust(dst_host, 'rm -rf ' + shQuote(dst_dir) + ' && mkdir -p ' + shQuote(dst_dir))
@@ -254,11 +255,13 @@ const jsonLastParse = (txt) => {
     use_ssh,
     expected_sha
   ) => {
-    const { work_root } = conf,
-      corpus_dir = work_root + '/corpus',
-      src_work = work_root + '/inc_rs/' + sub_dir,
+    const src_root = src_host.work_root,
+      dst_root = dst_host.work_root,
+      src_corpus = src_root + '/corpus',
+      dst_corpus = dst_root + '/corpus',
+      src_work = src_root + '/inc_rs/' + sub_dir,
       inc_file = src_work + '/inc.tar',
-      dst_dir = work_root + '/r_dst/' + sub_dir,
+      dst_dir = dst_root + '/r_dst/' + sub_dir,
       label = 'rsync ' + flags + ' ' + src_host.id + '->' + dst_host.id + ' ' + new_name
     await hostMust(
       src_host,
@@ -267,7 +270,7 @@ const jsonLastParse = (txt) => {
         ' && mkdir -p ' +
         shQuote(src_work) +
         ' && cp ' +
-        shQuote(corpus_dir + '/' + new_name) +
+        shQuote(src_corpus + '/' + new_name) +
         ' ' +
         shQuote(inc_file) +
         ' && touch ' +
@@ -280,7 +283,7 @@ const jsonLastParse = (txt) => {
         ' && mkdir -p ' +
         shQuote(dst_dir) +
         ' && cp ' +
-        shQuote(corpus_dir + '/' + base_name) +
+        shQuote(dst_corpus + '/' + base_name) +
         ' ' +
         shQuote(dst_dir + '/inc.tar') +
         ' && touch -t 202501010000 ' +
@@ -310,14 +313,16 @@ const jsonLastParse = (txt) => {
     wall_s !== null ? wall_s + 's' : '>' + timeout_s + 's',
   pairRun = async (pair, conf, digest_map) => {
     const { src, dst, use_ssh_rsync } = pair,
-      { host_map, work_root, rsync_port, cc_default } = conf,
+      { host_map, rsync_port, cc_default } = conf,
       src_host = host_map[src],
       dst_host = host_map[dst],
+      src_root = src_host.work_root,
+      dst_root = dst_host.work_root,
       tag = src + '_' + dst,
-      corpus_dir = work_root + '/corpus',
+      corpus_dir = src_root + '/corpus',
       scenario_map = {}
     if (!use_ssh_rsync) {
-      await rsyncDaemonStart(dst_host, work_root, work_root + '/r_dst', rsync_port)
+      await rsyncDaemonStart(dst_host, dst_root, dst_root + '/r_dst', rsync_port)
     }
     try {
       for (const { key, fname, kind, has_az } of SCENARIO_LI) {
@@ -366,7 +371,7 @@ const jsonLastParse = (txt) => {
                   dst_host,
                   conf,
                   corpus_dir + '/' + fname,
-                  work_root + '/n3_dst/' + tag + '/' + key,
+                  dst_root + '/n3_dst/' + tag + '/' + key,
                   expected_sha,
                   kind,
                   cc_default,
@@ -388,14 +393,14 @@ const jsonLastParse = (txt) => {
     } finally {
       // Reclaim both ends on success, failure and timeout before another pair
       // is scheduled onto either host.
-      await hostProcKill(src_host, work_root + '/bin/[m]sync push')
-      await hostProcKill(dst_host, work_root + '/bin/[m]sync serve')
+      await hostProcKill(src_host, src_root + '/bin/[m]sync push')
+      await hostProcKill(dst_host, dst_root + '/bin/[m]sync serve')
       if (!use_ssh_rsync) {
-        await rsyncDaemonStop(dst_host, work_root)
+        await rsyncDaemonStop(dst_host, dst_root)
       }
       await hostRun(
         dst_host,
-        'rm -rf ' + shQuote(work_root + '/n3_dst/' + tag) + ' ' + shQuote(work_root + '/r_dst')
+        'rm -rf ' + shQuote(dst_root + '/n3_dst/' + tag) + ' ' + shQuote(dst_root + '/r_dst')
       )
     }
     return {
@@ -407,13 +412,13 @@ const jsonLastParse = (txt) => {
     }
   },
   smoothCheck = async (src_host, dst_host, conf, expected_sha) => {
-    const { work_root } = conf,
-      dst_dir = work_root + '/n3_dst/smooth_' + src_host.id + '_' + dst_host.id,
+    const src_root = src_host.work_root,
+      dst_dir = dst_host.work_root + '/n3_dst/smooth_' + src_host.id + '_' + dst_host.id,
       res = await net3Push(
         src_host,
         dst_host,
         conf,
-        work_root + '/corpus/s1_incomp.tar.xz',
+        src_root + '/corpus/s1_incomp.tar.xz',
         dst_dir,
         expected_sha,
         KIND_FILE,
@@ -427,12 +432,14 @@ const jsonLastParse = (txt) => {
     }
   },
   pullCheck = async (cli_host, srv_host, conf, expected_sha) => {
-    const { work_root, udp_port, udp_ports, cc_default, timeout_ms } = conf,
-      srv_dir = work_root + '/pull_src',
-      dst_dir = work_root + '/pull_dst',
+    const { udp_port, udp_ports, cc_default, timeout_ms } = conf,
+      srv_root = srv_host.work_root,
+      cli_root = cli_host.work_root,
+      srv_dir = srv_root + '/pull_src',
+      dst_dir = cli_root + '/pull_dst',
       label = 'msync pull ' + cli_host.id + '<-' + srv_host.id,
       cmd =
-        shQuote(work_root + '/bin/msync') +
+        shQuote(cli_root + '/bin/msync') +
         ' pull ' +
         shQuote(srv_host.ip + ':' + udp_port) +
         ' ' +
@@ -449,16 +456,15 @@ const jsonLastParse = (txt) => {
         ' && mkdir -p ' +
         shQuote(srv_dir) +
         ' && cp ' +
-        shQuote(work_root + '/corpus/s1_incomp.tar.xz') +
+        shQuote(srv_root + '/corpus/s1_incomp.tar.xz') +
         ' ' +
         shQuote(srv_dir + '/s1_incomp.tar.xz')
     )
     await hostMust(cli_host, 'rm -rf ' + shQuote(dst_dir) + ' && mkdir -p ' + shQuote(dst_dir))
-    await serveStart(srv_host, work_root, srv_dir, udp_port, udp_ports, cc_default, CLEAN_KEEP)
+    await serveStart(srv_host, srv_root, srv_dir, udp_port, udp_ports, cc_default, CLEAN_KEEP)
     const tele = await net3CmdExec(
         cli_host,
         srv_host,
-        work_root,
         cmd,
         timeout_ms,
         label,

@@ -4,6 +4,7 @@ const CLEAN_KEEP = 0,
   CLEAN_WIPE = 1,
   CLEAN_MARK = 'CLEAN_OK',
   CLEAN_TMP_GLOB = '/tmp/msync-bench-*',
+  CLEAN_VAR_TMP_GLOB = '/var/tmp/msync-bench-*',
   ERR_EXEC = 1,
   ERR_HASH = 2,
   ERR_CLEAN = 4,
@@ -251,10 +252,14 @@ const CLEAN_KEEP = 0,
   hostProcKill = async (host, pattern, timeout_ms = 15000) =>
     hostRun(host, 'pkill -f ' + shQuote(pattern) + ' 2>/dev/null || true', timeout_ms)
       .catch(() => [0, '', '']),
-  hostClean = async (host, work_root) => {
-    const { id } = host,
+  hostClean = async (host, fallback_work_root) => {
+    const { id, ssh } = host,
+      work_root = host.work_root || fallback_work_root,
       bin_pat = work_root + '/bin/[m]sync',
       rs_pat = '[r]sync.*rsyncd\\.conf',
+      // The local host keeps bench data on /var/tmp; sweep both bench-only
+      // globs there. Never touch any other /tmp or /var/tmp entry.
+      glob_li = ssh ? [CLEAN_TMP_GLOB] : [CLEAN_TMP_GLOB, CLEAN_VAR_TMP_GLOB],
       script = [
         'pkill -f ' + shQuote(bin_pat) + ' 2>/dev/null || true',
         'pkill -f ' + shQuote(rs_pat) + ' 2>/dev/null || true',
@@ -271,7 +276,7 @@ const CLEAN_KEEP = 0,
         '  sleep 0.1',
         '  i=$((i + 1))',
         'done',
-        'rm -rf ' + shQuote(work_root) + ' ' + CLEAN_TMP_GLOB + ' 2>/dev/null || true',
+        'rm -rf ' + shQuote(work_root) + ' ' + glob_li.join(' ') + ' 2>/dev/null || true',
         'test ! -e ' +
           shQuote(work_root) +
           ' && ! pgrep -f ' +
@@ -287,8 +292,8 @@ const CLEAN_KEEP = 0,
     }
     console.log('[clean] ' + id + ' ' + CLEAN_MARK)
   },
-  benchCleanAll = async (host_li, work_root) => {
-    await Promise.all(host_li.map((host) => hostClean(host, work_root)))
+  benchCleanAll = async (host_li, fallback_work_root) => {
+    await Promise.all(host_li.map((host) => hostClean(host, fallback_work_root)))
   },
   shaAssert = (label, expected, actual) => {
     if (expected !== actual) {
