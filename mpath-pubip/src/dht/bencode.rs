@@ -3,6 +3,8 @@ use std::{
   str::from_utf8,
 };
 
+use sha1::{Digest, Sha1};
+
 use crate::error::{Error, Result};
 
 const MAX_BENCODE_DEPTH: usize = 32;
@@ -365,67 +367,5 @@ pub fn parse_bt_port_from_stream(buf: &[u8]) -> (bool, bool, Option<u16>) {
 /// RFC 3174 SHA-1 digest used exclusively for BitTorrent v1 `.torrent` `info_hash`.
 #[must_use]
 pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
-  let mut h: [u32; 5] = [
-    0x6745_2301,
-    0xEFCD_AB89,
-    0x98BA_DCFE,
-    0x1032_5476,
-    0xC3D2_E1F0,
-  ];
-  let bit_len = (data.len() as u64).wrapping_mul(8);
-  let (full_li, rem) = data.as_chunks::<64>();
-  for block in full_li {
-    sha1_compress(&mut h, block);
-  }
-  // Tail padding needs at most two 64-byte stack blocks; zero heap allocations.
-  let pad_len = if rem.len() < 56 { 64 } else { 128 };
-  let mut tail = [0u8; 128];
-  tail[..rem.len()].copy_from_slice(rem);
-  tail[rem.len()] = 0x80;
-  tail[pad_len - 8..pad_len].copy_from_slice(&bit_len.to_be_bytes());
-  sha1_compress(&mut h, &tail[..64]);
-  if pad_len == 128 {
-    sha1_compress(&mut h, &tail[64..128]);
-  }
-
-  let mut out = [0u8; 20];
-  for (i, word) in h.iter().enumerate() {
-    out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-  }
-  out
-}
-
-fn sha1_compress(h: &mut [u32; 5], block: &[u8]) {
-  let mut w = [0u32; 80];
-  for (idx, word) in block.as_chunks::<4>().0.iter().enumerate() {
-    w[idx] = u32::from_be_bytes(*word);
-  }
-  for i in 16..80 {
-    w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-  }
-  let [mut a, mut b, mut c, mut d, mut e] = *h;
-  for (i, &wi) in w.iter().enumerate() {
-    let (f, k) = match i {
-      0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-      20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-      40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
-      _ => (b ^ c ^ d, 0xCA62_C1D6u32),
-    };
-    let tmp = a
-      .rotate_left(5)
-      .wrapping_add(f)
-      .wrapping_add(e)
-      .wrapping_add(k)
-      .wrapping_add(wi);
-    e = d;
-    d = c;
-    c = b.rotate_left(30);
-    b = a;
-    a = tmp;
-  }
-  h[0] = h[0].wrapping_add(a);
-  h[1] = h[1].wrapping_add(b);
-  h[2] = h[2].wrapping_add(c);
-  h[3] = h[3].wrapping_add(d);
-  h[4] = h[4].wrapping_add(e);
+  Sha1::digest(data).into()
 }

@@ -17,8 +17,8 @@ log = "0.4.35"
 mpath-doh = { version = "0.1.0", path = "../mpath-doh" }
 mpath-nat = { version = "0.1.0", path = "../mpath-nat" }
 qio = { workspace = true, features = ["udp", "tcp", "watch", "sync", "chan", "req", "dns", "tls"] }
+sha1 = "0.10.7"
 thiserror = "2.0.21"
-webpki-root-certs = "1.0.12"
 
 [lints]
 workspace = true
