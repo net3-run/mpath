@@ -33,7 +33,7 @@ fn decode_subslice_li(r: &mut Reader<'_>) -> CodecResult<Vec<(AreaSlice, Summary
   if len > r.remaining() {
     return Err(CodecError::Truncated);
   }
-  let mut out = Vec::with_capacity(len);
+  let mut out = Vec::with_capacity(len.min(4096));
   for _ in 0..len {
     out.push((AreaSlice::decode(r)?, Summary::decode(r)?));
   }

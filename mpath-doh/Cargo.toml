@@ -12,7 +12,7 @@ homepage.workspace = true
 [dependencies]
 ihash.workspace = true
 log = "0.4.35"
-qio = { workspace = true, features = ["req", "dns", "tls", "udp", "tcp", "sync", "chan"] }
+qio = { workspace = true, features = ["req", "dns", "tls", "udp", "tcp", "sync"] }
 thiserror = "2.0.21"
 webpki-root-certs = "1.0.12"
 

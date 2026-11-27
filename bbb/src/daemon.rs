@@ -1,6 +1,7 @@
 use std::{
   cell::{Cell, RefCell},
   fs,
+  future::pending,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
   path::PathBuf,
   process,
@@ -24,7 +25,10 @@ use qio::{
   Either,
   chan::OneshotTx,
   net::current_net_core,
-  select, spawn_local,
+  rt::current_driver,
+  select,
+  signal::shutdown,
+  spawn_local,
   sync::{AbortSource, Notify},
   time::{sleep, timeout},
   uds::{UnixListener, UnixStream},
@@ -233,20 +237,29 @@ pub async fn run_daemon(
     }
   });
 
+  let sig_stop = async {
+    if shutdown(&*current_driver()).await.is_err() {
+      pending::<()>().await;
+    }
+  };
   if cfg.daemon_idle_sec > 0 {
     let idle_dur = Duration::from_secs(cfg.daemon_idle_sec);
-    loop {
-      if state.active_cnt.get() == 0
-        && let Some(since) = state.zero_since.get()
-        && Instant::now().saturating_duration_since(since) >= idle_dur
-      {
-        break;
+    let idle_wait = async {
+      loop {
+        if state.active_cnt.get() == 0
+          && let Some(since) = state.zero_since.get()
+          && Instant::now().saturating_duration_since(since) >= idle_dur
+        {
+          break;
+        }
+        let _ = timeout(WATCH_TICK, state.state_notify.notified()).await;
       }
-      let _ = timeout(WATCH_TICK, state.state_notify.notified()).await;
-    }
+    };
+    let _ = select(sig_stop, idle_wait).await;
     state.stop.abort();
   } else {
-    state.stop.aborted().await;
+    let _ = select(sig_stop, state.stop.aborted()).await;
+    state.stop.abort();
   }
 
   let _ = accept_task.await;

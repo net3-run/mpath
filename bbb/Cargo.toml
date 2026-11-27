@@ -23,7 +23,7 @@ mpath-obfs = { version = "0.1.0", path = "../mpath-obfs" }
 mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
 mpath-qio = { version = "0.1.0", path = "../mpath-qio" }
 mpath-ssh = { version = "0.1.0", path = "../mpath-ssh" }
-qio = { workspace = true, features = ["chan", "sync", "tcp", "udp", "tty", "uds", "signal", "ext"] }
+qio = { workspace = true, features = ["chan", "sync", "tcp", "udp", "tty", "uds", "signal"] }
 qio_trait = { version = "0.1.0", path = "../../../io/qio/qio_trait", features = ["std"] }
 rusty_alloc-api = "2.6.0"
 thiserror = "2.0.21"

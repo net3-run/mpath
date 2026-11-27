@@ -2,13 +2,10 @@ use std::{
   array,
   cell::{Cell, RefCell, RefMut},
   collections::VecDeque,
-  future::Future,
   io::ErrorKind,
   mem,
-  pin::{Pin, pin},
   rc::Rc,
   result::Result as StdResult,
-  task::{Context, Poll},
   time::{Duration, Instant},
 };
 
@@ -25,9 +22,10 @@ use mpath_link::{
 };
 use mpath_punch::PunchedPath;
 use qio::{
+  Either,
   chan::{OneshotTx, TryRecvErr, TrySendErr},
   select, spawn_local,
-  sync::{AbortFut, AbortSource, Notify},
+  sync::{AbortSource, Notify},
   time::{sleep, timeout_at},
   yield_now,
 };
@@ -68,8 +66,6 @@ const GSO_SEG_MIN: usize = 64;
 const DISCONNECT_DRAIN_MAX: Duration = Duration::from_secs(1);
 /// Minimum interval between unchanged state snapshots published to callers.
 const PUB_INTERVAL: Duration = Duration::from_millis(20);
-/// Interval for advising the OS to reclaim idle arena physical pages.
-const SHRINK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Outcome of one non-blocking transmit drain pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,32 +215,6 @@ impl ConnView {
   }
 }
 
-/// Races one receive future against reactor shutdown so blocked RX tasks wake
-/// as soon as the driver stops.
-struct OrStop<'a, F> {
-  wait: AbortFut<'a>,
-  fut: Pin<&'a mut F>,
-}
-
-impl<F: Future> Future for OrStop<'_, F> {
-  type Output = Option<F::Output>;
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    // SAFETY: the fields are only accessed through mutable references and never
-    // moved out, so both pinned futures keep their original addresses.
-    let me = unsafe { self.get_unchecked_mut() };
-    // SAFETY: `wait` has not been moved since `OrStop` was pinned.
-    let wait = unsafe { Pin::new_unchecked(&mut me.wait) };
-    if wait.poll(cx).is_ready() {
-      return Poll::Ready(None);
-    }
-    if let Poll::Ready(out) = me.fut.as_mut().poll(cx) {
-      return Poll::Ready(Some(out));
-    }
-    Poll::Pending
-  }
-}
-
 /// Reactor-owned core: sans-I/O session, links, slab pool, inbox and shard channels.
 pub(crate) struct Core<L: AsyncLink<SlabPage>> {
   pub session: RefCell<MpSession>,
@@ -259,10 +229,8 @@ pub(crate) struct Core<L: AsyncLink<SlabPage>> {
   pub stop: AbortSource,
   pub disconnected_deadline: Cell<Option<Instant>>,
   pub tx_close_deadline: Cell<Option<Instant>>,
-  pub base: Instant,
   pub last_pub: Cell<Instant>,
   pub last_pub_state: Cell<u8>,
-  pub last_shrink: Cell<Instant>,
   pub close_waiter_li: RefCell<Vec<OneshotTx<()>>>,
   pub link_li: RefCell<Vec<Rc<L>>>,
   /// Path id -> `(link_idx, remote)`; mirrored for the transmit pump.
@@ -763,16 +731,14 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
         if queue.is_empty() {
           break;
         }
-        let stopped = {
-          let wait = core.stop.aborted();
-          let mut fut = pin!(core.flush_path_queue(path_id, link.as_ref(), remote, &mut queue));
-          OrStop {
-            wait,
-            fut: fut.as_mut(),
-          }
-          .await
-          .is_none()
-        };
+        let stopped = matches!(
+          select(
+            core.stop.aborted(),
+            core.flush_path_queue(path_id, link.as_ref(), remote, &mut queue)
+          )
+          .await,
+          Either::Left(())
+        );
         if stopped {
           for page in queue.drain(..) {
             core.pool.put(page);
@@ -845,11 +811,6 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
         self.last_pub.set(now);
         self.view.publish(&session);
       }
-    }
-    if now.saturating_duration_since(self.last_shrink.get()) >= SHRINK_INTERVAL {
-      self.last_shrink.set(now);
-      let now_ns = now.saturating_duration_since(self.base).as_nanos() as u64;
-      let _ = self.pool.trim_idle_rss(now_ns);
     }
     // Wait up to `DISCONNECT_DRAIN_MAX` for detached TX tasks, then abort any dead links
     // so `close().await` cannot wedge forever on a half-open carrier.
@@ -964,15 +925,9 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
     }; RX_MMSG_BATCH];
     loop {
       let page = alloc_rx_page();
-      let Some((res, mut page)) = ({
-        let wait = core.stop.aborted();
-        let mut fut = pin!(link.recv_meta_from(page));
-        OrStop {
-          wait,
-          fut: fut.as_mut(),
-        }
-        .await
-      }) else {
+      let Either::Right((res, mut page)) =
+        select(core.stop.aborted(), link.recv_meta_from(page)).await
+      else {
         break;
       };
       let RxMeta {

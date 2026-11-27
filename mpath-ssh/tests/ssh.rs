@@ -942,6 +942,24 @@ fn known_hosts_multi_algorithm_and_revoked_marker() -> Void {
   .expect_err("revoked key must fail");
   assert!(matches!(rev_err, Error::HostKeyMismatch { .. }));
 
+  // Under AcceptNew, presenting an unfamiliar algorithm for a known host must fail with
+  // HostKeyMismatch instead of trusting and appending a downgrade key.
+  let downgrade_kh = temp_path("downgrade-known-hosts");
+  fs::write(
+    &downgrade_kh,
+    format!("downgrade.example {}\n", ed_ok.public_key().to_openssh()?),
+  )?;
+  let downgrade_err = verify_known_host(
+    "downgrade.example",
+    22,
+    ecdsa_other.public_key(),
+    Some(&downgrade_kh),
+    HostKeyPolicy::AcceptNew,
+  )
+  .expect_err("different host key algorithm under AcceptNew must fail");
+  assert!(matches!(downgrade_err, Error::HostKeyMismatch { .. }));
+  let _ = fs::remove_file(&downgrade_kh);
+
   let _ = fs::remove_file(&kh);
   OK
 }

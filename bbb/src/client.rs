@@ -10,8 +10,9 @@ use bbb_term::{PredictMode, PredictionEngine, Screen, SspClient, StatusBanner, r
 use bytes::Bytes;
 use mpath_boot::{
   BootCfg, BootConn, CLIENT_GLARE_NONCE, PreparedDualPunch, TcpPunchCand, bind_multi_lane_udp_pool,
-  boot_mux_client, dial_mux_tcp_any, extract_tcp_addr_li, extract_udp_addr_li, obfs_tcp_sim_open,
-  prepare_dual_stack_punch, prepare_tcp_punch, roam_obfs_udp,
+  boot_mux_client, dial_mux_tcp_any, extract_tcp_addr_li, extract_udp_addr_li,
+  inject_peer_hint_into_prepared, obfs_tcp_sim_open, prepare_dual_stack_punch, prepare_tcp_punch,
+  roam_obfs_udp,
 };
 use mpath_codec::{Decode, Encode, Reader, Writer};
 use mpath_core::{MpConfig, Role, StreamClass};
@@ -203,6 +204,10 @@ async fn tcp_sim_open_over_ctl(
   Ok(BootConn::from_conn(conn))
 }
 
+fn is_loopback_host(host: &str) -> bool {
+  host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Bootstraps a multipath [`BootConn`] over SSH (`bbb --serve-session`), keeping
 /// background punch lanes running for multipath hot-upgrade while closing SSH immediately.
 pub async fn boot_ssh_bbb_conn(
@@ -216,27 +221,18 @@ pub async fn boot_ssh_bbb_conn(
   Vec<SocketAddr>,
 )> {
   let uuid = *key.uuid();
+  let port_cnt = usize::from(opt.port_cnt).clamp(1, 8);
+  let prep_task = if !opt.tcp_only && !is_loopback_host(&target.host) {
+    let pool = bind_multi_lane_udp_pool(false, port_cnt, None)?;
+    Some(spawn_local(async move {
+      prepare_dual_stack_punch(pool, CLIENT_GLARE_NONCE, None).await
+    }))
+  } else {
+    None
+  };
+
   let ssh = SshClient::connect(target, &opt.auth_cfg).await?;
   let peer_ip = ssh.remote_ip();
-
-  let (prep, client_prof_byte_li) = if opt.tcp_only {
-    (
-      PreparedDualPunch {
-        local_prof: DualStackProfile::default(),
-        pub_v4_li: Vec::new(),
-        pub_v6_li: Vec::new(),
-        priv_v4_li: Vec::new(),
-        priv_v6_li: Vec::new(),
-      },
-      Vec::new(),
-    )
-  } else {
-    let pool =
-      bind_multi_lane_udp_pool(false, usize::from(opt.port_cnt).clamp(1, 8), Some(peer_ip))?;
-    let prep = prepare_dual_stack_punch(pool, CLIENT_GLARE_NONCE, Some(peer_ip)).await;
-    let prof_bytes = encode_codec(&prep.local_prof);
-    (prep, prof_bytes)
-  };
 
   let bin_cmd = if opt
     .remote_bin
@@ -259,6 +255,30 @@ pub async fn boot_ssh_bbb_conn(
   let chan = ssh.exec(&remote_cmd).await?;
   let ep = PeerEndpoint::ssh(format!("{}@{}", target.user, target.host).as_bytes());
   let ctl = SshControlChannel::handshake(chan, ep, opt.remote_bin.clone()).await?;
+
+  let (prep, client_prof_byte_li) = if opt.tcp_only {
+    (
+      PreparedDualPunch {
+        local_prof: DualStackProfile::default(),
+        pub_v4_li: Vec::new(),
+        pub_v6_li: Vec::new(),
+        priv_v4_li: Vec::new(),
+        priv_v6_li: Vec::new(),
+      },
+      Vec::new(),
+    )
+  } else {
+    let mut prep = match prep_task {
+      Some(task) => task.await?,
+      None => {
+        let pool = bind_multi_lane_udp_pool(false, port_cnt, Some(peer_ip))?;
+        prepare_dual_stack_punch(pool, CLIENT_GLARE_NONCE, Some(peer_ip)).await
+      }
+    };
+    inject_peer_hint_into_prepared(&mut prep, peer_ip, CLIENT_GLARE_NONCE);
+    let prof_bytes = encode_codec(&prep.local_prof);
+    (prep, prof_bytes)
+  };
 
   let setup_req = BbbSetupReq {
     uuid,

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use aok::{OK, Void};
 use mpath_cc::{
   AckSample, Congestion, CongestionConfig, CongestionMode, CongestionState, CoreState, LossSample,
-  MSS_BYTE,
+  MSS_BYTE, WindowedMax, mul_div,
 };
 
 #[ctor::ctor(unsafe)]
@@ -262,5 +262,16 @@ fn bucket_cap_tiers_ecn_ce_and_spurious_refund_work() -> Void {
   hs.refund_spurious_loss(1_200);
   assert_eq!(hs.inflight(), inflight_after_loss);
   assert_eq!(hs.snapshot().loss_ppm, 0);
+
+  // WindowedMax must expire all intermediate slots after a long idle jump.
+  let span = Duration::from_millis(20);
+  let mut wm = WindowedMax::<4>::new(t0);
+  assert_eq!(wm.record(5_000_000, span, t0), 5_000_000);
+  assert_eq!(
+    wm.record(100_000, span, t0 + Duration::from_millis(120)),
+    100_000
+  );
+  assert_eq!(mul_div(12_000, 3, 4), 9_000);
+  assert_eq!(mul_div(u64::MAX / 2, 4, 2), u64::MAX);
   OK
 }

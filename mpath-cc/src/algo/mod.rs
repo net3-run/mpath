@@ -275,6 +275,12 @@ impl Congestion {
 
   #[must_use]
   #[inline]
+  pub const fn loss_ppm(&self) -> u32 {
+    self.core.loss_ppm
+  }
+
+  #[must_use]
+  #[inline]
   pub fn pto(&self) -> Duration {
     self.core.pto()
   }

@@ -75,6 +75,10 @@ impl PunchPacket {
       return Err(Error::Codec(CodecError::Truncated));
     }
     let slice = &buf[..PUNCH_PKT_LEN];
+    let magic = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]);
+    if magic != PUNCH_MAGIC || slice[4] != PUNCH_VERSION {
+      return Err(Error::PacketMagic);
+    }
     let mut h = Hasher::new();
     h.update(&slice[..28]);
     let expected = h.finalize();
@@ -82,12 +86,7 @@ impl PunchPacket {
     if got != expected {
       return Err(Error::PacketChecksum);
     }
-    let mut r = Reader::new(slice);
-    let magic = r.u32_be()?;
-    let ver = r.u8()?;
-    if magic != PUNCH_MAGIC || ver != PUNCH_VERSION {
-      return Err(Error::PacketMagic);
-    }
+    let mut r = Reader::new(&slice[5..]);
     let kind = PunchProbeKind::from_u8(r.u8()?).ok_or(Error::Codec(CodecError::Enum))?;
     let flag = r.u16_be()?;
     let session_token = r.u64_be()?;

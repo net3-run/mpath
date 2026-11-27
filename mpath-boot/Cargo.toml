@@ -20,7 +20,7 @@ mpath-obfs = { version = "0.1.0", path = "../mpath-obfs" }
 mpath-pubip = { version = "0.1.0", path = "../mpath-pubip" }
 mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
 mpath-qio = { version = "0.1.0", path = "../mpath-qio" }
-qio = { workspace = true, features = ["chan", "sync", "tcp", "udp"] }
+qio = { workspace = true, features = ["sync", "tcp", "udp"] }
 thiserror = "2.0.21"
 
 [lints]

@@ -9,9 +9,9 @@ use ctor::ctor;
 use mpath_boot::{
   BootCfg, BootPortSpec, CLIENT_GLARE_NONCE, OVERLAY_INITIAL_MTU, ObfsCarrier, PeerBootSpec,
   PlainCarrier, SharedBootPool, bind_multi_lane_udp_pool, bind_pool_best_effort, boot_client_p2p,
-  boot_mux_client, boot_server_p2p, extract_tcp_addr_li, extract_udp_addr_li, mux_daemon_spray,
-  obfs_tcp_sim_open, prepare_dual_stack_punch, prepare_tcp_punch, race_dual_stack_udp,
-  roam_obfs_udp,
+  boot_mux_client, boot_server_p2p, extract_tcp_addr_li, extract_udp_addr_li,
+  inject_peer_hint_into_prepared, mux_daemon_spray, obfs_tcp_sim_open, prepare_dual_stack_punch,
+  prepare_tcp_punch, race_dual_stack_udp, roam_obfs_udp,
 };
 use mpath_core::{Error, MpConfig, Role};
 use mpath_ctl::{ControlChannel, ControlMsg, Error as CtlError, PeerEndpoint, Result as CtlResult};
@@ -380,6 +380,22 @@ fn shared_boot_pool_obfs_dual_race_and_tcp_fallback() -> Result<()> {
     let _ = (
       ObfsCarrier::client(key1),
       race_dual_stack_udp::<PlainCarrier>,
+    );
+
+    // Case 7: inject_peer_hint_into_prepared updates loopback and remote peer profiles.
+    let lo_pool = bind_multi_lane_udp_pool(false, 1, None)?;
+    let mut lo_prep = prepare_dual_stack_punch(lo_pool, CLIENT_GLARE_NONCE, Some(lo_ip)).await;
+    inject_peer_hint_into_prepared(&mut lo_prep, IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 77);
+    assert!(extract_udp_addr_li(&lo_prep.local_prof).iter().any(|a| {
+      a.to_socket_addr()
+        .is_ok_and(|sa| sa.ip() == IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)))
+    }));
+    inject_peer_hint_into_prepared(&mut lo_prep, lo_ip, 77);
+    assert!(lo_prep.local_prof.private_v4.is_none());
+    assert!(
+      extract_udp_addr_li(&lo_prep.local_prof)
+        .iter()
+        .all(|a| a.to_socket_addr().is_ok_and(|sa| sa.ip().is_loopback()))
     );
     OK
   })

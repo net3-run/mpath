@@ -1,25 +1,24 @@
 use std::{
-  cell::{Cell, RefCell},
+  cell::RefCell,
   cmp::Ordering,
-  future::poll_fn,
   net::IpAddr,
-  pin::pin,
   rc::Rc,
-  task::Poll,
   time::{Duration, Instant},
 };
 
 use ihash::{HashMap, HashMapExt};
 use log::debug;
 use qio::{
+  Either,
   buf::LocalBuf,
   dns::{
     AddrList, DnsCache, DnsCfg, MAX_PKT_LEN, QType, QueryKey, Resolver, decode_reply,
     decode_txt_li, encode_query,
   },
+  join,
   net::try_current_net_core,
   req::{AlpnPolicy, Client},
-  spawn_local,
+  select, spawn_local,
   sync::{AbortSource, Notify},
   time::timeout,
   try_current_driver,
@@ -351,40 +350,28 @@ impl DohResolver {
   /// Concurrently resolves `AAAA` and `A` records over DoH, returning `(v6, v4)`
   /// without failing if only one address family succeeded.
   pub async fn resolve_dual(&self, host: &str) -> (AddrList, AddrList) {
-    let v6_res: Rc<RefCell<Option<AddrList>>> = Rc::new(RefCell::new(None));
-    let v4_res: Rc<RefCell<Option<AddrList>>> = Rc::new(RefCell::new(None));
-    let done_cnt = Rc::new(Cell::new(0u8));
-    let notify = Rc::new(Notify::new());
-
-    for (slot, qtype) in [
-      (Rc::clone(&v6_res), QType::Aaaa),
-      (Rc::clone(&v4_res), QType::A),
-    ] {
-      let core = Rc::clone(&self.core);
-      let name = host.to_owned();
-      let done = Rc::clone(&done_cnt);
-      let wake = Rc::clone(&notify);
-      spawn_local(async move {
-        let me = Self { core };
-        if let Ok(li) = me.resolve_addr(&name, qtype).await {
-          *slot.borrow_mut() = Some(li);
-        }
-        done.set(done.get() + 1);
-        wake.notify_waiter_li();
-      })
-      .detach();
-    }
-
-    let wait_all = async {
-      while done_cnt.get() < 2 {
-        notify.notified().await;
-      }
-    };
-    let _ = timeout(self.core.cfg.total_timeout, wait_all).await;
-
-    let v6 = v6_res.borrow_mut().take().unwrap_or_default();
-    let v4 = v4_res.borrow_mut().take().unwrap_or_default();
-    (v6, v4)
+    let v6_res: RefCell<Option<AddrList>> = RefCell::new(None);
+    let v4_res: RefCell<Option<AddrList>> = RefCell::new(None);
+    let _ = timeout(
+      self.core.cfg.total_timeout,
+      join(
+        async {
+          if let Ok(li) = self.resolve_addr(host, QType::Aaaa).await {
+            *v6_res.borrow_mut() = Some(li);
+          }
+        },
+        async {
+          if let Ok(li) = self.resolve_addr(host, QType::A).await {
+            *v4_res.borrow_mut() = Some(li);
+          }
+        },
+      ),
+    )
+    .await;
+    (
+      v6_res.into_inner().unwrap_or_default(),
+      v4_res.into_inner().unwrap_or_default(),
+    )
   }
 
   /// Resolves `TXT` records for `host` (used e.g. for `stun.easytier.cn`).
@@ -405,7 +392,17 @@ impl DohResolver {
     }
     if reply.min_ttl > 0 {
       let expire_ns = now_ns.saturating_add(u64::from(reply.min_ttl).saturating_mul(NS_PER_SEC));
-      self.core.txt_cache.borrow_mut().insert(
+      let cap = self.core.cfg.cache_cap.max(1);
+      let mut cache = self.core.txt_cache.borrow_mut();
+      if cache.len() >= cap && !cache.contains_key(&key) {
+        cache.retain(|_, v| v.expire_ns > now_ns);
+        if cache.len() >= cap
+          && let Some(evict) = cache.keys().next().cloned()
+        {
+          cache.remove(&evict);
+        }
+      }
+      cache.insert(
         key,
         TxtCacheEntry {
           txt_li: reply.txt_li.clone(),
@@ -542,8 +539,8 @@ impl DohResolver {
       let mut hedge_deadline = Instant::now() + hedge_delay;
       loop {
         let (done, in_flight) = {
-          let st = state.borrow();
-          if let Some(winner) = st.winner.clone() {
+          let mut st = state.borrow_mut();
+          if let Some(winner) = st.winner.take() {
             return Ok(winner);
           }
           (cursor >= order_li.len() && st.in_flight == 0, st.in_flight)
@@ -557,6 +554,10 @@ impl DohResolver {
               .take()
               .unwrap_or(DohError::AllFailed),
           );
+        }
+        if cursor < order_li.len() && in_flight == 0 {
+          hedge_deadline = Instant::now();
+          break;
         }
         let now = Instant::now();
         if now >= deadline {
@@ -574,7 +575,7 @@ impl DohResolver {
         let step_dur = next_tick.saturating_duration_since(now);
         let notified = notify.notified();
         let _ = timeout(step_dur, notified).await;
-        if cursor < order_li.len() && in_flight == 0 {
+        if cursor < order_li.len() && state.borrow().in_flight == 0 {
           // Current wave already failed fast; launch next wave immediately without waiting full hedge.
           hedge_deadline = Instant::now();
           break;
@@ -639,15 +640,10 @@ async fn run_single_doh(
     Ok(reply)
   };
 
-  let mut pinned_fut = pin!(fut);
-  let mut stop_fut = pin!(stop.aborted());
-  poll_fn(|cx| {
-    if stop_fut.as_mut().poll(cx).is_ready() {
-      return Poll::Ready(Err(DohError::Timeout));
-    }
-    pinned_fut.as_mut().poll(cx)
-  })
-  .await
+  match select(stop.aborted(), fut).await {
+    Either::Left(()) => Err(DohError::Timeout),
+    Either::Right(res) => res,
+  }
 }
 
 /// Convenience constructor using [`DohCfg::default`].

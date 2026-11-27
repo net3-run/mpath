@@ -535,13 +535,17 @@ impl LinkPath {
     seq
   }
 
-  /// Lazily refills the control token bucket from `control_bps`.
+  /// Lazily refills the control token bucket from `control_bps`, advancing
+  /// `ctl_at` only when whole bytes are credited (or already full) so frequent
+  /// sub-ms polls never starve low budgets via integer truncation.
   pub fn refill_ctl(&mut self, cfg: &MpConfig, now: Instant) {
     let us = now.saturating_duration_since(self.ctl_at).as_micros() as u64;
     let burst = u64::from(cfg.control_burst_pkt) * u64::from(self.mtu);
     let gained = cfg.control_bps.saturating_mul(us) / 1_000_000;
-    self.ctl_byte = self.ctl_byte.saturating_add(gained).min(burst);
-    self.ctl_at = now;
+    if gained > 0 || self.ctl_byte >= burst {
+      self.ctl_byte = self.ctl_byte.saturating_add(gained).min(burst);
+      self.ctl_at = now;
+    }
   }
 
   /// True when the control budget affords `byte` bytes.
@@ -696,7 +700,7 @@ impl LinkPath {
     } else {
       u64::try_from(srtt.as_micros() / 2).unwrap_or(u64::MAX)
     };
-    let loss_ppm = u64::from(cc.snapshot().loss_ppm.min(850_000));
+    let loss_ppm = u64::from(cc.loss_ppm().min(850_000));
     let raw = pacing_wait_us
       .saturating_add(queue_tx_us)
       .saturating_add(one_way_us);

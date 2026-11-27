@@ -429,3 +429,84 @@ fn vt_decscusr_colon_sgr_decrqm_kitty_osc_and_predict_csi() -> Result<()> {
   assert_eq!(row_text(&pview, 0), "");
   OK
 }
+
+#[test]
+fn utf8_and_csi_fast_paths_match_bytewise_and_scroll_render() -> Result<()> {
+  let payload = b"\x1b[1;38;2;10;200;50mHello \xe4\xb8\xad\xe6\x96\x87\xf0\x9f\x9a\x80!\x1b[0m\r\n\
+\x1b[4:3;38:2::255:128:0mcolon-sgr\x1b[0m\x1b[6 q\x1b[?2004h\x1b[?2004$p\r\n\
+\x1b[10;5Hpos\r\n\x1b[8;12;40t\x1b[6n";
+
+  // Reference: 1 byte at a time (never triggers multi-byte batch fast paths).
+  let mut p_byte = VtParser::new();
+  let mut s_byte = Screen::new(40, 12);
+  let mut r_byte = Vec::new();
+  for &b in payload.iter() {
+    p_byte.feed(&[b], &mut s_byte, &mut r_byte);
+  }
+
+  // Whole-slice batch fast paths + split-boundary UTF-8 / CSI feed.
+  let mut p_fast = VtParser::new();
+  let mut s_fast = Screen::new(40, 12);
+  let mut r_fast = Vec::new();
+  p_fast.feed(payload, &mut s_fast, &mut r_fast);
+
+  assert_eq!(r_fast, r_byte);
+  assert_eq!(s_fast.cursor, s_byte.cursor);
+  assert_eq!(s_fast.cursor_style, s_byte.cursor_style);
+  assert_eq!(s_fast.mode, s_byte.mode);
+  for (a, b) in s_fast
+    .active_row_li()
+    .iter()
+    .zip(s_byte.active_row_li().iter())
+  {
+    assert_eq!(a.cell_li, b.cell_li);
+    assert_eq!(a.wrapped, b.wrapped);
+  }
+
+  // Cross-chunk split inside multi-byte UTF-8 and CSI sequence.
+  let split = b"Hi \xe4\xb8\xad\xe6\x96\x87\x1b[38;2;1;2;3mX";
+  for cut in 1..split.len() {
+    let mut p_split = VtParser::new();
+    let mut s_split = Screen::new(20, 4);
+    let mut r_split = Vec::new();
+    p_split.feed(&split[..cut], &mut s_split, &mut r_split);
+    p_split.feed(&split[cut..], &mut s_split, &mut r_split);
+    assert_eq!(row_text(&s_split, 0), "Hi 中文X");
+  }
+
+  // Mosh-style scroll emission reduces wire bytes and replays identically on 80x24.
+  let mut s1 = Screen::new(80, 24);
+  let mut s2 = Screen::new(80, 24);
+  let mut p1 = VtParser::new();
+  let mut p2 = VtParser::new();
+  let mut rep = Vec::new();
+  for i in 0..30u32 {
+    let line = format!("\x1b[38;2;90;180;250m[{i:04}]\x1b[0m log-line payload={i}\r\n");
+    p1.feed(line.as_bytes(), &mut s1, &mut rep);
+    p2.feed(line.as_bytes(), &mut s2, &mut rep);
+  }
+  for i in 30..34u32 {
+    let line = format!("\x1b[38;2;90;180;250m[{i:04}]\x1b[0m log-line payload={i}\r\n");
+    p2.feed(line.as_bytes(), &mut s2, &mut rep);
+  }
+  let mut ansi = Vec::new();
+  render_ansi(Some(&s1), &s2, &mut ansi);
+  assert!(
+    ansi.len() < 512,
+    "expected compact scroll ANSI, got {} bytes",
+    ansi.len()
+  );
+  let mut replayed = s1.clone();
+  let mut pr = VtParser::new();
+  pr.feed(&ansi, &mut replayed, &mut rep);
+  for (a, b) in replayed
+    .active_row_li()
+    .iter()
+    .zip(s2.active_row_li().iter())
+  {
+    assert_eq!(a.cell_li, b.cell_li);
+  }
+  assert_eq!(replayed.cursor.col, s2.cursor.col);
+  assert_eq!(replayed.cursor.row, s2.cursor.row);
+  OK
+}

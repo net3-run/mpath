@@ -98,6 +98,10 @@ pub struct MpSession {
   closed_rx_una: u32,
   /// Out-of-order retired peer-initiated receive stream IDs above `closed_rx_una`.
   closed_rx_ooo: HashSet<u32>,
+  /// Contiguous retired local-initiated receive stream cursor (advances by 2).
+  closed_local_rx_una: u32,
+  /// Out-of-order retired local-initiated receive stream IDs above `closed_local_rx_una`.
+  closed_local_rx_ooo: HashSet<u32>,
   next_stream: u32,
   local_port_li: Vec<u16>,
   /// Reinject queue of `(class, body)` waiting for a healthy path.
@@ -213,6 +217,8 @@ impl MpSession {
         Role::Client => 2,
       },
       closed_rx_ooo: HashSet::new(),
+      closed_local_rx_una: next_stream,
+      closed_local_rx_ooo: HashSet::new(),
       next_stream,
       local_port_li,
       rtx_li: VecDeque::new(),

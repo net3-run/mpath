@@ -15,8 +15,8 @@ pub use error::{Error, Result};
 pub use pool::{
   BootPortSpec, BoundUdpPool, OVERLAY_INITIAL_MTU, PreparedDualPunch, SharedBootPool,
   bind_multi_lane_udp_pool, bind_pool_best_effort, discover_local_ip, extract_tcp_addr_li,
-  extract_udp_addr_li, fast_pubip_snapshot, inject_hint_into_profile, local_port_li,
-  prepare_dual_stack_punch,
+  extract_udp_addr_li, fast_pubip_snapshot, inject_hint_into_profile,
+  inject_peer_hint_into_prepared, local_port_li, prepare_dual_stack_punch,
 };
 pub use race::{
   CLIENT_GLARE_NONCE, DualPunchRace, MSG_CARRIER_READY, SERVER_GLARE_NONCE, race_dual_stack_udp,

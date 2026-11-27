@@ -9,12 +9,11 @@ use log::debug;
 use mpath_nat::{NatClassifier, NatProbeInput, NatType, StunReq, StunResp};
 use qio::{
   buf::{LocalBuf, LocalBufMut, ReadRentExt, WriteRentExt},
-  net::{Domain, NetCore, SockOpt, current_net_core},
+  net::{Domain, NetCore, SockOpt, current_net_core, try_current_net_core},
   spawn_local,
   sync::{AbortSource, Notify},
   tcp::TcpSock,
   time::timeout,
-  try_current_driver,
   udp::UdpSock,
 };
 
@@ -77,9 +76,11 @@ pub async fn probe_stun_once(
   send_res?;
 
   let recv_fut = async {
+    let mut buf = LocalBufMut::with_cap(STUN_MAX_PKT);
     loop {
-      let buf = LocalBufMut::with_cap(STUN_MAX_PKT);
-      let (res, buf) = sock.recv_from(buf).await;
+      buf.clear();
+      let (res, returned) = sock.recv_from(buf).await;
+      buf = returned;
       let (n, from) = res?;
       let Ok(resp) = StunResp::decode_from(&buf.as_slice()[..n]) else {
         continue;
@@ -111,8 +112,7 @@ pub async fn probe_stun_once(
 
 /// Binds an ephemeral `qio` UDP socket matching `server`'s IP family and sends one STUN Binding Request.
 pub async fn probe_stun_ephemeral(server: SocketAddr, wait_dur: Duration) -> Result<StunSample> {
-  let driver = try_current_driver().ok_or(Error::NoRuntime)?;
-  let core = NetCore::new(driver);
+  let core = try_current_net_core().ok_or(Error::NoRuntime)?;
   let bind_sa = match server {
     SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
     SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
@@ -162,9 +162,11 @@ pub async fn reflect_udp_socket(
   }
 
   let recv_fut = async {
+    let mut buf = LocalBufMut::with_cap(STUN_MAX_PKT);
     loop {
-      let buf = LocalBufMut::with_cap(STUN_MAX_PKT);
-      let (res, buf) = sock.recv_from(buf).await;
+      buf.clear();
+      let (res, returned) = sock.recv_from(buf).await;
+      buf = returned;
       let (n, _) = res?;
       let Ok(resp) = StunResp::decode_from(&buf.as_slice()[..n]) else {
         continue;
@@ -286,8 +288,7 @@ pub async fn classify_nat(
   v6: bool,
   wait_dur: Duration,
 ) -> Result<NatProbeResult> {
-  let driver = try_current_driver().ok_or(Error::NoRuntime)?;
-  let core = NetCore::new(Rc::clone(&driver));
+  let core = try_current_net_core().ok_or(Error::NoRuntime)?;
   let cand_li: Vec<SocketAddr> = server_li
     .iter()
     .copied()

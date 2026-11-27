@@ -1,13 +1,16 @@
 //! Regression tests for strictly at-most-once stream delivery across
 //! single-fragment and multi-fragment duplicates on ordered and unordered streams.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aok::{OK, Void};
 use bytes::Bytes;
 use mpath_core::{
-  MpConfig, MpSession, Role,
-  wire::{DataFrame, FLAG_FIN, FLAG_UNORDERED_OK, Frame, Header, PacketKind, encode_packet},
+  MpConfig, MpSession, Role, StreamClass,
+  wire::{
+    AckFrame, DataFrame, FLAG_FIN, FLAG_UNORDERED_OK, Frame, Header, PING_ECHO_BIT, PacketKind,
+    encode_packet,
+  },
 };
 use mpath_link::{LinkAddr, LinkKind};
 
@@ -285,5 +288,200 @@ fn unordered_duplicate_single_and_multi_frag() -> Void {
   );
   assert_eq!(server.stats().buffered, 0);
   assert_eq!(server.debug_block_cnt(), 0);
+  OK
+}
+
+#[test]
+fn ping_echo_terminates_without_loop_and_hello_rtx_wakes_promptly() -> Void {
+  let t0 = Instant::now();
+  let mut client = MpSession::new(Role::Client, MpConfig::default(), vec![41010], t0)?;
+  client.add_path(0, test_addr(42010), t0)?;
+  let emitted = client.poll_transmit(t0, &mut |_, _| usize::MAX);
+  assert!(emitted > 0);
+  let dl = client.next_timer(t0).expect("handshaking timer due");
+  assert!(
+    dl.saturating_duration_since(t0) < Duration::from_secs(1),
+    "handshake next_timer must schedule HELLO_RTX (~300ms), got {:?}",
+    dl.saturating_duration_since(t0)
+  );
+
+  let (mut cli, mut srv) = establish_pair(t0)?;
+  let conv = cli.conv();
+  let mut buf = [0u8; 256];
+  let hdr = Header::new(PacketKind::Ping, conv, 500, 100).with_slot(0);
+  let n = encode_packet(&mut buf, &hdr, &[Frame::Ping(1234)])?;
+  let _ = srv.on_datagram(0, &buf[..n], t0)?;
+  let mut echoed = Vec::new();
+  srv.poll_transmit(t0, &mut |_, pkt| {
+    echoed.push(pkt.to_vec());
+    pkt.len()
+  });
+  assert_eq!(echoed.len(), 1);
+
+  for pkt in echoed {
+    let _ = cli.on_datagram(0, &pkt, t0)?;
+  }
+  let mut reply_cnt = 0usize;
+  cli.poll_transmit(t0, &mut |_, pkt| {
+    if Header::decode_slice(pkt).is_ok_and(|h| h.kind == PacketKind::Ping) {
+      reply_cnt += 1;
+    }
+    pkt.len()
+  });
+  assert_eq!(
+    reply_cnt, 0,
+    "echoed Ping ({PING_ECHO_BIT:#x}) must terminate instead of ping-ponging forever"
+  );
+  OK
+}
+
+#[test]
+fn session_recv_wnd_and_local_bidi_reclaim_prevent_oom_and_resurrection() -> Void {
+  let t0 = Instant::now();
+  let cfg = MpConfig {
+    recv_wnd_max: 2_000,
+    init_wnd: 2_000,
+    ..Default::default()
+  };
+  let mut cli = MpSession::new(Role::Client, cfg.clone(), vec![41020], t0)?;
+  let mut srv = MpSession::new(Role::Server, cfg, vec![42020], t0)?;
+  cli.add_path(0, test_addr(42020), t0)?;
+  srv.add_path(0, test_addr(41020), t0)?;
+  let mut to_srv = Vec::new();
+  cli.poll_transmit(t0, &mut |_, pkt| {
+    to_srv.push(pkt.to_vec());
+    pkt.len()
+  });
+  for pkt in to_srv {
+    let _ = srv.on_datagram(0, &pkt, t0)?;
+  }
+  let mut to_cli = Vec::new();
+  srv.poll_transmit(t0, &mut |_, pkt| {
+    to_cli.push(pkt.to_vec());
+    pkt.len()
+  });
+  for pkt in to_cli {
+    let _ = cli.on_datagram(0, &pkt, t0)?;
+  }
+
+  let conv = srv.conv();
+  // Two streams each sending 1200 B OOO offset-1 fragments would exceed 2000 B session recv_wnd.
+  let p1 = encode_data_pkt(
+    conv,
+    0,
+    10,
+    DataFrame {
+      stream_id: 2,
+      msg_seq: 0,
+      frag_offset: 1,
+      msg_len: 1300,
+      flags: FLAG_FIN,
+      payload: Bytes::from(vec![b'a'; 1200]),
+    },
+  )?;
+  let p2 = encode_data_pkt(
+    conv,
+    0,
+    11,
+    DataFrame {
+      stream_id: 4,
+      msg_seq: 0,
+      frag_offset: 1,
+      msg_len: 1300,
+      flags: FLAG_FIN,
+      payload: Bytes::from(vec![b'b'; 1200]),
+    },
+  )?;
+  let _ = cli.on_datagram(0, &p1, t0)?;
+  let _ = cli.on_datagram(0, &p2, t0)?;
+  assert!(
+    cli.stats().buffered <= 2_000,
+    "session-wide recv_wnd exceeded: {}",
+    cli.stats().buffered
+  );
+
+  // Client-initiated stream 1 finishes TX and RX, gets reclaimed, and must ignore late duplicates.
+  let sid = cli.open_stream(StreamClass::Highspeed, true);
+  cli.queue_send(sid, Bytes::from_static(b"req"))?;
+  cli.finish_stream(sid)?;
+  let mut req_pkt_li = Vec::new();
+  cli.poll_transmit(t0, &mut |_, pkt| {
+    req_pkt_li.push(pkt.to_vec());
+    pkt.len()
+  });
+  for pkt in req_pkt_li {
+    let _ = srv.on_datagram(0, &pkt, t0)?;
+  }
+  // Acknowledge TX of client stream 1.
+  let mut srv_ack = Vec::new();
+  srv.poll_transmit(t0 + Duration::from_millis(50), &mut |_, pkt| {
+    srv_ack.push(pkt.to_vec());
+    pkt.len()
+  });
+  for pkt in srv_ack {
+    let _ = cli.on_datagram(0, &pkt, t0 + Duration::from_millis(50))?;
+  }
+  let resp = encode_data_pkt(
+    conv,
+    0,
+    12,
+    DataFrame {
+      stream_id: sid,
+      msg_seq: 0,
+      frag_offset: 0,
+      msg_len: 4,
+      flags: FLAG_FIN,
+      payload: Bytes::from_static(b"pong"),
+    },
+  )?;
+  let _ = cli.on_datagram(0, &resp, t0 + Duration::from_millis(60))?;
+  assert_eq!(drain_chunks(&mut cli), vec![(b"pong".to_vec(), true)]);
+  let _ = cli.on_datagram(0, &resp, t0 + Duration::from_millis(70))?;
+  assert!(
+    drain_chunks(&mut cli).is_empty(),
+    "reclaimed local bidi stream must not resurrect on stale duplicate"
+  );
+  OK
+}
+
+#[test]
+fn high_rate_acks_sample_delivery_rate_and_clamped_sack_handles_max_len() -> Void {
+  let t0 = Instant::now();
+  let (mut cli, _) = establish_pair(t0)?;
+  let sid = cli.open_stream(StreamClass::Highspeed, true);
+  cli.queue_send(sid, Bytes::from(vec![b'x'; 24 * 1024]))?;
+  cli.finish_stream(sid)?;
+  let mut sent_cnt = 0usize;
+  cli.poll_transmit(t0, &mut |_, pkt| {
+    sent_cnt += 1;
+    pkt.len()
+  });
+  assert!(sent_cnt > 6);
+
+  let conv = cli.conv();
+  // Send ACKs spaced 2 ms (< RATE_MIN_DT = 10 ms): cumulative elapsed crosses 10 ms on step 6.
+  for path_id in 0..2usize {
+    for step in 1..=7u32 {
+      let ts = t0 + Duration::from_millis(u64::from(step) * 2);
+      let mut ack = AckFrame::new(step, 0, 1_000_000);
+      if step == 7 {
+        ack.push_sack(100, u16::MAX);
+      }
+      let mut buf = [0u8; 512];
+      let hdr = Header::new(
+        PacketKind::Ack,
+        conv,
+        step,
+        u32::try_from(step * 2000).unwrap_or(100),
+      )
+      .with_slot(u8::try_from(path_id).unwrap_or(0));
+      let n = encode_packet(&mut buf, &hdr, &[Frame::Ack(Box::new(ack))])?;
+      let _ = cli.on_datagram(path_id, &buf[..n], ts)?;
+    }
+  }
+  assert!(
+    cli.delivery_rate_bps() > 0,
+    "sub-10ms ACKs must still accumulate delivery rate once >=10ms passes"
+  );
   OK
 }

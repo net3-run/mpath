@@ -92,14 +92,15 @@ impl MpSession {
       st.inflight += high.inflight() + smooth.inflight();
       st.delivery_rate_bps += path.sensor.bw_bps();
       st.pacing_rate_bps = st.pacing_rate_bps.saturating_add(high.pacing_rate());
-      srtt = Some(match srtt {
-        Some(cur) if cur <= path.sensor.srtt() => cur,
-        _ => path.sensor.srtt(),
-      });
+      let p_srtt = path.sensor.srtt();
+      if !p_srtt.is_zero() {
+        srtt = Some(match srtt {
+          Some(cur) if cur <= p_srtt => cur,
+          _ => p_srtt,
+        });
+      }
       st.queue_delay = st.queue_delay.max(path.sensor.queue_delay());
-      st.loss_ppm = st
-        .loss_ppm
-        .max(high.snapshot().loss_ppm.max(smooth.snapshot().loss_ppm));
+      st.loss_ppm = st.loss_ppm.max(high.loss_ppm().max(smooth.loss_ppm()));
     }
     st.srtt = srtt.unwrap_or_default();
     st.buffered = self.total_rx_buffered;

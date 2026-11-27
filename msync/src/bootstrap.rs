@@ -16,7 +16,7 @@ use mpath_codec::{
   encode_slice,
 };
 use mpath_ctl::{ControlChannel, ControlMsg, decode_payload, encode_payload_vec};
-use qio::{net::current_net_core, tcp::TcpListener};
+use qio::{net::current_net_core, spawn_local, tcp::TcpListener};
 
 use crate::{
   Error, Result,
@@ -363,6 +363,22 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
   mut cfg: SyncConfig,
   req: SyncSetupReq,
 ) -> Result<SyncStats> {
+  let port_cnt = usize::from(req.port_cnt).clamp(1, MAX_UDP_PORT_CNT);
+  let tcp_cnt = usize::from(req.tcp_conn_cnt).clamp(1, MAX_TCP_CONN_CNT);
+  let tok = punch_session_token(&req.secret);
+  let expected_tok = derive_key(DOMAIN_TCP_AUTH, &req.secret);
+  apply_setup_req(&mut cfg, &req)?;
+
+  let prep_task = if !req.tcp_only {
+    let hint_ip = peer_ip.or(req.peer_visible_ip);
+    let pool = bind_multi_lane_udp_pool(false, port_cnt, hint_ip)?;
+    Some(spawn_local(async move {
+      prepare_dual_stack_punch(pool, CLIENT_GLARE_NONCE, hint_ip).await
+    }))
+  } else {
+    None
+  };
+
   let setup_bytes = encode_payload_vec(&req)?;
   ctl
     .send(&ControlMsg::new(MSG_SYNC_SETUP, 1, setup_bytes))
@@ -374,18 +390,9 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
     return Err(Error::Permission(ack.err_msg));
   }
 
-  let port_cnt = usize::from(req.port_cnt).clamp(1, MAX_UDP_PORT_CNT);
-  let tcp_cnt = usize::from(req.tcp_conn_cnt).clamp(1, MAX_TCP_CONN_CNT);
-  let tok = punch_session_token(&req.secret);
-  let expected_tok = derive_key(DOMAIN_TCP_AUTH, &req.secret);
-  apply_setup_req(&mut cfg, &req)?;
-
-  let prep_opt = if req.tcp_only {
-    None
-  } else {
-    let hint_ip = peer_ip.or(req.peer_visible_ip);
-    let pool = bind_multi_lane_udp_pool(false, port_cnt, hint_ip)?;
-    Some(prepare_dual_stack_punch(pool, CLIENT_GLARE_NONCE, hint_ip).await)
+  let prep_opt = match prep_task {
+    Some(task) => Some(task.await?),
+    None => None,
   };
   let boot_cfg = BootCfg {
     port_cnt,

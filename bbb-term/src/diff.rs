@@ -251,22 +251,33 @@ fn encode_row_runs(row: &Row) -> Vec<CellRun> {
       let fg = first.fg;
       let bg = first.bg;
       let run_attr = first.attr & !attr::WIDE_CONT;
-      let mut text = String::new();
-      while idx < cells.len() {
-        let c = cells[idx];
+      let mut byte_len = 0usize;
+      let mut scan = idx;
+      while scan < cells.len() {
+        let c = cells[scan];
         if c.is_wide_cont() {
-          idx += 1;
+          scan += 1;
           continue;
         }
         if c.ch == ' ' && c.width == 1 {
           break;
         }
         if c.fg == fg && c.bg == bg && (c.attr & !attr::WIDE_CONT) == run_attr {
-          text.push(c.ch);
-          idx += if c.width == 2 { 2 } else { 1 };
+          byte_len += c.ch.len_utf8();
+          scan += if c.width == 2 { 2 } else { 1 };
         } else {
           break;
         }
+      }
+      let mut text = String::with_capacity(byte_len);
+      while idx < scan {
+        let c = cells[idx];
+        if c.is_wide_cont() {
+          idx += 1;
+          continue;
+        }
+        text.push(c.ch);
+        idx += if c.width == 2 { 2 } else { 1 };
       }
       out.push(CellRun::Text {
         fg,
@@ -319,12 +330,17 @@ fn rows_equal_content(a: &Row, b: &Row) -> bool {
   a.wrapped == b.wrapped && a.cell_li == b.cell_li
 }
 
+fn row_has_non_blank(row: &Row) -> bool {
+  row.cell_li.iter().any(|c| !c.is_blank())
+}
+
 fn detect_scroll_up(base_li: &[Row], next_li: &[Row]) -> Option<u16> {
   if base_li.len() != next_li.len() || base_li.len() < 3 {
     return None;
   }
   let n = base_li.len();
   // Look for the first shift `k in 1..n/2` where >= half of remaining rows match verbatim.
+  // Direct slice comparison short-circuits on the first differing cell instead of scanning full rows.
   let max_shift = (n / 2).max(1);
   for shift in 1..=max_shift {
     let remain = n - shift;
@@ -333,10 +349,14 @@ fn detect_scroll_up(base_li: &[Row], next_li: &[Row]) -> Option<u16> {
       continue;
     }
     let mut matches = 0usize;
+    let mut non_blank_matches = 0usize;
     for r in 0..remain {
       if rows_equal_content(&next_li[r], &base_li[r + shift]) {
         matches += 1;
-        if matches >= need {
+        if row_has_non_blank(&next_li[r]) {
+          non_blank_matches += 1;
+        }
+        if matches >= need && non_blank_matches >= 1 {
           return Some(shift as u16);
         }
       }
@@ -674,18 +694,42 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
   let mut cur_x: i32 = -1;
   let mut cur_y: i32 = -1;
 
+  let next_rows = next.active_row_li();
+  let mut scroll_shift = None;
   if full_redraw {
     out.extend_from_slice(b"\x1b[?25l\x1b[0m\x1b[H\x1b[2J");
     cur_x = 0;
     cur_y = 0;
+  } else if let Some(p) = prev {
+    let prev_rows = p.active_row_li();
+    if next_rows.len() >= 3
+      && prev_rows
+        .iter()
+        .zip(next_rows.iter())
+        .filter(|(pr, nr)| !rows_equal_content(pr, nr))
+        .take(2)
+        .count()
+        == 2
+      && let Some(shift) = detect_scroll_up(prev_rows, next_rows)
+    {
+      out.extend_from_slice(b"\x1b[0m\x1b[r");
+      push_cup(out, next.rows, 1);
+      out.resize(out.len() + usize::from(shift), b'\n');
+      scroll_shift = Some(shift);
+    }
   }
 
-  let next_rows = next.active_row_li();
   for (r_idx, next_row) in next_rows.iter().enumerate() {
-    let prev_row_opt = if full_redraw {
-      None
+    let (prev_row_opt, row_is_fresh_blank) = if full_redraw {
+      (None, true)
+    } else if let Some(shift) = scroll_shift {
+      let src_idx = r_idx + usize::from(shift);
+      match prev.and_then(|p| p.active_row_li().get(src_idx)) {
+        Some(pr) => (Some(pr), false),
+        None => (None, true),
+      }
     } else {
-      prev.and_then(|p| p.active_row_li().get(r_idx))
+      (prev.and_then(|p| p.active_row_li().get(r_idx)), false)
     };
     if let Some(pr) = prev_row_opt
       && rows_equal_content(pr, next_row)
@@ -697,6 +741,9 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
     let mut visible_end = next_row.cell_li.len();
     while visible_end > 0 && next_row.cell_li[visible_end - 1].is_blank() {
       visible_end -= 1;
+    }
+    if row_is_fresh_blank && visible_end == 0 {
+      continue;
     }
     let prev_non_blank_end = prev_row_opt.map_or(0, |pr| {
       let mut end = pr.cell_li.len();
@@ -710,6 +757,10 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
     while c_idx < visible_end {
       let cell = next_row.cell_li[c_idx];
       if cell.is_wide_cont() {
+        c_idx += 1;
+        continue;
+      }
+      if row_is_fresh_blank && cell.is_blank() {
         c_idx += 1;
         continue;
       }
@@ -734,7 +785,10 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
       c_idx += step as usize;
     }
 
-    if visible_end < next_row.cell_li.len() && !full_redraw && prev_non_blank_end > visible_end {
+    if visible_end < next_row.cell_li.len()
+      && !row_is_fresh_blank
+      && prev_non_blank_end > visible_end
+    {
       if cur_y != r_idx as i32 || cur_x != visible_end as i32 {
         push_cup(out, (r_idx + 1) as u16, (visible_end + 1) as u16);
         cur_y = r_idx as i32;

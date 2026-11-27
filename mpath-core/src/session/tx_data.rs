@@ -131,7 +131,7 @@ pub(crate) fn collect_deadline_reinject(session: &mut MpSession, now: Instant) {
       }
       let lane = &p.lane[0];
       let d = lane.decision(now);
-      lane.snapshot().loss_ppm < 50_000 && d.cwnd > d.inflight.saturating_add(2 * MSS_BYTE)
+      lane.loss_ppm() < 50_000 && d.cwnd > d.inflight.saturating_add(2 * MSS_BYTE)
     })
     .map(|p| p.sensor.srtt())
     .min()
@@ -440,11 +440,7 @@ pub(crate) fn flush_rtx<S: TxSink>(
       && session.active_path_cnt() >= 2
       && session.peer_wnd_used <= 4 * u64::from(path_mtu)
       && session.peer_wnd_used < session.peer_wnd
-      && session.path_li[path_id]
-        .lane_of(job.class)
-        .snapshot()
-        .loss_ppm
-        > 0
+      && session.path_li[path_id].lane_of(job.class).loss_ppm() > 0
     {
       Some(retained_body.clone())
     } else {
@@ -724,7 +720,7 @@ fn send_lane<S: TxSink>(
     session.note_ack_sent(path_id, ack_has_holes, now);
   }
   let is_fin = (flag & FLAG_FIN) != 0;
-  let path_lossy = session.path_li[path_id].lane_of(class).snapshot().loss_ppm > 0;
+  let path_lossy = session.path_li[path_id].lane_of(class).loss_ppm() > 0;
   let is_tail = is_fin
     || (class == StreamClass::Control && session.stream_queue_empty(stream_id))
     || (path_lossy

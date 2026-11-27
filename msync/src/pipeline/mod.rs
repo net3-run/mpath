@@ -7,16 +7,13 @@ use std::path::PathBuf;
 
 use bytes::Bytes;
 pub(crate) use fs_io::{
-  async_prepare_part_with_reuse, async_read_file, async_read_file_batch, async_read_optional,
+  async_copy_atomic, async_prepare_part_with_reuse, async_read_file_batch, async_read_optional,
   async_read_slice_file, async_remove_optional, async_rename_part, async_save_state_file,
   async_sync_part, async_write_atomic, async_write_atomic_batch, async_write_chunk,
   is_valid_sync_rel, set_file_mtime,
 };
 pub use pool::ComputePool;
-use qio::{
-  PlatPlatform, Runtime, RuntimeBuilder,
-  topo::{Platform, Topology},
-};
+use qio::{Runtime, RuntimeBuilder, topo::allowed_cpu_li};
 pub use worker::apply_baseline_delete;
 
 use crate::{
@@ -38,8 +35,8 @@ const PACING_TICK_NS: u64 = 125_000;
 /// fall back to an unpinned runtime instead of aborting the process.
 pub fn build_io_runtime(pin_cpu: bool) -> Result<Runtime> {
   if pin_cpu
-    && let Ok(topo) = PlatPlatform::probe_topo()
-    && let Some(core0) = topo.allowed_cpu_li().first()
+    && let Ok(cpu_li) = allowed_cpu_li()
+    && let Some(core0) = cpu_li.first()
     && let Ok(rt) = RuntimeBuilder::new()
       .pin_cpu(core0.id)
       .tick_ns(PACING_TICK_NS)

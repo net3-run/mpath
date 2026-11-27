@@ -13,7 +13,7 @@ use crate::{
   },
   model::{AreaSlice, Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
   pipeline::{
-    async_read_file, async_remove_optional, async_write_atomic, is_valid_sync_rel, set_file_mtime,
+    async_copy_atomic, async_remove_optional, async_write_atomic, is_valid_sync_rel, set_file_mtime,
   },
   proto::{SyncEntryMeta, SyncMode},
   space::{ConflictOutcome, SyncScope, rel_to_fs_path, resolve_entry, willow_to_rel_path},
@@ -215,14 +215,7 @@ async fn resolve_remote_map(
             plan.planned_pull_li.push(rel.clone());
           } else {
             let local_fs = rel_to_fs_path(&ctx.root, &rel)?;
-            let data = async_read_file(&local_fs).await?;
-            async_write_atomic(
-              &ctx.root,
-              &conflict_rel_path,
-              Bytes::from(data),
-              random_nonce()?,
-            )
-            .await?;
+            async_copy_atomic(&local_fs, &ctx.root, &conflict_rel_path, random_nonce()?).await?;
             if let Some(local) = ctx.catalog.get(path).cloned() {
               let conflict_willow = WillowPath::parse(&conflict_rel_path)?;
               let mut conflict_entry = local;

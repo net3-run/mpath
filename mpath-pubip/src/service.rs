@@ -12,7 +12,7 @@ use log::{debug, warn};
 use mpath_doh::{DohCfg, DohResolver};
 use mpath_nat::NatType;
 use qio::{
-  spawn_local,
+  Either, select, spawn_local,
   sync::{AbortSource, Notify},
   time::{sleep, timeout},
 };
@@ -460,15 +460,9 @@ async fn race_family_quorum(
     let _ = tally.borrow_mut().record(ip, GROUP_LOCAL_IFACE, 2);
   }
 
-  let (source_li, health_ref, custom_empty, cold_start) = match family {
-    IpFamily::V4 => (
-      core.v4_source_li.borrow().clone(),
-      &core.v4_health_li,
-      core.cfg.stun_v4_li.is_empty(),
-      false,
-    ),
+  let (health_ref, custom_empty, cold_start) = match family {
+    IpFamily::V4 => (&core.v4_health_li, core.cfg.stun_v4_li.is_empty(), false),
     IpFamily::V6 => (
-      core.v6_source_li.borrow().clone(),
       &core.v6_health_li,
       core.cfg.stun_v6_li.is_empty(),
       core.cfg.enable_mirror_cold_start,
@@ -496,6 +490,7 @@ async fn race_family_quorum(
     .detach();
   }
 
+  let core_snap = Rc::clone(core);
   let attempt_dur = core.cfg.raced_cfg.attempt_timeout;
   let raced = race_for_quorum(
     core.cfg.raced_cfg,
@@ -503,8 +498,12 @@ async fn race_family_quorum(
     core.now_ns(),
     &tally,
     |idx, stop| {
-      let src = source_li[idx].clone();
+      let src = match family {
+        IpFamily::V4 => core_snap.v4_source_li.borrow().get(idx).cloned(),
+        IpFamily::V6 => core_snap.v6_source_li.borrow().get(idx).cloned(),
+      };
       async move {
+        let src = src?;
         if stop.is_aborted() {
           return None;
         }
@@ -553,7 +552,22 @@ async fn race_family_quorum(
     Some((addr, conf)) => (Some(addr), conf),
     None => (None, false),
   };
-  let top_addr_li = source_li.into_iter().map(|s| s.addr).take(4).collect();
+  let top_addr_li = match family {
+    IpFamily::V4 => core
+      .v4_source_li
+      .borrow()
+      .iter()
+      .map(|s| s.addr)
+      .take(4)
+      .collect(),
+    IpFamily::V6 => core
+      .v6_source_li
+      .borrow()
+      .iter()
+      .map(|s| s.addr)
+      .take(4)
+      .collect(),
+  };
   (ip, confirmed, top_addr_li)
 }
 
@@ -639,6 +653,7 @@ async fn run_service_loop<M: NetChangeSource>(core: Rc<ServiceCore>, mut monitor
     enum WakeReason {
       TimerOrRefresh,
       NetChange,
+      MonitorErr,
       Stop,
     }
 
@@ -655,11 +670,17 @@ async fn run_service_loop<M: NetChangeSource>(core: Rc<ServiceCore>, mut monitor
         if p_refresh.as_mut().poll(cx).is_ready() || p_timer.as_mut().poll(cx).is_ready() {
           return Poll::Ready(WakeReason::TimerOrRefresh);
         }
-        if let Poll::Ready(ev) = p_net.as_mut().poll(cx) {
-          if let Ok(ev) = ev {
-            debug!("net change event: {ev:?}");
-          }
-          return Poll::Ready(WakeReason::NetChange);
+        if let Poll::Ready(res) = p_net.as_mut().poll(cx) {
+          return Poll::Ready(match res {
+            Ok(ev) => {
+              debug!("net change event: {ev:?}");
+              WakeReason::NetChange
+            }
+            Err(err) => {
+              warn!("net monitor error: {err}");
+              WakeReason::MonitorErr
+            }
+          });
         }
         Poll::Pending
       })
@@ -668,6 +689,12 @@ async fn run_service_loop<M: NetChangeSource>(core: Rc<ServiceCore>, mut monitor
 
     match reason {
       WakeReason::Stop => break,
+      WakeReason::MonitorErr => {
+        if let Either::Left(()) = select(core.stop.aborted(), sleep(Duration::from_secs(5))).await {
+          break;
+        }
+        continue;
+      }
       WakeReason::TimerOrRefresh => {}
       WakeReason::NetChange => {
         fail_shift = 0;

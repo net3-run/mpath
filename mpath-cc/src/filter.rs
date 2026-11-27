@@ -32,8 +32,13 @@ impl<const N: usize> WindowedMax<N> {
     if N == 0 {
       return 0;
     }
-    if now.saturating_duration_since(self.stamp) >= slot_span {
-      self.pos = (self.pos + 1) % N;
+    let elapsed = now.saturating_duration_since(self.stamp);
+    if elapsed >= slot_span {
+      let steps = (elapsed.as_nanos() / slot_span.as_nanos().max(1)).min(N as u128) as usize;
+      for offset in 1..steps {
+        self.ring[(self.pos + offset) % N] = 0;
+      }
+      self.pos = (self.pos + steps) % N;
       self.ring[self.pos] = estimate;
       self.stamp = now;
     } else {

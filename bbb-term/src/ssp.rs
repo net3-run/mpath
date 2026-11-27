@@ -105,22 +105,42 @@ pub struct HostFrame {
   pub diff_payload: Vec<u8>,
 }
 
+fn write_host_frame(
+  w: &mut Writer<'_>,
+  new_num: u64,
+  old_num: u64,
+  echo_ack: u64,
+  exit_code: Option<i32>,
+  compressed: bool,
+  diff_payload: &[u8],
+) -> CodecResult<()> {
+  w.u64_be(new_num)?;
+  w.u64_be(old_num)?;
+  w.u64_be(echo_ack)?;
+  match exit_code {
+    Some(code) => {
+      w.u8(1)?;
+      w.i32_be(code)?;
+    }
+    None => w.u8(0)?,
+  }
+  w.bool(compressed)?;
+  let len = u32::try_from(diff_payload.len()).map_err(|_| CodecError::BufferFull)?;
+  w.u32_be(len)?;
+  w.buf(diff_payload)
+}
+
 impl Encode for HostFrame {
   fn encode(&self, w: &mut Writer<'_>) -> CodecResult<()> {
-    w.u64_be(self.new_num)?;
-    w.u64_be(self.old_num)?;
-    w.u64_be(self.echo_ack)?;
-    match self.exit_code {
-      Some(code) => {
-        w.u8(1)?;
-        w.i32_be(code)?;
-      }
-      None => w.u8(0)?,
-    }
-    w.bool(self.compressed)?;
-    let len = u32::try_from(self.diff_payload.len()).map_err(|_| CodecError::BufferFull)?;
-    w.u32_be(len)?;
-    w.buf(&self.diff_payload)
+    write_host_frame(
+      w,
+      self.new_num,
+      self.old_num,
+      self.echo_ack,
+      self.exit_code,
+      self.compressed,
+      &self.diff_payload,
+    )
   }
 }
 
@@ -177,6 +197,8 @@ pub struct SspHost {
   dirty_since: Option<Instant>,
   last_sent_at: Option<Instant>,
   last_sent_num: u64,
+  diff_buf: Vec<u8>,
+  frame_buf: Vec<u8>,
 }
 
 impl SspHost {
@@ -201,6 +223,8 @@ impl SspHost {
       dirty_since: None,
       last_sent_at: None,
       last_sent_num: 0,
+      diff_buf: Vec::with_capacity(4096),
+      frame_buf: Vec::with_capacity(4096),
     }
   }
 
@@ -346,35 +370,41 @@ impl SspHost {
       None => (0, diff_screen(None, &self.current)),
     };
 
-    let raw_diff = encode_to_vec(&diff);
-    let (compressed, diff_payload) = if raw_diff.len() >= COMPRESS_MIN_BYTES {
+    encode_into_vec(&diff, &mut self.diff_buf);
+    let env_opt = if self.diff_buf.len() >= COMPRESS_MIN_BYTES {
       let eff_bw = if bw_bps == 0 {
         DEFAULT_SSP_BW_BPS
       } else {
         bw_bps
       };
       let sig = NetSignal::low_latency(eff_bw, rtt_us);
-      let env = self.adaptive.encode_signal(&raw_diff, &sig);
-      if env.first() == Some(&(Type::Zstd as u8)) && env.len() < raw_diff.len() {
-        (true, env)
+      let env = self.adaptive.encode_signal(&self.diff_buf, &sig);
+      if env.first() == Some(&(Type::Zstd as u8)) && env.len() < self.diff_buf.len() {
+        Some(env)
       } else {
-        (false, raw_diff)
+        None
       }
     } else {
-      (false, raw_diff)
+      None
+    };
+    let (compressed, diff_payload): (bool, &[u8]) = match env_opt {
+      Some(ref env) => (true, env.as_slice()),
+      None => (false, self.diff_buf.as_slice()),
     };
 
     let new_num = self.cur_num.max(self.last_sent_num + u64::from(force_sync));
     self.cur_num = new_num;
-    let frame = HostFrame {
-      new_num,
-      old_num,
-      echo_ack: self.echo_ack,
-      exit_code: self.exit_code,
-      compressed,
-      diff_payload,
-    };
-    let encoded = encode_to_vec(&frame);
+    encode_buf_with(&mut self.frame_buf, |w| {
+      write_host_frame(
+        w,
+        new_num,
+        old_num,
+        self.echo_ack,
+        self.exit_code,
+        compressed,
+        diff_payload,
+      )
+    });
 
     if self.sent_li.back().is_none_or(|s| s.num < new_num) {
       if self.sent_li.len() >= MAX_HOST_SNAPSHOT_CNT {
@@ -394,7 +424,7 @@ impl SspHost {
     self.last_sent_at = Some(now);
     self.last_sent_num = new_num;
 
-    fragment_payload(new_num, &encoded, max_dgram_payload)
+    fragment_payload(new_num, &self.frame_buf, max_dgram_payload)
   }
 
   #[must_use]
@@ -641,22 +671,40 @@ impl SspClient {
   }
 }
 
-fn encode_to_vec<T: Encode>(val: &T) -> Vec<u8> {
-  let mut buf = vec![0u8; 4096];
+fn encode_buf_with<F>(buf: &mut Vec<u8>, f: F)
+where
+  F: Fn(&mut Writer<'_>) -> CodecResult<()>,
+{
+  if buf.len() < 4096 {
+    buf.resize(4096, 0);
+  }
   loop {
-    let mut w = Writer::new(&mut buf);
-    match val.encode(&mut w) {
+    let mut w = Writer::new(buf);
+    match f(&mut w) {
       Ok(()) => {
         let len = w.position();
         buf.truncate(len);
-        return buf;
+        return;
       }
       Err(CodecError::BufferFull) => {
         buf.resize(buf.len() * 2, 0);
       }
-      Err(_) => return Vec::new(),
+      Err(_) => {
+        buf.clear();
+        return;
+      }
     }
   }
+}
+
+fn encode_into_vec<T: Encode>(val: &T, buf: &mut Vec<u8>) {
+  encode_buf_with(buf, |w| val.encode(w));
+}
+
+fn encode_to_vec<T: Encode>(val: &T) -> Vec<u8> {
+  let mut buf = vec![0u8; 4096];
+  encode_into_vec(val, &mut buf);
+  buf
 }
 
 fn fragment_payload(frame_num: u64, data: &[u8], max_dgram: usize) -> Vec<Bytes> {

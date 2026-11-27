@@ -32,8 +32,8 @@ struct Block {
   fin_seen: bool,
 }
 
-/// Hard cap on segments of one block; malicious fragmentation is dropped.
-const SEG_MAX: usize = 4096;
+/// Hard cap on segments of one block (covers `WND_MAX = 64 MiB` at `MTU >= 1024`).
+const SEG_MAX: usize = 65_536;
 
 impl Block {
   /// Inserts one owned segment; returns newly buffered bytes (`0` when already covered or capped).

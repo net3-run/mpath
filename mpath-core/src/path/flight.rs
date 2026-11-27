@@ -8,13 +8,13 @@ use ihash::HashMap;
 use super::{SentBody, SentPacket};
 use crate::{
   class::StreamClass,
-  wire::{PacketKind, seq_ahead},
+  wire::{PacketKind, SackRange, seq_ahead},
 };
 
 /// Initial slot count allocated lazily once packets enter flight.
 const INIT_CAP: usize = 64;
 /// Ceiling on the flat ring window before spillover routes to `overflow`.
-const MAX_RING_CAP: usize = 4096;
+const MAX_RING_CAP: usize = 65_536;
 
 /// O(1) circular in-flight tracker keyed by monotonic per-path `pkt_seq`.
 ///
@@ -101,11 +101,18 @@ impl FlightRing {
     self.slot_li = next;
   }
 
-  /// Returns `(head_seq, tail_seq)` when all active entries live in the flat ring.
+  /// True when `overflow` has no out-of-window entries.
   #[must_use]
   #[inline]
-  pub fn ring_bounds_if_no_overflow(&self) -> Option<(u32, u32)> {
-    if self.ring_len > 0 && self.overflow.is_empty() {
+  pub fn overflow_is_empty(&self) -> bool {
+    self.overflow.is_empty()
+  }
+
+  /// Returns `(head_seq, tail_seq)` when active flat-ring entries exist.
+  #[must_use]
+  #[inline]
+  pub const fn ring_span(&self) -> Option<(u32, u32)> {
+    if self.ring_len > 0 {
       Some((self.head_seq, self.tail_seq))
     } else {
       None
@@ -140,6 +147,19 @@ impl FlightRing {
   pub fn insert(&mut self, seq: u32, pkt: SentPacket) {
     self.inc_meta(&pkt);
     if pkt.is_seq_reused() {
+      if self.in_ring_span(seq) {
+        let mask = self.slot_li.len() - 1;
+        let idx = (seq as usize) & mask;
+        if self.slot_li[idx]
+          .as_ref()
+          .is_some_and(|(stored, _)| *stored == seq)
+          && let Some((_, removed)) = self.slot_li[idx].take()
+        {
+          self.ring_len -= 1;
+          self.dec_meta(&removed);
+          self.advance_head();
+        }
+      }
       if let Some(old) = self.overflow.insert(seq, pkt) {
         self.dec_meta(&old);
       }
@@ -196,6 +216,59 @@ impl FlightRing {
       }
     }
     self.overflow.get(&seq)
+  }
+
+  /// Removes and returns one flat-ring entry by sequence number in O(1), ignoring `overflow`.
+  #[inline]
+  pub fn remove_ring(&mut self, seq: u32) -> Option<SentPacket> {
+    if !self.in_ring_span(seq) {
+      return None;
+    }
+    let mask = self.slot_li.len() - 1;
+    let idx = (seq as usize) & mask;
+    if self.slot_li[idx]
+      .as_ref()
+      .is_some_and(|(stored, _)| *stored == seq)
+    {
+      let (_, pkt) = self.slot_li[idx].take()?;
+      self.ring_len -= 1;
+      self.dec_meta(&pkt);
+      self.advance_head();
+      return Some(pkt);
+    }
+    None
+  }
+
+  /// Drains `overflow` entries covered by any `sack_li` range in O(|overflow| * |sack_li|).
+  pub fn drain_overflow_sack(
+    &mut self,
+    sack_li: &[SackRange],
+    mut on_acked: impl FnMut(u32, &SentPacket),
+  ) {
+    if self.overflow.is_empty() || sack_li.is_empty() {
+      return;
+    }
+    let mut data_dec = 0usize;
+    let mut hs_dec = 0usize;
+    self.overflow.retain(|&seq, pkt| {
+      let covered = sack_li
+        .iter()
+        .any(|r| r.len > 0 && seq.wrapping_sub(r.start) < u32::from(r.len));
+      if covered {
+        if pkt.kind == PacketKind::Data {
+          data_dec += 1;
+        }
+        if pkt.is_handshake() {
+          hs_dec += 1;
+        }
+        on_acked(seq, pkt);
+        false
+      } else {
+        true
+      }
+    });
+    self.data_cnt = self.data_cnt.saturating_sub(data_dec);
+    self.handshake_cnt = self.handshake_cnt.saturating_sub(hs_dec);
   }
 
   /// Removes and returns one in-flight packet in O(1).

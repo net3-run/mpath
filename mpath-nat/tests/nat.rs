@@ -200,6 +200,27 @@ fn nat_classifier_identifies_all_variants() -> Void {
     NatType::Symmetric
   );
 
+  // Same public IP with a translated port is PAT (e.g. hairpin/carrier PAT), never NoPat.
+  let rewritten_same_ip = NatClassifier::classify(&NatProbeInput {
+    local_addr: Some(pub_sock),
+    mapped_primary: Some("203.0.113.10:41000".parse()?),
+    recv_change_ip_port: true,
+    ..Default::default()
+  });
+  assert_ne!(rewritten_same_ip.nat, NatType::NoPat);
+  assert_eq!(rewritten_same_ip.nat, NatType::FullCone);
+
+  // A single concurrent +8 port jump inside consistent +2 steps must still infer EasyInc (+2).
+  let outlier_inc = NatClassifier::classify(&NatProbeInput {
+    local_addr: Some(priv_sock),
+    mapped_primary: Some("198.51.100.2:41000".parse()?),
+    mapped_other: Some("198.51.100.2:41002".parse()?),
+    port_sample_li: vec![41000, 41002, 41010, 41012, 41014],
+    ..Default::default()
+  });
+  assert_eq!(outlier_inc.nat, NatType::SymmetricEasyInc);
+  assert_eq!(outlier_inc.stride, 2);
+
   let mut buf = [0u8; 8];
   let len = {
     let mut w = Writer::new(&mut buf);

@@ -107,8 +107,7 @@ pub(crate) fn verify_known_host_pair(
       }
       if entry.public_key().key_data() == server_key.key_data() {
         matched = true;
-      } else if entry.public_key().algorithm() == server_key.algorithm() && mismatch_host.is_none()
-      {
+      } else if mismatch_host.is_none() {
         mismatch_host = Some(mismatch_label);
       }
     }

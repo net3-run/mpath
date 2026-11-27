@@ -354,7 +354,6 @@ struct MuxInner {
   tcp_listener_li: Vec<Rc<TcpListener>>,
   pool: LocalSlabPool,
   entry_map: RefCell<HashMap<u64, MuxEntry>>,
-  sid_buf: RefCell<Vec<u64>>,
   dead_buf: RefCell<Vec<u64>>,
   rx_arena: RefCell<BytesMut>,
   wake_tx: SigTx,
@@ -503,7 +502,9 @@ impl MuxInner {
       self.pool.put(page);
       return;
     };
-    if let Ok(punch) = PunchPacket::decode_verify(plain) {
+    if plain.len() == PUNCH_PKT_LEN
+      && let Ok(punch) = PunchPacket::decode_verify(plain)
+    {
       if punch.kind == PunchProbeKind::Ping {
         let pong = punch.pong(sid);
         let ctr = entry.tx_ctr;
@@ -543,76 +544,72 @@ impl MuxInner {
   fn drive_all(inner: &Rc<Self>, now: Instant) -> (Option<Instant>, bool) {
     let mut next_dl: Option<Instant> = None;
     let mut did_any_tx = false;
-    let mut sid_li = inner.sid_buf.borrow_mut();
-    sid_li.clear();
-    sid_li.extend(inner.entry_map.borrow().keys().copied());
     let mut dead_li = inner.dead_buf.borrow_mut();
     dead_li.clear();
-    for &sid in sid_li.iter() {
+    {
       let mut map = inner.entry_map.borrow_mut();
-      let Some(entry) = map.get_mut(&sid) else {
-        continue;
-      };
-      entry.apply_cmd_li(now);
-      if let Some(dl) = entry.disconnected_deadline
-        && !entry.session.is_closed()
-        && (now >= dl || (entry.pending_send.is_empty() && !entry.session.has_tx_backlog()))
-      {
-        entry.session.close(CloseReason::Normal, now);
-      }
-      entry.deliver_dgram_li();
-      entry.deliver_chunk_li();
-
-      let mut sink = ObfsMuxTxSink {
-        pool: &inner.pool,
-        key: &entry.key,
-        tx_ctr: &mut entry.tx_ctr,
-        bucket_li: &mut entry.tx_bucket_li,
-        staged: None,
-        did_tx: false,
-      };
-      entry.session.poll_transmit_into(now, &mut sink);
-      if sink.did_tx {
-        did_any_tx = true;
-        Self::dispatch_entry_tx(inner, sid, entry);
-      }
-
-      let state_tag = match entry.session.state() {
-        SessionState::Handshaking => 0u8,
-        SessionState::Active => 1u8,
-        SessionState::Closed(_) => 2u8,
-      };
-      if state_tag != entry.last_pub_state
-        || now.saturating_duration_since(entry.last_pub) >= MUX_PUB_INTERVAL
-      {
-        entry.last_pub_state = state_tag;
-        entry.last_pub = now;
-        entry.view.publish(&entry.session);
-      }
-
-      let tx_idle =
-        entry.tx_busy.iter().all(|b| !*b) && entry.tx_bucket_li.iter().all(VecDeque::is_empty);
-      let session_closed = entry.session.is_closed() && !entry.session.close_pending();
-      let ready_close = if !session_closed {
-        entry.tx_close_deadline = None;
-        false
-      } else if tx_idle {
-        true
-      } else {
-        let dl = *entry
-          .tx_close_deadline
-          .get_or_insert(now + MUX_DISCONNECT_DRAIN_MAX);
-        now >= dl
-      };
-      if ready_close {
-        for waiter in entry.close_waiter_li.drain(..) {
-          let _ = waiter.send(());
+      for (&sid, entry) in map.iter_mut() {
+        entry.apply_cmd_li(now);
+        if let Some(dl) = entry.disconnected_deadline
+          && !entry.session.is_closed()
+          && (now >= dl || (entry.pending_send.is_empty() && !entry.session.has_tx_backlog()))
+        {
+          entry.session.close(CloseReason::Normal, now);
         }
-        dead_li.push(sid);
-      } else if let Some(t) = entry.session.next_timer(now)
-        && next_dl.is_none_or(|b| t < b)
-      {
-        next_dl = Some(t);
+        entry.deliver_dgram_li();
+        entry.deliver_chunk_li();
+
+        let mut sink = ObfsMuxTxSink {
+          pool: &inner.pool,
+          key: &entry.key,
+          tx_ctr: &mut entry.tx_ctr,
+          bucket_li: &mut entry.tx_bucket_li,
+          staged: None,
+          did_tx: false,
+        };
+        entry.session.poll_transmit_into(now, &mut sink);
+        if sink.did_tx {
+          did_any_tx = true;
+          Self::dispatch_entry_tx(inner, sid, entry);
+        }
+
+        let state_tag = match entry.session.state() {
+          SessionState::Handshaking => 0u8,
+          SessionState::Active => 1u8,
+          SessionState::Closed(_) => 2u8,
+        };
+        if state_tag != entry.last_pub_state
+          || now.saturating_duration_since(entry.last_pub) >= MUX_PUB_INTERVAL
+        {
+          entry.last_pub_state = state_tag;
+          entry.last_pub = now;
+          entry.view.publish(&entry.session);
+        }
+
+        let tx_idle =
+          entry.tx_busy.iter().all(|b| !*b) && entry.tx_bucket_li.iter().all(VecDeque::is_empty);
+        let session_closed = entry.session.is_closed() && !entry.session.close_pending();
+        let ready_close = if !session_closed {
+          entry.tx_close_deadline = None;
+          false
+        } else if tx_idle {
+          true
+        } else {
+          let dl = *entry
+            .tx_close_deadline
+            .get_or_insert(now + MUX_DISCONNECT_DRAIN_MAX);
+          now >= dl
+        };
+        if ready_close {
+          for waiter in entry.close_waiter_li.drain(..) {
+            let _ = waiter.send(());
+          }
+          dead_li.push(sid);
+        } else if let Some(t) = entry.session.next_timer(now)
+          && next_dl.is_none_or(|b| t < b)
+        {
+          next_dl = Some(t);
+        }
       }
     }
     if !dead_li.is_empty() {
@@ -777,7 +774,6 @@ impl QioMpMux {
       tcp_listener_li: tcp_listener_li.into_iter().map(Rc::new).collect(),
       pool: LocalSlabPool::new(SLAB_PREALLOC),
       entry_map: RefCell::new(HashMap::new()),
-      sid_buf: RefCell::new(Vec::new()),
       dead_buf: RefCell::new(Vec::new()),
       rx_arena: RefCell::new(BytesMut::with_capacity(RX_ARENA_CAP)),
       wake_tx,
@@ -1062,8 +1058,9 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
         page = returned;
         match res {
           Ok((n, src)) => {
+            let now = Instant::now();
             page.truncate(n);
-            inner_c.handle_inbound_udp(udp_idx, src, page, Instant::now());
+            inner_c.handle_inbound_udp(udp_idx, src, page, now);
             for _ in 1..MUX_RX_DRAIN_MAX {
               let Some(mut extra) = inner_c.pool.take_for(cap) else {
                 break;
@@ -1073,7 +1070,7 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
               match extra_res {
                 Some(Ok((m, s))) => {
                   extra.truncate(m);
-                  inner_c.handle_inbound_udp(udp_idx, s, extra, Instant::now());
+                  inner_c.handle_inbound_udp(udp_idx, s, extra, now);
                 }
                 Some(Err(_)) | None => {
                   inner_c.pool.put(extra);

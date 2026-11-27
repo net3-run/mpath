@@ -7,7 +7,6 @@ use mpath_boot::Error as BootError;
 use mpath_codec::Error as CodecError;
 use mpath_core::Error as MpError;
 use mpath_ctl::Error as CtlError;
-use mpath_punch::Error as PunchError;
 use mpath_qio::TcpError;
 #[cfg(feature = "cli")]
 use mpath_ssh::Error as SshError;
@@ -30,9 +29,6 @@ pub enum Error {
 
   #[error(transparent)]
   Ctl(#[from] CtlError),
-
-  #[error(transparent)]
-  Punch(#[from] PunchError),
 
   #[error(transparent)]
   Tcp(#[from] TcpError),

@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use mpath_codec::{
@@ -46,7 +46,6 @@ impl Encode for BbbSetupReq {
 
 impl<'de> Decode<'de> for BbbSetupReq {
   fn decode(r: &mut Reader<'de>) -> CodecResult<Self> {
-    let _ = (IpAddr::V4(Ipv4Addr::UNSPECIFIED), Ipv6Addr::UNSPECIFIED);
     Ok(Self {
       uuid: r.array()?,
       mode: SessionMode::decode(r)?,
@@ -157,7 +156,7 @@ impl ExecStreamFrame {
   /// Encodes one `[tag(1B) | len(4B) | payload]` frame into [`Bytes`].
   #[must_use]
   pub fn encode_bytes(&self) -> Bytes {
-    let mut out = match self {
+    let out = match self {
       Self::Stdin(b) | Self::Stdout(b) | Self::Stderr(b) => {
         let tag = match self {
           Self::Stdin(_) => 1u8,
@@ -185,7 +184,6 @@ impl ExecStreamFrame {
         buf
       }
     };
-    let _ = &mut out;
     out.freeze()
   }
 }

@@ -1,11 +1,9 @@
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
-  future::{Future, poll_fn},
   net::{IpAddr, SocketAddr, ToSocketAddrs},
   pin::Pin,
   rc::Rc,
-  task::{Poll, Waker},
 };
 
 use qio::{
@@ -13,6 +11,7 @@ use qio::{
   dns::{self, DnsCfg, Resolver, interleave_addr_li, race_connect, race_resolve},
   net::{NetCore, try_current_net_core},
   spawn_local,
+  sync::Notify,
   tcp::{TcpListener, TcpStream},
 };
 
@@ -281,7 +280,8 @@ impl SshClient {
       sent_close: false,
       exit_status: None,
       stderr: String::new(),
-      win_waiter_li: VecDeque::new(),
+      rx_buf: VecDeque::new(),
+      win_notify: Rc::new(Notify::new()),
     }));
     let reader = SshExecReader {
       rx: self.rx.clone(),
@@ -369,7 +369,8 @@ impl SshClient {
       sent_close: false,
       exit_status: None,
       stderr: String::new(),
-      win_waiter_li: VecDeque::new(),
+      rx_buf: VecDeque::new(),
+      win_notify: Rc::new(Notify::new()),
     }));
 
     loop {
@@ -390,7 +391,12 @@ impl SshClient {
           }
         }
         _ => {
-          let _ = dispatch_channel_pkt(&pkt, local_id, remote_id, &self.tx, &state).await?;
+          if let Some(data) =
+            dispatch_channel_pkt(&pkt, local_id, remote_id, &self.tx, &state).await?
+            && !data.is_empty()
+          {
+            state.borrow_mut().rx_buf.push_back(data);
+          }
           if state.borrow().closed {
             break;
           }
@@ -430,14 +436,13 @@ struct ChanState {
   sent_close: bool,
   exit_status: Option<u32>,
   stderr: String,
-  win_waiter_li: VecDeque<Waker>,
+  rx_buf: VecDeque<Vec<u8>>,
+  win_notify: Rc<Notify>,
 }
 
 impl ChanState {
-  fn wake_writers(&mut self) {
-    while let Some(w) = self.win_waiter_li.pop_front() {
-      w.wake();
-    }
+  fn wake_writers(&self) {
+    self.win_notify.notify_waiter_li();
   }
 }
 
@@ -445,7 +450,7 @@ struct WakeWritersOnDrop(Rc<RefCell<ChanState>>);
 
 impl Drop for WakeWritersOnDrop {
   fn drop(&mut self) {
-    self.0.borrow_mut().wake_writers();
+    self.0.borrow().wake_writers();
   }
 }
 
@@ -471,10 +476,32 @@ pub(crate) struct SshExecWriter {
 }
 
 impl SshExecReader {
+  async fn credit_local_win(&mut self, len: usize) -> Result<()> {
+    let n32 = u32::try_from(len).unwrap_or(0);
+    self.local_win = self.local_win.saturating_sub(n32);
+    if self.local_win < WINDOW_REPLENISH_AT {
+      let add = INIT_WINDOW_BYTE.saturating_sub(self.local_win);
+      self.local_win = self.local_win.saturating_add(add);
+      let mut adj = SshBuf::with_msg(SSH_MSG_CHANNEL_WINDOW_ADJUST);
+      adj.u32(self.remote_id);
+      adj.u32(add);
+      let mut tx = self.tx.lock().await;
+      tx.send_packet(adj.as_slice()).await?;
+    }
+    Ok(())
+  }
+
   /// Reads the next chunk of remote stdout, returning `None` on EOF/close.
   pub(crate) async fn read_stdout_chunk(&mut self) -> Result<Option<Vec<u8>>> {
     let _wake = WakeWritersOnDrop(Rc::clone(&self.state));
     loop {
+      let buffered = self.state.borrow_mut().rx_buf.pop_front();
+      if let Some(buffered) = buffered {
+        self.credit_local_win(buffered.len()).await?;
+        if !buffered.is_empty() {
+          return Ok(Some(buffered));
+        }
+      }
       let (eof, closed) = {
         let st = self.state.borrow();
         (st.eof, st.closed)
@@ -486,17 +513,7 @@ impl SshExecReader {
       if let Some(data) =
         dispatch_channel_pkt(&pkt, self.local_id, self.remote_id, &self.tx, &self.state).await?
       {
-        let n32 = u32::try_from(data.len()).unwrap_or(0);
-        self.local_win = self.local_win.saturating_sub(n32);
-        if self.local_win < WINDOW_REPLENISH_AT {
-          let add = INIT_WINDOW_BYTE.saturating_sub(self.local_win);
-          self.local_win = self.local_win.saturating_add(add);
-          let mut adj = SshBuf::with_msg(SSH_MSG_CHANNEL_WINDOW_ADJUST);
-          adj.u32(self.remote_id);
-          adj.u32(add);
-          let mut tx = self.tx.lock().await;
-          tx.send_packet(adj.as_slice()).await?;
-        }
+        self.credit_local_win(data.len()).await?;
         if !data.is_empty() {
           return Ok(Some(data));
         }
@@ -556,21 +573,21 @@ impl SshExecWriter {
         if let Ok(mut rx_guard) = self.rx.try_lock() {
           let pkt = recv_non_conn_packet_locked(&mut rx_guard, &self.tx).await?;
           drop(rx_guard);
-          let _ = dispatch_channel_pkt(&pkt, self.local_id, self.remote_id, &self.tx, &self.state)
-            .await?;
+          if let Some(early_data) =
+            dispatch_channel_pkt(&pkt, self.local_id, self.remote_id, &self.tx, &self.state).await?
+            && !early_data.is_empty()
+          {
+            self.state.borrow_mut().rx_buf.push_back(early_data);
+          }
         } else {
-          poll_fn(|cx| {
-            let mut st = self.state.borrow_mut();
+          let notify = {
+            let st = self.state.borrow();
             if st.closed || st.remote_win > 0 || !self.rx.is_locked() {
-              return Poll::Ready(());
+              continue;
             }
-            let w = cx.waker();
-            if !st.win_waiter_li.iter().any(|old| old.will_wake(w)) {
-              st.win_waiter_li.push_back(w.clone());
-            }
-            Poll::Pending
-          })
-          .await;
+            Rc::clone(&st.win_notify)
+          };
+          notify.notified().await;
         }
       }
 

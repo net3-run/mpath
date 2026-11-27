@@ -26,6 +26,9 @@ pub(crate) struct RxFrag {
   pub data: Bytes,
 }
 
+const MAX_RX_STREAM: usize = 4096;
+const CLOSED_RX_OOO_MAX: usize = 4096;
+
 impl MpSession {
   /// Records a verified peer address so inbound replies on cross-port pairs
   /// are accepted rather than silently dropped.
@@ -260,20 +263,27 @@ impl MpSession {
 
   #[inline]
   pub(crate) fn is_rx_stream_closed(&self, id: u32) -> bool {
-    if !self.is_remote_stream(id) {
-      return false;
-    }
-    super::seq_ahead(self.closed_rx_una, id) || self.closed_rx_ooo.contains(&id)
+    let (una, ooo) = if self.is_remote_stream(id) {
+      (self.closed_rx_una, &self.closed_rx_ooo)
+    } else {
+      (self.closed_local_rx_una, &self.closed_local_rx_ooo)
+    };
+    super::seq_ahead(una, id) || ooo.contains(&id)
   }
 
   fn mark_rx_stream_closed(&mut self, id: u32) {
-    if id == self.closed_rx_una {
-      self.closed_rx_una = self.closed_rx_una.wrapping_add(2);
-      while self.closed_rx_ooo.remove(&self.closed_rx_una) {
-        self.closed_rx_una = self.closed_rx_una.wrapping_add(2);
+    let (una, ooo) = if self.is_remote_stream(id) {
+      (&mut self.closed_rx_una, &mut self.closed_rx_ooo)
+    } else {
+      (&mut self.closed_local_rx_una, &mut self.closed_local_rx_ooo)
+    };
+    if id == *una {
+      *una = una.wrapping_add(2);
+      while ooo.remove(una) {
+        *una = una.wrapping_add(2);
       }
-    } else if super::seq_ahead(id, self.closed_rx_una) {
-      self.closed_rx_ooo.insert(id);
+    } else if super::seq_ahead(id, *una) && ooo.len() < CLOSED_RX_OOO_MAX {
+      ooo.insert(id);
     }
   }
 
@@ -291,7 +301,7 @@ impl MpSession {
     if !done {
       return;
     }
-    let mark_rx = stream.rx_seen && self.is_remote_stream(id);
+    let mark_rx = stream.rx_seen;
     if let Some(removed) = self.stream_of.remove(&id)
       && removed.in_ready_tx
     {
@@ -322,14 +332,17 @@ impl MpSession {
   /// updating buffered accounting directly. Returns `None` if `recv_wnd` would overflow.
   pub(crate) fn on_rx_data(&mut self, frag: RxFrag, recv_wnd: u64) -> Option<usize> {
     let len = frag.data.len() as u64;
+    if self.total_rx_buffered.saturating_add(len) > recv_wnd {
+      return None;
+    }
+    if !self.stream_of.contains_key(&frag.stream_id) && self.stream_of.len() >= MAX_RX_STREAM {
+      return None;
+    }
     let stream = self
       .stream_of
       .entry(frag.stream_id)
       .or_insert_with(|| Stream::new(frag.stream_id, StreamClass::Highspeed, frag.ordered));
     stream.rx_seen = true;
-    if stream.buffered + len > recv_wnd {
-      return None;
-    }
     let before = stream.buffered;
     let delivered = stream.on_data(
       frag.msg_seq,

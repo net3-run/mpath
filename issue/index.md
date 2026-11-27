@@ -59,4 +59,10 @@
 
 ### 待办 (`todo/`)
 
-暂无。
+| 编号  | 标题                                                                            | 状态 | 文档                                                                          |
+| ----- | ------------------------------------------------------------------------------- | ---- | ----------------------------------------------------------------------------- |
+| `026` | 热路径剖面优化、`bbb-term` 滚动渲染与并发 SSH/STUN 启动                         | Todo | [026](./todo/026_hotpath_profile_opt_and_concurrent_boot.md)                  |
+| `027` | 核心传输栈与拥塞控制 SOTA 重构（时间轮 / 零拷贝混淆 / BBRv3 交付率 / L1d 瘦身） | Todo | [027](./todo/027_core_cc_sota_delivery_rate_zero_copy_obfs_and_mux_wheel.md)  |
+| `028` | `msync` 数据面 AEAD、自适应块长 FastCDC、扁平路径索引与零拷贝流水线             | Todo | [028](./todo/028_msync_aead_adaptive_cdc_flat_path_and_zero_copy_pipeline.md) |
+| `029` | `bbb-term` COW 行共享、$O(R)$ 滚屏区间渲染、SSP 乐观流水线与 `qio` 异步 PTY     | Todo | [029](./todo/029_bbb_cow_grid_o_r_scroll_ssp_and_qio_async_pty.md)            |
+| `030` | 控制面安全加固、`qio` 深度复用与跨 Crate 死代码清理                             | Todo | [030](./todo/030_control_plane_hardening_qio_reuse_and_dead_code_pruning.md)  |

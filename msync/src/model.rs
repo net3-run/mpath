@@ -41,7 +41,7 @@ pub(crate) fn decode_vec<'de, T: Decode<'de>>(r: &mut Reader<'de>) -> CodecResul
   if len > r.remaining() {
     return Err(CodecError::Truncated);
   }
-  let mut out = Vec::with_capacity(len);
+  let mut out = Vec::with_capacity(len.min(4096));
   for _ in 0..len {
     out.push(T::decode(r)?);
   }

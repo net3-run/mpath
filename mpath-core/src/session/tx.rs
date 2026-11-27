@@ -9,7 +9,7 @@ use crate::{
   error::Result,
   path::PathState,
   session::{MpSession, SACK_REFRESH, rx_seq::build_ack_into},
-  wire::{AckFrame, Frame, HEADER_LEN, PacketKind, PathProbe, SkipSeq},
+  wire::{AckFrame, Frame, HEADER_LEN, PING_ECHO_BIT, PacketKind, PathProbe, SkipSeq},
 };
 
 /// Inline path stack capacity before overflowing to heap.
@@ -244,7 +244,7 @@ fn flush_ack_li<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Ins
     build_ack_into(session, path_id, now, &mut ack);
     let has_holes = ack.gap_bitmap != 0 || ack.nack_cnt > 0;
     let multi_hole = ack.gap_bitmap.count_ones() >= 2 || ack.nack_cnt >= 2;
-    let loss_ppm = p.lane[0].snapshot().loss_ppm;
+    let loss_ppm = p.lane[0].loss_ppm();
     let high_loss = loss_ppm > 50_000;
     let severe_loss = loss_ppm > 150_000;
     let fresh_snack =
@@ -420,7 +420,7 @@ fn flush_keepalive<S: TxSink>(
   ) else {
     return;
   };
-  let ts = session.ts_us(now);
+  let ts = session.ts_us(now) & !PING_ECHO_BIT;
   let frame_li = [Frame::Ping(ts)];
   if session.send_control_packet(path_id, PacketKind::Ping, &frame_li, now, Some(txo)) {
     session.note_ping(now);

@@ -341,6 +341,88 @@ pub fn inject_hint_into_profile(
   push_ip_ports(&mut target.candidate_li, ip, port_li, priority, reflexive);
 }
 
+/// Applies a newly learned remote `peer_ip` to an already-prepared [`PreparedDualPunch`],
+/// allowing STUN discovery to overlap concurrently with control-channel handshake.
+pub fn inject_peer_hint_into_prepared(prep: &mut PreparedDualPunch, peer_ip: IpAddr, nonce: u64) {
+  if peer_ip.is_loopback() {
+    let mut v4_opt = None;
+    let mut v6_opt = None;
+    let p4 = local_port_li(&prep.pub_v4_li);
+    let p6 = local_port_li(&prep.pub_v6_li);
+    inject_hint_into_profile(
+      &mut v4_opt,
+      IpAddr::V4(Ipv4Addr::LOCALHOST),
+      &p4,
+      nonce,
+      120,
+      false,
+    );
+    inject_hint_into_profile(
+      &mut v6_opt,
+      IpAddr::V6(Ipv6Addr::LOCALHOST),
+      &p6,
+      nonce,
+      120,
+      false,
+    );
+    prep.local_prof = DualStackProfile {
+      v4: v4_opt,
+      v6: v6_opt,
+      private_v4: None,
+      private_v6: None,
+    };
+    return;
+  }
+
+  let mut inject_for_ip = |ip: IpAddr, prio: u32| {
+    if is_public_ip(ip) {
+      match ip {
+        IpAddr::V4(_) => {
+          let port_li = local_port_li(&prep.pub_v4_li);
+          inject_hint_into_profile(&mut prep.local_prof.v4, ip, &port_li, nonce, prio, false);
+        }
+        IpAddr::V6(_) => {
+          let port_li = local_port_li(&prep.pub_v6_li);
+          inject_hint_into_profile(&mut prep.local_prof.v6, ip, &port_li, nonce, prio, false);
+        }
+      }
+    } else {
+      match ip {
+        IpAddr::V4(_) => {
+          let port_li = local_port_li(&prep.priv_v4_li);
+          inject_hint_into_profile(
+            &mut prep.local_prof.private_v4,
+            ip,
+            &port_li,
+            nonce,
+            prio,
+            false,
+          );
+        }
+        IpAddr::V6(_) => {
+          let port_li = local_port_li(&prep.priv_v6_li);
+          inject_hint_into_profile(
+            &mut prep.local_prof.private_v6,
+            ip,
+            &port_li,
+            nonce,
+            prio,
+            false,
+          );
+        }
+      }
+    }
+  };
+
+  if let Some(hint_ip) = discover_local_ip(peer_ip) {
+    inject_for_ip(hint_ip, 120);
+  }
+  if peer_ip.is_unspecified() {
+    return;
+  }
+  inject_for_ip(peer_ip, 90);
+}
+
 /// Best-effort bind of `cnt` UDP sockets on `ip` with optional MTU override.
 #[must_use]
 pub fn bind_pool_best_effort(ip: IpAddr, cnt: usize, mtu_hint: u16) -> Vec<QioUdpLink> {

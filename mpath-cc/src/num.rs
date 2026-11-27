@@ -2,11 +2,15 @@ use std::time::Duration;
 
 use crate::time::micro;
 
-/// `a * b / c` in 128-bit arithmetic, saturating to `u64::MAX`.
+/// `a * b / c` using 64-bit multiplication fast path with 128-bit fallback.
 /// A zero divisor is treated as one so callers never divide by zero.
 #[inline]
 pub fn mul_div(a: u64, b: u64, c: u64) -> u64 {
-  let value = u128::from(a) * u128::from(b) / u128::from(c.max(1));
+  let d = c.max(1);
+  if let Some(prod) = a.checked_mul(b) {
+    return prod / d;
+  }
+  let value = u128::from(a) * u128::from(b) / u128::from(d);
   u64::try_from(value).unwrap_or(u64::MAX)
 }
 

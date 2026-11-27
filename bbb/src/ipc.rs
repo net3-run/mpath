@@ -11,7 +11,7 @@ use std::{
 
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, decode_vec_bounded,
-  encode_slice,
+  encode_slice, encode_u32_framed,
 };
 use qio::{
   buf::{ReadRentExt, WriteRentExt},
@@ -413,23 +413,10 @@ pub async fn ensure_daemon_connected_with_exe(
 
 /// Writes one `[u32_be len | payload]` IPC message onto `stream`.
 pub async fn send_ipc<T: Encode>(stream: &mut UnixStream, msg: &T) -> Result<()> {
-  let mut buf = vec![0u8; 4096];
-  let len = loop {
-    let mut w = Writer::new(&mut buf[4..]);
-    match msg.encode(&mut w) {
-      Ok(()) => break w.position(),
-      Err(CodecError::BufferFull) => {
-        if buf.len() >= MAX_IPC_FRAME_LEN {
-          return Err(Error::Ipc("ipc message too large".into()));
-        }
-        buf.resize((buf.len() * 2).min(MAX_IPC_FRAME_LEN + 4), 0);
-      }
-      Err(e) => return Err(e.into()),
-    }
-  };
-  let u32_len = u32::try_from(len).map_err(|_| Error::Ipc("ipc len overflow".into()))?;
-  buf[..4].copy_from_slice(&u32_len.to_be_bytes());
-  buf.truncate(4 + len);
+  let buf = encode_u32_framed(msg, 4096)?;
+  if buf.len().saturating_sub(4) > MAX_IPC_FRAME_LEN {
+    return Err(Error::Ipc("ipc message too large".into()));
+  }
   let (res, _) = stream.write_all(buf).await;
   res?;
   Ok(())

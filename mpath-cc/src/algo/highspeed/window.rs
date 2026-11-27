@@ -517,6 +517,7 @@ impl HighspeedState {
       if pre_phase == HsPhase::Startup {
         self.set_phase(core, HsPhase::Startup);
       } else {
+        self.set_phase(core, HsPhase::ProbeBwUp);
         self.start_probe_up(core);
       }
     } else {

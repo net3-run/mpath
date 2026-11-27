@@ -7,9 +7,8 @@ use std::{
 use autozstd::{Adaptive, Level, NetSignal};
 use ihash::{HashMap, HashMapExt, HashSet};
 use qio::{
-  PlatPlatform,
   chan::{AsyncRx, AsyncTx, MTx, mpsc, spsc},
-  topo::{CpuInfo, Platform, Topology, pin_current},
+  topo::{CpuInfo, allowed_cpu_li, pin_current},
 };
 
 use crate::{
@@ -75,9 +74,7 @@ impl ComputePool {
     fixed_level: Option<Level>,
     compress_disabled: bool,
   ) -> Result<Self> {
-    let cpu_li: Vec<CpuInfo> = PlatPlatform::probe_topo()
-      .map(|topo| topo.allowed_cpu_li().to_vec())
-      .unwrap_or_default();
+    let cpu_li: Vec<CpuInfo> = allowed_cpu_li().unwrap_or_default();
     let count = if worker_cnt == 0 {
       let detected = if cpu_li.is_empty() {
         available_parallelism().map(usize::from).unwrap_or(1)

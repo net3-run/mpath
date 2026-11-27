@@ -8,7 +8,10 @@ use crate::{
   error::{Error, Result},
   path::{LinkPath, PathState},
   session::{MpSession, Role, SessionState},
-  wire::{AckFrame, DataFrame, Frame, HEADER_LEN, Header, PacketKind, SkipSeq, decode_frames},
+  wire::{
+    AckFrame, DataFrame, Frame, HEADER_LEN, Header, PING_ECHO_BIT, PacketKind, SkipSeq,
+    decode_frames,
+  },
 };
 
 /// Minimum ack-interval for delivery-rate sampling.
@@ -340,8 +343,10 @@ fn dispatch(session: &mut MpSession, path_id: usize, frame: Frame, now: Instant)
       }
     }
     Frame::Ping(ts_us) => {
-      let frame_li = vec![Frame::Ping(ts_us)];
-      session.queue_ctl(path_id, PacketKind::Ping, frame_li);
+      if (ts_us & PING_ECHO_BIT) == 0 {
+        let frame_li = vec![Frame::Ping(ts_us | PING_ECHO_BIT)];
+        session.queue_ctl(path_id, PacketKind::Ping, frame_li);
+      }
     }
     Frame::SkipSeq(skip) => on_skip_seq(session, path_id, skip),
     Frame::Close(reason) => {
@@ -419,16 +424,23 @@ fn on_probe_ack(session: &mut MpSession, path_id: usize, token: u64, now: Instan
   }
 }
 
-/// Feeds the ack-interval delivery rate into the path sensor.
+/// Feeds the ack-interval delivery rate into the path sensor without advancing
+/// `ack_stamp` while `dt < RATE_MIN_DT`, so high-rate ACKs never starve sampling.
 pub(crate) fn feed_rate(path: &mut LinkPath, now: Instant) {
   let delivered = path.delivered;
-  if let Some((prev_byte, prev_at)) = path.ack_stamp.replace((delivered, now)) {
-    let dt = now.saturating_duration_since(prev_at);
-    let delta = delivered.saturating_sub(prev_byte);
-    if dt >= RATE_MIN_DT && delta > 0 {
-      let bps = delta.saturating_mul(1_000_000) / dt.as_micros() as u64;
-      path.sensor.on_rate(bps);
-    }
+  let Some((prev_byte, prev_at)) = path.ack_stamp else {
+    path.ack_stamp = Some((delivered, now));
+    return;
+  };
+  let dt = now.saturating_duration_since(prev_at);
+  if dt < RATE_MIN_DT {
+    return;
+  }
+  path.ack_stamp = Some((delivered, now));
+  let delta = delivered.saturating_sub(prev_byte);
+  if delta > 0 {
+    let bps = delta.saturating_mul(1_000_000) / dt.as_micros().max(1) as u64;
+    path.sensor.on_rate(bps);
   }
 }
 

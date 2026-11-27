@@ -21,11 +21,6 @@ use crate::{
 const IO_BATCH_WAVE: usize = 64;
 const COPY_SPAN_MAX: usize = 2 * 1024 * 1024;
 
-/// Reads an entire file asynchronously on the `qio` reactor.
-pub async fn async_read_file(path: &FsPath) -> Result<Vec<u8>> {
-  Ok(fs_read(path).await?)
-}
-
 /// Reads an optional file asynchronously; returns `Ok(None)` when missing.
 pub async fn async_read_optional(path: &FsPath) -> Result<Option<Vec<u8>>> {
   match fs_read(path).await {
@@ -210,6 +205,76 @@ pub async fn async_save_state_file(path: &FsPath, data: Vec<u8>, nonce: u64) -> 
   res
 }
 
+async fn copy_file_spans(
+  src_file: &File,
+  dst_file: &mut File,
+  span_li: &[(u64, u64, u64)],
+) -> Result<()> {
+  let max_span = span_li.iter().map(|&(_, _, len)| len).max().unwrap_or(0);
+  if max_span == 0 {
+    return Ok(());
+  }
+  let cap = usize::try_from(max_span)
+    .unwrap_or(COPY_SPAN_MAX)
+    .min(COPY_SPAN_MAX);
+  let mut stage_buf = Vec::with_capacity(cap);
+  for &(dst_off, src_off, total_span) in span_li {
+    let mut copied = 0u64;
+    while copied < total_span {
+      let take = usize::try_from(total_span - copied)
+        .unwrap_or(COPY_SPAN_MAX)
+        .min(COPY_SPAN_MAX);
+      // Reuse one stage allocation across chunks and size each read slice to
+      // `take` so a larger capacity never over-reads the source.
+      stage_buf.clear();
+      if stage_buf.capacity() < take {
+        stage_buf.reserve(take);
+      }
+      let slice = stage_buf.slice_mut(0..take);
+      let (res, slice) = src_file.read_exact_at(slice, src_off + copied).await;
+      let buf = slice.into_inner();
+      res?;
+      let (wres, wbuf) = dst_file.write_all_at(buf, dst_off + copied).await;
+      stage_buf = wbuf;
+      wres?;
+      copied += u64::try_from(take).unwrap_or(0);
+    }
+  }
+  Ok(())
+}
+
+/// Streams a local file to `rel` atomically via `.msync.part.<nonce>` + `rename`,
+/// keeping peak RAM bounded to `COPY_SPAN_MAX`.
+pub async fn async_copy_atomic(src: &FsPath, root: &FsPath, rel: &str, nonce: u64) -> Result<()> {
+  let target = rel_to_fs_path(root, rel)?;
+  if let Some(parent) = target.parent() {
+    create_dir_all(parent).await?;
+  }
+  let part = make_part_path(root, rel, nonce)?;
+  let src_file = OpenOpt::new().read(true).open(src).await?;
+  let total_len = src_file.stat().await?.size;
+  let mut part_file = OpenOpt::new()
+    .create(true)
+    .write(true)
+    .truncate(true)
+    .open(&part)
+    .await?;
+  let res: Result<()> = async {
+    if total_len > 0 {
+      copy_file_spans(&src_file, &mut part_file, &[(0, 0, total_len)]).await?;
+    }
+    let _ = src_file.close().await;
+    part_file.close().await?;
+    rename(&part, &target).await?;
+    Ok(())
+  }
+  .await;
+  if res.is_err() {
+    let _ = async_remove_optional(&part).await;
+  }
+  res
+}
+
 /// Opens a staging `.msync.part.<nonce>` file and populates all `CopyLocal`
 /// segments from `src_path` asynchronously via `qio::fs`.
 pub async fn async_prepare_part_with_reuse(
@@ -231,7 +296,7 @@ pub async fn async_prepare_part_with_reuse(
     part_file.set_len(total_len).await?;
   }
   if let Some(src) = src_path {
-    let mut span_li: Vec<(u64, u64, usize)> = Vec::new();
+    let mut span_li: Vec<(u64, u64, u64)> = Vec::new();
     for step in step_li {
       if let DeltaStep::CopyLocal {
         dst_offset,
@@ -240,48 +305,20 @@ pub async fn async_prepare_part_with_reuse(
       } = *step
         && len > 0
       {
-        let len_usize = len as usize;
+        let len_u64 = u64::from(len);
         if let Some((last_dst, last_src, last_len)) = span_li.last_mut()
-          && *last_dst + u64::try_from(*last_len).unwrap_or(u64::MAX) == dst_offset
-          && *last_src + u64::try_from(*last_len).unwrap_or(u64::MAX) == src_offset
+          && *last_dst + *last_len == dst_offset
+          && *last_src + *last_len == src_offset
         {
-          *last_len += len_usize;
+          *last_len += len_u64;
         } else {
-          span_li.push((dst_offset, src_offset, len_usize));
+          span_li.push((dst_offset, src_offset, len_u64));
         }
       }
     }
     if !span_li.is_empty() {
       let src_file = OpenOpt::new().read(true).open(src).await?;
-      let mut stage_buf = Vec::with_capacity(
-        span_li
-          .iter()
-          .map(|&(_, _, len)| len)
-          .max()
-          .unwrap_or(0)
-          .min(COPY_SPAN_MAX),
-      );
-      for (dst_off, src_off, total_span) in span_li {
-        let mut copied = 0usize;
-        while copied < total_span {
-          let take = (total_span - copied).min(COPY_SPAN_MAX);
-          let off_u64 = u64::try_from(copied).unwrap_or(0);
-          // Reuse one stage allocation across chunks and size each read slice to
-          // `take` so a larger capacity never over-reads the source.
-          stage_buf.clear();
-          if stage_buf.capacity() < take {
-            stage_buf.reserve(take);
-          }
-          let slice = stage_buf.slice_mut(0..take);
-          let (res, slice) = src_file.read_exact_at(slice, src_off + off_u64).await;
-          let buf = slice.into_inner();
-          res?;
-          let (wres, wbuf) = part_file.write_all_at(buf, dst_off + off_u64).await;
-          stage_buf = wbuf;
-          wres?;
-          copied += take;
-        }
-      }
+      copy_file_spans(&src_file, &mut part_file, &span_li).await?;
       let _ = src_file.close().await;
     }
   }

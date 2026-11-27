@@ -137,39 +137,41 @@ impl LinkPath {
       batch.feed(sent, seq, rtt_eligible);
     });
     if !self.flight.is_empty() {
-      let ring_bounds = self.flight.ring_bounds_if_no_overflow();
-      for range in sack_li {
-        if self.flight.is_empty() {
-          break;
-        }
-        let len = u32::from(range.len);
-        if len == 0 {
-          continue;
-        }
-        let r_end = range.start.wrapping_add(len);
-        let (start, clamped_len) = if let Some((head, tail)) = ring_bounds {
+      if let Some((head, tail)) = self.flight.ring_span() {
+        for range in sack_li {
+          if self.flight.ring_span().is_none() {
+            break;
+          }
+          let len = u32::from(range.len);
+          if len == 0 {
+            continue;
+          }
+          let r_end = range.start.wrapping_add(len);
           if !seq_ahead(r_end, head) || !seq_ahead(tail, range.start) {
             continue;
           }
-          let s = if seq_ahead(range.start, head) {
+          let start = if seq_ahead(range.start, head) {
             range.start
           } else {
             head
           };
-          let e = if seq_ahead(tail, r_end) { r_end } else { tail };
-          (s, e.wrapping_sub(s))
-        } else {
-          (range.start, len)
-        };
-        for off in 0..clamped_len {
-          let seq = start.wrapping_add(off);
-          if let Some(sent) = self.flight.remove(seq) {
-            let rtt_eligible = prev_highest.is_none_or(|prev| seq_ahead(seq, prev));
-            note(seq, &sent);
-            batch.feed(&sent, seq, rtt_eligible);
+          let end = if seq_ahead(tail, r_end) { r_end } else { tail };
+          let clamped_len = end.wrapping_sub(start);
+          for off in 0..clamped_len {
+            let seq = start.wrapping_add(off);
+            if let Some(sent) = self.flight.remove_ring(seq) {
+              let rtt_eligible = prev_highest.is_none_or(|prev| seq_ahead(seq, prev));
+              note(seq, &sent);
+              batch.feed(&sent, seq, rtt_eligible);
+            }
           }
         }
       }
+      self.flight.drain_overflow_sack(sack_li, |seq, sent| {
+        let rtt_eligible = prev_highest.is_none_or(|prev| seq_ahead(seq, prev));
+        note(seq, sent);
+        batch.feed(sent, seq, rtt_eligible);
+      });
     }
     if batch.cnt > 0 && !self.reliable {
       self.pto_backoff = 0;
@@ -322,7 +324,9 @@ impl LinkPath {
     if self.flight.is_empty() || !seq_ahead(end, check) {
       return;
     }
-    if let Some((head, tail)) = self.flight.ring_bounds_if_no_overflow() {
+    if self.flight.overflow_is_empty()
+      && let Some((head, tail)) = self.flight.ring_span()
+    {
       if seq_ahead(head, check) {
         check = head;
       }

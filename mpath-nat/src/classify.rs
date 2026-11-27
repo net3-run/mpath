@@ -60,17 +60,12 @@ impl NatClassifier {
     // Public IP directly bound on the local socket.
     if let Some(local) = input.local_addr
       && local.ip() == mapped.ip()
+      && local.port() == mapped.port()
     {
-      let nat = if local.port() == mapped.port() {
-        if input.recv_change_ip_port {
-          NatType::OpenInternet
-        } else {
-          NatType::SymUdpFirewall
-        }
-      } else if input.recv_change_ip_port {
-        NatType::NoPat
+      let nat = if input.recv_change_ip_port {
+        NatType::OpenInternet
       } else {
-        NatType::FullCone
+        NatType::SymUdpFirewall
       };
       return NatReport {
         nat,
@@ -190,17 +185,16 @@ fn port_cyclic_span(port_li: &[u16]) -> i32 {
 
 /// Returns a non-zero signed step when consecutive mapped ports follow a
 /// consistent small monotonic stride. Wraps across the port ring are normalised,
-/// and one noisy sign/magnitude outlier is dropped while a strict majority of
-/// the remaining steps must agree.
+/// and noisy concurrent-allocation outliers are ignored via median clustering.
 fn infer_stride(sample_li: &[u16]) -> Option<i16> {
   if sample_li.len() < 2 {
     return None;
   }
-  // Slot 0 accumulates decrements, slot 1 increments.
-  let mut sum_of = [0i32; 2];
-  let mut cnt_of = [0i32; 2];
-  let mut min_of = [i32::MAX; 2];
-  let mut max_of = [0i32; 2];
+  const MAX_SAMPLE_STEP: usize = 64;
+  let mut pos_li = [0i32; MAX_SAMPLE_STEP];
+  let mut neg_li = [0i32; MAX_SAMPLE_STEP];
+  let mut pos_cnt = 0usize;
+  let mut neg_cnt = 0usize;
   for pair in sample_li.windows(2) {
     let step = port_step(pair[0], pair[1]);
     if step == 0 {
@@ -211,22 +205,40 @@ fn infer_stride(sample_li: &[u16]) -> Option<i16> {
       // Wrap remnants and allocator collisions are not stride evidence.
       continue;
     }
-    let slot = usize::from(step > 0);
-    sum_of[slot] += abs;
-    cnt_of[slot] += 1;
-    min_of[slot] = min_of[slot].min(abs);
-    max_of[slot] = max_of[slot].max(abs);
+    if step > 0 {
+      if pos_cnt < MAX_SAMPLE_STEP {
+        pos_li[pos_cnt] = abs;
+        pos_cnt += 1;
+      }
+    } else if neg_cnt < MAX_SAMPLE_STEP {
+      neg_li[neg_cnt] = abs;
+      neg_cnt += 1;
+    }
   }
 
-  let slot = usize::from(cnt_of[1] >= cnt_of[0]);
-  let other = 1 - slot;
-  if cnt_of[slot] == 0 || cnt_of[slot] <= cnt_of[other] {
+  let (maj_li, maj_cnt, min_cnt, sign) = if pos_cnt >= neg_cnt {
+    (&mut pos_li[..pos_cnt], pos_cnt, neg_cnt, 1)
+  } else {
+    (&mut neg_li[..neg_cnt], neg_cnt, pos_cnt, -1)
+  };
+  if maj_cnt == 0 || maj_cnt <= min_cnt {
     return None;
   }
-  if max_of[slot] > min_of[slot] * 2 + 1 {
+  maj_li.sort_unstable();
+  let median = maj_li[maj_cnt / 2];
+  let lo = median / 2;
+  let hi = median.saturating_mul(2).saturating_add(1);
+  let mut inlier_sum = 0i32;
+  let mut inlier_cnt = 0i32;
+  for &step in maj_li.iter() {
+    if step >= lo && step <= hi {
+      inlier_sum += step;
+      inlier_cnt += 1;
+    }
+  }
+  if inlier_cnt == 0 || usize::try_from(inlier_cnt * 2).unwrap_or(0) <= maj_cnt {
     return None;
   }
-  let avg = sum_of[slot] / cnt_of[slot];
-  let sign = if slot == 1 { 1 } else { -1 };
+  let avg = inlier_sum / inlier_cnt;
   i16::try_from(avg * sign).ok()
 }

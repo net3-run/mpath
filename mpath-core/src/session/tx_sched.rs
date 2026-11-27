@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use mpath_cc::MSS_BYTE;
 
 use super::{
+  handshake::HELLO_RTX,
   rx::early_nack,
   tx::LaneBudget,
   tx_data::{RTX_CTL_ESCAPE_MAX, RTX_DATA_ESCAPE_MAX},
@@ -104,7 +105,7 @@ pub(crate) fn best_path(
         path.pto_backoff,
         path.sensor.bw_bps(),
         path.sensor.srtt(),
-        cc.snapshot().loss_ppm,
+        cc.loss_ppm(),
       )
     };
     if !state.is_live() {
@@ -441,6 +442,14 @@ pub(crate) fn next_timer(session: &MpSession, now: Instant) -> Option<Instant> {
   }
   if session.state() == SessionState::Handshaking {
     push!(session.base + session.cfg.handshake_timeout);
+    for path in &session.path_li {
+      if !path.reliable
+        && let Some((_, sent)) = path.oldest_entry()
+        && sent.is_handshake()
+      {
+        push!(sent.at + HELLO_RTX);
+      }
+    }
   }
   for (path_id, path) in session.path_li.iter().enumerate() {
     if !path.reliable

@@ -15,6 +15,8 @@ use crate::{
 
 /// Largest frame tag; guards against accidental protocol drift.
 pub const FRAME_TAG_MAX: u8 = 12;
+/// High bit of `Frame::Ping(ts)` distinguishing a Ping echo (Pong) from a fresh probe.
+pub const PING_ECHO_BIT: u32 = 1u32 << 31;
 
 /// One protocol frame. Frames combine freely inside a single datagram:
 /// control and data piggyback to cut per-packet overhead.

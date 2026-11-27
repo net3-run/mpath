@@ -14,6 +14,8 @@ mod ignore;
 pub mod json;
 mod model;
 mod pipeline;
+#[doc(hidden)]
+pub mod progress_fmt;
 mod proto;
 mod slab;
 mod space;

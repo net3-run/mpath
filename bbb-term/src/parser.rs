@@ -75,7 +75,7 @@ impl VtParser {
   pub fn feed(&mut self, data: &[u8], screen: &mut Screen, reply: &mut Vec<u8>) {
     let mut i = 0usize;
     while i < data.len() {
-      // Fast batch scan for printable ASCII while parser is cleanly in Ground state.
+      // Fast batch paths while parser is cleanly in Ground state without pending UTF-8 bytes.
       if self.state == VtState::Ground && self.utf8_need == 0 {
         let start = i;
         while i < data.len() && data[i] >= 0x20 && data[i] < 0x7F {
@@ -83,9 +83,47 @@ impl VtParser {
         }
         if i > start {
           screen.put_ascii_run(&data[start..i]);
-          if i >= data.len() {
-            break;
+        }
+        while i < data.len() && (data[i] == b'\r' || data[i] == b'\n') {
+          if data[i] == b'\r' {
+            screen.cursor.col = 0;
+            screen.cursor.wrap_pending = false;
+          } else {
+            screen.linefeed();
           }
+          i += 1;
+        }
+        if i < data.len() && data[i] >= 0x80 {
+          let u_start = i;
+          i += 1;
+          while i < data.len() && data[i] >= 0x80 {
+            i += 1;
+          }
+          match str::from_utf8(&data[u_start..i]) {
+            Ok(s) => {
+              screen.put_utf8_run(s);
+              continue;
+            }
+            Err(err) if err.valid_up_to() > 0 => {
+              let valid = err.valid_up_to();
+              if let Ok(s) = str::from_utf8(&data[u_start..u_start + valid]) {
+                screen.put_utf8_run(s);
+              }
+              i = u_start + valid;
+            }
+            Err(_) => i = u_start,
+          }
+        }
+        if i >= data.len() {
+          break;
+        }
+        if data[i] == 0x1B
+          && i + 1 < data.len()
+          && data[i + 1] == b'['
+          && let Some(next_i) = self.try_fast_csi(data, i, screen, reply)
+        {
+          i = next_i;
+          continue;
         }
       }
       let b = data[i];
@@ -323,6 +361,71 @@ impl VtParser {
         }
       }
     }
+  }
+
+  fn try_fast_csi(
+    &mut self,
+    data: &[u8],
+    esc_idx: usize,
+    screen: &mut Screen,
+    reply: &mut Vec<u8>,
+  ) -> Option<usize> {
+    let mut j = esc_idx + 2;
+    let n = data.len();
+    if j >= n {
+      return None;
+    }
+    self.clear_seq();
+    if (0x3C..=0x3F).contains(&data[j]) {
+      self.private_prefix = data[j];
+      j += 1;
+    }
+    while j < n {
+      let b = data[j];
+      if b.is_ascii_digit() {
+        self.cur_param = self
+          .cur_param
+          .saturating_mul(10)
+          .saturating_add(u16::from(b - b'0'));
+        self.has_cur_param = true;
+        j += 1;
+      } else if b == b';' {
+        let val = if self.has_cur_param {
+          self.cur_param
+        } else {
+          0
+        };
+        self.push_param(val, self.cur_is_sub);
+        self.cur_param = 0;
+        self.has_cur_param = false;
+        self.cur_is_sub = false;
+        j += 1;
+      } else if b == b':' {
+        let val = if self.has_cur_param {
+          self.cur_param
+        } else {
+          0
+        };
+        self.push_param(val, self.cur_is_sub);
+        self.cur_param = 0;
+        self.has_cur_param = false;
+        self.cur_is_sub = true;
+        j += 1;
+      } else {
+        break;
+      }
+    }
+    if j < n && (0x20..=0x2F).contains(&data[j]) {
+      self.interm = data[j];
+      j += 1;
+    }
+    if j < n && (0x40..=0x7E).contains(&data[j]) {
+      self.flush_cur_param();
+      self.exec_csi(data[j], screen, reply);
+      return Some(j + 1);
+    }
+    self.clear_seq();
+    None
   }
 
   #[inline]
@@ -682,7 +785,7 @@ impl VtParser {
         if self.param_raw(0) == 18 {
           let r = screen.rows;
           let c = screen.cols;
-          reply.extend_from_slice(format!("\x1b[8;{r};{c}t").as_bytes());
+          push_dec_pair(reply, b"\x1b[8;", r, c, b"t");
         }
       }
       b'S' => {

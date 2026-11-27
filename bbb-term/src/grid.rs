@@ -288,6 +288,113 @@ impl Screen {
     }
   }
 
+  /// Writes a valid UTF-8 text run while hoisting grid lookups and batching `row.rev` updates.
+  pub fn put_utf8_run(&mut self, text: &str) {
+    if text.is_empty() {
+      return;
+    }
+    let cols = usize::from(self.cols);
+    let autowrap = self.has_mode(term_mode::AUTOWRAP);
+    let fg = self.cursor.fg;
+    let bg = self.cursor.bg;
+    let cur_attr = self.cursor.attr & !attr::WIDE_CONT;
+    let mut rev = 0u64;
+    let mut dirty_row: Option<usize> = None;
+
+    for ch in text.chars() {
+      let w = if ch.is_ascii() {
+        u8::from(ch >= ' ' && ch != '\x7F')
+      } else {
+        let cw = ch.width().unwrap_or(0);
+        if cw == 0 {
+          0
+        } else if cw >= 2 {
+          2
+        } else {
+          1
+        }
+      };
+      if w == 0 {
+        continue;
+      }
+      self.last_ch = ch;
+      if self.cursor.wrap_pending {
+        if autowrap {
+          let r = if dirty_row.is_some() {
+            rev
+          } else {
+            self.next_gen()
+          };
+          dirty_row = None;
+          let row_idx = usize::from(self.cursor.row);
+          let row = &mut self.active_row_li_mut()[row_idx];
+          row.wrapped = true;
+          row.rev = r;
+          self.cursor.col = 0;
+          self.linefeed();
+        } else {
+          self.cursor.wrap_pending = false;
+        }
+      }
+      if w == 2 && cols >= 2 && usize::from(self.cursor.col) + 1 >= cols {
+        if autowrap {
+          let r = if dirty_row.is_some() {
+            rev
+          } else {
+            self.next_gen()
+          };
+          dirty_row = None;
+          let row_idx = usize::from(self.cursor.row);
+          let col_idx = usize::from(self.cursor.col);
+          let row = &mut self.active_row_li_mut()[row_idx];
+          row.cell_li[col_idx] = Cell::BLANK;
+          row.wrapped = true;
+          row.rev = r;
+          self.cursor.col = 0;
+          self.linefeed();
+        } else {
+          continue;
+        }
+      }
+
+      let col = usize::from(self.cursor.col);
+      let row_idx = usize::from(self.cursor.row);
+      if dirty_row != Some(row_idx) {
+        rev = self.next_gen();
+        dirty_row = Some(row_idx);
+      }
+      let row = &mut self.active_row_li_mut()[row_idx];
+      if row.cell_li[col].is_wide_cont() && col > 0 {
+        row.cell_li[col - 1] = Cell::BLANK;
+      } else if row.cell_li[col].width == 2 && col + 1 < cols {
+        row.cell_li[col + 1] = Cell::BLANK;
+      }
+
+      if w == 2 && col + 1 < cols {
+        if row.cell_li[col + 1].width == 2 && col + 2 < cols {
+          row.cell_li[col + 2] = Cell::BLANK;
+        }
+        row.cell_li[col] = Cell::new(ch, fg, bg, cur_attr, 2);
+        row.cell_li[col + 1] = Cell::new(' ', fg, bg, cur_attr | attr::WIDE_CONT, 0);
+        row.rev = rev;
+        if col + 2 >= cols {
+          self.cursor.col = (cols - 1) as u16;
+          self.cursor.wrap_pending = autowrap;
+        } else {
+          self.cursor.col = (col + 2) as u16;
+        }
+      } else {
+        row.cell_li[col] = Cell::new(ch, fg, bg, cur_attr, 1);
+        row.rev = rev;
+        if col + 1 >= cols {
+          self.cursor.wrap_pending = autowrap;
+        } else {
+          self.cursor.col = (col + 1) as u16;
+        }
+      }
+    }
+  }
+
   /// Current blank fill cell preserving active SGR background if non-default.
   #[must_use]
   #[inline]

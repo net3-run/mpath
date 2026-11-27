@@ -41,7 +41,8 @@ impl QioUdpLink {
   fn from_sock(sock: UdpSock, id: LinkId) -> Result<Self> {
     let local = sock.local_addr().map_err(io::Error::from)?;
     let local_link = LinkAddr::from_socket_addr(local);
-    let gso_ok = sock.gso_max_seg() > 1;
+    let gso_seg = sock.gso_max_seg();
+    let gso_ok = gso_seg > 1;
     #[cfg(target_os = "linux")]
     let gro_ok = sock.set_gro(true).is_ok();
     #[cfg(not(target_os = "linux"))]
@@ -76,7 +77,7 @@ impl QioUdpLink {
       } else {
         UDP_MTU_HINT_V4
       },
-      gso_max_seg: if gso_ok { GSO_MAX_SEG } else { 1 },
+      gso_max_seg: if gso_ok { gso_seg.min(GSO_MAX_SEG) } else { 1 },
       local: local_link,
     };
     Ok(Self {
