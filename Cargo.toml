@@ -7,7 +7,7 @@ members = ["mpath-*", "msync", "bbb", "bbb-term"]
 [workspace.dependencies]
 autozstd = "0.2.1"
 ihash = "0.2.3"
-qio = { version = "0.1.0", path = "/tmp/qio-pin/qio", default-features = false }
+qio = { version = "0.1.0", path = "../../io/qio/qio", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
