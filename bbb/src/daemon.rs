@@ -59,6 +59,11 @@ const MAX_PRE_ESTABLISH_BUF: usize = 4 * 1024 * 1024;
 const IDLE_FALLBACK_TICK: Duration = Duration::from_secs(30);
 /// The daemon row changes rarely, so refresh it slowly; clients refresh once per second.
 const STATUS_PUBLISH_INTERVAL: Duration = Duration::from_secs(5);
+/// Peers judge liveness from inbound traffic, so an idle remote command must still produce
+/// packets: without this, `bbb host sleep 60` looks like a dead path after two seconds.
+const SERVER_KEEPALIVE: Duration = Duration::from_secs(1);
+/// Payload-less application keepalive for exec sessions (no state to synchronize there).
+const EXEC_KEEPALIVE: &[u8] = b"KA";
 
 /// Startup configuration for the per-user multi-session `bbb --daemon`.
 #[derive(Clone, Debug)]
@@ -594,6 +599,7 @@ async fn run_pty_session(
   let mut host = SspHost::new(col_cnt.max(1), row_cnt.max(1));
   let started_at = Instant::now();
   let mut last_contact = started_at;
+  let mut last_ka = started_at;
   let mut exit_at: Option<Instant> = None;
   let mut exit_force_pending = false;
   let mut established_exit_at: Option<Instant> = None;
@@ -732,7 +738,11 @@ async fn run_pty_session(
     let now = Instant::now();
     last_contact = last_contact.max(handle.last_recv_at());
     if now.saturating_duration_since(last_contact) <= SILENCE_DISCONNECT {
-      let force = exit_force_pending;
+      let ka_due = now.saturating_duration_since(last_ka) >= SERVER_KEEPALIVE;
+      if ka_due {
+        last_ka = now;
+      }
+      let force = exit_force_pending || ka_due;
       exit_force_pending = false;
       let st = handle.stats();
       let bw = if st.delivery_rate_bps > 0 {
@@ -803,6 +813,7 @@ async fn run_exec_session(
 ) {
   let started_at = Instant::now();
   let mut last_contact = started_at;
+  let mut last_ka = started_at;
   let mut out_stream: Option<u32> = None;
   let mut buffered_li: Vec<(Bytes, bool)> = Vec::new();
   let mut buffered_byte_cnt = 0usize;
@@ -845,6 +856,12 @@ async fn run_exec_session(
 
     let now = Instant::now();
     last_contact = last_contact.max(handle.last_recv_at());
+    // A command that produces no output still needs outbound packets: the peer measures
+    // connection liveness from inbound traffic alone.
+    if now.saturating_duration_since(last_ka) >= SERVER_KEEPALIVE {
+      last_ka = now;
+      let _ = handle.try_send_datagram(Bytes::from_static(EXEC_KEEPALIVE));
+    }
     let silence = now.saturating_duration_since(last_contact);
     if idle_timeout_sec > 0 && silence >= Duration::from_secs(idle_timeout_sec) {
       exec.terminate();
@@ -995,6 +1012,9 @@ async fn run_exec_session(
       Some(Either::Left(None)) => break,
       Some(Either::Right(Some(_hb))) => {
         last_contact = Instant::now();
+        // Answer every client heartbeat so the peer's inbound clock keeps advancing.
+        let _ = handle.try_send_datagram(Bytes::from_static(EXEC_KEEPALIVE));
+        last_ka = Instant::now();
       }
       Some(Either::Right(None)) => break,
       None => {}
