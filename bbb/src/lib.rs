@@ -10,6 +10,7 @@ pub mod exec;
 pub mod ipc;
 pub mod proto;
 pub mod pty;
+pub mod reconnect;
 pub mod restart;
 pub mod serve_session;
 pub mod status;

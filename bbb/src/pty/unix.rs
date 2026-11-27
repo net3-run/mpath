@@ -52,6 +52,8 @@ const EXIT_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(200);
 struct PtyShared {
   // `-1` once `pty_io_task` closes the owned master descriptor after polling ends.
   fd: Cell<RawFd>,
+  /// Slave device path, kept so window-size changes also work before the child opens it.
+  slave_path: CString,
   pid: c_int,
   child_exit: Cell<Option<i32>>,
   stop: AbortSource,
@@ -77,6 +79,7 @@ impl ImpReactor {
     let (evt_tx, evt_rx) = mpsc::bounded_async(EVT_CAP);
     let shared = Rc::new(PtyShared {
       fd: Cell::new(owned_fd.as_raw_fd()),
+      slave_path,
       pid,
       child_exit: Cell::new(None),
       stop: AbortSource::new(),
@@ -173,10 +176,31 @@ impl ImpSession {
       ws_ypixel: 0,
     };
     // SAFETY: valid PTY master fd receiving `TIOCSWINSZ`.
-    if unsafe { ioctl(fd, TIOCSWINSZ, &raw const ws) } < 0 {
-      return Err(Error::Io(IoError::last_os_error()));
+    if unsafe { ioctl(fd, TIOCSWINSZ, &raw const ws) } >= 0 {
+      return Ok(());
     }
-    Ok(())
+    let err = IoError::last_os_error();
+    // BSD/macOS reject `TIOCSWINSZ` on the master until the slave device is open, which makes a
+    // resize race with child startup. The window size belongs to the PTY pair, so applying it
+    // through a transient slave fd is equivalent and always valid.
+    if err.raw_os_error() == Some(libc::ENOTTY) && self.set_winsize_via_slave(&ws) {
+      return Ok(());
+    }
+    Err(Error::Io(err))
+  }
+
+  /// Applies a window size through the slave device, the only fd that is always a terminal.
+  fn set_winsize_via_slave(&self, ws: &winsize) -> bool {
+    // SAFETY: `slave_path` is a valid NUL-terminated device path owned by this PTY.
+    let slave_fd = unsafe { open(self.shared.slave_path.as_ptr(), O_RDWR | O_NOCTTY) };
+    if slave_fd < 0 {
+      return false;
+    }
+    // SAFETY: `slave_fd` was just opened on the slave device and is closed below.
+    let ok = unsafe { ioctl(slave_fd, TIOCSWINSZ, ws) } >= 0;
+    // SAFETY: `slave_fd` is owned by this function and closed exactly once.
+    unsafe { libc::close(slave_fd) };
+    ok
   }
 
   pub(super) async fn recv(&self) -> Option<PtyEvent> {
@@ -452,6 +476,7 @@ fn slave_pts_path(master: RawFd) -> Result<CString> {
   if unsafe { ioctl(master, TIOCPTYGNAME as _, buf.as_mut_ptr()) } < 0 {
     return Err(Error::Io(IoError::last_os_error()));
   }
+  // SAFETY: the ioctl above guarantees `buf` holds a NUL-terminated path.
   let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
   Ok(cstr.to_owned())
 }

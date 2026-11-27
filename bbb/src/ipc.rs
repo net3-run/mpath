@@ -487,7 +487,7 @@ pub fn pid_alive(pid: u32) -> bool {
       return true;
     }
     // A live process owned by another user answers `EPERM` instead of `ESRCH`.
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    IoError::last_os_error().raw_os_error() == Some(libc::EPERM)
   }
   #[cfg(windows)]
   {

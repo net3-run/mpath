@@ -51,7 +51,9 @@ pub enum ClientKind {
 }
 
 impl ClientKind {
-  const fn code(self) -> u8 {
+  /// Stable code stored in snapshots.
+  #[must_use]
+  pub const fn code(self) -> u8 {
     match self {
       Self::Exec => 0,
       Self::Pty => 1,
@@ -86,7 +88,9 @@ pub enum ClientPhase {
 }
 
 impl ClientPhase {
-  const fn code(self) -> u8 {
+  /// Stable code stored in snapshots.
+  #[must_use]
+  pub const fn code(self) -> u8 {
     match self {
       Self::Connecting => 0,
       Self::Connected => 1,

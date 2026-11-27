@@ -1,6 +1,10 @@
 //! `bbb --status`: render this machine's `bbb` processes, or a remote host's over SSH.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+  env, fs,
+  path::{Path, PathBuf},
+  time::Duration,
+};
 
 use mpath_ssh::{HostKeyPolicy, SshAuthConfig, SshClient, SshTarget, shell_quote};
 use qio::{Runtime, time::timeout};
@@ -110,15 +114,15 @@ fn run_status_remote(opt: &StatusOpt, host: &str) -> Result<String> {
 }
 
 /// Local label for the report header: `user@host · socket`.
-fn local_host_label(sock_path: &std::path::Path) -> String {
-  let user = std::env::var("USER")
-    .or_else(|_| std::env::var("USERNAME"))
+fn local_host_label(sock_path: &Path) -> String {
+  let user = env::var("USER")
+    .or_else(|_| env::var("USERNAME"))
     .unwrap_or_else(|_| "?".to_owned());
-  let host = std::env::var("HOSTNAME")
+  let host = env::var("HOSTNAME")
     .ok()
     .filter(|h| !h.is_empty())
     .or_else(|| {
-      std::fs::read_to_string("/etc/hostname")
+      fs::read_to_string("/etc/hostname")
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())

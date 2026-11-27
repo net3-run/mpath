@@ -1,7 +1,8 @@
 //! Text and JSON rendering for `bbb --status`.
 
-use std::{fmt::Write as FmtWrite, io::IsTerminal};
+use std::{array, fmt::Write as FmtWrite, io, io::IsTerminal};
 
+use jiff::{Timestamp, tz::TimeZone};
 use mpath_link::LinkAddr;
 
 use super::{ClientKind, ClientPhase, ClientStat, DaemonStat, PathRow, Report, unix_now};
@@ -18,7 +19,12 @@ fn human_dur(sec: u64) -> String {
   if hour < 24 {
     return format!("{hour}h{}m", min % 60);
   }
-  format!("{}d{}h", hour / 24, hour % 24)
+  let (day, hour_rest) = (hour / 24, hour % 24);
+  if hour_rest == 0 {
+    format!("{day}d")
+  } else {
+    format!("{day}d{hour_rest}h")
+  }
 }
 
 fn human_byte(byte: u64) -> String {
@@ -49,9 +55,14 @@ fn human_loss(ppm: u32) -> String {
 }
 
 fn fmt_addr(addr: Option<&LinkAddr>) -> String {
-  addr
-    .and_then(|a| a.to_socket_addr().ok())
-    .map_or_else(|| "—".to_owned(), |sa| sa.to_string())
+  let Some(sa) = addr.and_then(|a| a.to_socket_addr().ok()) else {
+    return "—".to_owned();
+  };
+  // A socket bound to the wildcard address only shows the ephemeral port it picked.
+  if sa.ip().is_unspecified() {
+    return format!(":{}", sa.port());
+  }
+  sa.to_string()
 }
 
 fn path_state_label(code: u8) -> &'static str {
@@ -82,7 +93,7 @@ struct Style {
 impl Style {
   fn for_stdout() -> Self {
     Self {
-      color: std::io::stdout().is_terminal(),
+      color: io::stdout().is_terminal(),
     }
   }
 
@@ -153,11 +164,17 @@ fn render_client(style: Style, client: &ClientStat, out: &mut String) {
       human_dur(u64::from(client.silence_ms) / 1000)
     },
   );
+  let live_cnt = client
+    .path_li
+    .iter()
+    .filter(|p| matches!(mpath_core::PathState::from_code(p.state), Some(s) if s.is_live()))
+    .count();
   let mut detail = format!(
-    "        tx {}  rx {}  paths {}",
+    "        tx {}  rx {}  paths {} (live {})",
     human_byte(client.tx_byte),
     human_byte(client.rx_byte),
-    client.path_li.len()
+    client.path_li.len(),
+    live_cnt
   );
   if client.tcp_only {
     detail.push_str("  tcp-only");
@@ -178,7 +195,18 @@ fn render_client(style: Style, client: &ClientStat, out: &mut String) {
     "peer",
   ];
   let mut row_li: Vec<[String; 12]> = Vec::with_capacity(client.path_li.len());
-  for (idx, path) in client.path_li.iter().enumerate() {
+  let mut ordered: Vec<&PathRow> = client.path_li.iter().collect();
+  // Live lanes first so the interesting rows stay on screen when a path list grows long.
+  ordered.sort_by_key(|p| {
+    let rank = match mpath_core::PathState::from_code(p.state) {
+      Some(mpath_core::PathState::Active) => 0,
+      Some(mpath_core::PathState::Standby | mpath_core::PathState::Probe) => 1,
+      Some(mpath_core::PathState::Draining) => 2,
+      _ => 3,
+    };
+    (rank, p.slot)
+  });
+  for (idx, path) in ordered.into_iter().enumerate() {
     row_li.push([
       format!("#{idx}"),
       path.slot.to_string(),
@@ -215,7 +243,7 @@ fn render_client(style: Style, client: &ClientStat, out: &mut String) {
     }
     s
   };
-  let head_cell: [String; 12] = std::array::from_fn(|i| style.dim(head[i]));
+  let head_cell: [String; 12] = array::from_fn(|i| style.dim(head[i]));
   let _ = writeln!(out, "{}", line(&head_cell));
   for row in &row_li {
     let _ = writeln!(out, "{}", line(row));
@@ -298,8 +326,8 @@ pub fn human(host_label: &str, report: &Report, report_unix: u64) -> String {
 
 fn fmt_clock(unix: u64) -> String {
   let sec = i64::try_from(unix).unwrap_or(0);
-  jiff::Timestamp::from_second(sec)
-    .map(|ts| ts.to_zoned(jiff::tz::TimeZone::system()))
+  Timestamp::from_second(sec)
+    .map(|ts| ts.to_zoned(TimeZone::system()))
     .map(|zoned| zoned.strftime("%Y-%m-%d %H:%M:%S").to_string())
     .unwrap_or_else(|_| unix.to_string())
 }

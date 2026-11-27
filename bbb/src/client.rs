@@ -3,7 +3,10 @@ use std::thread;
 #[cfg(unix)]
 use std::{io::Error as IoError, mem::zeroed};
 use std::{
+  cell::RefCell,
+  env,
   io::{self, Read, Write},
+  rc::Rc,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
   path::PathBuf,
   time::{Duration, Instant},
@@ -43,6 +46,7 @@ use crate::{
   Error, Result,
   cli::resolve_session_mode,
   ipc::{SessionMode, default_sock_path},
+  reconnect::{ReconnectCtx, reconnect_over_ssh},
   status::{ClientKind, ClientPhase, ClientPub, PubCtx},
   proto::{
     BbbSetupAck, BbbSetupReq, BbbTcpPunchAck, BbbTcpPunchReq, ExecFrameDecoder, ExecStreamFrame,
@@ -61,6 +65,14 @@ const RECONNECT_BACKOFF_SEC_LI: &[u64] = &[2, 3, 5, 8, 10];
 const STDIN_READ_BUF: usize = 8192;
 const ACK_DELAY: Duration = Duration::from_millis(25);
 const ACK_COALESCE_FRAMES: u32 = 4;
+/// Recovery budgets: a roaming client has no working path, so wait out slow RTTs.
+const ROAM_UDP_PUNCH_TIMEOUT: Duration = Duration::from_millis(2500);
+const ROAM_TCP_DIAL_TIMEOUT: Duration = Duration::from_secs(4);
+/// Ceiling for one full recovery attempt (fast lanes + SSH re-bootstrap + punch).
+const ROAM_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Diagnostic hooks for exercising roaming on a healthy network, unset in normal use.
+const ROAM_TEST_ENV_SEC: &str = "BBB_ROAM_TEST_SEC";
+const ROAM_TEST_ENV_SSH_ONLY: &str = "BBB_ROAM_TEST_SSH_ONLY";
 
 type ObfsPunchedPath = PunchedPath<ObfsLink<QioLink, SlabPage>>;
 type StdinReader = (AsyncRx<mpsc::Ring<Option<Bytes>>>, Option<JoinHandle<()>>);
@@ -157,7 +169,35 @@ pub fn run_ssh_client_with_target(target: &SshTarget, opt: &SshClientOpt) -> Res
       kind: client_kind(&mode),
       tcp_only: opt.tcp_only,
     };
-    run_connected_client(conn, key, mode, opt.predict, srv_udp_li, tcp_sa_li, stat_ctx).await
+    // Roaming recovery keeps the ability to re-run the bootstrap handshake over SSH.
+    let reconnect = Some(Rc::new(ReconnectCtx {
+      host: opt.host.clone(),
+      user: opt.user.clone(),
+      ssh_port: opt.ssh_port,
+      identity_opt: opt.identity_opt.clone(),
+      host_key_policy: opt.host_key_policy,
+      auth_cfg: opt.auth_cfg.clone(),
+      remote_bin: opt.remote_bin.clone(),
+      sock: opt.sock.clone(),
+      port_cnt: opt.port_cnt,
+      daemon_idle_sec: opt.daemon_idle_sec,
+      timeout_sec: opt.timeout_sec,
+      tcp_only: opt.tcp_only,
+      mode: mode.clone(),
+    }));
+    run_connected_client(
+      conn,
+      SessionIo {
+        key,
+        srv_udp_li,
+        tcp_sa_li,
+        stat_ctx,
+        reconnect,
+      },
+      mode,
+      opt.predict,
+    )
+    .await
   })
 }
 
@@ -474,7 +514,19 @@ pub fn run_direct_client(opt: DirectClientOpt) -> Result<i32> {
       kind: client_kind(&mode),
       tcp_only: opt.tcp_only,
     };
-    run_connected_client(conn, key, mode, opt.predict, srv_udp_li, tcp_sa_li, stat_ctx).await
+    run_connected_client(
+      conn,
+      SessionIo {
+        key,
+        srv_udp_li,
+        tcp_sa_li,
+        stat_ctx,
+        reconnect: None,
+      },
+      mode,
+      opt.predict,
+    )
+    .await
   })
 }
 
@@ -518,12 +570,25 @@ pub fn reconnect_banner_text(
 
 struct RoamTracker {
   key: ObfsKey,
-  srv_udp_li: Vec<LinkAddr>,
-  tcp_sa_li: Vec<SocketAddr>,
+  /// Last known peer candidates, refreshed by every successful re-bootstrap.
+  cand: Rc<RefCell<RoamCand>>,
+  /// Present for SSH sessions: the only control channel that survives a hostile network.
+  reconnect: Option<Rc<ReconnectCtx>>,
   attempt_cnt: u32,
   next_retry_at: Option<Instant>,
   reconnecting: bool,
   active_task: Option<JoinHandle<()>>,
+  /// Diagnostic hook: force one recovery attempt at this instant (see [`ROAM_TEST_ENV_SEC`]).
+  force_at: Option<Instant>,
+  /// Diagnostic hook: skip the stale-candidate lanes so only the SSH bootstrap can recover.
+  skip_cand: bool,
+}
+
+/// Peer candidates captured at bootstrap and refreshed after each SSH re-bootstrap.
+#[derive(Clone, Debug, Default)]
+struct RoamCand {
+  srv_udp_li: Vec<LinkAddr>,
+  tcp_sa_li: Vec<SocketAddr>,
 }
 
 impl Drop for RoamTracker {
@@ -535,15 +600,28 @@ impl Drop for RoamTracker {
 }
 
 impl RoamTracker {
-  fn new(key: ObfsKey, srv_udp_li: Vec<LinkAddr>, tcp_sa_li: Vec<SocketAddr>) -> Self {
+  fn new(
+    key: ObfsKey,
+    srv_udp_li: Vec<LinkAddr>,
+    tcp_sa_li: Vec<SocketAddr>,
+    reconnect: Option<Rc<ReconnectCtx>>,
+  ) -> Self {
     Self {
       key,
-      srv_udp_li,
-      tcp_sa_li,
+      cand: Rc::new(RefCell::new(RoamCand {
+        srv_udp_li,
+        tcp_sa_li,
+      })),
+      reconnect,
       attempt_cnt: 0,
       next_retry_at: None,
       reconnecting: false,
       active_task: None,
+      force_at: env::var(ROAM_TEST_ENV_SEC)
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .map(|sec| Instant::now() + Duration::from_secs(sec)),
+      skip_cand: env::var_os(ROAM_TEST_ENV_SSH_ONLY).is_some(),
     }
   }
 
@@ -589,7 +667,18 @@ impl RoamTracker {
   }
 
   fn due(&self, now: Instant) -> bool {
-    !self.reconnecting && self.next_retry_at.is_some_and(|at| now >= at)
+    if self.reconnecting {
+      return false;
+    }
+    if self.force_at.is_some_and(|at| now >= at) {
+      return true;
+    }
+    self.next_retry_at.is_some_and(|at| now >= at)
+  }
+
+  /// Consumes the one-shot diagnostic trigger so a forced attempt does not repeat forever.
+  fn take_forced(&mut self) {
+    self.force_at = None;
   }
 
   fn start_recovery(
@@ -602,22 +691,37 @@ impl RoamTracker {
     }
     self.attempt_cnt = self.attempt_cnt.saturating_add(1);
     self.reconnecting = true;
+    self.take_forced();
     let key = self.key;
-    let srv_udp_li = self.srv_udp_li.clone();
-    let tcp_sa_li = self.tcp_sa_li.clone();
+    let cand = Rc::clone(&self.cand);
+    let reconnect = self.reconnect.clone();
+    let skip_cand = self.skip_cand;
     self.active_task = Some(spawn_local(async move {
-      let mut recovered_udp = false;
-      if !srv_udp_li.is_empty() {
-        let punched = roam_obfs_udp(&srv_udp_li, key, Duration::from_millis(800)).await;
-        if !punched.is_empty() {
-          recovered_udp = !adder.add_punched_path_li(punched).is_empty();
+      // Every attempt is bounded: a stuck connect must not freeze roaming forever.
+      let attempt = async {
+        if !skip_cand && recover_with_candidate(&cand, key, &adder).await {
+          return;
         }
-      }
-      if !recovered_udp
-        && !tcp_sa_li.is_empty()
-        && let Ok(tcp_path) = dial_mux_tcp_any(&tcp_sa_li, key, Duration::from_millis(1800)).await
-      {
-        let _ = adder.add_punched_path(tcp_path);
+        // Stale candidates cannot describe a moved client: only a fresh SSH bootstrap can
+        // exchange new punch profiles with the peer. This is the path that rescues a session
+        // from an expired NAT mapping or a network that silently blocks punched UDP.
+        let Some(ctx) = reconnect else {
+          return;
+        };
+        match reconnect_over_ssh(&ctx, key).await {
+          Ok(found) => {
+            {
+              let mut c = cand.borrow_mut();
+              c.srv_udp_li = found.srv_udp_li;
+              c.tcp_sa_li = found.tcp_sa_li;
+            }
+            let _ = adder.add_punched_path_li(found.path_li);
+          }
+          Err(err) => log::warn!("bbb roam: ssh re-bootstrap failed: {err}"),
+        }
+      };
+      if timeout(ROAM_ATTEMPT_TIMEOUT, attempt).await.is_err() {
+        log::warn!("bbb roam: recovery attempt timed out after {ROAM_ATTEMPT_TIMEOUT:?}");
       }
       let _ = done_tx.send(()).await;
     }));
@@ -629,6 +733,42 @@ impl RoamTracker {
     let wait_sec = reconnect_backoff_sec(self.attempt_cnt);
     self.next_retry_at = Some(now + Duration::from_secs(wait_sec));
   }
+}
+
+/// Tries the candidates already known for this peer: UDP punch first, then direct TCP.
+///
+/// Budgets are far larger than the bootstrap values because a session only reaches this
+/// code when the network is already proven hostile (high RTT, heavy loss, or filtered UDP).
+async fn recover_with_candidate(
+  cand: &Rc<RefCell<RoamCand>>,
+  key: ObfsKey,
+  adder: &QioMpPathAdder<ObfsLink<QioLink, SlabPage>>,
+) -> bool {
+  let (srv_udp_li, tcp_sa_li) = {
+    let c = cand.borrow();
+    (c.srv_udp_li.clone(), c.tcp_sa_li.clone())
+  };
+  if !srv_udp_li.is_empty() {
+    let punched = roam_obfs_udp(&srv_udp_li, key, ROAM_UDP_PUNCH_TIMEOUT).await;
+    if !punched.is_empty() && !adder.add_punched_path_li(punched).is_empty() {
+      return true;
+    }
+  }
+  if !tcp_sa_li.is_empty()
+    && let Ok(tcp_path) = dial_mux_tcp_any(&tcp_sa_li, key, ROAM_TCP_DIAL_TIMEOUT).await
+  {
+    return adder.add_punched_path(tcp_path).is_ok();
+  }
+  false
+}
+
+/// Transport, diagnostics and roaming handles shared by every session loop.
+struct SessionIo {
+  key: ObfsKey,
+  srv_udp_li: Vec<LinkAddr>,
+  tcp_sa_li: Vec<SocketAddr>,
+  stat_ctx: PubCtx,
+  reconnect: Option<Rc<ReconnectCtx>>,
 }
 
 /// Session phase for status reporting, mirroring the reconnect banner decision.
@@ -647,12 +787,9 @@ fn session_phase(
 
 async fn run_connected_client(
   conn: QioMpConn<ObfsLink<QioLink, SlabPage>>,
-  key: ObfsKey,
+  io: SessionIo,
   mode: SessionMode,
   predict_mode: PredictMode,
-  srv_udp_li: Vec<LinkAddr>,
-  tcp_sa_li: Vec<SocketAddr>,
-  stat_ctx: PubCtx,
 ) -> Result<i32> {
   match mode {
     SessionMode::Pty {
@@ -662,19 +799,14 @@ async fn run_connected_client(
     } => {
       run_pty_client(
         conn,
-        key,
+        io,
         (col_cnt, row_cnt),
         predict_mode,
-        srv_udp_li,
-        tcp_sa_li,
         !cmd_li.is_empty(),
-        stat_ctx,
       )
       .await
     }
-    SessionMode::Exec { cmd_li: _ } => {
-      run_exec_client(conn, key, srv_udp_li, tcp_sa_li, stat_ctx).await
-    }
+    SessionMode::Exec { cmd_li: _ } => run_exec_client(conn, io).await,
   }
 }
 
@@ -796,14 +928,18 @@ fn spawn_stdin_reader() -> Result<StdinReader> {
 
 async fn run_pty_client(
   conn: QioMpConn<ObfsLink<QioLink, SlabPage>>,
-  key: ObfsKey,
+  io: SessionIo,
   size: (u16, u16),
   predict_mode: PredictMode,
-  srv_udp_li: Vec<LinkAddr>,
-  tcp_sa_li: Vec<SocketAddr>,
   print_on_exit: bool,
-  stat_ctx: PubCtx,
 ) -> Result<i32> {
+  let SessionIo {
+    key,
+    srv_udp_li,
+    tcp_sa_li,
+    stat_ctx,
+    reconnect,
+  } = io;
   let (col_cnt, row_cnt) = size;
   let mut raw_guard = if stdin_is_tty() {
     Some(enter_raw_mode()?)
@@ -829,7 +965,7 @@ async fn run_pty_client(
   let mut last_hb = Instant::now();
   let mut ack_pending_since: Option<Instant> = None;
   let mut unacked_frame_cnt = 0u32;
-  let mut roam = RoamTracker::new(key, srv_udp_li, tcp_sa_li);
+  let mut roam = RoamTracker::new(key, srv_udp_li, tcp_sa_li, reconnect);
   let mut stat_pub = ClientPub::new(stat_ctx);
   let mut last_banner_text: Option<String> = None;
   let mut ever_kbd = false;
@@ -1135,11 +1271,15 @@ fn render_to_stdout(
 
 async fn run_exec_client(
   conn: QioMpConn<ObfsLink<QioLink, SlabPage>>,
-  key: ObfsKey,
-  srv_udp_li: Vec<LinkAddr>,
-  tcp_sa_li: Vec<SocketAddr>,
-  stat_ctx: PubCtx,
+  io: SessionIo,
 ) -> Result<i32> {
+  let SessionIo {
+    key,
+    srv_udp_li,
+    tcp_sa_li,
+    stat_ctx,
+    reconnect,
+  } = io;
   let in_stream = conn.open_stream(StreamClass::Highspeed, true).await?;
   let (stdin_rx, stdin_task) = spawn_stdin_reader()?;
   let (sig_tx, sig_rx) = mpsc::bounded_async(8);
@@ -1150,7 +1290,7 @@ async fn run_exec_client(
   let mut stderr = io::stderr();
   let mut decoder = ExecFrameDecoder::default();
   let mut last_hb = Instant::now();
-  let mut roam = RoamTracker::new(key, srv_udp_li, tcp_sa_li);
+  let mut roam = RoamTracker::new(key, srv_udp_li, tcp_sa_li, reconnect);
   let mut stat_pub = ClientPub::new(stat_ctx);
   let mut stdin_done = false;
   let mut exit_code = 0i32;

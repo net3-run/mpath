@@ -414,6 +414,51 @@ async fn handle_ipc_tcp_punch(
   }
 }
 
+/// Fires the outbound punch bursts and synchronized-open server lanes for one peer profile.
+///
+/// Runs for both the initial bootstrap and a roaming re-bootstrap, so a client that moved
+/// networks gets the daemon punching toward its new addresses within one control round trip.
+fn respray_punch(
+  state: &Rc<DaemonState>,
+  key: ObfsKey,
+  sid: u64,
+  server_prof: &DualStackProfile,
+  client_prof_raw: &[u8],
+) {
+  let Ok(cli_prof) = decode_exact::<DualStackProfile>(client_prof_raw) else {
+    return;
+  };
+  mux_daemon_spray(&state.mux, sid, server_prof, &cli_prof);
+  let spray_state = Rc::clone(state);
+  let srv_p = server_prof.clone();
+  let cli_p = cli_prof.clone();
+  spawn_local(async move {
+    // Repeat outbound punch bursts briefly so NAT pinholes stay open across ProxyJump SSH ack latency.
+    for delay_ms in [60u64, 140, 260, 420, 680] {
+      if let Either::Left(()) = select(
+        spray_state.stop.aborted(),
+        sleep(Duration::from_millis(delay_ms)),
+      )
+      .await
+      {
+        break;
+      }
+      if !spray_state.mux.is_session_pending(sid) {
+        break;
+      }
+      mux_daemon_spray(&spray_state.mux, sid, &srv_p, &cli_p);
+    }
+  })
+  .detach();
+
+  let mux_sym = Rc::clone(&state.mux);
+  let srv_sym = server_prof.clone();
+  spawn_local(async move {
+    run_mux_sym_server_punch(&mux_sym, key, &srv_sym, &cli_prof, Duration::from_secs(3)).await;
+  })
+  .detach();
+}
+
 fn create_daemon_session(
   state: &Rc<DaemonState>,
   uuid: [u8; 16],
@@ -424,6 +469,25 @@ fn create_daemon_session(
 ) -> IpcResp {
   let key = ObfsKey::from_uuid(uuid);
   let sid = key.session_id();
+  let server_prof = {
+    let bp = state.boot_pool.borrow();
+    bp.build_profile(SERVER_GLARE_NONCE, peer_visible_ip.or(state.loopback_ip))
+  };
+  let server_prof_byte_li = encode_to_vec(&server_prof, 256).unwrap_or_default();
+
+  // A re-bootstrap from a roaming client reuses the live session: the peer keeps its PTY and
+  // stream state, and only needs fresh punch lanes toward its new addresses.
+  if state.mux.has_session(sid) {
+    respray_punch(state, key, sid, &server_prof, client_prof_raw);
+    return IpcResp::SessionCreated {
+      ok: true,
+      err_msg: String::new(),
+      server_prof_byte_li,
+      tcp_v4_port: state.tcp_v4_port,
+      tcp_v6_port: state.tcp_v6_port,
+    };
+  }
+
   let mp_cfg = MpConfig {
     // Heartbeat/timeout policy is governed explicitly at the `bbb` session layer.
     idle_timeout: Duration::ZERO,
@@ -442,47 +506,7 @@ fn create_daemon_session(
     }
   };
 
-  let server_prof = {
-    let bp = state.boot_pool.borrow();
-    bp.build_profile(SERVER_GLARE_NONCE, peer_visible_ip.or(state.loopback_ip))
-  };
-  let server_prof_byte_li = encode_to_vec(&server_prof, 256).unwrap_or_default();
-
-  if !client_prof_raw.is_empty()
-    && let Ok(cli_prof) = decode_exact::<DualStackProfile>(client_prof_raw)
-  {
-    mux_daemon_spray(&state.mux, sid, &server_prof, &cli_prof);
-    let spray_state = Rc::clone(state);
-    let srv_p = server_prof.clone();
-    let cli_p = cli_prof.clone();
-    spawn_local(async move {
-      // Repeat outbound punch bursts briefly so NAT pinholes stay open across ProxyJump SSH ack latency.
-      for delay_ms in [60u64, 140, 260, 420, 680] {
-        if let Either::Left(()) = select(
-          spray_state.stop.aborted(),
-          sleep(Duration::from_millis(delay_ms)),
-        )
-        .await
-        {
-          break;
-        }
-        if !spray_state.mux.is_session_pending(sid) {
-          break;
-        }
-        mux_daemon_spray(&spray_state.mux, sid, &srv_p, &cli_p);
-      }
-    })
-    .detach();
-
-    let mux_sym = Rc::clone(&state.mux);
-    let srv_sym = server_prof;
-    let cli_sym = cli_prof;
-    spawn_local(async move {
-      run_mux_sym_server_punch(&mux_sym, key, &srv_sym, &cli_sym, Duration::from_secs(3)).await;
-    })
-    .detach();
-  }
-
+  respray_punch(state, key, sid, &server_prof, client_prof_raw);
   state.inc_session();
   let st = Rc::clone(state);
   match mode {
