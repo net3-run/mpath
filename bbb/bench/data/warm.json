@@ -4,47 +4,38 @@
     "arch": "aarch64",
     "cpu": "ARMv8 (64-bit) Family 8 Model 805 Revision D0E, Qualcomm Technologies Inc"
   },
-  "parity": {
-    "obfs_hex": "8149652f7cd0a744",
-    "term_hex": "40b048265b95bb14"
-  },
+  "parity": { "obfs_hex": "8149652f7cd0a744", "term_hex": "40b048265b95bb14" },
   "obfs": [
-    {
-      "size": 64,
-      "obfs_ns": 48.05,
-      "obfs_mib_s": 1270.22,
-      "aead_ns": 2518.47,
-      "aead_mib_s": 24.23
-    },
+    { "size": 64, "obfs_ns": 48.02, "obfs_mib_s": 1271.04, "aead_ns": 2522.33, "aead_mib_s": 24.2 },
     {
       "size": 512,
-      "obfs_ns": 150.91,
-      "obfs_mib_s": 3235.58,
-      "aead_ns": 37420.82,
-      "aead_mib_s": 13.05
+      "obfs_ns": 154.58,
+      "obfs_mib_s": 3158.71,
+      "aead_ns": 37492.5,
+      "aead_mib_s": 13.02
     },
     {
       "size": 1400,
-      "obfs_ns": 1868.43,
-      "obfs_mib_s": 714.58,
-      "aead_ns": 104130.54,
-      "aead_mib_s": 12.82
+      "obfs_ns": 1872.11,
+      "obfs_mib_s": 713.18,
+      "aead_ns": 104221.71,
+      "aead_mib_s": 12.81
     }
   ],
   "term": {
     "sample_bytes": 296000,
-    "vt_parse_us": 9915.22,
-    "vt_parse_mib_s": 28.47,
-    "diff_us": 547.62,
-    "render_ansi_us": 230.69,
-    "predict_ns": 61.37
+    "vt_parse_us": 8199.18,
+    "vt_parse_mib_s": 34.43,
+    "diff_us": 422.23,
+    "render_ansi_us": 297.11,
+    "predict_ns": 61.13
   },
   "mux": {
     "mux_pkts": 2048,
-    "mux_kpps": 4.82,
-    "mux_us_per_pkt": 207.65,
-    "rtt_p50_us": 246.1,
-    "rtt_p95_us": 268.9,
-    "roam_switch_us": 2454.7
+    "mux_kpps": 4.8,
+    "mux_us_per_pkt": 208.5,
+    "rtt_p50_us": 245.4,
+    "rtt_p95_us": 264.2,
+    "roam_switch_us": 2157.4
   }
 }

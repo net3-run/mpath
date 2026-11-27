@@ -1,0 +1,50 @@
+{
+  "host": {
+    "os": "macos",
+    "arch": "aarch64",
+    "cpu": "Apple M2 Max"
+  },
+  "parity": {
+    "obfs_hex": "8149652f7cd0a744",
+    "term_hex": "40b048265b95bb14"
+  },
+  "obfs": [
+    {
+      "size": 64,
+      "obfs_ns": 17.94,
+      "obfs_mib_s": 3401.55,
+      "aead_ns": 1204.82,
+      "aead_mib_s": 50.66
+    },
+    {
+      "size": 512,
+      "obfs_ns": 49.65,
+      "obfs_mib_s": 9834.06,
+      "aead_ns": 5789.19,
+      "aead_mib_s": 84.34
+    },
+    {
+      "size": 1400,
+      "obfs_ns": 109.02,
+      "obfs_mib_s": 12246.69,
+      "aead_ns": 16386.8,
+      "aead_mib_s": 81.48
+    }
+  ],
+  "term": {
+    "sample_bytes": 296000,
+    "vt_parse_us": 834.34,
+    "vt_parse_mib_s": 338.34,
+    "diff_us": 38.29,
+    "render_ansi_us": 35.81,
+    "predict_ns": 5.25
+  },
+  "mux": {
+    "mux_pkts": 2048,
+    "mux_kpps": 47.08,
+    "mux_us_per_pkt": 21.24,
+    "rtt_p50_us": 28.29,
+    "rtt_p95_us": 42.04,
+    "roam_switch_us": 201.67
+  }
+}

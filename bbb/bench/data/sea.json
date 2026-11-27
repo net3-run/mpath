@@ -11,40 +11,40 @@
   "obfs": [
     {
       "size": 64,
-      "obfs_ns": 58.39,
-      "obfs_mib_s": 1045.3,
-      "aead_ns": 231.3,
-      "aead_mib_s": 263.87
+      "obfs_ns": 55.01,
+      "obfs_mib_s": 1109.52,
+      "aead_ns": 225.45,
+      "aead_mib_s": 270.73
     },
     {
       "size": 512,
-      "obfs_ns": 151.68,
-      "obfs_mib_s": 3219.07,
-      "aead_ns": 1223.52,
-      "aead_mib_s": 399.08
+      "obfs_ns": 148.76,
+      "obfs_mib_s": 3282.4,
+      "aead_ns": 1238.72,
+      "aead_mib_s": 394.18
     },
     {
       "size": 1400,
-      "obfs_ns": 340.64,
-      "obfs_mib_s": 3919.51,
-      "aead_ns": 3803.41,
-      "aead_mib_s": 351.04
+      "obfs_ns": 343.87,
+      "obfs_mib_s": 3882.66,
+      "aead_ns": 3320.91,
+      "aead_mib_s": 402.04
     }
   ],
   "term": {
     "sample_bytes": 296000,
-    "vt_parse_us": 3008.94,
-    "vt_parse_mib_s": 93.82,
-    "diff_us": 231.76,
-    "render_ansi_us": 61.69,
-    "predict_ns": 12.51
+    "vt_parse_us": 2436.29,
+    "vt_parse_mib_s": 115.87,
+    "diff_us": 242.15,
+    "render_ansi_us": 79.9,
+    "predict_ns": 14.07
   },
   "mux": {
     "mux_pkts": 2048,
-    "mux_kpps": 34.5,
-    "mux_us_per_pkt": 28.99,
-    "rtt_p50_us": 32.65,
-    "rtt_p95_us": 42.33,
-    "roam_switch_us": 212.06
+    "mux_kpps": 19.1,
+    "mux_us_per_pkt": 52.36,
+    "rtt_p50_us": 35.14,
+    "rtt_p95_us": 1309.26,
+    "roam_switch_us": 208.83
   }
 }

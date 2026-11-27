@@ -11,40 +11,40 @@
   "obfs": [
     {
       "size": 64,
-      "obfs_ns": 19.27,
-      "obfs_mib_s": 3167.03,
-      "aead_ns": 103.49,
-      "aead_mib_s": 589.78
+      "obfs_ns": 20.4,
+      "obfs_mib_s": 2991.95,
+      "aead_ns": 103.09,
+      "aead_mib_s": 592.06
     },
     {
       "size": 512,
-      "obfs_ns": 43.74,
-      "obfs_mib_s": 11163.86,
-      "aead_ns": 624.15,
-      "aead_mib_s": 782.31
+      "obfs_ns": 42.52,
+      "obfs_mib_s": 11484.15,
+      "aead_ns": 613.18,
+      "aead_mib_s": 796.3
     },
     {
       "size": 1400,
-      "obfs_ns": 61.37,
-      "obfs_mib_s": 21756,
-      "aead_ns": 1687.88,
-      "aead_mib_s": 791.02
+      "obfs_ns": 61.34,
+      "obfs_mib_s": 21765.19,
+      "aead_ns": 1649.16,
+      "aead_mib_s": 809.59
     }
   ],
   "term": {
     "sample_bytes": 296000,
-    "vt_parse_us": 820.86,
-    "vt_parse_mib_s": 343.89,
-    "diff_us": 24.45,
-    "render_ansi_us": 17.14,
-    "predict_ns": 3.92
+    "vt_parse_us": 603.31,
+    "vt_parse_mib_s": 467.9,
+    "diff_us": 23.96,
+    "render_ansi_us": 24.77,
+    "predict_ns": 3.81
   },
   "mux": {
     "mux_pkts": 2048,
-    "mux_kpps": 87.48,
-    "mux_us_per_pkt": 11.43,
-    "rtt_p50_us": 8.5,
-    "rtt_p95_us": 17.32,
-    "roam_switch_us": 86.11
+    "mux_kpps": 87.69,
+    "mux_us_per_pkt": 11.4,
+    "rtt_p50_us": 8.34,
+    "rtt_p95_us": 9.32,
+    "roam_switch_us": 79.5
   }
 }
