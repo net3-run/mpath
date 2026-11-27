@@ -35,6 +35,12 @@ const STATUS_DIR_NAME: &str = "bbb-stat";
 const STATUS_FILE_EXT: &str = "stat";
 /// Upper bound for one encoded snapshot; snapshots are tiny, so anything larger is corrupt.
 const STATUS_FILE_MAX: usize = 64 * 1024;
+/// Bit flags packed into [`PathRow`].
+const PATH_FLAG_RELIABLE: u8 = 1 << 0;
+const PATH_FLAG_IPV6: u8 = 1 << 1;
+/// Snapshot body discriminants.
+const BODY_DAEMON: u8 = 1;
+const BODY_CLIENT: u8 = 2;
 /// Snapshots older than this are pruned, covering processes killed without cleanup.
 const STATUS_STALE_AFTER: Duration = Duration::from_secs(30);
 const MAX_PORT_CNT: usize = 16;
@@ -259,7 +265,14 @@ impl Encode for PathRow {
   fn encode(&self, w: &mut Writer<'_>) -> CodecResult<()> {
     w.u8(self.slot)?;
     w.u8(self.state)?;
-    w.u8(u8::from(self.reliable) | (u8::from(self.ipv6) << 1))?;
+    let mut flags = 0u8;
+    if self.reliable {
+      flags |= PATH_FLAG_RELIABLE;
+    }
+    if self.ipv6 {
+      flags |= PATH_FLAG_IPV6;
+    }
+    w.u8(flags)?;
     w.u32_be(self.srtt_us)?;
     w.u32_be(self.loss_ppm)?;
     w.u64_be(self.cwnd)?;
@@ -289,8 +302,8 @@ impl<'de> Decode<'de> for PathRow {
     Ok(Self {
       slot,
       state,
-      reliable: flags & 1 != 0,
-      ipv6: flags & 2 != 0,
+      reliable: flags & PATH_FLAG_RELIABLE != 0,
+      ipv6: flags & PATH_FLAG_IPV6 != 0,
       srtt_us,
       loss_ppm,
       cwnd,
@@ -410,11 +423,11 @@ impl Encode for StatFile {
     w.u64_be(self.stamp_unix)?;
     match &self.body {
       StatBody::Daemon(d) => {
-        w.u8(1)?;
+        w.u8(BODY_DAEMON)?;
         d.encode(w)
       }
       StatBody::Client(c) => {
-        w.u8(2)?;
+        w.u8(BODY_CLIENT)?;
         c.encode(w)
       }
     }
@@ -425,8 +438,8 @@ impl<'de> Decode<'de> for StatFile {
   fn decode(r: &mut Reader<'de>) -> CodecResult<Self> {
     let stamp_unix = r.u64_be()?;
     let body = match r.u8()? {
-      1 => StatBody::Daemon(DaemonStat::decode(r)?),
-      2 => StatBody::Client(ClientStat::decode(r)?),
+      BODY_DAEMON => StatBody::Daemon(DaemonStat::decode(r)?),
+      BODY_CLIENT => StatBody::Client(ClientStat::decode(r)?),
       _ => return Err(CodecError::Enum),
     };
     Ok(Self { stamp_unix, body })
@@ -550,7 +563,6 @@ impl Report {
     self.daemon_li.is_empty() && self.client_li.is_empty()
   }
 }
-
 
 /// Removes the snapshot of `pid`, used when a process shuts down cleanly.
 pub fn remove(sock_path: &Path, pid: u32) {

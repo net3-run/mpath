@@ -64,6 +64,10 @@ const STATUS_PUBLISH_INTERVAL: Duration = Duration::from_secs(5);
 const SERVER_KEEPALIVE: Duration = Duration::from_secs(1);
 /// Payload-less application keepalive for exec sessions (no state to synchronize there).
 const EXEC_KEEPALIVE: &[u8] = b"KA";
+/// Outbound punch burst schedule; repeats long enough to survive a slow SSH ack.
+const PUNCH_BURST_MS: [u64; 5] = [60, 140, 260, 420, 680];
+/// Window for the synchronized-open server lanes.
+const SYM_PUNCH_WINDOW: Duration = Duration::from_secs(3);
 
 /// Startup configuration for the per-user multi-session `bbb --daemon`.
 #[derive(Clone, Debug)]
@@ -126,7 +130,10 @@ impl DaemonState {
         start_unix: self.start_unix,
         sock_path: self.sock_path.to_string_lossy().into_owned(),
         udp_port_li: self.mux.udp_port_li(),
-        tcp_port_li: vec![self.tcp_v4_port, self.tcp_v6_port],
+        tcp_port_li: [self.tcp_v4_port, self.tcp_v6_port]
+          .into_iter()
+          .filter(|port| *port != 0)
+          .collect(),
         session_cnt: u32::try_from(self.mux.session_cnt()).unwrap_or(u32::MAX),
         active_cnt: u32::try_from(self.active_cnt.get()).unwrap_or(u32::MAX),
         idle_timeout_sec: self.idle_timeout_sec,
@@ -439,7 +446,7 @@ fn respray_punch(
   let cli_p = cli_prof.clone();
   spawn_local(async move {
     // Repeat outbound punch bursts briefly so NAT pinholes stay open across ProxyJump SSH ack latency.
-    for delay_ms in [60u64, 140, 260, 420, 680] {
+    for delay_ms in PUNCH_BURST_MS {
       if let Either::Left(()) = select(
         spray_state.stop.aborted(),
         sleep(Duration::from_millis(delay_ms)),
@@ -459,7 +466,7 @@ fn respray_punch(
   let mux_sym = Rc::clone(&state.mux);
   let srv_sym = server_prof.clone();
   spawn_local(async move {
-    run_mux_sym_server_punch(&mux_sym, key, &srv_sym, &cli_prof, Duration::from_secs(3)).await;
+    run_mux_sym_server_punch(&mux_sym, key, &srv_sym, &cli_prof, SYM_PUNCH_WINDOW).await;
   })
   .detach();
 }

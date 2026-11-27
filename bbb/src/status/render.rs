@@ -7,6 +7,9 @@ use mpath_link::LinkAddr;
 
 use super::{ClientKind, ClientPhase, ClientStat, DaemonStat, PathRow, Report, unix_now};
 
+/// Number of columns in the per-path table.
+const COL_CNT: usize = 12;
+
 fn human_dur(sec: u64) -> String {
   if sec < 60 {
     return format!("{sec}s");
@@ -190,11 +193,11 @@ fn render_client(style: Style, client: &ClientStat, out: &mut String) {
   if client.path_li.is_empty() {
     return;
   }
-  let head = [
+  let head: [&str; COL_CNT] = [
     "path", "slot", "lane", "state", "rtt", "loss", "cwnd", "inflight", "tx", "rx", "local",
     "peer",
   ];
-  let mut row_li: Vec<[String; 12]> = Vec::with_capacity(client.path_li.len());
+  let mut row_li: Vec<[String; COL_CNT]> = Vec::with_capacity(client.path_li.len());
   let mut ordered: Vec<&PathRow> = client.path_li.iter().collect();
   // Live lanes first so the interesting rows stay on screen when a path list grows long.
   ordered.sort_by_key(|p| {
@@ -222,7 +225,7 @@ fn render_client(style: Style, client: &ClientStat, out: &mut String) {
       fmt_addr(Some(&path.remote)),
     ]);
   }
-  let mut width = [0usize; 12];
+  let mut width = [0usize; COL_CNT];
   for (col, cell) in head.iter().enumerate() {
     width[col] = cell.chars().count();
   }
@@ -231,7 +234,7 @@ fn render_client(style: Style, client: &ClientStat, out: &mut String) {
       width[col] = width[col].max(cell.chars().filter(|c| *c != '\x1b').count());
     }
   }
-  let line = |cells: &[String; 12]| {
+  let line = |cells: &[String; COL_CNT]| {
     let mut s = String::from("        ");
     for (col, cell) in cells.iter().enumerate() {
       if col + 1 == cells.len() {
@@ -243,7 +246,7 @@ fn render_client(style: Style, client: &ClientStat, out: &mut String) {
     }
     s
   };
-  let head_cell: [String; 12] = array::from_fn(|i| style.dim(head[i]));
+  let head_cell: [String; COL_CNT] = array::from_fn(|i| style.dim(head[i]));
   let _ = writeln!(out, "{}", line(&head_cell));
   for row in &row_li {
     let _ = writeln!(out, "{}", line(row));
@@ -438,10 +441,13 @@ pub fn json(host_label: &str, report: &Report, report_unix: u64) -> String {
 }
 
 fn hex_uuid(uuid: &[u8; 16]) -> String {
-  let mut out = String::with_capacity(32);
-  for byte in uuid {
-    let _ = write!(out, "{byte:02x}");
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let mut buf = [0u8; 32];
+  for (idx, byte) in uuid.iter().enumerate() {
+    buf[idx * 2] = HEX[usize::from(byte >> 4)];
+    buf[idx * 2 + 1] = HEX[usize::from(byte & 0x0F)];
   }
-  out
+  // SAFETY-free: the buffer only ever holds ASCII hex digits.
+  String::from_utf8_lossy(&buf).into_owned()
 }
 

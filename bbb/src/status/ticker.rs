@@ -2,6 +2,7 @@
 
 use std::{path::PathBuf, process, time::Instant};
 
+use mpath_core::PathStat;
 use mpath_obfs::ObfsLink;
 use mpath_qio::{QioLink, QioMpConn, SlabPage};
 
@@ -30,7 +31,7 @@ pub struct ClientPub {
   start_unix: u64,
   next_at: Instant,
   last_phase: ClientPhase,
-  path_buf: Vec<mpath_core::PathStat>,
+  path_buf: Vec<PathStat>,
 }
 
 impl ClientPub {
