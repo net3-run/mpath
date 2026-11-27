@@ -306,6 +306,15 @@ impl Row {
   /// a lone half renders as a full-width glyph overlapping its neighbour, which is the classic
   /// "half character" smear. Repair is O(cols) and only runs after boundary edits.
   pub fn repair_wide_pair(&mut self, blank: Cell) {
+    let occupied = usize::from(self.occ).min(self.cell_li.len());
+    // Wide glyphs are rare in the rows that go through boundary edits (status lines, prompts), so
+    // the scan is skipped entirely instead of costing O(cols) per erase.
+    if !self.cell_li[..occupied]
+      .iter()
+      .any(|c| c.width == 2 || c.is_wide_cont())
+    {
+      return;
+    }
     let cols = self.cell_li.len();
     let mut c = 0usize;
     while c < cols {
@@ -318,8 +327,11 @@ impl Row {
       } else if cell.width == 2 {
         if c + 1 >= cols || !self.cell_li[c + 1].is_wide_cont() {
           self.cell_li[c] = blank;
+          // Only this cell is repaired; the next one may be a fresh lead that needs its own check.
+          c += 1;
+        } else {
+          c += 2;
         }
-        c += 2;
       } else {
         c += 1;
       }

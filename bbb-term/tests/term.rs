@@ -79,7 +79,7 @@ fn diff_apply_and_render_ansi_roundtrip() -> Result<()> {
 
   // decode_apply_diff(s1, encode_diff_into(s1, s2)) == s2
   let mut wire = Vec::new();
-  encode_diff_to_vec(Some(&s1), &s2, &mut wire);
+  encode_diff_to_vec(Some(&s1), &s2, &mut wire)?;
   let mut applied = s1.clone();
   decode_apply_diff(&mut applied, &mut Reader::new(&wire))?;
   assert_eq!(applied.active_buf().len(), s2.active_buf().len());
@@ -677,7 +677,7 @@ fn scroll_histogram_up_down_decstbm_and_blank_screen_roundtrip() -> Result<()> {
   );
   // The scroll hint travels as a wire op plus the matching DECSTBM in the renderer.
   let mut wire_up = Vec::new();
-  encode_diff_to_vec(Some(&s1), &s_up, &mut wire_up);
+  encode_diff_to_vec(Some(&s1), &s_up, &mut wire_up)?;
   assert!(
     wire_up.len() < 200,
     "scroll diff should stay tiny: {}",
@@ -725,7 +725,7 @@ fn scroll_histogram_up_down_decstbm_and_blank_screen_roundtrip() -> Result<()> {
   let mut big2 = big1.clone();
   big2.scroll_up_range(0, 199, 1);
   let mut big_wire = Vec::new();
-  encode_diff_to_vec(Some(&big1), &big2, &mut big_wire);
+  encode_diff_to_vec(Some(&big1), &big2, &mut big_wire)?;
   assert!(
     big_wire.len() < 32,
     "a one-line scroll on 200 rows must not resend rows: {} bytes",
@@ -1045,33 +1045,51 @@ fn wide_glyph_boundaries_never_leave_half_cells() -> Result<()> {
   OK
 }
 
-/// A drag-resize fires SIGWINCH dozens of times; only the final size has to reach the host.
+/// A drag-resize fires SIGWINCH dozens of times; only the final size has to reach the host, and
+/// collapsing must not punch a hole in the event sequence (the host derives `echo_ack` from it).
 #[test]
 fn resize_storm_collapses_to_latest_size() -> Result<()> {
   let mut cli = SspClient::new(80, 24);
+  let mut host = SspHost::new(80, 24);
   let t0 = Instant::now();
+  let _ = cli.queue_key(b"a");
   for (c, r) in [(81u16, 24u16), (90, 30), (100, 40), (120, 50)] {
     let _ = cli.queue_resize(c, r);
   }
-  let msg_bytes = cli.build_user_msg(false, t0).expect("resize msg");
+  let _ = cli.queue_key(b"b");
+
+  let msg_bytes = cli.build_user_msg(false, t0).expect("msg");
   let msg = UserMsg::decode(&mut Reader::new(&msg_bytes))?;
+  let resize_cnt = msg
+    .event_li
+    .iter()
+    .filter(|ev| matches!(ev, UserEvent::Resize { .. }))
+    .count();
+  assert_eq!(resize_cnt, 1, "only the latest resize should remain");
+  assert!(msg.event_li.contains(&UserEvent::Resize {
+    col_cnt: 120,
+    row_cnt: 50
+  }));
+
+  // The host must see both keystrokes exactly once and acknowledge the whole batch.
+  let action_li = host.on_user_msg(&msg, t0);
+  let input_li: Vec<&UserAction> = action_li
+    .iter()
+    .filter(|a| matches!(a, UserAction::Input(_)))
+    .collect();
   assert_eq!(
-    msg.event_li.len(),
-    1,
-    "only the latest resize should remain"
-  );
-  assert_eq!(
-    msg.event_li[0],
-    UserEvent::Resize {
-      col_cnt: 120,
-      row_cnt: 50
-    }
+    input_li,
+    vec![
+      &UserAction::Input(b"a".to_vec()),
+      &UserAction::Input(b"b".to_vec())
+    ],
+    "keystrokes must survive the resize collapse in order"
   );
   OK
 }
 
-/// Typing at the cursor position must not pay a CUP before every character: the incremental
-/// frame may start from where the previous frame parked the cursor.
+/// Typing at the cursor position must not pay a CUP before every character, and the frame must
+/// still leave the replaying terminal byte-identical.
 #[test]
 fn incremental_frame_inherits_cursor_without_cup() -> Result<()> {
   let mut parser = VtParser::new();
@@ -1080,12 +1098,44 @@ fn incremental_frame_inherits_cursor_without_cup() -> Result<()> {
   parser.feed(b"\xe2\x9d\xaf ", &mut s1, &mut reply);
   let mut s2 = s1.clone();
   parser.feed(b"a", &mut s2, &mut reply);
+
   let mut out = Vec::new();
+  render_ansi(None, &s1, &mut out);
   render_ansi(Some(&s1), &s2, &mut out);
   let text = String::from_utf8_lossy(&out);
   assert!(
-    !text.contains("[2;3H") && !text.contains("[2;1H"),
+    !text.contains("[1;4H") && !text.contains("[1;1H"),
     "frame should continue from the inherited cursor: {text:?}"
   );
+
+  let mut replayed = Screen::new(40, 6);
+  VtParser::new().feed(&out, &mut replayed, &mut reply);
+  for r in 0..6 {
+    assert_eq!(row_text(&replayed, r), row_text(&s2, r), "row {r} diverged");
+  }
+  assert_eq!(replayed.cursor.col, s2.cursor.col);
+  assert_eq!(replayed.cursor.row, s2.cursor.row);
+  OK
+}
+
+/// A frame that ends right after a full, auto-wrapped row leaves the real terminal in pending-wrap;
+/// the inherited position must not be trusted in that case.
+#[test]
+fn wrapped_row_frame_ends_with_exact_cursor() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut reply = Vec::new();
+  let mut s1 = Screen::new(10, 4);
+  parser.feed(b"0123456789", &mut s1, &mut reply);
+  let mut s2 = s1.clone();
+  parser.feed(b"X", &mut s2, &mut reply);
+
+  let mut out = Vec::new();
+  render_ansi(None, &s1, &mut out);
+  render_ansi(Some(&s1), &s2, &mut out);
+  let mut replayed = Screen::new(10, 4);
+  VtParser::new().feed(&out, &mut replayed, &mut reply);
+  assert_eq!(row_text(&replayed, 0), "0123456789");
+  assert_eq!(row_text(&replayed, 1), "X");
+  assert_eq!((replayed.cursor.row, replayed.cursor.col), (1, 1));
   OK
 }

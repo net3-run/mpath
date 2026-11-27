@@ -39,7 +39,7 @@ fn main() -> aok::Result<()> {
   );
 
   let mut wire = Vec::new();
-  encode_diff_to_vec(Some(&prev), client.screen(), &mut wire);
+  encode_diff_to_vec(Some(&prev), client.screen(), &mut wire)?;
   let mut synced = prev.clone();
   decode_apply_diff(&mut synced, &mut Reader::new(&wire))?;
 

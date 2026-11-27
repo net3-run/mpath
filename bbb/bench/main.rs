@@ -151,7 +151,7 @@ fn bench_term(quick: bool) -> TermMetrics {
   let diff_iters = if quick { 500 } else { 2000 };
   let mut wire_out = Vec::with_capacity(4096);
   let diff_ns = bench_median_ns(rounds, diff_iters, || {
-    encode_diff_to_vec(Some(&s1), &s2, &mut wire_out);
+    let _ = encode_diff_to_vec(Some(&s1), &s2, &mut wire_out);
     black_box(wire_out.len());
   });
 
@@ -186,7 +186,7 @@ fn bench_term(quick: bool) -> TermMetrics {
   });
 
   let mut wire_sample = Vec::new();
-  encode_diff_to_vec(Some(&s1), &s2, &mut wire_sample);
+  let _ = encode_diff_to_vec(Some(&s1), &s2, &mut wire_sample);
   let mut render_sample = Vec::new();
   render_ansi(Some(&s1), &s2, &mut render_sample);
 

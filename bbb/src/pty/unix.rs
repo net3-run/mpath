@@ -23,10 +23,10 @@ use libc::TIOCPTYGNAME;
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 use libc::ptsname;
 use libc::{
-  _exit, EAGAIN, EINTR, EWOULDBLOCK, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, O_NOCTTY,
-  O_NONBLOCK, O_RDWR, SIGHUP, SIGKILL, TIOCSCTTY, TIOCSWINSZ, c_char, c_int, c_void, close, dup2,
-  execve, fcntl, fork, grantpt, ioctl, kill, open, posix_openpt, read, setsid, unlockpt, winsize,
-  write,
+  _exit, EAGAIN, EINTR, EWOULDBLOCK, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, O_CLOEXEC,
+  O_NOCTTY, O_NONBLOCK, O_RDWR, SIGHUP, SIGKILL, TIOCSCTTY, TIOCSWINSZ, c_char, c_int, c_void,
+  close, dup2, execve, fcntl, fork, grantpt, ioctl, kill, open, posix_openpt, read, setsid,
+  unlockpt, winsize, write,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use libc::{IUTF8, TCSANOW, tcgetattr, tcsetattr, termios};
@@ -74,17 +74,27 @@ impl ImpReactor {
     let (master_fd, slave_path) = open_pty_pair()?;
     // SAFETY: `master_fd` is newly created and owned uniquely until handed to `pty_io_task`.
     let owned_fd = unsafe { OwnedFd::from_raw_fd(master_fd) };
-    // Hold one slave descriptor for the whole session. Once the last slave closes (the child
-    // exiting does that), BSD/macOS drop whatever is still queued on the master, which races with
-    // the reaper: a fast `cmd; exit` then delivers its exit status but none of its output.
-    let slave_hold = {
+    // BSD/macOS discard whatever is still queued on the master once the last slave closes (the
+    // child exiting does that), which races with the reaper: a fast `cmd; exit` then delivers its
+    // exit status but none of its output. Linux keeps the queue, so the descriptor is only taken
+    // where it is needed, and never leaks into an exec'd child (`O_CLOEXEC`).
+    let slave_hold = if cfg!(any(
+      target_os = "macos",
+      target_os = "ios",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd",
+      target_os = "dragonfly"
+    )) {
       // SAFETY: `slave_path` is a NUL-terminated device path owned by this PTY.
-      let raw = unsafe { open(slave_path.as_ptr(), O_RDWR | O_NOCTTY) };
+      let raw = unsafe { open(slave_path.as_ptr(), O_RDWR | O_NOCTTY | O_CLOEXEC) };
       if raw < 0 {
         return Err(Error::Io(IoError::last_os_error()));
       }
       // SAFETY: `raw` is a freshly opened descriptor owned uniquely by this call.
-      unsafe { OwnedFd::from_raw_fd(raw) }
+      Some(unsafe { OwnedFd::from_raw_fd(raw) })
+    } else {
+      None
     };
     let pid = spawn_pty_child(owned_fd.as_raw_fd(), &slave_path, spec)?;
 
@@ -114,7 +124,13 @@ impl ImpReactor {
     })
     .detach();
 
-    spawn_local(pty_io_task(owned_fd, Rc::clone(&shared), evt_tx)).detach();
+    spawn_local(pty_io_task(
+      owned_fd,
+      Rc::clone(&shared),
+      evt_tx,
+      slave_hold.is_some(),
+    ))
+    .detach();
 
     Ok(ImpSession {
       shared,
@@ -129,8 +145,9 @@ pub(super) struct ImpSession {
   shared: Rc<PtyShared>,
   rx: AsyncRx<mpsc::Ring<PtyEvent>>,
   closed: bool,
-  /// Keeps the slave side alive so the master keeps returning buffered output after child exit.
-  _slave_hold: OwnedFd,
+  /// Keeps the slave side alive so BSD/macOS masters keep returning buffered output after the
+  /// child exits; `None` on platforms that already keep the queue.
+  _slave_hold: Option<OwnedFd>,
 }
 
 impl ImpSession {
@@ -336,6 +353,7 @@ async fn pty_io_task(
   master_fd: OwnedFd,
   shared: Rc<PtyShared>,
   evt_tx: MAsyncTx<mpsc::Ring<PtyEvent>>,
+  slave_held: bool,
 ) {
   let fd = master_fd.as_raw_fd();
   let mut read_buf = [0u8; READ_CHUNK];
@@ -351,15 +369,17 @@ async fn pty_io_task(
       ) {
         break;
       }
+      // A held slave descriptor keeps the master from ever reporting EOF, so the grace window
+      // only has to cover data that is still in flight; once a read finds nothing, give up.
       while let Ok(Ok(ready)) = timeout(EXIT_DRAIN_GRACE, wait_raw_fd(fd, RawPollKind::Read)).await
       {
-        if (ready.readable || ready.hup || ready.err)
-          && matches!(
-            drain_pty_reads(fd, &mut read_buf, &shared, &evt_tx).await,
-            DrainRes::Eof
-          )
-        {
-          break;
+        if !(ready.readable || ready.hup || ready.err) {
+          continue;
+        }
+        match drain_pty_reads(fd, &mut read_buf, &shared, &evt_tx).await {
+          DrainRes::Eof => break,
+          DrainRes::Continue if slave_held => break,
+          DrainRes::Continue => {}
         }
       }
       break;

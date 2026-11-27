@@ -220,7 +220,10 @@ fn parse_ssh_config_inner(
       seen_host = true;
       in_match = false;
       cur = Some(new_host_rule(
-        val.split_whitespace().map(str::to_string).collect(),
+        trim_quotes(val)
+          .split_whitespace()
+          .map(str::to_string)
+          .collect(),
       ));
       continue;
     }
@@ -264,6 +267,9 @@ fn parse_ssh_config_inner(
     if in_match {
       continue;
     }
+    // Only `Include` needs the quoted form to keep spaces inside a path; every other value is
+    // unquoted so `HostName="10.0.0.1"` style configs read the same as bare ones.
+    let val = trim_quotes(val);
     let Some(rule) = cur.as_mut() else {
       continue;
     };
@@ -657,7 +663,7 @@ fn split_kv(line: &str) -> Option<(&str, &str)> {
   if let Some(after_eq) = rest.strip_prefix('=') {
     rest = after_eq.trim_start();
   }
-  let v = trim_quotes(rest.trim_end());
+  let v = rest.trim_end();
   (!k.is_empty() && !v.is_empty()).then_some((k, v))
 }
 

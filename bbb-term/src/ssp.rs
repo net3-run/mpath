@@ -12,7 +12,7 @@ use mpath_codec::{
 };
 
 use crate::{
-  bufencode::encode_buf_with,
+  bufencode::{ENCODE_BUF_MIN, encode_buf_with},
   diff::{decode_apply_diff, diff_is_full_screen, encode_diff_to_vec},
   error::{Error, Result},
   grid::{Screen, term_mode},
@@ -28,11 +28,14 @@ const MAX_HOST_SNAPSHOT_CNT: usize = 32;
 const MAX_USER_EVENT_CNT: usize = 256;
 const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const FRAG_HDR_LEN: usize = 12;
-/// Initial capacity for the reusable frame buffer.
-const FRAME_BUF_MIN: usize = 4096;
+
+/// Smallest body a sender packs into one fragment (see `fragment_payload`), used to size the
+/// fragment cap so a legitimate maximum-size frame is never rejected.
+const MIN_FRAG_BODY: usize = 256;
 /// Upper bound for fragments in one frame. The header is attacker-controlled, so this caps the
-/// reassembly buffer a single forged datagram can allocate (512 fragments of ~1 KiB datagrams).
-const MAX_FRAG_CNT: u16 = 512;
+/// reassembly buffer a single forged datagram can allocate while still admitting the largest
+/// frame the encoder can produce at the smallest fragment body.
+const MAX_FRAG_CNT: u16 = (MAX_PAYLOAD_BYTES / MIN_FRAG_BODY) as u16;
 /// Frames are reassembled in parallel slots so an early fragment of frame `N+1` arriving on a
 /// faster path cannot destroy the partial fragments of frame `N`.
 const FRAG_SLOT_CNT: usize = 4;
@@ -243,8 +246,10 @@ pub struct SspHost {
   echo_ack: u64,
   exit_code: Option<i32>,
   dirty_since: Option<Instant>,
-  /// Set while the remote application holds synchronized output (`DEC 2026`) open.
+  /// Start of the current synchronized-output hold window, `None` while not holding.
   sync_hold_since: Option<Instant>,
+  /// One hold window already timed out during this synchronized-output episode.
+  sync_hold_expired: bool,
   last_sent_at: Option<Instant>,
   last_sent_num: u64,
   last_rtt_us: u64,
@@ -275,11 +280,12 @@ impl SspHost {
       exit_code: None,
       dirty_since: None,
       sync_hold_since: None,
+      sync_hold_expired: false,
       last_sent_at: None,
       last_sent_num: 0,
       last_rtt_us: DEFAULT_SSP_RTT_US,
-      diff_buf: Vec::with_capacity(4096),
-      frame_buf: Vec::with_capacity(4096),
+      diff_buf: Vec::with_capacity(ENCODE_BUF_MIN),
+      frame_buf: Vec::with_capacity(ENCODE_BUF_MIN),
     }
   }
 
@@ -374,6 +380,14 @@ impl SspHost {
   /// Next timer deadline for coalesced frame emission or ACK timeout retransmission.
   #[must_use]
   pub fn next_flush_at(&self) -> Option<Instant> {
+    // While holding for a synchronized redraw the only useful deadline is the end of the window;
+    // returning the (already past) coalesce deadline would spin the session loop at the clamp.
+    if let Some(since) = self.sync_hold_since
+      && !self.sync_hold_expired
+      && self.current.has_mode(term_mode::SYNC_OUTPUT)
+    {
+      return Some(since + SYNC_OUTPUT_HOLD_MAX);
+    }
     if let Some(since) = self.dirty_since {
       let coalesce_at = since + COALESCE_DELAY;
       if self.acked_num == self.last_sent_num {
@@ -450,25 +464,33 @@ impl SspHost {
     };
     self.last_rtt_us = eff_rtt;
 
-    // A terminal in synchronized-output mode is halfway through one logical redraw; emitting
-    // a frame now would tear Neovim/Zellij in half. Hold the coalesced frame, but never longer
-    // than the cap, so an application that forgets `?2026l` cannot freeze the session.
-    if self.current.has_mode(term_mode::SYNC_OUTPUT) {
-      let since = *self.sync_hold_since.get_or_insert(now);
-      if !force_sync && now.saturating_duration_since(since) < SYNC_OUTPUT_HOLD_MAX {
-        return Vec::new();
-      }
-    } else {
-      self.sync_hold_since = None;
-    }
-    let in_sync_output = self.sync_hold_since.is_some();
-
     let dirty = self.cur_num != self.last_sent_num || self.exit_code.is_some();
     let timeout = ack_timeout(eff_rtt);
     let resend_due = self.acked_num < self.cur_num
       && self
         .last_sent_at
         .is_some_and(|t| now.saturating_duration_since(t) >= timeout);
+
+    // A terminal in synchronized-output mode is halfway through one logical redraw; emitting a
+    // frame now would tear Neovim/Zellij in half. A retransmission is not a new redraw and must
+    // never wait, and the hold is capped so an application that forgets `?2026l` cannot freeze
+    // the session: once a window expires the rest of that episode is sent without holding.
+    if !self.current.has_mode(term_mode::SYNC_OUTPUT) {
+      self.sync_hold_since = None;
+      self.sync_hold_expired = false;
+    } else if !force_sync && dirty && !resend_due && !self.sync_hold_expired {
+      match self.sync_hold_since {
+        None => {
+          self.sync_hold_since = Some(now);
+          return Vec::new();
+        }
+        Some(since) if now.saturating_duration_since(since) < SYNC_OUTPUT_HOLD_MAX => {
+          return Vec::new();
+        }
+        Some(_) => self.sync_hold_expired = true,
+      }
+    }
+
     if !force_sync {
       if !dirty && !resend_due {
         return Vec::new();
@@ -496,7 +518,12 @@ impl SspHost {
     };
     let throwaway_num = self.sent_li.front().map_or(0, |s| s.num);
 
-    encode_diff_to_vec(base_screen, &self.current, &mut self.diff_buf);
+    if let Err(err) = encode_diff_to_vec(base_screen, &self.current, &mut self.diff_buf) {
+      // Keep `dirty_since` so the next tick retries; shipping an empty diff would desynchronise
+      // the client while the host already advanced its frame number.
+      log::warn!("bbb-term: diff encode failed: {err}");
+      return Vec::new();
+    }
     let env_opt = if self.diff_buf.len() >= COMPRESS_MIN_BYTES {
       let eff_bw = if bw_bps == 0 {
         DEFAULT_SSP_BW_BPS
@@ -529,9 +556,12 @@ impl SspHost {
       compressed,
       diff_payload,
     };
-    encode_buf_with(&mut self.frame_buf, FRAME_BUF_MIN, |w| {
+    if let Err(err) = encode_buf_with(&mut self.frame_buf, ENCODE_BUF_MIN, |w| {
       write_host_frame(w, &frame_ref)
-    });
+    }) {
+      log::warn!("bbb-term: frame encode failed: {err}");
+      return Vec::new();
+    }
 
     if self.sent_li.back().is_none_or(|s| s.num < new_num) {
       if self.sent_li.len() >= MAX_HOST_SNAPSHOT_CNT {
@@ -553,9 +583,6 @@ impl SspHost {
     self.dirty_since = None;
     self.last_sent_at = Some(now);
     self.last_sent_num = new_num;
-    if in_sync_output {
-      self.sync_hold_since = Some(now);
-    }
 
     fragment_payload(new_num, &self.frame_buf, max_dgram_payload)
   }
@@ -882,7 +909,7 @@ impl SspClient {
 }
 
 fn fragment_payload(frame_num: u64, data: &[u8], max_dgram: usize) -> Vec<Bytes> {
-  let body_cap = max_dgram.saturating_sub(FRAG_HDR_LEN).max(256);
+  let body_cap = max_dgram.saturating_sub(FRAG_HDR_LEN).max(MIN_FRAG_BODY);
   let frag_cnt_usize = data.len().div_ceil(body_cap).max(1);
   let Ok(frag_cnt) = u16::try_from(frag_cnt_usize) else {
     return Vec::new();

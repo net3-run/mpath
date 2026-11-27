@@ -5,9 +5,13 @@
 
 use mpath_codec::{Error as CodecError, Result as CodecResult, Writer};
 
+/// Initial capacity for the reusable diff and frame buffers.
+pub const ENCODE_BUF_MIN: usize = 4096;
+
 /// Encodes into `buf` with at least `min_cap` capacity, growing while the encoder reports
-/// [`CodecError::BufferFull`] and leaving `buf` empty on any other error.
-pub fn encode_buf_with<F>(buf: &mut Vec<u8>, min_cap: usize, mut f: F)
+/// [`CodecError::BufferFull`]. Any other error is returned with `buf` left empty: callers must not
+/// ship the result as if it were a valid frame.
+pub fn encode_buf_with<F>(buf: &mut Vec<u8>, min_cap: usize, mut f: F) -> CodecResult<()>
 where
   F: FnMut(&mut Writer<'_>) -> CodecResult<()>,
 {
@@ -22,16 +26,16 @@ where
         let len = w.position();
         // SAFETY: `Writer` initialized every byte in `0..len` of the spare capacity.
         unsafe { buf.set_len(len) };
-        return;
+        return Ok(());
       }
       Err(CodecError::BufferFull) => {
         buf.clear();
         let next_cap = buf.capacity().saturating_mul(2).max(min_cap);
         buf.reserve(next_cap);
       }
-      Err(_) => {
+      Err(err) => {
         buf.clear();
-        return;
+        return Err(err);
       }
     }
   }

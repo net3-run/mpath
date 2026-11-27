@@ -242,6 +242,7 @@ dependencies = [
  "ctor",
  "fearless_simd",
  "ihash",
+ "log",
  "log_init",
  "memchr",
  "mpath-codec",

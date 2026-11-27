@@ -1184,6 +1184,9 @@ async fn run_pty_client(
         Either::Right(Either::Right(Ok(ClientSignal::Resize(c, r)))) => {
           let now = Instant::now();
           let _ = ssp.queue_resize(c, r);
+          // Frames still in flight carry the old size; the next one must repaint from scratch
+          // instead of diffing against a screen of the previous geometry.
+          has_prev_view = false;
           if let Some(pkt) = ssp.build_user_msg(false, now) {
             last_hb = now;
             ack_pending_since = None;

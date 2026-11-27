@@ -485,7 +485,9 @@ impl PredictionEngine {
     }
 
     if let Some((row, col, cur_epoch)) = confirmed_cursor_opt {
-      if row != base.cursor.row || col != base.cursor.col {
+      // A cursor that happens to match proves nothing when a cell already mismatched: a password
+      // prompt keeps the cursor exactly where we predicted while showing none of the text.
+      if row != base.cursor.row || col != base.cursor.col || mismatch {
         mismatch = true;
       } else {
         self.confirmed_epoch = self
@@ -543,7 +545,7 @@ impl PredictionEngine {
         view.next_gen()
       };
       for pred in &self.cell_li {
-        if pred.epoch > confirmed_epoch + 1 {
+        if pred.epoch > confirmed_epoch.saturating_add(1) {
           continue;
         }
         if pred.row >= rows_len || pred.col >= cols {
@@ -575,7 +577,7 @@ impl PredictionEngine {
         row.mark_dirty(rev);
       }
       if let Some(cur) = self.cursor_li.back()
-        && cur.epoch <= confirmed_epoch + 1
+        && cur.epoch <= confirmed_epoch.saturating_add(1)
         && cur.row < rows_len
         && cur.col < cols
       {

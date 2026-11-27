@@ -46,13 +46,13 @@ fn bench_term(c: &mut Criterion) {
   frame_grp.bench_function("diff_encode_200x60", |b| {
     let mut wire = Vec::with_capacity(4096);
     b.iter(|| {
-      encode_diff_to_vec(Some(&s1), &s2, &mut wire);
+      let _ = encode_diff_to_vec(Some(&s1), &s2, &mut wire);
       black_box(wire.len());
     });
   });
   frame_grp.bench_function("diff_decode_200x60", |b| {
     let mut wire = Vec::with_capacity(4096);
-    encode_diff_to_vec(Some(&s1), &s2, &mut wire);
+    let _ = encode_diff_to_vec(Some(&s1), &s2, &mut wire);
     let mut target = Screen::new(200, 60);
     b.iter(|| {
       target = s1.clone();

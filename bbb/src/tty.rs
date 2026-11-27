@@ -202,9 +202,10 @@ pub async fn watch_client_signals(tx: MAsyncTx<mpsc::Ring<ClientSignal>>) {
 /// Emits [`ClientSignal::Redraw`] after the machine resumes from sleep.
 ///
 /// The monotonic clock freezes while suspended but the wall clock does not, so a wall-clock jump
-/// that the monotonic clock does not share means the terminal was left stale (and any session
-/// keepalive may have expired). A cheap poll avoids depending on `SIGCONT`, which is not exposed
-/// on every platform.
+/// that the monotonic clock does not share means the terminal was left stale (and the session may
+/// have been silent long enough for the peer to drop it). Polling twice a second costs two timer
+/// wakes per second and avoids depending on `SIGCONT`, which is not exposed on every platform.
+/// A forward wall-clock step (NTP) looks the same and only costs one harmless full repaint.
 pub async fn watch_client_resume(tx: MAsyncTx<mpsc::Ring<ClientSignal>>) {
   let mut prev = (SystemTime::now(), Instant::now());
   loop {
