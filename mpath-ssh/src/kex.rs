@@ -1,3 +1,6 @@
+use std::{cell::RefCell, rc::Rc};
+
+use qio::time::timeout;
 use sha2::{Digest, Sha256};
 use signature::Verifier;
 use ssh_key::{PublicKey, Signature};
@@ -9,15 +12,21 @@ use crate::{
   Error, Result,
   cipher::{CipherKind, CipherState},
   config::SshTarget,
-  known_hosts::verify_known_host_pair,
-  transport::{CLIENT_VERSION, SshTransport},
+  known_host::{KnownHostCheck, verify_known_host_pair_async},
+  transport::{
+    CLIENT_VERSION, RekeyState, SshRx, SshTransport, SshTx, recv_kex_phase_packet,
+  },
   wire::{SshBuf, SshReader},
 };
 
-const SSH_MSG_KEXINIT: u8 = 20;
+pub(crate) const SSH_MSG_KEXINIT: u8 = 20;
 const SSH_MSG_NEWKEYS: u8 = 21;
 const SSH_MSG_KEX_ECDH_INIT: u8 = 30;
 const SSH_MSG_KEX_ECDH_REPLY: u8 = 31;
+const SSH_MSG_DISCONNECT: u8 = 1;
+const SSH_MSG_IGNORE: u8 = 2;
+const SSH_MSG_DEBUG: u8 = 4;
+const SSH_MSG_EXT_INFO: u8 = 7;
 
 const CLIENT_KEX_ALG_LI: &[&str] = &[
   "curve25519-sha256",
@@ -38,6 +47,11 @@ const CLIENT_CIPHER_ALG_LI: &[&str] = &[
 ];
 const CLIENT_MAC_ALG_LI: &[&str] = &["hmac-sha2-256-etm@openssh.com", "hmac-sha2-256"];
 const CLIENT_COMP_ALG_LI: &[&str] = &["none"];
+
+enum HostKeyCheckMode<'a> {
+  Initial(&'a SshTarget),
+  Rekey(Option<PublicKey>),
+}
 
 /// Negotiates banner, Curve25519 KEX, host-key verification, and AEAD cipher activation.
 pub(crate) async fn perform_kex(transport: &mut SshTransport, target: &SshTarget) -> Result<()> {
@@ -66,6 +80,144 @@ pub(crate) async fn perform_kex(transport: &mut SshTransport, target: &SshTarget
     let _ = transport.recv_kex_packet().await?;
   }
 
+  let exchange_hash = run_ecdh_and_newkeys(
+    &mut transport.rx,
+    &mut transport.tx,
+    &KexExchangeCfg {
+      server_banner: &server_banner,
+      client_kex: &client_kex,
+      server_kex: &server_kex,
+      neg: &neg,
+      strict_initial: true,
+      session_id: None,
+    },
+    HostKeyCheckMode::Initial(target),
+  )
+  .await?;
+
+  transport.session_id = exchange_hash.to_vec();
+  let mut st = transport.rx.rekey.borrow_mut();
+  st.server_banner = server_banner;
+  st.session_id.clone_from(&transport.session_id);
+  st.reset_traffic_cnt();
+  Ok(())
+}
+
+/// Runs mid-session RFC 4253 key re-exchange, preserving original `session_id` and sequence counters.
+pub(crate) async fn perform_rekey(
+  rx: &mut SshRx,
+  tx: &mut SshTx,
+  server_kex_opt: Option<Vec<u8>>,
+) -> Result<()> {
+  let rekey_ref = Rc::clone(&rx.rekey);
+  let (io_timeout, server_banner, session_id, expected_host_key, existing_client_kex) = {
+    let mut st = rekey_ref.borrow_mut();
+    if st.failed {
+      return Err(Error::Closed);
+    }
+    st.in_progress = true;
+    (
+      st.io_timeout,
+      st.server_banner.clone(),
+      st.session_id.clone(),
+      st.host_key.clone(),
+      st.pending_client_kex.take(),
+    )
+  };
+  let mut guard = RekeyFailGuard {
+    rekey: Rc::clone(&rekey_ref),
+    armed: true,
+  };
+
+  timeout(io_timeout, async {
+    let client_kex = match existing_client_kex {
+      Some(pkt) => pkt,
+      None => {
+        let pkt = build_kex_init()?;
+        tx.send_packet(&pkt).await?;
+        pkt
+      }
+    };
+
+    let server_kex = match server_kex_opt {
+      Some(pkt) => pkt,
+      None => recv_peer_kex_init(rx).await?,
+    };
+
+    let neg = parse_and_negotiate(&server_kex)?;
+    if neg.skip_guessed_pkt {
+      let _ = recv_kex_phase_packet(rx, false).await?;
+    }
+
+    let _ = run_ecdh_and_newkeys(
+      rx,
+      tx,
+      &KexExchangeCfg {
+        server_banner: &server_banner,
+        client_kex: &client_kex,
+        server_kex: &server_kex,
+        neg: &neg,
+        strict_initial: false,
+        session_id: Some(&session_id),
+      },
+      HostKeyCheckMode::Rekey(expected_host_key),
+    )
+    .await?;
+    Ok::<_, Error>(())
+  })
+  .await
+  .map_err(|_| Error::Timeout)??;
+
+  guard.armed = false;
+  rekey_ref.borrow_mut().finish_rekey();
+  Ok(())
+}
+
+struct RekeyFailGuard {
+  rekey: Rc<RefCell<RekeyState>>,
+  armed: bool,
+}
+
+impl Drop for RekeyFailGuard {
+  fn drop(&mut self) {
+    if self.armed {
+      let mut st = self.rekey.borrow_mut();
+      st.in_progress = false;
+      st.failed = true;
+      st.pending_client_kex = None;
+      st.done_notify.notify_waiter_li();
+    }
+  }
+}
+
+async fn recv_peer_kex_init(rx: &mut SshRx) -> Result<Vec<u8>> {
+  loop {
+    let pkt = rx.recv_packet_raw().await?;
+    match pkt.first().copied() {
+      Some(SSH_MSG_KEXINIT) => return Ok(pkt),
+      Some(SSH_MSG_DISCONNECT) => return Err(Error::Closed),
+      Some(SSH_MSG_IGNORE | SSH_MSG_DEBUG | SSH_MSG_EXT_INFO) => continue,
+      Some(_) => rx.pending_rx.push_back(pkt),
+      None => return Err(Error::Protocol("empty ssh payload".into())),
+    }
+  }
+}
+
+struct KexExchangeCfg<'a> {
+  server_banner: &'a str,
+  client_kex: &'a [u8],
+  server_kex: &'a [u8],
+  neg: &'a Negotiated,
+  strict_initial: bool,
+  session_id: Option<&'a [u8]>,
+}
+
+async fn run_ecdh_and_newkeys(
+  rx: &mut SshRx,
+  tx: &mut SshTx,
+  cfg: &KexExchangeCfg<'_>,
+  host_mode: HostKeyCheckMode<'_>,
+) -> Result<[u8; 32]> {
   // Ephemeral X25519 key exchange (RFC 8731).
   let mut sk_bytes = Zeroizing::new([0u8; 32]);
   getrandom::fill(sk_bytes.as_mut()).map_err(|_| Error::Crypto("getrandom x25519"))?;
@@ -75,9 +227,9 @@ pub(crate) async fn perform_kex(transport: &mut SshTransport, target: &SshTarget
 
   let mut init = SshBuf::with_msg(SSH_MSG_KEX_ECDH_INIT);
   init.bytes(&q_c);
-  transport.send_packet(init.as_slice()).await?;
+  tx.send_packet(init.as_slice()).await?;
 
-  let reply = transport.recv_kex_packet().await?;
+  let reply = recv_kex_phase_packet(rx, cfg.strict_initial).await?;
   if reply.first().copied() != Some(SSH_MSG_KEX_ECDH_REPLY) {
     return Err(Error::Protocol(format!(
       "expected SSH_MSG_KEX_ECDH_REPLY, got {}",
@@ -115,9 +267,9 @@ pub(crate) async fn perform_kex(transport: &mut SshTransport, target: &SshTarget
 
   let t_script = KexTranscript {
     v_c: CLIENT_VERSION,
-    v_s: &server_banner,
-    i_c: &client_kex,
-    i_s: &server_kex,
+    v_s: cfg.server_banner,
+    i_c: cfg.client_kex,
+    i_s: cfg.server_kex,
     k_s: host_key_blob,
     q_c: &q_c,
     q_s,
@@ -127,75 +279,87 @@ pub(crate) async fn perform_kex(transport: &mut SshTransport, target: &SshTarget
 
   let server_pub = PublicKey::from_bytes(host_key_blob)?;
   let sig = Signature::try_from(sig_blob)?;
-  if sig.algorithm().as_str() != neg.host_alg {
+  if sig.algorithm().as_str() != cfg.neg.host_alg {
     return Err(Error::Protocol(format!(
       "host key signature algorithm mismatch: negotiated {}, got {}",
-      neg.host_alg,
+      cfg.neg.host_alg,
       sig.algorithm().as_str()
     )));
   }
   Verifier::verify(&server_pub, &exchange_hash, &sig)
     .map_err(|_| Error::Crypto("server host key signature mismatch"))?;
 
-  verify_known_host_pair(
-    &target.host,
-    &target.hostname,
-    target.port,
-    &server_pub,
-    target.known_hosts_path.as_deref(),
-    target.host_key_policy,
-  )?;
-
-  if transport.session_id.is_empty() {
-    transport.session_id = exchange_hash.to_vec();
+  match host_mode {
+    HostKeyCheckMode::Initial(target) => {
+      verify_known_host_pair_async(KnownHostCheck {
+        host: target.host.clone(),
+        hostname: target.hostname.clone(),
+        port: target.port,
+        server_key: server_pub.clone(),
+        known_hosts_path: target.known_hosts_path.clone(),
+        policy: target.host_key_policy,
+      })
+      .await?;
+      rx.rekey.borrow_mut().host_key = Some(server_pub);
+    }
+    HostKeyCheckMode::Rekey(expected_opt) => {
+      if let Some(expected) = expected_opt
+        && expected.key_data() != server_pub.key_data()
+      {
+        return Err(Error::Crypto("server host key changed during rekey"));
+      }
+    }
   }
 
-  // Send SSH_MSG_NEWKEYS and await peer SSH_MSG_NEWKEYS.
-  transport.send_packet(&[SSH_MSG_NEWKEYS]).await?;
-  if neg.strict_kex {
-    transport.tx.seq = 0;
-  }
-
-  let newkeys = transport.recv_kex_packet().await?;
-  if newkeys.first().copied() != Some(SSH_MSG_NEWKEYS) || newkeys.len() != 1 {
-    return Err(Error::Protocol("expected SSH_MSG_NEWKEYS".into()));
-  }
-  if neg.strict_kex {
-    transport.rx.seq = 0;
-  }
-
+  let sid_slice = cfg.session_id.unwrap_or(&exchange_hash);
   let iv_c2s = Zeroizing::new(derive_key_bytes(
     k_mpint.as_slice(),
     &exchange_hash,
     b'A',
-    &transport.session_id,
-    neg.c2s.iv_len(),
+    sid_slice,
+    cfg.neg.c2s.iv_len(),
   ));
   let iv_s2c = Zeroizing::new(derive_key_bytes(
     k_mpint.as_slice(),
     &exchange_hash,
     b'B',
-    &transport.session_id,
-    neg.s2c.iv_len(),
+    sid_slice,
+    cfg.neg.s2c.iv_len(),
   ));
   let key_c2s = Zeroizing::new(derive_key_bytes(
     k_mpint.as_slice(),
     &exchange_hash,
     b'C',
-    &transport.session_id,
-    neg.c2s.key_len(),
+    sid_slice,
+    cfg.neg.c2s.key_len(),
   ));
   let key_s2c = Zeroizing::new(derive_key_bytes(
     k_mpint.as_slice(),
     &exchange_hash,
     b'D',
-    &transport.session_id,
-    neg.s2c.key_len(),
+    sid_slice,
+    cfg.neg.s2c.key_len(),
   ));
 
-  transport.tx.cipher = CipherState::from_kex(neg.c2s, &iv_c2s, &key_c2s)?;
-  transport.rx.cipher = CipherState::from_kex(neg.s2c, &iv_s2c, &key_s2c)?;
-  Ok(())
+  let new_tx_cipher = CipherState::from_kex(cfg.neg.c2s, &iv_c2s, &key_c2s)?;
+  let new_rx_cipher = CipherState::from_kex(cfg.neg.s2c, &iv_s2c, &key_s2c)?;
+
+  // Send SSH_MSG_NEWKEYS under old tx cipher, then activate new tx cipher immediately (RFC 4253 §7.3).
+  tx.send_packet(&[SSH_MSG_NEWKEYS]).await?;
+  if cfg.strict_initial && cfg.neg.strict_kex {
+    tx.seq = 0;
+  }
+  tx.cipher = new_tx_cipher;
+
+  let newkeys = recv_kex_phase_packet(rx, cfg.strict_initial).await?;
+  if newkeys.first().copied() != Some(SSH_MSG_NEWKEYS) || newkeys.len() != 1 {
+    return Err(Error::Protocol("expected SSH_MSG_NEWKEYS".into()));
+  }
+  if cfg.strict_initial && cfg.neg.strict_kex {
+    rx.seq = 0;
+  }
+  rx.cipher = new_rx_cipher;
+  Ok(exchange_hash)
 }
 
 struct Negotiated {
@@ -206,7 +370,7 @@ struct Negotiated {
   skip_guessed_pkt: bool,
 }
 
-fn build_kex_init() -> Result<Vec<u8>> {
+pub(crate) fn build_kex_init() -> Result<Vec<u8>> {
   let mut buf = SshBuf::with_msg(SSH_MSG_KEXINIT);
   let mut cookie = [0u8; 16];
   getrandom::fill(&mut cookie).map_err(|_| Error::Crypto("getrandom cookie"))?;

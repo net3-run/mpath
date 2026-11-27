@@ -1,5 +1,6 @@
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Duration};
 
+use qio::spawn_blocking;
 use signature::Signer;
 use ssh_encoding::Encode;
 use ssh_key::{Algorithm, EcdsaCurve, PrivateKey, PublicKey, Signature};
@@ -11,6 +12,12 @@ use crate::{
   transport::SshTransport,
   wire::{SshBuf, SshReader},
 };
+
+/// Default timeout covering TCP dial, KEX, host verification, userauth, and channel setup.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default encrypted byte threshold triggering an RFC 4253 session rekey (1 GiB).
+pub const DEFAULT_REKEY_BYTE: u64 = 1 << 30;
+pub(crate) const DEFAULT_REKEY_PKT: u32 = 1 << 30;
 
 const SSH_MSG_SERVICE_REQUEST: u8 = 5;
 const SSH_MSG_SERVICE_ACCEPT: u8 = 6;
@@ -26,6 +33,20 @@ pub struct SshAuthConfig {
   pub password: Option<String>,
   pub passphrase: Option<String>,
   pub inline_key_li: Vec<String>,
+  pub handshake_timeout: Option<Duration>,
+  pub rekey_byte_limit: Option<u64>,
+}
+
+impl SshAuthConfig {
+  #[must_use]
+  pub(crate) fn effective_timeout(&self) -> Duration {
+    self.handshake_timeout.unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT)
+  }
+
+  #[must_use]
+  pub(crate) fn effective_rekey_byte_limit(&self) -> u64 {
+    self.rekey_byte_limit.unwrap_or(DEFAULT_REKEY_BYTE).max(1)
+  }
 }
 
 impl Drop for SshAuthConfig {
@@ -67,16 +88,16 @@ pub(crate) async fn authenticate(
 
   // 2. Try inline private keys (useful for tests/embedded callers).
   for pem in &auth.inline_key_li {
-    if let Ok(key) = load_openssh_pem(pem, auth.passphrase.as_deref())
+    if let Ok(key) = load_openssh_pem_async(pem, auth.passphrase.as_deref()).await
       && try_private_key(transport, &target.user, &key).await?
     {
       return Ok(());
     }
   }
 
-  // 3. Try configured/default OpenSSH key files on disk.
+  // 3. Try configured/default OpenSSH key files on disk off the reactor core.
   for path in &target.identity_li {
-    if let Ok(key) = load_key_file(path, auth.passphrase.as_deref())
+    if let Ok(key) = load_key_file_async(path, auth.passphrase.as_deref()).await
       && try_private_key(transport, &target.user, &key).await?
     {
       return Ok(());
@@ -114,6 +135,20 @@ fn publickey_auth_alg(key: &PublicKey) -> Result<&'static str> {
       "unsupported ssh userauth key algorithm: {other}"
     ))),
   }
+}
+
+async fn load_openssh_pem_async(pem: &str, passphrase: Option<&str>) -> Result<PrivateKey> {
+  let pem_owned = Zeroizing::new(pem.to_owned());
+  let pass_owned = passphrase.map(|s| Zeroizing::new(s.to_owned()));
+  spawn_blocking(move || load_openssh_pem(&pem_owned, pass_owned.as_deref().map(String::as_str)))
+    .await?
+}
+
+async fn load_key_file_async(path: &Path, passphrase: Option<&str>) -> Result<PrivateKey> {
+  let path_owned = path.to_path_buf();
+  let pass_owned = passphrase.map(|s| Zeroizing::new(s.to_owned()));
+  spawn_blocking(move || load_key_file(&path_owned, pass_owned.as_deref().map(String::as_str)))
+    .await?
 }
 
 fn load_openssh_pem(pem: &str, passphrase: Option<&str>) -> Result<PrivateKey> {

@@ -3,8 +3,10 @@ use std::{
   io::{Read, Write},
   net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream},
   path::PathBuf,
-  process, str,
-  time::{SystemTime, UNIX_EPOCH},
+  process,
+  rc::Rc,
+  str,
+  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use aok::{OK, Void};
@@ -19,7 +21,10 @@ use qio::{
   Runtime,
   buf::{AsyncReadRent, WriteRentExt},
   net::current_net_core,
-  tcp::{OwnedReadHalf, TcpListener, TcpStream},
+  spawn_local,
+  sync::Mutex,
+  tcp::{OwnedReadHalf, OwnedWriteHalf, TcpListener, TcpStream},
+  time::sleep,
 };
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -962,4 +967,643 @@ fn known_hosts_multi_algorithm_and_revoked_marker() -> Void {
 
   let _ = fs::remove_file(&kh);
   OK
+}
+
+fn encode_ctl_msg_frame(msg: &ControlMsg) -> Result<Vec<u8>, aok::Error> {
+  let mut scratch = vec![0u8; msg.payload.len() + 64];
+  let n = {
+    let mut w = Writer::new(&mut scratch);
+    MpathCodecEncode::encode(msg, &mut w)?;
+    w.position()
+  };
+  let mut framed = Vec::with_capacity(4 + n);
+  framed.extend_from_slice(&(n as u32).to_be_bytes());
+  framed.extend_from_slice(&scratch[..n]);
+  Ok(framed)
+}
+
+struct MockSrvSession {
+  v_c: String,
+  v_s: &'static str,
+  session_id: Vec<u8>,
+  cipher_kind: CipherKind,
+  host_key: PrivateKey,
+  in_cipher: MockCipher,
+  out_cipher: MockCipher,
+  rx_seq: u32,
+  tx_seq: u32,
+  stash: Vec<u8>,
+}
+
+impl MockSrvSession {
+  fn build_kex_init(cipher_kind: CipherKind, strict: bool) -> Vec<u8> {
+    let mut i_s = MockSshBuf::with_msg(20);
+    i_s.0.extend_from_slice(&[7u8; 16]);
+    if strict {
+      i_s.str("curve25519-sha256,kex-strict-s-v00@openssh.com");
+    } else {
+      i_s.str("curve25519-sha256");
+    }
+    i_s.str("ssh-ed25519");
+    i_s.str(cipher_kind.name());
+    i_s.str(cipher_kind.name());
+    i_s.str("hmac-sha2-256");
+    i_s.str("hmac-sha2-256");
+    i_s.str("none");
+    i_s.str("none");
+    i_s.str("");
+    i_s.str("");
+    i_s.bool(false);
+    i_s.u32(0);
+    i_s.0
+  }
+
+  async fn accept_and_auth(
+    stream: TcpStream,
+    cipher_kind: CipherKind,
+    host_key: PrivateKey,
+    expect_client_pub: ssh_key::PublicKey,
+  ) -> Result<(Self, OwnedReadHalf, OwnedWriteHalf), aok::Error> {
+    let (mut rd, mut wr) = stream.into_split();
+    let v_s = "SSH-2.0-mock_server_1.0";
+    let (res, _) = wr.write_all(format!("{v_s}\r\n").into_bytes()).await;
+    res?;
+
+    let mut stash = Vec::new();
+    let v_c = loop {
+      if let Some(pos) = stash.iter().position(|&b| b == b'\n') {
+        let line: Vec<u8> = stash.drain(..=pos).collect();
+        let s = str::from_utf8(&line)?;
+        break s.trim_end_matches(&['\r', '\n'][..]).to_string();
+      }
+      let (r, b) = rd.read(Vec::with_capacity(1024)).await;
+      let n = r?;
+      stash.extend_from_slice(&b[..n]);
+    };
+
+    let mut sess = Self {
+      v_c,
+      v_s,
+      session_id: Vec::new(),
+      cipher_kind,
+      host_key,
+      in_cipher: MockCipher::none(),
+      out_cipher: MockCipher::none(),
+      rx_seq: 0,
+      tx_seq: 0,
+      stash,
+    };
+    sess.run_kex(&mut rd, &mut wr, true, None).await?;
+
+    // Service request -> accept.
+    let sreq = sess.read_pkt(&mut rd).await;
+    assert_eq!(sreq[0], 5);
+    let mut acc = MockSshBuf::with_msg(6);
+    acc.str("ssh-userauth");
+    sess.send_pkt(&mut wr, &acc.0).await?;
+
+    // Userauth probe (has_sig=false) -> PK_OK, then signed auth -> SUCCESS.
+    let pk1 = sess.read_pkt(&mut rd).await;
+    assert_eq!(pk1[0], 50);
+    let mut pr1 = MockReader(&pk1[1..]);
+    let _user = pr1.str();
+    let _svc = pr1.str();
+    let _meth = pr1.str();
+    let has_sig = pr1.bool();
+    let alg = pr1.str();
+    let blob = pr1.bytes();
+    assert!(!has_sig);
+    assert_eq!(blob, expect_client_pub.to_bytes()?);
+
+    let mut ok_pkt = MockSshBuf::with_msg(60);
+    ok_pkt.str(alg);
+    ok_pkt.bytes(blob);
+    sess.send_pkt(&mut wr, &ok_pkt.0).await?;
+
+    let pk2 = sess.read_pkt(&mut rd).await;
+    assert_eq!(pk2[0], 50);
+    sess.send_pkt(&mut wr, &[52]).await?;
+
+    Ok((sess, rd, wr))
+  }
+
+  async fn read_pkt(&mut self, rd: &mut OwnedReadHalf) -> Vec<u8> {
+    let pkt = self
+      .in_cipher
+      .read_pkt(rd, &mut self.stash, self.rx_seq)
+      .await;
+    self.rx_seq = self.rx_seq.wrapping_add(1);
+    pkt
+  }
+
+  async fn send_pkt(&mut self, wr: &mut OwnedWriteHalf, payload: &[u8]) -> Void {
+    let frame = self.out_cipher.seal(self.tx_seq, payload);
+    self.tx_seq = self.tx_seq.wrapping_add(1);
+    let (res, _) = wr.write_all(frame).await;
+    res?;
+    OK
+  }
+
+  async fn run_kex(
+    &mut self,
+    rd: &mut OwnedReadHalf,
+    wr: &mut OwnedWriteHalf,
+    initial: bool,
+    pre_client_kex: Option<Vec<u8>>,
+  ) -> Void {
+    let i_s = Self::build_kex_init(self.cipher_kind, initial);
+    self.send_pkt(wr, &i_s).await?;
+
+    let i_c = match pre_client_kex {
+      Some(pkt) => pkt,
+      None => loop {
+        let pkt = self.read_pkt(rd).await;
+        if pkt[0] == 20 {
+          break pkt;
+        }
+      },
+    };
+    assert_eq!(i_c[0], 20);
+
+    let init_pkt = self.read_pkt(rd).await;
+    assert_eq!(init_pkt[0], 30);
+    let q_c = MockReader(&init_pkt[1..]).bytes().to_vec();
+
+    let eph_s = StaticSecret::from([if initial { 9u8 } else { 15u8 }; 32]);
+    let q_s = *X25519Public::from(&eph_s).as_bytes();
+    let shared = eph_s.diffie_hellman(&X25519Public::from(<[u8; 32]>::try_from(q_c.as_slice())?));
+    let mut k_mp = MockSshBuf(Vec::new());
+    k_mp.mpint(shared.as_bytes());
+
+    let k_s = self.host_key.public_key().to_bytes()?;
+    let mut hb = MockSshBuf(Vec::new());
+    hb.str(&self.v_c);
+    hb.str(self.v_s);
+    hb.bytes(&i_c);
+    hb.bytes(&i_s);
+    hb.bytes(&k_s);
+    hb.bytes(&q_c);
+    hb.bytes(&q_s);
+    hb.0.extend_from_slice(&k_mp.0);
+    let h: [u8; 32] = Sha256::digest(&hb.0).into();
+    if initial {
+      self.session_id = h.to_vec();
+    }
+    let sig = self.host_key.try_sign(&h)?;
+    let mut sig_blob = Vec::new();
+    sig.encode(&mut sig_blob)?;
+
+    let mut reply = MockSshBuf::with_msg(31);
+    reply.bytes(&k_s);
+    reply.bytes(&q_s);
+    reply.bytes(&sig_blob);
+    self.send_pkt(wr, &reply.0).await?;
+
+    self.send_pkt(wr, &[21]).await?;
+    if initial {
+      self.tx_seq = 0;
+    }
+    self.out_cipher = MockCipher {
+      kind: self.cipher_kind,
+      key: derive_kex_bytes(&k_mp.0, &h, b'D', &self.session_id, self.cipher_kind.key_len()),
+      iv: derive_kex_bytes(&k_mp.0, &h, b'B', &self.session_id, 12)
+        .try_into()
+        .unwrap_or([0; 12]),
+    };
+
+    let nk = self.read_pkt(rd).await;
+    assert_eq!(nk, [21]);
+    if initial {
+      self.rx_seq = 0;
+    }
+    self.in_cipher = MockCipher {
+      kind: self.cipher_kind,
+      key: derive_kex_bytes(&k_mp.0, &h, b'C', &self.session_id, self.cipher_kind.key_len()),
+      iv: derive_kex_bytes(&k_mp.0, &h, b'A', &self.session_id, 12)
+        .try_into()
+        .unwrap_or([0; 12]),
+    };
+    OK
+  }
+}
+
+#[test]
+fn config_kv_and_quoted_comment_edge_cases() -> Void {
+  let cfg_dir = temp_path("ssh-kv-quote");
+  let sub_dir = cfg_dir.join("conf # d");
+  fs::create_dir_all(&sub_dir)?;
+  fs::write(
+    sub_dir.join("extra.conf"),
+    "Host via-inc\n  HostName=10.10.0.5\n",
+  )?;
+
+  let txt = format!(
+    "\
+Include \"{}/extra.conf\" # inline comment
+Host kv-edge
+  HostName=10.0.0.1
+  Port = 2200
+  IdentityFile /tmp/a=b/id_ed25519
+  IdentityFile \"/tmp/dir#1/key=2\" # trailing comment
+",
+    sub_dir.display()
+  );
+  let rule_li = mpath_ssh::parse_ssh_config_in_dir(&txt, Some(&cfg_dir));
+  let t = SshTarget::resolve_with_rules("kv-edge", None, None, None, None, &rule_li);
+  assert_eq!(t.hostname, "10.0.0.1");
+  assert_eq!(t.port, 2200);
+  assert_eq!(
+    t.identity_li,
+    vec![
+      PathBuf::from("/tmp/a=b/id_ed25519"),
+      PathBuf::from("/tmp/dir#1/key=2"),
+    ]
+  );
+  let t_inc = SshTarget::resolve_with_rules("via-inc", None, None, None, None, &rule_li);
+  assert_eq!(t_inc.hostname, "10.10.0.5");
+
+  let _ = fs::remove_dir_all(&cfg_dir);
+  OK
+}
+
+#[test]
+fn proxy_jump_direct_tcpip_zero_loopback() -> Void {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let jump_host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[51u8; 32]));
+    let target_host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[52u8; 32]));
+    let client_key = PrivateKey::from(Ed25519Keypair::from_seed(&[53u8; 32]));
+    let client_pem = client_key.to_openssh(LineEnding::LF)?.to_string();
+    let core = current_net_core();
+
+    let target_listener = TcpListener::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let target_addr = target_listener.local_addr()?;
+    let thk = target_host_key.clone();
+    let tcp_pub = client_key.public_key().clone();
+    let target_task = rt.spawn(async move {
+      let (stream, _) = target_listener.accept().await.expect("accept target");
+      let _ = run_mock_ssh_server(stream, CipherKind::ChaCha20Poly1305, thk, tcp_pub, false).await;
+    });
+
+    let jump_listener = TcpListener::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let jump_addr = jump_listener.local_addr()?;
+    let jhk = jump_host_key.clone();
+    let jcp = client_key.public_key().clone();
+    let jump_core = core.clone();
+    let jump_task = rt.spawn(async move {
+      let (stream, _) = jump_listener.accept().await.expect("accept jump");
+      let (mut sess, mut ssh_rd, mut ssh_wr) =
+        MockSrvSession::accept_and_auth(stream, CipherKind::ChaCha20Poly1305, jhk, jcp)
+          .await
+          .expect("jump auth");
+
+      let open = sess.read_pkt(&mut ssh_rd).await;
+      assert_eq!(open[0], 90);
+      let mut or = MockReader(&open[1..]);
+      assert_eq!(or.str(), "direct-tcpip");
+      let cli_chan = or.u32();
+      let _init_win = or.u32();
+      let _max_pkt = or.u32();
+      let dst_host = or.str();
+      let dst_port = or.u32();
+      assert_eq!(dst_host, "127.0.0.1");
+      assert_eq!(dst_port, u32::from(target_addr.port()));
+
+      let fwd_stream = TcpStream::connect(jump_core, target_addr)
+        .await
+        .expect("jump tcp connect");
+      let (mut fwd_rd, mut fwd_wr) = fwd_stream.into_split();
+
+      let mut conf = MockSshBuf::with_msg(91);
+      conf.u32(cli_chan);
+      conf.u32(88);
+      conf.u32(256 * 1024);
+      conf.u32(32 * 1024);
+      sess.send_pkt(&mut ssh_wr, &conf.0).await.expect("conf");
+
+      let wr_shared = Rc::new(Mutex::new((sess.out_cipher, sess.tx_seq, ssh_wr)));
+      let mut in_cipher = sess.in_cipher;
+      let mut rx_seq = sess.rx_seq;
+      let mut stash = sess.stash;
+
+      let up_wr = Rc::clone(&wr_shared);
+      let down_task = spawn_local(async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+          let (res, b) = fwd_rd.read(buf).await;
+          buf = b;
+          let Ok(n) = res else {
+            break;
+          };
+          if n == 0 {
+            break;
+          }
+          let mut data = MockSshBuf::with_msg(94);
+          data.u32(cli_chan);
+          data.bytes(&buf[..n]);
+          let mut g = up_wr.lock().await;
+          let (ref mut oc, ref mut seq, ref mut swr) = *g;
+          let frame = oc.seal(*seq, &data.0);
+          *seq = seq.wrapping_add(1);
+          let (wres, _) = swr.write_all(frame).await;
+          if wres.is_err() {
+            break;
+          }
+        }
+        let mut eof = MockSshBuf::with_msg(96);
+        eof.u32(cli_chan);
+        let mut g = up_wr.lock().await;
+        let (ref mut oc, ref mut seq, ref mut swr) = *g;
+        let frame = oc.seal(*seq, &eof.0);
+        *seq = seq.wrapping_add(1);
+        let _ = swr.write_all(frame).await;
+      });
+
+      loop {
+        if stash.is_empty() {
+          let (res, b) = ssh_rd.read(Vec::with_capacity(4096)).await;
+          match res {
+            Ok(0) | Err(_) => break,
+            Ok(n) => stash.extend_from_slice(&b[..n]),
+          }
+        }
+        while stash.len() >= 4 {
+          let pkt = in_cipher.read_pkt(&mut ssh_rd, &mut stash, rx_seq).await;
+          rx_seq = rx_seq.wrapping_add(1);
+          match pkt[0] {
+            94 => {
+              let mut dr = MockReader(&pkt[1..]);
+              let _ch = dr.u32();
+              let payload = dr.bytes().to_vec();
+              let (wres, _) = fwd_wr.write_all(payload).await;
+              if wres.is_err() {
+                break;
+              }
+            }
+            96 | 97 => break,
+            _ => {}
+          }
+          if stash.is_empty() {
+            break;
+          }
+        }
+      }
+      down_task.abort();
+    });
+
+    let target = SshTarget {
+      host: "127.0.0.1".into(),
+      hostname: "127.0.0.1".into(),
+      port: target_addr.port(),
+      user: "tester".into(),
+      identity_li: Vec::new(),
+      host_key_policy: HostKeyPolicy::Insecure,
+      known_hosts_path: None,
+      proxy_jump_li: vec![format!("127.0.0.1:{}", jump_addr.port())],
+      request_tty: RequestTty::Auto,
+    };
+    let mut auth = SshAuthConfig::default();
+    auth.inline_key_li = vec![client_pem];
+
+    let client = SshClient::connect(&target, &auth).await?;
+    assert_eq!(client.remote_ip().to_string(), "127.0.0.1");
+    let chan = client.exec("msync --server /tmp/dst").await?;
+    let ep = PeerEndpoint::ssh(b"tester@127.0.0.1");
+    let ctl = SshControlChannel::handshake(chan, ep, "msync".into()).await?;
+    ctl
+      .send(&ControlMsg::new(0x0105, 77, b"jump-ping".to_vec()))
+      .await?;
+    let reply = ctl.recv().await?;
+    assert_eq!(reply.kind, 0x0106);
+    assert_eq!(reply.req_id, 77);
+    assert_eq!(reply.payload, b"ssh-ctl-pong");
+    let _ = ctl.close().await;
+    drop(client);
+    let _ = target_task.await;
+    let _ = jump_task.await;
+    OK
+  })
+}
+
+async fn run_mock_ssh_rekey_server(
+  stream: TcpStream,
+  cipher_kind: CipherKind,
+  host_key: PrivateKey,
+  expect_client_pub: ssh_key::PublicKey,
+  server_initiated: bool,
+) -> Void {
+  let (mut sess, mut rd, mut wr) =
+    MockSrvSession::accept_and_auth(stream, cipher_kind, host_key, expect_client_pub).await?;
+
+  let open = sess.read_pkt(&mut rd).await;
+  assert_eq!(open[0], 90);
+  let mut or = MockReader(&open[1..]);
+  let _ctype = or.str();
+  let cli_chan = or.u32();
+  let mut conf = MockSshBuf::with_msg(91);
+  conf.u32(cli_chan);
+  conf.u32(77);
+  conf.u32(256 * 1024);
+  conf.u32(32 * 1024);
+  sess.send_pkt(&mut wr, &conf.0).await?;
+
+  let exec = sess.read_pkt(&mut rd).await;
+  assert_eq!(exec[0], 98);
+  let mut succ = MockSshBuf::with_msg(99);
+  succ.u32(cli_chan);
+  sess.send_pkt(&mut wr, &succ.0).await?;
+
+  let mut pre = MockSshBuf::with_msg(94);
+  pre.u32(cli_chan);
+  pre.bytes(mpath_ssh::CTL_PRELUDE);
+  sess.send_pkt(&mut wr, &pre.0).await?;
+
+  if server_initiated {
+    // Queue one in-flight application message right before initiating SSH_MSG_KEXINIT so
+    // the client must preserve it across rekey instead of losing or misparsing it.
+    let inflight = ControlMsg::new(0x0106, 1, b"inflight-before-rekey".to_vec());
+    let framed = encode_ctl_msg_frame(&inflight)?;
+    let mut data_pkt = MockSshBuf::with_msg(94);
+    data_pkt.u32(cli_chan);
+    data_pkt.bytes(&framed);
+    sess.send_pkt(&mut wr, &data_pkt.0).await?;
+
+    sess.run_kex(&mut rd, &mut wr, false, None).await?;
+  }
+
+  let mut ctl_buf = Vec::new();
+  loop {
+    if sess.stash.is_empty() {
+      let (res, b) = rd.read(Vec::with_capacity(4096)).await;
+      match res {
+        Ok(0) | Err(_) => break,
+        Ok(n) => sess.stash.extend_from_slice(&b[..n]),
+      }
+    }
+    let pkt = sess.read_pkt(&mut rd).await;
+    match pkt[0] {
+      20 => {
+        sess.run_kex(&mut rd, &mut wr, false, Some(pkt)).await?;
+      }
+      94 => {
+        let mut dr = MockReader(&pkt[1..]);
+        let _ch = dr.u32();
+        ctl_buf.extend_from_slice(dr.bytes());
+        while ctl_buf.len() >= 4 {
+          let mlen = u32::from_be_bytes(ctl_buf[..4].try_into()?) as usize;
+          if ctl_buf.len() < 4 + mlen {
+            break;
+          }
+          let mut r = Reader::new(&ctl_buf[4..4 + mlen]);
+          let msg: ControlMsg = Decode::decode(&mut r)?;
+          ctl_buf.drain(..4 + mlen);
+          let reply = ControlMsg::new(0x0106, msg.req_id, msg.payload);
+          let framed = encode_ctl_msg_frame(&reply)?;
+          let mut srv_data = MockSshBuf::with_msg(94);
+          srv_data.u32(cli_chan);
+          srv_data.bytes(&framed);
+          sess.send_pkt(&mut wr, &srv_data.0).await?;
+        }
+      }
+      96 | 97 => break,
+      _ => {}
+    }
+  }
+  OK
+}
+
+#[test]
+fn ssh_rekey_server_initiated_and_client_byte_threshold() -> Void {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[61u8; 32]));
+    let client_key = PrivateKey::from(Ed25519Keypair::from_seed(&[62u8; 32]));
+    let client_pem = client_key.to_openssh(LineEnding::LF)?.to_string();
+    let core = current_net_core();
+
+    // 1. Server-initiated rekey with in-flight ControlMsg queued just before SSH_MSG_KEXINIT.
+    {
+      let listener = TcpListener::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))?;
+      let addr = listener.local_addr()?;
+      let hk = host_key.clone();
+      let cp = client_key.public_key().clone();
+      let srv_task = rt.spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let _ = run_mock_ssh_rekey_server(stream, CipherKind::ChaCha20Poly1305, hk, cp, true)
+          .await;
+      });
+      let target = SshTarget {
+        host: "127.0.0.1".into(),
+        hostname: "127.0.0.1".into(),
+        port: addr.port(),
+        user: "tester".into(),
+        identity_li: Vec::new(),
+        host_key_policy: HostKeyPolicy::Insecure,
+        known_hosts_path: None,
+        proxy_jump_li: Vec::new(),
+        request_tty: RequestTty::Auto,
+      };
+      let mut auth = SshAuthConfig::default();
+      auth.inline_key_li = vec![client_pem.clone()];
+      let client = SshClient::connect(&target, &auth).await?;
+      let chan = client.exec("msync --server /tmp/rekey").await?;
+      let ctl =
+        SshControlChannel::handshake(chan, PeerEndpoint::ssh(b"tester@127.0.0.1"), "msync".into())
+          .await?;
+      let first = ctl.recv().await?;
+      assert_eq!(first.req_id, 1);
+      assert_eq!(first.payload, b"inflight-before-rekey");
+      ctl
+        .send(&ControlMsg::new(0x0105, 2, b"after-server-rekey".to_vec()))
+        .await?;
+      let second = ctl.recv().await?;
+      assert_eq!(second.req_id, 2);
+      assert_eq!(second.payload, b"after-server-rekey");
+      assert_eq!(client.rekey_cnt(), 1);
+      let _ = ctl.close().await;
+      let _ = srv_task.await;
+    }
+
+    // 2. Client-initiated rekey triggered by byte threshold across both AEAD ciphers.
+    for cipher_kind in [CipherKind::ChaCha20Poly1305, CipherKind::Aes256Gcm] {
+      let listener = TcpListener::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))?;
+      let addr = listener.local_addr()?;
+      let hk = host_key.clone();
+      let cp = client_key.public_key().clone();
+      let srv_task = rt.spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let _ = run_mock_ssh_rekey_server(stream, cipher_kind, hk, cp, false).await;
+      });
+      let target = SshTarget {
+        host: "127.0.0.1".into(),
+        hostname: "127.0.0.1".into(),
+        port: addr.port(),
+        user: "tester".into(),
+        identity_li: Vec::new(),
+        host_key_policy: HostKeyPolicy::Insecure,
+        known_hosts_path: None,
+        proxy_jump_li: Vec::new(),
+        request_tty: RequestTty::Auto,
+      };
+      let mut auth = SshAuthConfig::default();
+      auth.inline_key_li = vec![client_pem.clone()];
+      auth.rekey_byte_limit = Some(2048);
+      let client = SshClient::connect(&target, &auth).await?;
+      let chan = client.exec("msync --server /tmp/rekey").await?;
+      let ctl =
+        SshControlChannel::handshake(chan, PeerEndpoint::ssh(b"tester@127.0.0.1"), "msync".into())
+          .await?;
+      for idx in 0..3u32 {
+        let payload = vec![b'A' + idx as u8; 2048];
+        ctl.send(&ControlMsg::new(0x0105, idx + 10, payload.clone())).await?;
+        let echo = ctl.recv().await?;
+        assert_eq!(echo.req_id, idx + 10);
+        assert_eq!(echo.payload, payload);
+      }
+      assert!(
+        client.rekey_cnt() >= 2,
+        "expected >= 2 client-initiated rekeys, got {}",
+        client.rekey_cnt()
+      );
+      let _ = ctl.close().await;
+      let _ = srv_task.await;
+    }
+    OK
+  })
+}
+
+#[test]
+fn handshake_timeout_returns_timeout_error() -> Void {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let core = current_net_core();
+    let listener = TcpListener::bind(core, SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let addr = listener.local_addr()?;
+    let srv_task = rt.spawn(async move {
+      let (_stream, _) = listener.accept().await.expect("accept");
+      sleep(Duration::from_millis(600)).await;
+    });
+    let target = SshTarget {
+      host: "127.0.0.1".into(),
+      hostname: "127.0.0.1".into(),
+      port: addr.port(),
+      user: "tester".into(),
+      identity_li: Vec::new(),
+      host_key_policy: HostKeyPolicy::Insecure,
+      known_hosts_path: None,
+      proxy_jump_li: Vec::new(),
+      request_tty: RequestTty::Auto,
+    };
+    let mut auth = SshAuthConfig::default();
+    auth.handshake_timeout = Some(Duration::from_millis(120));
+    let started = Instant::now();
+    let err = match SshClient::connect(&target, &auth).await {
+      Ok(_) => panic!("stalled handshake must time out"),
+      Err(e) => e,
+    };
+    assert!(matches!(err, Error::Timeout), "expected Timeout, got {err:?}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let _ = srv_task.await;
+    OK
+  })
 }

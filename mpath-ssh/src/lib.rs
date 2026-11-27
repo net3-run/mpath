@@ -17,11 +17,11 @@ mod config;
 mod ctl;
 mod error;
 mod kex;
-mod known_hosts;
+mod known_host;
 mod transport;
 mod wire;
 
-pub use auth::SshAuthConfig;
+pub use auth::{DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_REKEY_BYTE, SshAuthConfig};
 pub use cipher::CipherKind;
 pub use client::{SshClient, SshExecChannel};
 pub use config::{
@@ -30,4 +30,4 @@ pub use config::{
 };
 pub use ctl::{CTL_PRELUDE, SshControlChannel, StdioControlChannel, shell_quote};
 pub use error::{Error, Result};
-pub use known_hosts::{HostKeyPolicy, verify_known_host};
+pub use known_host::{HostKeyPolicy, verify_known_host};

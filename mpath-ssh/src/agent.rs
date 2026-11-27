@@ -1,4 +1,10 @@
+use std::time::Duration;
+
+use qio::time::timeout;
+
 use crate::Result;
+
+const AGENT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
 const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
@@ -24,8 +30,9 @@ mod imp {
   };
 
   use super::{
-    AgentIdentity, SSH_AGENT_IDENTITIES_ANSWER, SSH_AGENT_RSA_SHA2_256, SSH_AGENT_RSA_SHA2_512,
-    SSH_AGENT_SIGN_RESPONSE, SSH_AGENTC_REQUEST_IDENTITIES, SSH_AGENTC_SIGN_REQUEST,
+    AGENT_RPC_TIMEOUT, AgentIdentity, SSH_AGENT_IDENTITIES_ANSWER, SSH_AGENT_RSA_SHA2_256,
+    SSH_AGENT_RSA_SHA2_512, SSH_AGENT_SIGN_RESPONSE, SSH_AGENTC_REQUEST_IDENTITIES,
+    SSH_AGENTC_SIGN_REQUEST, timeout,
   };
   use crate::{
     Error, Result,
@@ -37,26 +44,30 @@ mod imp {
       .ok_or_else(|| Error::Protocol("SSH_AUTH_SOCK not set".into()))?;
     let core = try_current_net_core()
       .ok_or_else(|| Error::Protocol("ssh-agent requires a qio Runtime".into()))?;
-    let mut stream = UnixStream::connect(core, sock_path).await?;
-    let len =
-      u32::try_from(req.len()).map_err(|_| Error::Protocol("agent request too large".into()))?;
-    let mut framed = Vec::with_capacity(4 + req.len());
-    framed.extend_from_slice(&len.to_be_bytes());
-    framed.extend_from_slice(req);
-    let (res, _) = stream.write_all(framed).await;
-    res?;
-    let (res, len_buf) = stream.read_exact(vec![0u8; 4]).await;
-    res?;
-    let resp_len = usize::try_from(u32::from_be_bytes([
-      len_buf[0], len_buf[1], len_buf[2], len_buf[3],
-    ]))
-    .map_err(|_| Error::Protocol("agent response length overflow".into()))?;
-    if resp_len == 0 || resp_len > 1024 * 1024 {
-      return Err(Error::Protocol("invalid ssh-agent response length".into()));
-    }
-    let (res, body) = stream.read_exact(vec![0u8; resp_len]).await;
-    res?;
-    Ok(body)
+    timeout(AGENT_RPC_TIMEOUT, async {
+      let mut stream = UnixStream::connect(core, sock_path).await?;
+      let len =
+        u32::try_from(req.len()).map_err(|_| Error::Protocol("agent request too large".into()))?;
+      let mut framed = Vec::with_capacity(4 + req.len());
+      framed.extend_from_slice(&len.to_be_bytes());
+      framed.extend_from_slice(req);
+      let (res, _) = stream.write_all(framed).await;
+      res?;
+      let (res, len_buf) = stream.read_exact(vec![0u8; 4]).await;
+      res?;
+      let resp_len = usize::try_from(u32::from_be_bytes([
+        len_buf[0], len_buf[1], len_buf[2], len_buf[3],
+      ]))
+      .map_err(|_| Error::Protocol("agent response length overflow".into()))?;
+      if resp_len == 0 || resp_len > 1024 * 1024 {
+        return Err(Error::Protocol("invalid ssh-agent response length".into()));
+      }
+      let (res, body) = stream.read_exact(vec![0u8; resp_len]).await;
+      res?;
+      Ok(body)
+    })
+    .await
+    .map_err(|_| Error::Timeout)?
   }
 
   pub(crate) async fn list_identities() -> Vec<AgentIdentity> {
@@ -124,10 +135,13 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
+  #[cfg(windows)]
+  use super::AGENT_RPC_TIMEOUT;
   use super::AgentIdentity;
+  #[cfg(windows)]
+  use qio::{spawn_blocking, time::timeout};
   #[cfg(not(windows))]
   use crate::Error;
-  use crate::Result;
 
   #[cfg(windows)]
   mod win_pipe {
@@ -226,7 +240,10 @@ mod imp {
   pub(crate) async fn list_identities() -> Vec<AgentIdentity> {
     #[cfg(windows)]
     {
-      win_pipe::list_identities()
+      match timeout(AGENT_RPC_TIMEOUT, spawn_blocking(win_pipe::list_identities)).await {
+        Ok(Ok(li)) => li,
+        _ => Vec::new(),
+      }
     }
     #[cfg(not(windows))]
     {
@@ -241,7 +258,16 @@ mod imp {
   ) -> Result<Vec<u8>> {
     #[cfg(windows)]
     {
-      win_pipe::sign_with_agent(_key_blob, _alg_name, _data)
+      let blob = _key_blob.to_vec();
+      let alg = _alg_name.to_owned();
+      let data = _data.to_vec();
+      timeout(
+        AGENT_RPC_TIMEOUT,
+        spawn_blocking(move || win_pipe::sign_with_agent(&blob, &alg, &data)),
+      )
+      .await
+      .map_err(|_| crate::Error::Timeout)?
+      .map_err(|e| crate::Error::Io(e.into()))?
     }
     #[cfg(not(windows))]
     {

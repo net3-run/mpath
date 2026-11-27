@@ -24,7 +24,7 @@ hmac = "0.12.1"
 mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
 mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
 poly1305 = "0.8.0"
-qio = { workspace = true, features = ["tcp", "uds", "dns", "chan", "sync"] }
+qio = { workspace = true, features = ["tcp", "uds", "dns", "chan", "sync", "watch"] }
 sha1 = "0.10"
 sha2 = "0.10.8"
 signature = "2"
@@ -49,3 +49,6 @@ log_init = "0.1"
 
 [lints]
 workspace = true
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"

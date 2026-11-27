@@ -1,10 +1,15 @@
 use std::{
+  cell::RefCell,
   env, fs,
   mem::take,
   path::{Path, PathBuf},
+  rc::Rc,
+  time::SystemTime,
 };
 
-use crate::known_hosts::HostKeyPolicy;
+use qio::spawn_blocking;
+
+use crate::known_host::HostKeyPolicy;
 
 /// Parsed endpoint specification (local filesystem path or remote SSH location).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -370,21 +375,120 @@ fn expand_include_pattern(raw_pat: &str, ssh_dir_opt: Option<&Path>) -> Vec<Path
   match_li
 }
 
-/// Loads rules from `~/.ssh/config` (recursively expanding `Include` files) if readable.
-#[must_use]
-pub fn load_ssh_config() -> Vec<SshConfigRule> {
+struct CachedSshConfig {
+  cfg_path: PathBuf,
+  stamp_li: Vec<(PathBuf, Option<SystemTime>)>,
+  rule_li: Rc<Vec<SshConfigRule>>,
+}
+
+thread_local! {
+  static SSH_CFG_CACHE: RefCell<Option<CachedSshConfig>> = const { RefCell::new(None) };
+}
+
+fn read_mtime(path: &Path) -> Option<SystemTime> {
+  fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+fn stamps_fresh(stamp_li: &[(PathBuf, Option<SystemTime>)]) -> bool {
+  !stamp_li.is_empty() && stamp_li.iter().all(|(p, mt)| read_mtime(p) == *mt)
+}
+
+fn load_ssh_config_with_stamps(
+  ssh_dir: &Path,
+  path: &Path,
+) -> (Vec<(PathBuf, Option<SystemTime>)>, Vec<SshConfigRule>) {
+  match fs::read_to_string(path) {
+    Ok(txt) => {
+      let key_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+      let mut visited = vec![key_path];
+      let rule_li = parse_ssh_config_inner(&txt, Some(ssh_dir), 0, &mut visited);
+      let mut stamp_li = Vec::with_capacity(visited.len() + 1);
+      stamp_li.push((path.to_path_buf(), read_mtime(path)));
+      for p in visited {
+        if p != path {
+          let mt = read_mtime(&p);
+          stamp_li.push((p, mt));
+        }
+      }
+      (stamp_li, rule_li)
+    }
+    Err(_) => (vec![(path.to_path_buf(), None)], Vec::new()),
+  }
+}
+
+fn load_ssh_config_cached() -> Rc<Vec<SshConfigRule>> {
   let Some(home) = home_dir() else {
-    return Vec::new();
+    return Rc::new(Vec::new());
   };
   let ssh_dir = home.join(".ssh");
   let path = ssh_dir.join("config");
-  match fs::read_to_string(&path) {
-    Ok(txt) => {
-      let mut visited = vec![fs::canonicalize(&path).unwrap_or(path)];
-      parse_ssh_config_inner(&txt, Some(&ssh_dir), 0, &mut visited)
-    }
-    Err(_) => Vec::new(),
+  if let Some(hit) = SSH_CFG_CACHE.with(|cell| {
+    let borrow = cell.borrow();
+    let cached = borrow.as_ref()?;
+    (cached.cfg_path == path && stamps_fresh(&cached.stamp_li)).then(|| Rc::clone(&cached.rule_li))
+  }) {
+    return hit;
   }
+  let (stamp_li, rule_li) = load_ssh_config_with_stamps(&ssh_dir, &path);
+  let rc = Rc::new(rule_li);
+  SSH_CFG_CACHE.with(|cell| {
+    *cell.borrow_mut() = Some(CachedSshConfig {
+      cfg_path: path,
+      stamp_li,
+      rule_li: Rc::clone(&rc),
+    });
+  });
+  rc
+}
+
+pub(crate) async fn load_ssh_config_cached_async() -> Rc<Vec<SshConfigRule>> {
+  let Some(home) = home_dir() else {
+    return Rc::new(Vec::new());
+  };
+  let ssh_dir = home.join(".ssh");
+  let path = ssh_dir.join("config");
+  let cached_pair = SSH_CFG_CACHE.with(|cell| {
+    let borrow = cell.borrow();
+    borrow
+      .as_ref()
+      .filter(|c| c.cfg_path == path)
+      .map(|c| (c.stamp_li.clone(), Rc::clone(&c.rule_li)))
+  });
+  let check_path = path.clone();
+  let cached_stamps = cached_pair.as_ref().map(|(s, _)| s.clone());
+  let loaded = spawn_blocking(move || {
+    if let Some(stamps) = cached_stamps
+      && stamps_fresh(&stamps)
+    {
+      return None;
+    }
+    Some(load_ssh_config_with_stamps(&ssh_dir, &check_path))
+  })
+  .await;
+
+  match loaded {
+    Ok(Some((stamp_li, rule_li))) => {
+      let rc = Rc::new(rule_li);
+      SSH_CFG_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some(CachedSshConfig {
+          cfg_path: path,
+          stamp_li,
+          rule_li: Rc::clone(&rc),
+        });
+      });
+      rc
+    }
+    Ok(None) => cached_pair
+      .map(|(_, r)| r)
+      .unwrap_or_else(|| Rc::new(Vec::new())),
+    Err(_) => Rc::new(Vec::new()),
+  }
+}
+
+/// Loads rules from `~/.ssh/config` (recursively expanding `Include` files) if readable.
+#[must_use]
+pub fn load_ssh_config() -> Vec<SshConfigRule> {
+  (*load_ssh_config_cached()).clone()
 }
 
 /// Parses one `ProxyJump` hop `[user@]host[:port]` (handling `[ipv6]:port`).
@@ -409,7 +513,7 @@ impl SshTarget {
     identity_override: Option<&Path>,
     policy_override: Option<HostKeyPolicy>,
   ) -> Self {
-    let rule_li = load_ssh_config();
+    let rule_li = load_ssh_config_cached();
     Self::resolve_with_rules(
       host,
       user_override,
@@ -534,28 +638,31 @@ fn expand_tilde(raw: &str) -> PathBuf {
 }
 
 fn strip_comment(line: &str) -> &str {
-  match line.split_once('#') {
-    Some((head, _)) => head,
-    None => line,
+  let mut in_quote = false;
+  for (idx, b) in line.bytes().enumerate() {
+    match b {
+      b'"' => in_quote = !in_quote,
+      b'#' if !in_quote => return &line[..idx],
+      _ => {}
+    }
   }
+  line
 }
 
 fn split_kv(line: &str) -> Option<(&str, &str)> {
-  if let Some((k, v)) = line.split_once('=') {
-    return Some((k.trim(), trim_quotes(v.trim())));
+  let trimmed = line.trim();
+  let sep_idx = trimmed.find(|c: char| c.is_whitespace() || c == '=')?;
+  let k = &trimmed[..sep_idx];
+  let mut rest = trimmed[sep_idx..].trim_start();
+  if let Some(after_eq) = rest.strip_prefix('=') {
+    rest = after_eq.trim_start();
   }
-  let mut iter = line.splitn(2, char::is_whitespace);
-  let k = iter.next()?.trim();
-  let v = trim_quotes(iter.next()?.trim());
-  if k.is_empty() || v.is_empty() {
-    None
-  } else {
-    Some((k, v))
-  }
+  let v = trim_quotes(rest.trim_end());
+  (!k.is_empty() && !v.is_empty()).then_some((k, v))
 }
 
 fn trim_quotes(s: &str) -> &str {
-  if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+  if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') && !s[1..s.len() - 1].contains('"') {
     &s[1..s.len() - 1]
   } else {
     s

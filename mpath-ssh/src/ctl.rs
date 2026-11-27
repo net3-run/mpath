@@ -1,18 +1,39 @@
+#[cfg(unix)]
+use std::os::fd::RawFd;
+#[cfg(not(unix))]
+use std::io;
 use std::{
-  io::{self, Read, Write},
+  cell::RefCell,
+  io::{self as std_io, Error as IoError, ErrorKind, Read, Write},
+  mem::MaybeUninit,
   net::IpAddr,
-  thread,
+  thread::{self, JoinHandle},
 };
 
+#[cfg(unix)]
+use libc::{
+  EAGAIN, EINVAL, EINTR, EPERM, EWOULDBLOCK, S_IFMT, S_IFREG, STDIN_FILENO, STDOUT_FILENO,
+  c_void, fstat, read, stat, write,
+};
 use mpath_codec::{decode_exact, encode_u32_framed};
 use mpath_ctl::{ControlChannel, ControlMsg, MAX_MSG_PAYLOAD, PeerEndpoint};
+#[cfg(unix)]
+use qio::{
+  Either, select, spawn_blocking,
+  sync::AbortSource,
+  watch::{RawPollKind, wait_raw_fd},
+};
+#[cfg(not(unix))]
+use qio::spawn_blocking;
 use qio::{
   chan::{AsyncRx, MAsyncTx, mpsc},
   sync::Mutex,
+  time::timeout,
 };
 
 use crate::{
   Error, Result,
+  auth::DEFAULT_HANDSHAKE_TIMEOUT,
   client::{SshExecChannel, SshExecReader, SshExecWriter},
   error::to_ctl_err,
 };
@@ -22,6 +43,10 @@ pub const CTL_PRELUDE: &[u8] = b"MPCTL1\n";
 
 const MAX_PRELUDE_GARBAGE: usize = 4096;
 const CTL_SCRATCH_CAP: usize = MAX_MSG_PAYLOAD + 64;
+#[cfg(unix)]
+const UNIX_READ_CHUNK: usize = 8192;
+#[cfg(unix)]
+const UNIX_PIPE_WRITE_CHUNK: usize = 4096;
 
 fn encode_ctl_frame(msg: &ControlMsg) -> mpath_ctl::Result<Vec<u8>> {
   let init = (msg.payload.len() + 32).clamp(64, CTL_SCRATCH_CAP);
@@ -70,7 +95,9 @@ impl SshControlChannel {
       reader,
       stash: Vec::with_capacity(4096),
     };
-    await_prelude(&mut ctl_rx, &cmd_name).await?;
+    timeout(DEFAULT_HANDSHAKE_TIMEOUT, await_prelude(&mut ctl_rx, &cmd_name))
+      .await
+      .map_err(|_| Error::Timeout)??;
     Ok(Self {
       rx: Mutex::new(ctl_rx),
       tx: Mutex::new(writer),
@@ -127,6 +154,24 @@ async fn await_prelude(ctl_rx: &mut SshCtlRx, cmd_name: &str) -> Result<()> {
   }
 }
 
+fn decode_ctl_frame(stash: &mut Vec<u8>) -> Result<Option<ControlMsg>> {
+  if stash.len() < 4 {
+    return Ok(None);
+  }
+  let len = usize::try_from(u32::from_be_bytes([stash[0], stash[1], stash[2], stash[3]]))
+    .map_err(|_| Error::Protocol("control frame length overflow".into()))?;
+  if len == 0 || len > CTL_SCRATCH_CAP {
+    return Err(Error::Protocol(format!("invalid control frame size: {len}")));
+  }
+  let total = 4 + len;
+  if stash.len() < total {
+    return Ok(None);
+  }
+  let msg = decode_exact(&stash[4..total]).map_err(Error::from)?;
+  stash.drain(..total);
+  Ok(Some(msg))
+}
+
 async fn ensure_stdout_bytes(ctl_rx: &mut SshCtlRx, want: usize) -> Result<()> {
   while ctl_rx.stash.len() < want {
     match ctl_rx.reader.read_stdout_chunk().await? {
@@ -169,9 +214,9 @@ impl ControlChannel for SshControlChannel {
     ensure_stdout_bytes(&mut ctl_rx, total)
       .await
       .map_err(to_ctl_err)?;
-    let res = decode_exact(&ctl_rx.stash[4..total]).map_err(|e| to_ctl_err(Error::from(e)));
-    ctl_rx.stash.drain(..total);
-    res
+    decode_ctl_frame(&mut ctl_rx.stash)
+      .map_err(to_ctl_err)?
+      .ok_or_else(|| to_ctl_err(Error::Closed))
   }
 
   async fn close(&self) -> mpath_ctl::Result<()> {
@@ -181,18 +226,270 @@ impl ControlChannel for SshControlChannel {
   }
 }
 
+#[cfg(unix)]
+struct UnixStdioRx {
+  stash: Vec<u8>,
+  pollable: Option<bool>,
+}
+
+#[cfg(unix)]
+struct UnixStdioTx {
+  pollable: Option<bool>,
+}
+
+#[cfg(unix)]
+fn fd_is_regular(fd: RawFd) -> bool {
+  let mut st = MaybeUninit::<stat>::uninit();
+  // SAFETY: `fstat` writes to valid aligned stack storage when returning 0.
+  let rc = unsafe { fstat(fd, st.as_mut_ptr()) };
+  if rc != 0 {
+    return false;
+  }
+  // SAFETY: `fstat` succeeded, so `st` is initialized.
+  let st = unsafe { st.assume_init() };
+  (st.st_mode & S_IFMT) == S_IFREG
+}
+
+#[cfg(unix)]
+use qio::IoError as QioIoError;
+
+#[cfg(unix)]
+fn is_unpollable_err(err: &QioIoError) -> bool {
+  matches!(err.raw_os_error(), Some(code) if code == EPERM || code == EINVAL)
+}
+
+#[cfg(unix)]
+fn blocking_fd_read(fd: RawFd, max_len: usize) -> std_io::Result<Vec<u8>> {
+  let mut buf = vec![0u8; max_len];
+  loop {
+    // SAFETY: `buf` is a live writable allocation of `buf.len()` bytes.
+    let rc = unsafe { read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+    if rc < 0 {
+      let err = IoError::last_os_error();
+      if err.raw_os_error() == Some(EINTR) {
+        continue;
+      }
+      return Err(err);
+    }
+    buf.truncate(rc as usize);
+    return Ok(buf);
+  }
+}
+
+#[cfg(unix)]
+fn blocking_fd_write_all(fd: RawFd, data: &[u8]) -> Result<()> {
+  let mut off = 0usize;
+  while off < data.len() {
+    // SAFETY: `data[off..]` points to initialized readable bytes within slice bounds.
+    let rc = unsafe { write(fd, data[off..].as_ptr().cast::<c_void>(), data.len() - off) };
+    if rc < 0 {
+      let err = IoError::last_os_error();
+      if err.raw_os_error() == Some(EINTR) {
+        continue;
+      }
+      return Err(Error::Io(err));
+    }
+    if rc == 0 {
+      return Err(Error::Closed);
+    }
+    off += rc as usize;
+  }
+  Ok(())
+}
+
+#[cfg(unix)]
+impl UnixStdioRx {
+  async fn read_more(&mut self, close: &AbortSource) -> Result<()> {
+    if close.is_aborted() {
+      return Err(Error::Closed);
+    }
+    let pollable = *self
+      .pollable
+      .get_or_insert_with(|| !fd_is_regular(STDIN_FILENO));
+    if pollable {
+      loop {
+        match select(close.aborted(), wait_raw_fd(STDIN_FILENO, RawPollKind::Read)).await {
+          Either::Left(()) => return Err(Error::Closed),
+          Either::Right(Ok(ready)) => {
+            if !ready.readable && !ready.hup && !ready.err {
+              continue;
+            }
+            let mut buf = [0u8; UNIX_READ_CHUNK];
+            let rc = loop {
+              // SAFETY: `wait_raw_fd` reported readiness on `STDIN_FILENO`; `buf` is valid for `buf.len()` bytes.
+              let n = unsafe { read(STDIN_FILENO, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+              if n < 0 {
+                let code = IoError::last_os_error().raw_os_error().unwrap_or(0);
+                if code == EINTR {
+                  continue;
+                }
+                if code == EAGAIN || code == EWOULDBLOCK {
+                  break isize::MIN;
+                }
+                return Err(Error::Io(IoError::last_os_error()));
+              }
+              break n;
+            };
+            if rc == isize::MIN {
+              continue;
+            }
+            if rc == 0 {
+              return Err(Error::Closed);
+            }
+            self.stash.extend_from_slice(&buf[..rc as usize]);
+            return Ok(());
+          }
+          Either::Right(Err(err)) if is_unpollable_err(&err) => {
+            self.pollable = Some(false);
+            break;
+          }
+          Either::Right(Err(err)) => return Err(Error::Io(err.into())),
+        }
+      }
+    }
+
+    let chunk = match select(
+      close.aborted(),
+      spawn_blocking(move || blocking_fd_read(STDIN_FILENO, UNIX_READ_CHUNK)),
+    )
+    .await
+    {
+      Either::Left(()) => return Err(Error::Closed),
+      Either::Right(res) => res??,
+    };
+    if chunk.is_empty() {
+      return Err(Error::Closed);
+    }
+    self.stash.extend_from_slice(&chunk);
+    Ok(())
+  }
+}
+
+#[cfg(unix)]
+impl UnixStdioTx {
+  async fn write_all(&mut self, close: &AbortSource, data: Vec<u8>) -> Result<()> {
+    if close.is_aborted() {
+      return Err(Error::Closed);
+    }
+    let mut off = 0usize;
+    let pollable = *self
+      .pollable
+      .get_or_insert_with(|| !fd_is_regular(STDOUT_FILENO));
+    if pollable {
+      while off < data.len() {
+        match select(close.aborted(), wait_raw_fd(STDOUT_FILENO, RawPollKind::Write)).await {
+          Either::Left(()) => return Err(Error::Closed),
+          Either::Right(Ok(ready)) => {
+            if ready.err && !ready.writable {
+              return Err(Error::Closed);
+            }
+            if !ready.writable {
+              continue;
+            }
+            let chunk = &data[off..(off + UNIX_PIPE_WRITE_CHUNK).min(data.len())];
+            // SAFETY: `wait_raw_fd` reported writable readiness on `STDOUT_FILENO`; chunk slice is valid.
+            let rc = unsafe { write(STDOUT_FILENO, chunk.as_ptr().cast::<c_void>(), chunk.len()) };
+            if rc < 0 {
+              let err = IoError::last_os_error();
+              let code = err.raw_os_error().unwrap_or(0);
+              if code == EINTR || code == EAGAIN || code == EWOULDBLOCK {
+                continue;
+              }
+              return Err(Error::Io(err));
+            }
+            if rc == 0 {
+              return Err(Error::Closed);
+            }
+            off += rc as usize;
+          }
+          Either::Right(Err(err)) if is_unpollable_err(&err) => {
+            self.pollable = Some(false);
+            break;
+          }
+          Either::Right(Err(err)) => return Err(Error::Io(err.into())),
+        }
+      }
+      if off >= data.len() {
+        return Ok(());
+      }
+    }
+
+    match select(
+      close.aborted(),
+      spawn_blocking(move || blocking_fd_write_all(STDOUT_FILENO, &data[off..])),
+    )
+    .await
+    {
+      Either::Left(()) => Err(Error::Closed),
+      Either::Right(res) => res?,
+    }
+  }
+}
+
+type PipeTxSender = MAsyncTx<mpsc::Ring<Option<Vec<u8>>>>;
+
+enum StdioBackend {
+  #[cfg(unix)]
+  AsyncUnix {
+    close: AbortSource,
+    rx: Mutex<UnixStdioRx>,
+    tx: Mutex<UnixStdioTx>,
+  },
+  Pipes {
+    rx: Mutex<AsyncRx<mpsc::Ring<Result<ControlMsg>>>>,
+    tx: RefCell<Option<PipeTxSender>>,
+    tx_thread: RefCell<Option<JoinHandle<()>>>,
+  },
+}
+
 /// Server-side [`ControlChannel`] speaking `MPCTL1\n` + length-prefixed [`ControlMsg`]
-/// over OS `stdin`/`stdout` (or custom blocking streams) via background pipe threads.
+/// over OS `stdin`/`stdout` (zero-thread `qio::watch` on Unix) or custom blocking pipe streams.
 pub struct StdioControlChannel {
   remote: PeerEndpoint,
-  rx: Mutex<AsyncRx<mpsc::Ring<Result<ControlMsg>>>>,
-  tx: MAsyncTx<mpsc::Ring<Option<Vec<u8>>>>,
+  backend: StdioBackend,
+}
+
+impl Drop for StdioControlChannel {
+  fn drop(&mut self) {
+    match &mut self.backend {
+      #[cfg(unix)]
+      StdioBackend::AsyncUnix { close, .. } => close.abort(),
+      StdioBackend::Pipes { tx, tx_thread, .. } => {
+        if let Some(sender) = tx.borrow_mut().take() {
+          let _ = sender.try_send(None);
+        }
+        if let Some(handle) = tx_thread.borrow_mut().take() {
+          let _ = handle.join();
+        }
+      }
+    }
+  }
 }
 
 impl StdioControlChannel {
-  /// Emits `MPCTL1\n` on stdout immediately and attaches stdio pipe pump threads.
+  /// Emits `MPCTL1\n` on stdout immediately and initializes the stdio control channel.
   pub fn stdio(remote: PeerEndpoint) -> Result<Self> {
-    Self::from_pipes(remote, Box::new(io::stdin()), Box::new(io::stdout()))
+    #[cfg(unix)]
+    {
+      let mut out = std_io::stdout();
+      out.write_all(CTL_PRELUDE)?;
+      out.flush()?;
+      Ok(Self {
+        remote,
+        backend: StdioBackend::AsyncUnix {
+          close: AbortSource::new(),
+          rx: Mutex::new(UnixStdioRx {
+            stash: Vec::with_capacity(4096),
+            pollable: None,
+          }),
+          tx: Mutex::new(UnixStdioTx { pollable: None }),
+        },
+      })
+    }
+    #[cfg(not(unix))]
+    {
+      Self::from_pipes(remote, Box::new(io::stdin()), Box::new(io::stdout()))
+    }
   }
 
   /// Creates a stdio control channel over caller-provided blocking read/write streams.
@@ -212,7 +509,7 @@ impl StdioControlChannel {
         loop {
           let mut len_buf = [0u8; 4];
           if let Err(err) = rd.read_exact(&mut len_buf) {
-            let mapped = if err.kind() == io::ErrorKind::UnexpectedEof {
+            let mapped = if err.kind() == ErrorKind::UnexpectedEof {
               Error::Closed
             } else {
               Error::Io(err)
@@ -229,7 +526,7 @@ impl StdioControlChannel {
           }
           let mut body = vec![0u8; len];
           if let Err(err) = rd.read_exact(&mut body) {
-            let mapped = if err.kind() == io::ErrorKind::UnexpectedEof {
+            let mapped = if err.kind() == ErrorKind::UnexpectedEof {
               Error::Closed
             } else {
               Error::Io(err)
@@ -246,7 +543,7 @@ impl StdioControlChannel {
       })?;
 
     let (out_tx, out_rx) = mpsc::bounded_async_block::<Option<Vec<u8>>>(64);
-    thread::Builder::new()
+    let tx_thread = thread::Builder::new()
       .name("mpath-ssh-stdio-tx".into())
       .spawn(move || {
         let mut wr = writer;
@@ -259,8 +556,11 @@ impl StdioControlChannel {
 
     Ok(Self {
       remote,
-      rx: Mutex::new(in_rx),
-      tx: out_tx,
+      backend: StdioBackend::Pipes {
+        rx: Mutex::new(in_rx),
+        tx: RefCell::new(Some(out_tx)),
+        tx_thread: RefCell::new(Some(tx_thread)),
+      },
     })
   }
 }
@@ -272,21 +572,66 @@ impl ControlChannel for StdioControlChannel {
 
   async fn send(&self, msg: &ControlMsg) -> mpath_ctl::Result<()> {
     let framed = encode_ctl_frame(msg)?;
-    self
-      .tx
-      .send(Some(framed))
-      .await
-      .map_err(|_| to_ctl_err(Error::Closed))
+    match &self.backend {
+      #[cfg(unix)]
+      StdioBackend::AsyncUnix { close, tx, .. } => {
+        let mut guard = tx.lock().await;
+        guard.write_all(close, framed).await.map_err(to_ctl_err)
+      }
+      StdioBackend::Pipes { tx, .. } => {
+        let sender = tx
+          .borrow()
+          .clone()
+          .ok_or_else(|| to_ctl_err(Error::Closed))?;
+        sender
+          .send(Some(framed))
+          .await
+          .map_err(|_| to_ctl_err(Error::Closed))
+      }
+    }
   }
 
   async fn recv(&self) -> mpath_ctl::Result<ControlMsg> {
-    let guard = self.rx.lock().await;
-    let res = guard.recv().await.map_err(|_| to_ctl_err(Error::Closed))?;
-    res.map_err(to_ctl_err)
+    match &self.backend {
+      #[cfg(unix)]
+      StdioBackend::AsyncUnix { close, rx, .. } => {
+        let mut guard = rx.lock().await;
+        loop {
+          if let Some(msg) = decode_ctl_frame(&mut guard.stash).map_err(to_ctl_err)? {
+            return Ok(msg);
+          }
+          guard.read_more(close).await.map_err(to_ctl_err)?;
+        }
+      }
+      StdioBackend::Pipes { rx, .. } => {
+        let guard = rx.lock().await;
+        let res = guard.recv().await.map_err(|_| to_ctl_err(Error::Closed))?;
+        res.map_err(to_ctl_err)
+      }
+    }
   }
 
   async fn close(&self) -> mpath_ctl::Result<()> {
-    let _ = self.tx.send(None).await;
-    Ok(())
+    match &self.backend {
+      #[cfg(unix)]
+      StdioBackend::AsyncUnix { close, .. } => {
+        close.abort();
+        Ok(())
+      }
+      StdioBackend::Pipes { tx, tx_thread, .. } => {
+        let sender_opt = tx.borrow_mut().take();
+        if let Some(sender) = sender_opt {
+          let _ = sender.send(None).await;
+        }
+        let handle_opt = tx_thread.borrow_mut().take();
+        if let Some(handle) = handle_opt {
+          let _ = spawn_blocking(move || {
+            let _ = handle.join();
+          })
+          .await;
+        }
+        Ok(())
+      }
+    }
   }
 }

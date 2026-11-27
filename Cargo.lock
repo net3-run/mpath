@@ -1458,6 +1458,7 @@ dependencies = [
  "ctor",
  "getrandom 0.4.3",
  "hmac",
+ "libc",
  "log_init",
  "mpath-codec",
  "mpath-ctl",

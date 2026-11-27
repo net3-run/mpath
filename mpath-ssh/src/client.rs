@@ -1,26 +1,30 @@
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
+  mem::take,
   net::{IpAddr, SocketAddr, ToSocketAddrs},
-  pin::Pin,
   rc::Rc,
+  time::{Duration, Instant},
 };
 
 use qio::{
-  buf::{AsyncReadRent, WriteRentExt},
-  dns::{self, DnsCfg, Resolver, interleave_addr_li, race_connect, race_resolve},
+  dns::{
+    self, DEFAULT_CACHE_ENTRY, DnsCache, DnsCfg, Resolver, interleave_addr_li, race_connect,
+    race_resolve,
+  },
   net::{NetCore, try_current_net_core},
-  spawn_local,
+  spawn_blocking,
   sync::Notify,
-  tcp::{TcpListener, TcpStream},
+  tcp::TcpStream,
+  time::timeout,
 };
 
 use crate::{
   Error, Result,
   auth::{SshAuthConfig, authenticate},
-  config::{SshTarget, parse_jump_spec},
-  kex::perform_kex,
-  transport::{SshRx, SshRxLock, SshTransport, SshTxLock},
+  config::{SshConfigRule, SshTarget, load_ssh_config_cached_async, parse_jump_spec},
+  kex::{SSH_MSG_KEXINIT, build_kex_init, perform_kex, perform_rekey},
+  transport::{RekeyState, SshByteStream, SshRx, SshRxLock, SshTransport, SshTxLock},
   wire::{SshBuf, SshReader},
 };
 
@@ -46,6 +50,57 @@ const INIT_WINDOW_BYTE: u32 = 2 * 1024 * 1024;
 const WINDOW_REPLENISH_AT: u32 = 1024 * 1024;
 const MAX_PACKET_BYTE: u32 = 32 * 1024;
 const MAX_STDERR_LEN: usize = 16 * 1024;
+const MAX_JUMP_HOP: usize = 8;
+const DNS_CFG_TTL: Duration = Duration::from_secs(30);
+
+struct CachedDns {
+  loaded_at: Instant,
+  cfg: DnsCfg,
+  cache: Rc<DnsCache>,
+}
+
+thread_local! {
+  static DNS_STATE_CACHE: RefCell<Option<CachedDns>> = const { RefCell::new(None) };
+}
+
+async fn load_cached_dns(core: &NetCore) -> Result<Resolver> {
+  let cached = DNS_STATE_CACHE.with(|cell| {
+    let borrow = cell.borrow();
+    borrow.as_ref().and_then(|c| {
+      (c.loaded_at.elapsed() < DNS_CFG_TTL).then(|| (c.cfg.clone(), Rc::clone(&c.cache)))
+    })
+  });
+  let (cfg, cache) = match cached {
+    Some(pair) => pair,
+    None => {
+      let cfg = spawn_blocking(|| {
+        let mut c = DnsCfg::new();
+        dns::load_system_cfg(&mut c);
+        c
+      })
+      .await?;
+      let cache = DNS_STATE_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let cache = slot
+          .as_ref()
+          .map(|c| Rc::clone(&c.cache))
+          .unwrap_or_else(|| DnsCache::new(DEFAULT_CACHE_ENTRY));
+        *slot = Some(CachedDns {
+          loaded_at: Instant::now(),
+          cfg: cfg.clone(),
+          cache: Rc::clone(&cache),
+        });
+        cache
+      });
+      (cfg, cache)
+    }
+  };
+  Ok(Resolver::with_cache(core.clone(), cfg, cache))
+}
+
+async fn with_timeout<T>(dur: Duration, fut: impl Future<Output = Result<T>>) -> Result<T> {
+  timeout(dur, fut).await.map_err(|_| Error::Timeout)?
+}
 
 /// Opens a TCP stream to `host:port`, resolving names through the qio DNS layer.
 ///
@@ -65,11 +120,9 @@ async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream> {
   }
 }
 
-/// Resolves `host` with the qio resolver and races the interleaved addresses.
+/// Resolves `host` with the cached qio resolver and races the interleaved addresses.
 async fn connect_resolved(core: &NetCore, host: &str, port: u16) -> Result<TcpStream> {
-  let mut cfg = DnsCfg::new();
-  dns::load_system_cfg(&mut cfg);
-  let resolver = Resolver::new(core.clone(), cfg);
+  let resolver = load_cached_dns(core).await?;
   let (v6_li, v4_li) = race_resolve(&resolver, host).await?;
   let addr_li = interleave_addr_li(&v6_li, &v4_li, port);
   if addr_li.is_empty() {
@@ -89,7 +142,7 @@ async fn connect_resolved(core: &NetCore, host: &str, port: u16) -> Result<TcpSt
 /// Resolves `host` with the blocking system resolver and dials each address.
 async fn connect_system(core: &NetCore, host: &str, port: u16) -> Result<TcpStream> {
   let query_host = host.to_string();
-  let addr_li = qio::spawn_blocking(move || {
+  let addr_li = spawn_blocking(move || {
     (query_host.as_str(), port)
       .to_socket_addrs()
       .map(|it| it.collect::<Vec<_>>())
@@ -110,76 +163,76 @@ async fn connect_system(core: &NetCore, host: &str, port: u16) -> Result<TcpStre
   }
 }
 
-/// Authenticated `qio` SSHv2 client capable of opening exec channels.
+fn build_jump_chain(target: &SshTarget, rule_li: &[SshConfigRule]) -> Result<Vec<SshTarget>> {
+  let mut pending = vec![(target.clone(), 0usize)];
+  let mut chain = Vec::new();
+  while let Some((mut cur, depth)) = pending.pop() {
+    if cur.proxy_jump_li.is_empty() {
+      chain.push(cur);
+      continue;
+    }
+    if depth >= MAX_JUMP_HOP || chain.len() + pending.len() > MAX_JUMP_HOP * 2 {
+      return Err(Error::Config(format!(
+        "ssh ProxyJump chain exceeded {MAX_JUMP_HOP} hops"
+      )));
+    }
+    let jump_li = take(&mut cur.proxy_jump_li);
+    let policy = cur.host_key_policy;
+    pending.push((cur, depth));
+    for hop_spec in jump_li.into_iter().rev() {
+      let (h_user, h_host, h_port) = parse_jump_spec(&hop_spec);
+      let hop_target = SshTarget::resolve_with_rules(
+        &h_host,
+        h_user.as_deref(),
+        h_port,
+        None,
+        Some(policy),
+        rule_li,
+      );
+      pending.push((hop_target, depth + 1));
+    }
+  }
+  Ok(chain)
+}
+
+/// Authenticated `qio` SSHv2 client capable of opening exec and forwarding channels.
 pub struct SshClient {
   rx: SshRxLock,
   tx: SshTxLock,
   remote_ip: IpAddr,
+  rekey: Rc<RefCell<RekeyState>>,
+  io_timeout: Duration,
   next_chan_id: Cell<u32>,
 }
 
 impl SshClient {
-  /// Connects over `qio::tcp::TcpStream` (honoring any `ProxyJump` hops), completes KEX/host-key check,
-  /// and authenticates.
+  /// Connects over `qio::tcp::TcpStream` (honoring any `ProxyJump` hops iteratively over
+  /// zero-loopback `"direct-tcpip"` channels), completes KEX/host-key check, and authenticates.
   pub async fn connect(target: &SshTarget, auth: &SshAuthConfig) -> Result<Self> {
-    Self::connect_with_depth(target, auth, 0).await
-  }
+    let io_timeout = auth.effective_timeout();
+    let chain = if target.proxy_jump_li.is_empty() {
+      vec![target.clone()]
+    } else {
+      let rule_li = load_ssh_config_cached_async().await;
+      build_jump_chain(target, &rule_li)?
+    };
+    let mut hop_iter = chain.into_iter();
+    let first = hop_iter
+      .next()
+      .ok_or_else(|| Error::Config("empty SSH target chain".into()))?;
+    let stream = with_timeout(io_timeout, connect_tcp(&first.hostname, first.port)).await?;
+    let mut cur = Self::connect_stream(stream, &first, auth).await?;
 
-  fn connect_with_depth<'a>(
-    target: &'a SshTarget,
-    auth: &'a SshAuthConfig,
-    depth: usize,
-  ) -> Pin<Box<dyn Future<Output = Result<Self>> + 'a>> {
-    Box::pin(async move {
-      if depth > 8 {
-        return Err(Error::Config("ssh ProxyJump chain exceeded 8 hops".into()));
-      }
-      if target.proxy_jump_li.is_empty() {
-        let stream = connect_tcp(&target.hostname, target.port).await?;
-        return Self::connect_stream(stream, target, auth).await;
-      }
-
-      let mut jump_iter = target.proxy_jump_li.iter();
-      let first_spec = jump_iter
-        .next()
-        .ok_or_else(|| Error::Config("empty ProxyJump list".into()))?;
-      let (j_user, j_host, j_port) = parse_jump_spec(first_spec);
-      let first_target = SshTarget::resolve(
-        &j_host,
-        j_user.as_deref(),
-        j_port,
-        None,
-        Some(target.host_key_policy),
-      );
-      let mut cur_jump = Rc::new(Self::connect_with_depth(&first_target, auth, depth + 1).await?);
-
-      for hop_spec in jump_iter {
-        let (h_user, h_host, h_port) = parse_jump_spec(hop_spec);
-        let hop_target = SshTarget::resolve(
-          &h_host,
-          h_user.as_deref(),
-          h_port,
-          None,
-          Some(target.host_key_policy),
-        );
-        let stream =
-          bridge_direct_tcpip(Rc::clone(&cur_jump), &hop_target.hostname, hop_target.port).await?;
-        let peer_ip = hop_target
-          .hostname
-          .parse::<IpAddr>()
-          .unwrap_or_else(|_| cur_jump.remote_ip());
-        cur_jump =
-          Rc::new(Self::connect_stream_with_peer_ip(stream, peer_ip, &hop_target, auth).await?);
-      }
-
-      let target_stream =
-        bridge_direct_tcpip(Rc::clone(&cur_jump), &target.hostname, target.port).await?;
-      let peer_ip = target
+    for hop in hop_iter {
+      let direct =
+        with_timeout(io_timeout, cur.open_direct_tcpip(&hop.hostname, hop.port)).await?;
+      let peer_ip = hop
         .hostname
         .parse::<IpAddr>()
-        .unwrap_or_else(|_| cur_jump.remote_ip());
-      Self::connect_stream_with_peer_ip(target_stream, peer_ip, target, auth).await
-    })
+        .unwrap_or_else(|_| cur.remote_ip());
+      cur = Self::connect_direct(direct, peer_ip, &hop, auth).await?;
+    }
+    Ok(cur)
   }
 
   /// Handshakes over an already-connected `qio::tcp::TcpStream`.
@@ -188,13 +241,17 @@ impl SshClient {
     target: &SshTarget,
     auth: &SshAuthConfig,
   ) -> Result<Self> {
-    let mut transport = SshTransport::new(stream)?;
-    Self::finish_handshake(&mut transport, target, auth).await?;
-    let (rx, tx, remote_ip, _session_id) = transport.split();
+    let io_timeout = auth.effective_timeout();
+    let mut transport =
+      SshTransport::new(stream, auth.effective_rekey_byte_limit(), io_timeout)?;
+    Self::finish_handshake(&mut transport, target, auth, io_timeout).await?;
+    let (rx, tx, remote_ip, rekey) = transport.split();
     Ok(Self {
       rx,
       tx,
       remote_ip,
+      rekey,
+      io_timeout,
       next_chan_id: Cell::new(0),
     })
   }
@@ -206,13 +263,46 @@ impl SshClient {
     target: &SshTarget,
     auth: &SshAuthConfig,
   ) -> Result<Self> {
-    let mut transport = SshTransport::new_with_peer_ip(stream, peer_ip);
-    Self::finish_handshake(&mut transport, target, auth).await?;
-    let (rx, tx, remote_ip, _session_id) = transport.split();
+    let io_timeout = auth.effective_timeout();
+    let mut transport = SshTransport::from_stream(
+      SshByteStream::Tcp(stream),
+      peer_ip,
+      auth.effective_rekey_byte_limit(),
+      io_timeout,
+    );
+    Self::finish_handshake(&mut transport, target, auth, io_timeout).await?;
+    let (rx, tx, remote_ip, rekey) = transport.split();
     Ok(Self {
       rx,
       tx,
       remote_ip,
+      rekey,
+      io_timeout,
+      next_chan_id: Cell::new(0),
+    })
+  }
+
+  async fn connect_direct(
+    chan: SshExecChannel,
+    peer_ip: IpAddr,
+    target: &SshTarget,
+    auth: &SshAuthConfig,
+  ) -> Result<Self> {
+    let io_timeout = auth.effective_timeout();
+    let mut transport = SshTransport::from_stream(
+      SshByteStream::Direct(chan),
+      peer_ip,
+      auth.effective_rekey_byte_limit(),
+      io_timeout,
+    );
+    Self::finish_handshake(&mut transport, target, auth, io_timeout).await?;
+    let (rx, tx, remote_ip, rekey) = transport.split();
+    Ok(Self {
+      rx,
+      tx,
+      remote_ip,
+      rekey,
+      io_timeout,
       next_chan_id: Cell::new(0),
     })
   }
@@ -221,71 +311,87 @@ impl SshClient {
     transport: &mut SshTransport,
     target: &SshTarget,
     auth: &SshAuthConfig,
+    io_timeout: Duration,
   ) -> Result<()> {
-    perform_kex(transport, target).await?;
-    authenticate(transport, target, auth).await
+    with_timeout(io_timeout, async {
+      perform_kex(transport, target).await?;
+      authenticate(transport, target, auth).await
+    })
+    .await
   }
 
-  /// Opens an RFC 4254 §7.2 `"direct-tcpip"` forwarding channel towards `dst_host:dst_port`.
-  pub async fn open_direct_tcpip(&self, dst_host: &str, dst_port: u16) -> Result<SshExecChannel> {
+  /// Number of RFC 4253 session key re-exchanges completed on this connection.
+  #[must_use]
+  pub fn rekey_cnt(&self) -> u32 {
+    self.rekey.borrow().rekey_cnt
+  }
+
+  async fn open_channel_common(
+    &self,
+    chan_type: &str,
+    dst_opt: Option<(&str, u16)>,
+    reject_desc: &str,
+  ) -> Result<(u32, u32, u32, u32)> {
+    maybe_rekey_before_send(&self.rx, &self.tx, &self.rekey).await?;
     let local_id = self.next_chan_id.get();
     self.next_chan_id.set(local_id.wrapping_add(1));
     let mut open = SshBuf::with_msg(SSH_MSG_CHANNEL_OPEN);
-    open.str("direct-tcpip");
+    open.str(chan_type);
     open.u32(local_id);
     open.u32(INIT_WINDOW_BYTE);
     open.u32(MAX_PACKET_BYTE);
-    open.str(dst_host);
-    open.u32(u32::from(dst_port));
-    open.str("127.0.0.1");
-    open.u32(0);
-    {
-      let mut tx = self.tx.lock().await;
-      tx.send_packet(open.as_slice()).await?;
+    if let Some((dst_host, dst_port)) = dst_opt {
+      open.str(dst_host);
+      open.u32(u32::from(dst_port));
+      open.str("127.0.0.1");
+      open.u32(0);
     }
-
-    let (remote_id, remote_win, remote_max_pkt) = loop {
-      let pkt = recv_non_conn_packet(&self.rx, &self.tx).await?;
-      match pkt.first().copied() {
-        Some(SSH_MSG_CHANNEL_OPEN_CONFIRMATION) => {
-          let mut r = SshReader::new(&pkt[1..]);
-          let rec_id = r.u32()?;
-          if rec_id != local_id {
-            continue;
-          }
-          let sender_id = r.u32()?;
-          let init_win = r.u32()?;
-          let max_pkt = r.u32()?;
-          break (sender_id, init_win, max_pkt.max(1024));
-        }
-        Some(SSH_MSG_CHANNEL_OPEN_FAILURE) => {
-          let mut r = SshReader::new(&pkt[1..]);
-          let rec_id = r.u32()?;
-          if rec_id != local_id {
-            continue;
-          }
-          let code = r.u32()?;
-          let desc = r.str().unwrap_or("direct-tcpip rejected").to_string();
-          return Err(Error::ChannelRejected { code, desc });
-        }
-        _ => continue,
+    with_timeout(self.io_timeout, async {
+      {
+        let mut tx = self.tx.lock().await;
+        tx.send_packet(open.as_slice()).await?;
       }
-    };
+      loop {
+        let pkt = recv_non_conn_packet(&self.rx, &self.tx).await?;
+        match pkt.first().copied() {
+          Some(SSH_MSG_CHANNEL_OPEN_CONFIRMATION) => {
+            let mut r = SshReader::new(&pkt[1..]);
+            if r.u32()? != local_id {
+              continue;
+            }
+            let sender_id = r.u32()?;
+            let init_win = r.u32()?;
+            let max_pkt = r.u32()?;
+            return Ok((local_id, sender_id, init_win, max_pkt.max(1024)));
+          }
+          Some(SSH_MSG_CHANNEL_OPEN_FAILURE) => {
+            let mut r = SshReader::new(&pkt[1..]);
+            if r.u32()? != local_id {
+              continue;
+            }
+            let code = r.u32()?;
+            let desc = r.str().unwrap_or(reject_desc).to_string();
+            return Err(Error::ChannelRejected { code, desc });
+          }
+          _ => continue,
+        }
+      }
+    })
+    .await
+  }
 
-    let state = Rc::new(RefCell::new(ChanState {
-      remote_win,
-      eof: false,
-      closed: false,
-      sent_eof: false,
-      sent_close: false,
-      exit_status: None,
-      stderr: String::new(),
-      rx_buf: VecDeque::new(),
-      win_notify: Rc::new(Notify::new()),
-    }));
+  fn build_channel_pair(
+    &self,
+    local_id: u32,
+    remote_id: u32,
+    remote_win: u32,
+    remote_max_pkt: u32,
+    state: Rc<RefCell<ChanState>>,
+  ) -> (SshExecReader, SshExecWriter) {
     let reader = SshExecReader {
       rx: self.rx.clone(),
       tx: self.tx.clone(),
+      rekey: Rc::clone(&self.rekey),
       remote_ip: self.remote_ip,
       local_id,
       remote_id,
@@ -295,11 +401,24 @@ impl SshClient {
     let writer = SshExecWriter {
       rx: self.rx.clone(),
       tx: self.tx.clone(),
+      rekey: Rc::clone(&self.rekey),
       local_id,
       remote_id,
       remote_max_pkt,
       state,
     };
+    let _ = remote_win;
+    (reader, writer)
+  }
+
+  /// Opens an RFC 4254 §7.2 `"direct-tcpip"` forwarding channel towards `dst_host:dst_port`.
+  pub async fn open_direct_tcpip(&self, dst_host: &str, dst_port: u16) -> Result<SshExecChannel> {
+    let (local_id, remote_id, remote_win, remote_max_pkt) = self
+      .open_channel_common("direct-tcpip", Some((dst_host, dst_port)), "direct-tcpip rejected")
+      .await?;
+    let state = Rc::new(RefCell::new(ChanState::new(remote_win)));
+    let (reader, writer) =
+      self.build_channel_pair(local_id, remote_id, remote_win, remote_max_pkt, state);
     Ok(SshExecChannel { reader, writer })
   }
 
@@ -311,116 +430,59 @@ impl SshClient {
 
   /// Opens an RFC 4254 `"session"` channel and executes `command` non-interactively via `"exec"`.
   pub async fn exec(&self, command: &str) -> Result<SshExecChannel> {
-    let local_id = self.next_chan_id.get();
-    self.next_chan_id.set(local_id.wrapping_add(1));
-    let mut open = SshBuf::with_msg(SSH_MSG_CHANNEL_OPEN);
-    open.str("session");
-    open.u32(local_id);
-    open.u32(INIT_WINDOW_BYTE);
-    open.u32(MAX_PACKET_BYTE);
-    {
-      let mut tx = self.tx.lock().await;
-      tx.send_packet(open.as_slice()).await?;
-    }
+    let (local_id, remote_id, remote_win, remote_max_pkt) = self
+      .open_channel_common("session", None, "channel open rejected")
+      .await?;
 
-    let (remote_id, remote_win, remote_max_pkt) = loop {
-      let pkt = recv_non_conn_packet(&self.rx, &self.tx).await?;
-      match pkt.first().copied() {
-        Some(SSH_MSG_CHANNEL_OPEN_CONFIRMATION) => {
-          let mut r = SshReader::new(&pkt[1..]);
-          let rec_id = r.u32()?;
-          if rec_id != local_id {
-            continue;
-          }
-          let sender_id = r.u32()?;
-          let init_win = r.u32()?;
-          let max_pkt = r.u32()?;
-          break (sender_id, init_win, max_pkt.max(1024));
-        }
-        Some(SSH_MSG_CHANNEL_OPEN_FAILURE) => {
-          let mut r = SshReader::new(&pkt[1..]);
-          let rec_id = r.u32()?;
-          if rec_id != local_id {
-            continue;
-          }
-          let code = r.u32()?;
-          let desc = r.str().unwrap_or("channel open rejected").to_string();
-          return Err(Error::ChannelRejected { code, desc });
-        }
-        _ => continue,
+    let state = Rc::new(RefCell::new(ChanState::new(remote_win)));
+    with_timeout(self.io_timeout, async {
+      maybe_rekey_before_send(&self.rx, &self.tx, &self.rekey).await?;
+      let mut exec_req = SshBuf::with_msg(SSH_MSG_CHANNEL_REQUEST);
+      exec_req.u32(remote_id);
+      exec_req.str("exec");
+      exec_req.bool(true);
+      exec_req.str(command);
+      {
+        let mut tx = self.tx.lock().await;
+        tx.send_packet(exec_req.as_slice()).await?;
       }
-    };
-
-    let mut exec_req = SshBuf::with_msg(SSH_MSG_CHANNEL_REQUEST);
-    exec_req.u32(remote_id);
-    exec_req.str("exec");
-    exec_req.bool(true);
-    exec_req.str(command);
-    {
-      let mut tx = self.tx.lock().await;
-      tx.send_packet(exec_req.as_slice()).await?;
-    }
-
-    let state = Rc::new(RefCell::new(ChanState {
-      remote_win,
-      eof: false,
-      closed: false,
-      sent_eof: false,
-      sent_close: false,
-      exit_status: None,
-      stderr: String::new(),
-      rx_buf: VecDeque::new(),
-      win_notify: Rc::new(Notify::new()),
-    }));
-
-    loop {
-      let pkt = recv_non_conn_packet(&self.rx, &self.tx).await?;
-      match pkt.first().copied() {
-        Some(SSH_MSG_CHANNEL_SUCCESS) => {
-          let mut r = SshReader::new(&pkt[1..]);
-          if r.u32()? == local_id {
-            break;
+      loop {
+        let pkt = recv_non_conn_packet(&self.rx, &self.tx).await?;
+        match pkt.first().copied() {
+          Some(SSH_MSG_CHANNEL_SUCCESS) => {
+            let mut r = SshReader::new(&pkt[1..]);
+            if r.u32()? == local_id {
+              break;
+            }
           }
-        }
-        Some(SSH_MSG_CHANNEL_FAILURE) => {
-          let mut r = SshReader::new(&pkt[1..]);
-          if r.u32()? == local_id {
-            return Err(Error::Protocol(format!(
-              "remote ssh server rejected exec request for '{command}'"
-            )));
+          Some(SSH_MSG_CHANNEL_FAILURE) => {
+            let mut r = SshReader::new(&pkt[1..]);
+            if r.u32()? == local_id {
+              return Err(Error::Protocol(format!(
+                "remote ssh server rejected exec request for '{command}'"
+              )));
+            }
           }
-        }
-        _ => {
-          if let Some(data) =
-            dispatch_channel_pkt(&pkt, local_id, remote_id, &self.tx, &state).await?
-            && !data.is_empty()
-          {
-            state.borrow_mut().rx_buf.push_back(data);
-          }
-          if state.borrow().closed {
-            break;
+          _ => {
+            if let Some(data) =
+              dispatch_channel_pkt(&pkt, local_id, remote_id, &self.tx, &self.rekey, &state)
+                .await?
+              && !data.is_empty()
+            {
+              state.borrow_mut().rx_buf.push_back(data);
+            }
+            if state.borrow().closed {
+              break;
+            }
           }
         }
       }
-    }
+      Ok(())
+    })
+    .await?;
 
-    let reader = SshExecReader {
-      rx: self.rx.clone(),
-      tx: self.tx.clone(),
-      remote_ip: self.remote_ip,
-      local_id,
-      remote_id,
-      local_win: INIT_WINDOW_BYTE,
-      state: Rc::clone(&state),
-    };
-    let mut writer = SshExecWriter {
-      rx: self.rx.clone(),
-      tx: self.tx.clone(),
-      local_id,
-      remote_id,
-      remote_max_pkt,
-      state,
-    };
+    let (reader, mut writer) =
+      self.build_channel_pair(local_id, remote_id, remote_win, remote_max_pkt, state);
     if writer.state.borrow().closed {
       let _ = writer.close().await;
     }
@@ -441,23 +503,45 @@ struct ChanState {
 }
 
 impl ChanState {
+  fn new(remote_win: u32) -> Self {
+    Self {
+      remote_win,
+      eof: false,
+      closed: false,
+      sent_eof: false,
+      sent_close: false,
+      exit_status: None,
+      stderr: String::new(),
+      rx_buf: VecDeque::new(),
+      win_notify: Rc::new(Notify::new()),
+    }
+  }
+
   fn wake_writers(&self) {
     self.win_notify.notify_waiter_li();
   }
 }
 
-struct WakeWritersOnDrop(Rc<RefCell<ChanState>>);
+struct WakeWritersOnDrop {
+  state: Rc<RefCell<ChanState>>,
+  rekey: Rc<RefCell<RekeyState>>,
+}
 
 impl Drop for WakeWritersOnDrop {
   fn drop(&mut self) {
-    self.0.borrow().wake_writers();
+    self.state.borrow().wake_writers();
+    let st = self.rekey.borrow();
+    if st.in_progress {
+      st.done_notify.notify_waiter_li();
+    }
   }
 }
 
-/// Receive half of an open SSH `"exec"` session channel.
+/// Receive half of an open SSH `"exec"` or `"direct-tcpip"` channel.
 pub(crate) struct SshExecReader {
   rx: SshRxLock,
   tx: SshTxLock,
+  rekey: Rc<RefCell<RekeyState>>,
   remote_ip: IpAddr,
   local_id: u32,
   remote_id: u32,
@@ -465,10 +549,11 @@ pub(crate) struct SshExecReader {
   state: Rc<RefCell<ChanState>>,
 }
 
-/// Transmit half of an open SSH `"exec"` session channel.
+/// Transmit half of an open SSH `"exec"` or `"direct-tcpip"` channel.
 pub(crate) struct SshExecWriter {
   rx: SshRxLock,
   tx: SshTxLock,
+  rekey: Rc<RefCell<RekeyState>>,
   local_id: u32,
   remote_id: u32,
   remote_max_pkt: u32,
@@ -480,6 +565,9 @@ impl SshExecReader {
     let n32 = u32::try_from(len).unwrap_or(0);
     self.local_win = self.local_win.saturating_sub(n32);
     if self.local_win < WINDOW_REPLENISH_AT {
+      if self.rekey.borrow().in_progress {
+        return Ok(());
+      }
       let add = INIT_WINDOW_BYTE.saturating_sub(self.local_win);
       self.local_win = self.local_win.saturating_add(add);
       let mut adj = SshBuf::with_msg(SSH_MSG_CHANNEL_WINDOW_ADJUST);
@@ -493,7 +581,10 @@ impl SshExecReader {
 
   /// Reads the next chunk of remote stdout, returning `None` on EOF/close.
   pub(crate) async fn read_stdout_chunk(&mut self) -> Result<Option<Vec<u8>>> {
-    let _wake = WakeWritersOnDrop(Rc::clone(&self.state));
+    let _wake = WakeWritersOnDrop {
+      state: Rc::clone(&self.state),
+      rekey: Rc::clone(&self.rekey),
+    };
     loop {
       let buffered = self.state.borrow_mut().rx_buf.pop_front();
       if let Some(buffered) = buffered {
@@ -523,8 +614,15 @@ impl SshExecReader {
         }
         recv_non_conn_packet_locked(&mut rx_guard, &self.tx).await?
       };
-      if let Some(data) =
-        dispatch_channel_pkt(&pkt, self.local_id, self.remote_id, &self.tx, &self.state).await?
+      if let Some(data) = dispatch_channel_pkt(
+        &pkt,
+        self.local_id,
+        self.remote_id,
+        &self.tx,
+        &self.rekey,
+        &self.state,
+      )
+      .await?
       {
         self.credit_local_win(data.len()).await?;
         if !data.is_empty() {
@@ -536,7 +634,10 @@ impl SshExecReader {
 
   /// Polls remaining control packets briefly to capture trailing `exit-status` after EOF.
   pub(crate) async fn finish_exit_status(&mut self) -> Option<u32> {
-    let _wake = WakeWritersOnDrop(Rc::clone(&self.state));
+    let _wake = WakeWritersOnDrop {
+      state: Rc::clone(&self.state),
+      rekey: Rc::clone(&self.rekey),
+    };
     loop {
       let (closed, exit_status) = {
         let st = self.state.borrow();
@@ -559,9 +660,16 @@ impl SshExecReader {
         };
         pkt
       };
-      if dispatch_channel_pkt(&pkt, self.local_id, self.remote_id, &self.tx, &self.state)
-        .await
-        .is_err()
+      if dispatch_channel_pkt(
+        &pkt,
+        self.local_id,
+        self.remote_id,
+        &self.tx,
+        &self.rekey,
+        &self.state,
+      )
+      .await
+      .is_err()
       {
         break;
       }
@@ -597,8 +705,15 @@ impl SshExecWriter {
         if let Ok(mut rx_guard) = self.rx.try_lock() {
           let pkt = recv_non_conn_packet_locked(&mut rx_guard, &self.tx).await?;
           drop(rx_guard);
-          if let Some(early_data) =
-            dispatch_channel_pkt(&pkt, self.local_id, self.remote_id, &self.tx, &self.state).await?
+          if let Some(early_data) = dispatch_channel_pkt(
+            &pkt,
+            self.local_id,
+            self.remote_id,
+            &self.tx,
+            &self.rekey,
+            &self.state,
+          )
+          .await?
             && !early_data.is_empty()
           {
             self.state.borrow_mut().rx_buf.push_back(early_data);
@@ -615,6 +730,7 @@ impl SshExecWriter {
         }
       }
 
+      maybe_rekey_before_send(&self.rx, &self.tx, &self.rekey).await?;
       let remote_win = self.state.borrow().remote_win;
       let allow = usize::try_from(remote_win.min(self.remote_max_pkt)).unwrap_or(1024);
       let chunk_len = allow.min(data.len() - off);
@@ -643,6 +759,7 @@ impl SshExecWriter {
       }
       st.sent_eof = true;
     }
+    maybe_rekey_before_send(&self.rx, &self.tx, &self.rekey).await?;
     let mut msg = SshBuf::with_msg(SSH_MSG_CHANNEL_EOF);
     msg.u32(self.remote_id);
     let mut tx = self.tx.lock().await;
@@ -658,6 +775,7 @@ impl SshExecWriter {
       }
       st.sent_close = true;
     }
+    maybe_rekey_before_send(&self.rx, &self.tx, &self.rekey).await?;
     let mut msg = SshBuf::with_msg(SSH_MSG_CHANNEL_CLOSE);
     msg.u32(self.remote_id);
     let mut tx = self.tx.lock().await;
@@ -665,7 +783,7 @@ impl SshExecWriter {
   }
 }
 
-/// Bidirectional stream over an open SSH `"exec"` session channel.
+/// Bidirectional stream over an open SSH `"exec"` or `"direct-tcpip"` channel.
 pub struct SshExecChannel {
   reader: SshExecReader,
   writer: SshExecWriter,
@@ -717,55 +835,75 @@ impl SshExecChannel {
   }
 }
 
-async fn bridge_direct_tcpip(
-  jump: Rc<SshClient>,
-  dst_host: &str,
-  dst_port: u16,
-) -> Result<TcpStream> {
-  let core = try_current_net_core()
-    .ok_or_else(|| Error::Protocol("ProxyJump requires a qio Runtime".into()))?;
-  let direct_chan = jump.open_direct_tcpip(dst_host, dst_port).await?;
-  let listener = TcpListener::bind(core.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))?;
-  let bridge_addr = listener.local_addr()?;
-  let (mut chan_rd, mut chan_wr) = direct_chan.split();
-  spawn_local(async move {
-    let Ok((srv_stream, _)) = listener.accept().await else {
-      return;
-    };
-    let _ = srv_stream.set_nodelay(true);
-    let (mut tcp_rd, mut tcp_wr) = srv_stream.into_split();
-    let t_tx = spawn_local(async move {
-      let mut buf = vec![0u8; 16 * 1024];
-      loop {
-        let (res, b) = AsyncReadRent::read(&mut tcp_rd, buf).await;
-        buf = b;
-        let Ok(n) = res else {
-          break;
-        };
-        if n == 0 {
-          let _ = chan_wr.send_eof().await;
-          break;
+async fn maybe_rekey_before_send(
+  rx: &SshRxLock,
+  tx: &SshTxLock,
+  rekey: &Rc<RefCell<RekeyState>>,
+) -> Result<()> {
+  {
+    let st = rekey.borrow();
+    if st.failed {
+      return Err(Error::Closed);
+    }
+    if !st.in_progress && !st.needs_rekey() {
+      return Ok(());
+    }
+  }
+
+  if !rekey.borrow().in_progress {
+    if let Ok(mut rx_guard) = rx.try_lock() {
+      let mut tx_guard = tx.lock().await;
+      let run = {
+        let st = rekey.borrow();
+        if st.failed {
+          return Err(Error::Closed);
         }
-        if chan_wr.write_stdin(&buf[..n]).await.is_err() {
-          break;
-        }
+        !st.in_progress && st.needs_rekey()
+      };
+      if run {
+        return perform_rekey(&mut rx_guard, &mut tx_guard, None).await;
       }
-      let _ = chan_wr.close().await;
-    });
-    let t_rx = spawn_local(async move {
-      while let Ok(Some(chunk)) = chan_rd.read_stdout_chunk().await {
-        let (res, _) = tcp_wr.write_all(chunk).await;
-        if res.is_err() {
-          break;
+    } else {
+      let mut tx_guard = tx.lock().await;
+      let send_kex = {
+        let mut st = rekey.borrow_mut();
+        if st.failed {
+          return Err(Error::Closed);
         }
+        if !st.in_progress && st.needs_rekey() {
+          let client_kex = build_kex_init()?;
+          st.pending_client_kex = Some(client_kex.clone());
+          st.in_progress = true;
+          Some(client_kex)
+        } else {
+          None
+        }
+      };
+      if let Some(pkt) = send_kex {
+        tx_guard.send_packet(&pkt).await?;
       }
-    });
-    let _ = t_tx.await;
-    let _ = t_rx.await;
-    drop(jump);
-  })
-  .detach();
-  Ok(TcpStream::connect(core, bridge_addr).await?)
+    }
+  }
+
+  while rekey.borrow().in_progress {
+    if rekey.borrow().failed {
+      return Err(Error::Closed);
+    }
+    if let Ok(mut rx_guard) = rx.try_lock() {
+      let mut tx_guard = tx.lock().await;
+      if rekey.borrow().in_progress {
+        perform_rekey(&mut rx_guard, &mut tx_guard, None).await?;
+      }
+      break;
+    }
+    let notify = Rc::clone(&rekey.borrow().done_notify);
+    notify.notified().await;
+  }
+
+  if rekey.borrow().failed {
+    return Err(Error::Closed);
+  }
+  Ok(())
 }
 
 async fn dispatch_channel_pkt(
@@ -773,6 +911,7 @@ async fn dispatch_channel_pkt(
   local_id: u32,
   remote_id: u32,
   tx: &SshTxLock,
+  rekey: &Rc<RefCell<RekeyState>>,
   state: &Rc<RefCell<ChanState>>,
 ) -> Result<Option<Vec<u8>>> {
   match pkt.first().copied() {
@@ -808,7 +947,7 @@ async fn dispatch_channel_pkt(
         if kind == "exit-status" && r.remaining() >= 4 {
           state.borrow_mut().exit_status = Some(r.u32()?);
         }
-        if want_reply {
+        if want_reply && !rekey.borrow().in_progress {
           let mut msg = SshBuf::with_msg(SSH_MSG_CHANNEL_FAILURE);
           msg.u32(remote_id);
           let mut tx_guard = tx.lock().await;
@@ -839,7 +978,7 @@ async fn dispatch_channel_pkt(
             true
           }
         };
-        if send_close {
+        if send_close && !rekey.borrow().in_progress {
           let mut msg = SshBuf::with_msg(SSH_MSG_CHANNEL_CLOSE);
           msg.u32(remote_id);
           let mut tx_guard = tx.lock().await;
@@ -853,20 +992,50 @@ async fn dispatch_channel_pkt(
 }
 
 async fn recv_non_conn_packet(rx: &SshRxLock, tx: &SshTxLock) -> Result<Vec<u8>> {
-  loop {
-    let pkt = {
-      let mut rx_guard = rx.lock().await;
-      rx_guard.recv_packet().await?
-    };
-    if let Some(pkt) = handle_global_ssh_pkt(pkt, tx).await? {
-      return Ok(pkt);
-    }
-  }
+  let mut rx_guard = rx.lock().await;
+  recv_non_conn_packet_locked(&mut rx_guard, tx).await
 }
 
 async fn recv_non_conn_packet_locked(rx_guard: &mut SshRx, tx: &SshTxLock) -> Result<Vec<u8>> {
   loop {
-    let pkt = rx_guard.recv_packet().await?;
+    let start_rekey = {
+      let st = rx_guard.rekey.borrow();
+      if st.failed {
+        return Err(Error::Closed);
+      }
+      !st.in_progress && rx_guard.pending_rx.is_empty() && st.needs_rekey()
+    };
+    if start_rekey {
+      let mut tx_guard = tx.lock().await;
+      perform_rekey(rx_guard, &mut tx_guard, None).await?;
+      continue;
+    }
+
+    let in_rekey = rx_guard.rekey.borrow().in_progress;
+    let pkt = if in_rekey {
+      rx_guard.recv_packet_raw().await?
+    } else {
+      rx_guard.recv_packet().await?
+    };
+
+    if pkt.first().copied() == Some(SSH_MSG_KEXINIT) {
+      let mut tx_guard = tx.lock().await;
+      perform_rekey(rx_guard, &mut tx_guard, Some(pkt)).await?;
+      continue;
+    }
+
+    if in_rekey {
+      match pkt.first().copied() {
+        Some(SSH_MSG_DISCONNECT) => return Err(Error::Closed),
+        Some(SSH_MSG_IGNORE | SSH_MSG_DEBUG | SSH_MSG_EXT_INFO) => continue,
+        Some(_) => {
+          rx_guard.pending_rx.push_back(pkt);
+          continue;
+        }
+        None => return Err(Error::Protocol("empty ssh payload".into())),
+      }
+    }
+
     if let Some(pkt) = handle_global_ssh_pkt(pkt, tx).await? {
       return Ok(pkt);
     }

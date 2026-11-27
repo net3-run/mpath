@@ -1,10 +1,11 @@
 use std::{
   fs::{self, OpenOptions},
   io::Write,
-  path::Path,
+  path::{Path, PathBuf},
 };
 
 use hmac::{Hmac, Mac};
+use qio::spawn_blocking;
 use sha1::Sha1;
 use ssh_key::{
   HashAlg, PublicKey,
@@ -40,6 +41,15 @@ impl HostKeyPolicy {
   }
 }
 
+pub(crate) struct KnownHostCheck {
+  pub(crate) host: String,
+  pub(crate) hostname: String,
+  pub(crate) port: u16,
+  pub(crate) server_key: PublicKey,
+  pub(crate) known_hosts_path: Option<PathBuf>,
+  pub(crate) policy: HostKeyPolicy,
+}
+
 /// Verifies `server_key` against `known_hosts_path` according to `policy`.
 pub fn verify_known_host(
   host: &str,
@@ -49,6 +59,23 @@ pub fn verify_known_host(
   policy: HostKeyPolicy,
 ) -> Result<()> {
   verify_known_host_pair(host, host, port, server_key, known_hosts_path, policy)
+}
+
+pub(crate) async fn verify_known_host_pair_async(req: KnownHostCheck) -> Result<()> {
+  if req.policy == HostKeyPolicy::Insecure {
+    return Ok(());
+  }
+  spawn_blocking(move || {
+    verify_known_host_pair(
+      &req.host,
+      &req.hostname,
+      req.port,
+      &req.server_key,
+      req.known_hosts_path.as_deref(),
+      req.policy,
+    )
+  })
+  .await?
 }
 
 pub(crate) fn verify_known_host_pair(

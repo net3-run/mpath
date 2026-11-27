@@ -8,11 +8,61 @@ use chacha20::{
 };
 use poly1305::{Key as PolyKey, Poly1305};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{Error, Result};
 
 const CHACHA_KEY_LEN: usize = 32;
+
+/// Keystream-backed PRNG seeded once per cipher state to avoid per-packet `getrandom` syscalls.
+struct PadRng {
+  key: [u8; 32],
+  ctr: u64,
+  buf: [u8; 64],
+  off: usize,
+}
+
+impl Drop for PadRng {
+  fn drop(&mut self) {
+    self.key.zeroize();
+    self.buf.zeroize();
+  }
+}
+
+impl PadRng {
+  fn new() -> Result<Self> {
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).map_err(|_| Error::Crypto("getrandom pad"))?;
+    Ok(Self {
+      key,
+      ctr: 0,
+      buf: [0u8; 64],
+      off: 64,
+    })
+  }
+
+  fn fill_bytes(&mut self, mut dst: &mut [u8]) {
+    while !dst.is_empty() {
+      if self.off == 64 {
+        self.buf.fill(0);
+        let mut nonce = [0u8; 12];
+        nonce[4..12].copy_from_slice(&self.ctr.to_be_bytes());
+        self.ctr = self.ctr.wrapping_add(1);
+        ChaCha20::new(
+          ChaChaKey::from_slice(&self.key),
+          ChaChaNonce::from_slice(&nonce),
+        )
+        .apply_keystream(&mut self.buf);
+        self.off = 0;
+      }
+      let avail = 64 - self.off;
+      let take = avail.min(dst.len());
+      dst[..take].copy_from_slice(&self.buf[self.off..self.off + take]);
+      self.off += take;
+      dst = &mut dst[take..];
+    }
+  }
+}
 
 /// Symmetric cipher negotiated for an SSHv2 transport direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,8 +136,13 @@ impl CipherKind {
   }
 }
 
-/// Active per-direction AEAD cipher state maintaining sequence / GCM IV state.
-pub(crate) enum CipherState {
+/// Active per-direction AEAD cipher state maintaining sequence, GCM IV, and padding PRNG state.
+pub(crate) struct CipherState {
+  inner: CipherInner,
+  pad_rng: Option<PadRng>,
+}
+
+enum CipherInner {
   None,
   ChaCha20Poly1305 {
     k2: [u8; CHACHA_KEY_LEN],
@@ -103,7 +158,7 @@ pub(crate) enum CipherState {
   },
 }
 
-impl Drop for CipherState {
+impl Drop for CipherInner {
   fn drop(&mut self) {
     match self {
       Self::None => {}
@@ -119,9 +174,17 @@ impl Drop for CipherState {
 }
 
 impl CipherState {
+  #[must_use]
+  pub(crate) const fn none() -> Self {
+    Self {
+      inner: CipherInner::None,
+      pad_rng: None,
+    }
+  }
+
   pub(crate) fn from_kex(kind: CipherKind, iv: &[u8], key: &[u8]) -> Result<Self> {
     match kind {
-      CipherKind::None => Ok(Self::None),
+      CipherKind::None => Ok(Self::none()),
       CipherKind::ChaCha20Poly1305 => {
         if key.len() < 64 {
           return Err(Error::Crypto("chacha20 key too short"));
@@ -130,7 +193,10 @@ impl CipherState {
         let mut k1 = [0u8; CHACHA_KEY_LEN];
         k2.copy_from_slice(&key[..32]);
         k1.copy_from_slice(&key[32..64]);
-        Ok(Self::ChaCha20Poly1305 { k2, k1 })
+        Ok(Self {
+          inner: CipherInner::ChaCha20Poly1305 { k2, k1 },
+          pad_rng: Some(PadRng::new()?),
+        })
       }
       CipherKind::Aes256Gcm => {
         if key.len() < 32 || iv.len() < 12 {
@@ -140,9 +206,12 @@ impl CipherState {
           Aes256Gcm::new_from_slice(&key[..32]).map_err(|_| Error::Crypto("aes256 key"))?;
         let mut v = [0u8; 12];
         v.copy_from_slice(&iv[..12]);
-        Ok(Self::Aes256Gcm {
-          cipher: Box::new(cipher),
-          iv: v,
+        Ok(Self {
+          inner: CipherInner::Aes256Gcm {
+            cipher: Box::new(cipher),
+            iv: v,
+          },
+          pad_rng: Some(PadRng::new()?),
         })
       }
       CipherKind::Aes128Gcm => {
@@ -153,9 +222,12 @@ impl CipherState {
           Aes128Gcm::new_from_slice(&key[..16]).map_err(|_| Error::Crypto("aes128 key"))?;
         let mut v = [0u8; 12];
         v.copy_from_slice(&iv[..12]);
-        Ok(Self::Aes128Gcm {
-          cipher: Box::new(cipher),
-          iv: v,
+        Ok(Self {
+          inner: CipherInner::Aes128Gcm {
+            cipher: Box::new(cipher),
+            iv: v,
+          },
+          pad_rng: Some(PadRng::new()?),
         })
       }
     }
@@ -163,21 +235,22 @@ impl CipherState {
 
   #[must_use]
   pub(crate) const fn kind(&self) -> CipherKind {
-    match self {
-      Self::None => CipherKind::None,
-      Self::ChaCha20Poly1305 { .. } => CipherKind::ChaCha20Poly1305,
-      Self::Aes256Gcm { .. } => CipherKind::Aes256Gcm,
-      Self::Aes128Gcm { .. } => CipherKind::Aes128Gcm,
+    match &self.inner {
+      CipherInner::None => CipherKind::None,
+      CipherInner::ChaCha20Poly1305 { .. } => CipherKind::ChaCha20Poly1305,
+      CipherInner::Aes256Gcm { .. } => CipherKind::Aes256Gcm,
+      CipherInner::Aes128Gcm { .. } => CipherKind::Aes128Gcm,
     }
   }
 
   /// Encrypts one padded SSH payload (`pad_len || payload || padding`) into a full wire packet.
   pub(crate) fn seal_packet(&mut self, seq: u32, payload: &[u8]) -> Result<Vec<u8>> {
-    let align = self.kind().block_size();
+    let kind = self.kind();
+    let align = kind.block_size();
     let base_len = 1 + payload.len();
     // Minimum padding length is 4, and (for AEAD encrypting only body, not 4-byte length)
     // padded body length must align cleanly. For `None`, `4 + base_len + pad` aligns to 8.
-    let unpadded = if self.kind().tag_len() == 0 {
+    let unpadded = if kind.tag_len() == 0 {
       4 + base_len
     } else {
       base_len
@@ -195,34 +268,34 @@ impl CipherState {
     let pad = pad_buf
       .get_mut(..pad_len)
       .ok_or_else(|| Error::Protocol("padding overflow".into()))?;
-    if self.kind() != CipherKind::None {
-      getrandom::fill(pad).map_err(|_| Error::Crypto("getrandom pad"))?;
+    if let Some(rng) = self.pad_rng.as_mut() {
+      rng.fill_bytes(pad);
     }
 
-    let mut packet = Vec::with_capacity(4 + body_len + self.kind().tag_len());
+    let mut packet = Vec::with_capacity(4 + body_len + kind.tag_len());
     packet.extend_from_slice(&body_u32.to_be_bytes());
     packet.push(u8::try_from(pad_len).map_err(|_| Error::Protocol("padding overflow".into()))?);
     packet.extend_from_slice(payload);
     packet.extend_from_slice(pad);
 
-    match self {
-      Self::None => Ok(packet),
-      Self::ChaCha20Poly1305 { k2, k1 } => {
+    match &mut self.inner {
+      CipherInner::None => Ok(packet),
+      CipherInner::ChaCha20Poly1305 { k2, k1 } => {
         let nonce = chacha_nonce(seq);
         let (len_bytes, body_bytes) = packet.split_at_mut(4);
         ChaCha20::new(ChaChaKey::from_slice(k1), ChaChaNonce::from_slice(&nonce))
           .apply_keystream(len_bytes);
         let mut main = ChaCha20::new(ChaChaKey::from_slice(k2), ChaChaNonce::from_slice(&nonce));
-        let mut poly_key = PolyKey::default();
-        main.apply_keystream(&mut poly_key);
+        let mut poly_raw = Zeroizing::new([0u8; 32]);
+        main.apply_keystream(poly_raw.as_mut());
         main.seek(64);
         main.apply_keystream(body_bytes);
-        let mac = Poly1305::new(&poly_key);
+        let mac = Poly1305::new(PolyKey::from_slice(poly_raw.as_ref()));
         let tag = mac.compute_unpadded(&packet);
         packet.extend_from_slice(tag.as_slice());
         Ok(packet)
       }
-      Self::Aes256Gcm { cipher, iv } => {
+      CipherInner::Aes256Gcm { cipher, iv } => {
         let nonce = *iv;
         bump_gcm_iv(iv);
         let (aad, body) = packet.split_at_mut(4);
@@ -232,7 +305,7 @@ impl CipherState {
         packet.extend_from_slice(tag.as_slice());
         Ok(packet)
       }
-      Self::Aes128Gcm { cipher, iv } => {
+      CipherInner::Aes128Gcm { cipher, iv } => {
         let nonce = *iv;
         bump_gcm_iv(iv);
         let (aad, body) = packet.split_at_mut(4);
@@ -247,9 +320,9 @@ impl CipherState {
 
   /// Decrypts the 4-byte wire length prefix without mutating key/IV state.
   pub(crate) fn peek_packet_len(&self, seq: u32, enc_len: [u8; 4]) -> Result<usize> {
-    let raw = match self {
-      Self::None | Self::Aes256Gcm { .. } | Self::Aes128Gcm { .. } => enc_len,
-      Self::ChaCha20Poly1305 { k1, .. } => {
+    let raw = match &self.inner {
+      CipherInner::None | CipherInner::Aes256Gcm { .. } | CipherInner::Aes128Gcm { .. } => enc_len,
+      CipherInner::ChaCha20Poly1305 { k1, .. } => {
         let mut len_buf = enc_len;
         let nonce = chacha_nonce(seq);
         ChaCha20::new(ChaChaKey::from_slice(k1), ChaChaNonce::from_slice(&nonce))
@@ -266,19 +339,21 @@ impl CipherState {
 
   /// Verifies authentication tag and decrypts `enc_len || body || tag`, returning unpadded payload.
   pub(crate) fn open_packet(&mut self, seq: u32, frame: &mut [u8]) -> Result<Vec<u8>> {
-    let tag_len = self.kind().tag_len();
+    let kind = self.kind();
+    let tag_len = kind.tag_len();
     if frame.len() < 4 + tag_len {
       return Err(Error::Protocol("truncated ssh frame".into()));
     }
     let body_end = frame.len() - tag_len;
-    match self {
-      Self::None => {}
-      Self::ChaCha20Poly1305 { k2, .. } => {
+    match &mut self.inner {
+      CipherInner::None => {}
+      CipherInner::ChaCha20Poly1305 { k2, .. } => {
         let nonce = chacha_nonce(seq);
         let mut main = ChaCha20::new(ChaChaKey::from_slice(k2), ChaChaNonce::from_slice(&nonce));
-        let mut poly_key = PolyKey::default();
-        main.apply_keystream(&mut poly_key);
-        let expected_tag = Poly1305::new(&poly_key).compute_unpadded(&frame[..body_end]);
+        let mut poly_raw = Zeroizing::new([0u8; 32]);
+        main.apply_keystream(poly_raw.as_mut());
+        let expected_tag =
+          Poly1305::new(PolyKey::from_slice(poly_raw.as_ref())).compute_unpadded(&frame[..body_end]);
         let actual_tag = &frame[body_end..];
         if expected_tag.as_slice().ct_eq(actual_tag).unwrap_u8() != 1 {
           return Err(Error::Crypto("chacha20-poly1305 tag mismatch"));
@@ -286,7 +361,7 @@ impl CipherState {
         main.seek(64);
         main.apply_keystream(&mut frame[4..body_end]);
       }
-      Self::Aes256Gcm { cipher, iv } => {
+      CipherInner::Aes256Gcm { cipher, iv } => {
         let nonce = *iv;
         let (msg_part, tag_part) = frame.split_at_mut(body_end);
         let (aad, body) = msg_part.split_at_mut(4);
@@ -298,7 +373,7 @@ impl CipherState {
           .map_err(|_| Error::Crypto("aes256-gcm tag mismatch"))?;
         bump_gcm_iv(iv);
       }
-      Self::Aes128Gcm { cipher, iv } => {
+      CipherInner::Aes128Gcm { cipher, iv } => {
         let nonce = *iv;
         let (msg_part, tag_part) = frame.split_at_mut(body_end);
         let (aad, body) = msg_part.split_at_mut(4);
@@ -321,7 +396,7 @@ impl CipherState {
     } else {
       body.len()
     };
-    if aligned_len % self.kind().block_size() != 0 {
+    if aligned_len % kind.block_size() != 0 {
       return Err(Error::Protocol("unaligned ssh packet length".into()));
     }
     let pad_len = usize::from(body[0]);
