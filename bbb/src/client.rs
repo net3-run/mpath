@@ -35,7 +35,7 @@ use qio::{
   Either, JoinHandle, Runtime,
   chan::{AsyncRx, MAsyncTx, mpsc},
   select, spawn_local,
-  time::timeout,
+  time::{sleep, timeout},
 };
 #[cfg(unix)]
 use qio::{
@@ -62,7 +62,10 @@ use crate::{
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 const BANNER_AFTER: Duration = Duration::from_secs(2);
-const ROAM_FIRST_WAIT: Duration = Duration::from_secs(2);
+/// Silence that starts background roaming; the UI banner keeps its own 2 s delay.
+const ROAM_SILENCE_TRIGGER: Duration = Duration::from_millis(600);
+/// Head start for UDP before the TCP simultaneous-open race joins in.
+const ROAM_TCP_RACE_DELAY: Duration = Duration::from_millis(250);
 const RECONNECT_BACKOFF_SEC_LI: &[u64] = &[2, 3, 5, 8, 10];
 const STDIN_READ_BUF: usize = 8192;
 const ACK_DELAY: Duration = Duration::from_millis(25);
@@ -682,6 +685,11 @@ impl RoamTracker {
   }
 
   fn status_banner(&mut self, silence: Duration, now: Instant) -> Option<StatusBanner> {
+    // Arm recovery as soon as the link is convincingly silent, independently of
+    // the friendlier 2 s UI banner. A dead network no longer waits 4 s.
+    if self.next_retry_at.is_none() && silence >= ROAM_SILENCE_TRIGGER {
+      self.next_retry_at = Some(now);
+    }
     if self.give_up {
       return Some(StatusBanner {
         text: RECONNECT_LOST_TEXT.to_owned(),
@@ -689,9 +697,6 @@ impl RoamTracker {
     }
     if silence < BANNER_AFTER {
       return None;
-    }
-    if self.next_retry_at.is_none() {
-      self.next_retry_at = Some(now + ROAM_FIRST_WAIT);
     }
     Some(StatusBanner {
       text: reconnect_banner_text(
@@ -799,18 +804,33 @@ async fn recover_with_candidate(
     let c = cand.borrow();
     (c.srv_udp_li.clone(), c.tcp_sa_li.clone())
   };
-  if !srv_udp_li.is_empty() {
-    let punched = roam_obfs_udp(&srv_udp_li, key, ROAM_UDP_PUNCH_TIMEOUT).await;
-    if !punched.is_empty() && !adder.add_punched_path_li(punched).is_empty() {
-      return true;
+  // UDP starts immediately; TCP joins after a short head start (Happy Eyeballs
+  // style) instead of waiting for the whole 2.5 s punch budget to expire.
+  let udp_fut = roam_obfs_udp(&srv_udp_li, key, ROAM_UDP_PUNCH_TIMEOUT);
+  let tcp_fut = async {
+    if tcp_sa_li.is_empty() {
+      return core::future::pending::<Option<_>>().await;
     }
+    sleep(ROAM_TCP_RACE_DELAY).await;
+    dial_mux_tcp_any(&tcp_sa_li, key, ROAM_TCP_DIAL_TIMEOUT)
+      .await
+      .ok()
+  };
+  match select(udp_fut, tcp_fut).await {
+    Either::Left(punched) => {
+      if !punched.is_empty() && !adder.add_punched_path_li(punched).is_empty() {
+        return true;
+      }
+      if !tcp_sa_li.is_empty()
+        && let Ok(tcp_path) = dial_mux_tcp_any(&tcp_sa_li, key, ROAM_TCP_DIAL_TIMEOUT).await
+      {
+        return adder.add_punched_path(tcp_path).is_ok();
+      }
+      false
+    }
+    Either::Right(Some(tcp_path)) => adder.add_punched_path(tcp_path).is_ok(),
+    Either::Right(None) => false,
   }
-  if !tcp_sa_li.is_empty()
-    && let Ok(tcp_path) = dial_mux_tcp_any(&tcp_sa_li, key, ROAM_TCP_DIAL_TIMEOUT).await
-  {
-    return adder.add_punched_path(tcp_path).is_ok();
-  }
-  false
 }
 
 /// Transport, diagnostics and roaming handles shared by every session loop.
@@ -1129,7 +1149,18 @@ async fn run_pty_client(
         }
         Either::Left(Either::Left(None)) => break,
         Either::Left(Either::Right(Ok(outcome))) => {
-          roam.on_attempt_finished(Instant::now(), outcome);
+          let now = Instant::now();
+          roam.on_attempt_finished(now, outcome);
+          // A finished attempt may have installed a fresh path. Send one SSP
+          // heartbeat so the peer sees the new lane immediately instead of
+          // waiting up to a full 3 s heartbeat interval.
+          if outcome == ROAM_DONE_FINISHED
+            && let Some(pkt) = ssp.build_user_msg(true, now)
+          {
+            last_hb = now;
+            ack_pending_since = None;
+            let _ = conn.try_send_datagram(pkt);
+          }
         }
         Either::Left(Either::Right(Err(_))) => {}
         Either::Right(Either::Left(Ok(Some(raw_bytes)))) => {

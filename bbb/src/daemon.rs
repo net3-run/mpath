@@ -38,8 +38,8 @@ use crate::{
   Error, Result,
   exec::{ExecEvent, ExecSession},
   ipc::{
-    IpcReq, IpcResp, SessionMode, daemon_pid_path, prepare_sock_dir, recv_ipc, send_ipc,
-    write_daemon_pid,
+    IpcReq, IpcResp, PingProbe, SessionMode, daemon_pid_path, prepare_sock_dir, probe_daemon,
+    recv_ipc, send_ipc, write_daemon_pid,
   },
   proto::{ExecFrameDecoder, ExecStreamFrame},
   pty::{PtyEvent, PtyReactor, PtySession, PtySpec},
@@ -148,6 +148,25 @@ pub async fn run_daemon(
   ready_tx: Option<OneshotTx<DaemonReadyInfo>>,
 ) -> Result<()> {
   prepare_sock_dir(&cfg.sock_path)?;
+  // A second `--daemon` must not unlink the socket of a live instance. Probe
+  // first; only a stale or absent socket is safe to replace.
+  match probe_daemon(&cfg.sock_path).await {
+    PingProbe::Alive(pid) => {
+      return Err(Error::Ipc(format!(
+        "bbb daemon pid {pid} already owns {}",
+        cfg.sock_path.display()
+      )));
+    }
+    // A bound but unresponsive listener still owns the path; removing it would
+    // orphan live sessions.
+    PingProbe::Unresponsive => {
+      return Err(Error::Ipc(format!(
+        "socket {} is held by an unresponsive bbb daemon",
+        cfg.sock_path.display()
+      )));
+    }
+    PingProbe::Unreachable => {}
+  }
   let _ = fs::remove_file(&cfg.sock_path);
 
   let mut tcp_listener_li = Vec::new();
@@ -229,6 +248,11 @@ pub async fn run_daemon(
   let udp_port_li = mux.udp_port_li();
 
   let uds_listener = UnixListener::bind(current_net_core(), &cfg.sock_path)?;
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&cfg.sock_path, fs::Permissions::from_mode(0o600))?;
+  }
   if let Err(err) = write_daemon_pid(&cfg.sock_path) {
     // The pid file only backs `bbb --restart`; a read-only runtime dir must not block sessions.
     log::warn!("bbb daemon pid file write failed: {err}");
