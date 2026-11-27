@@ -41,6 +41,7 @@ impl ProgressHandle {
   /// Spawns a reactor-local 1s progress ticker and stall detector for `conn`.
   pub(crate) fn spawn<L: AsyncLink<SlabPage> + 'static>(
     conn: &QioMpConn<L>,
+    logical_progress: Rc<Cell<u64>>,
     planned_bytes: u64,
     print_progress: bool,
     stall_timeout: Duration,
@@ -56,8 +57,10 @@ impl ProgressHandle {
     let is_tty = io::stderr().is_terminal();
 
     let task = spawn_local(async move {
-      let base_bytes = telemetry.total_byte();
-      let mut prev_bytes = 0u64;
+      let base_wire = telemetry.total_byte();
+      let base_logical = logical_progress.get();
+      let mut prev_wire = 0u64;
+      let mut prev_logical = 0u64;
       let mut prev_at = Instant::now();
       let mut last_progress = prev_at;
       let mut ewma_bps = 0.0f64;
@@ -73,13 +76,27 @@ impl ProgressHandle {
           .max(MIN_DT_SECS);
         prev_at = now;
 
-        let net_bytes = telemetry.total_byte().saturating_sub(base_bytes);
-        let delta = net_bytes.saturating_sub(prev_bytes);
-        prev_bytes = net_bytes;
+        let wire_bytes = telemetry.total_byte().saturating_sub(base_wire);
+        let wire_delta = wire_bytes.saturating_sub(prev_wire);
+        prev_wire = wire_bytes;
 
-        let inst_bps = delta as f64 / dt_secs;
-        if delta > 0 {
+        let logical_bytes = logical_progress.get().saturating_sub(base_logical);
+        let logical_delta = logical_bytes.saturating_sub(prev_logical);
+        prev_logical = logical_bytes;
+
+        let use_logical = planned_bytes > 0 || logical_bytes > 0;
+        let (disp_bytes, disp_delta) = if use_logical {
+          (logical_bytes, logical_delta)
+        } else {
+          (wire_bytes, wire_delta)
+        };
+        let active_delta = wire_delta.max(logical_delta);
+
+        let inst_bps = disp_delta as f64 / dt_secs;
+        if active_delta > 0 {
           last_progress = now;
+        }
+        if disp_delta > 0 {
           ewma_bps = if ewma_bps <= 0.0 {
             inst_bps
           } else {
@@ -90,13 +107,13 @@ impl ProgressHandle {
         }
 
         let idle = now.saturating_duration_since(last_progress);
-        let idle_secs = if delta > 0 { 0 } else { idle.as_secs() };
+        let idle_secs = if active_delta > 0 { 0 } else { idle.as_secs() };
 
         if print_progress {
           let line = format_progress_line(
             &ProgressSample {
-              transferred_bytes: net_bytes,
-              delta_bytes: delta,
+              transferred_bytes: disp_bytes,
+              delta_bytes: disp_delta,
               planned_bytes,
               speed_bytes_per_sec: inst_bps,
               ewma_bytes_per_sec: ewma_bps,
@@ -109,7 +126,7 @@ impl ProgressHandle {
 
         if !stall_timeout.is_zero() && idle >= stall_timeout {
           flush_tty_newline(&bg_inner);
-          bg_inner.stalled.set(Some((idle.as_secs(), net_bytes)));
+          bg_inner.stalled.set(Some((idle.as_secs(), disp_bytes)));
           bg_inner.stall_notify.notify_waiter_li();
           break;
         }

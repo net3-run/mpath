@@ -2,10 +2,7 @@ mod connect;
 mod handler;
 mod watch;
 
-use std::{
-  rc::Rc,
-  time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 pub(crate) use handler::insert_metadata_placeholder;
@@ -17,16 +14,16 @@ use crate::{
   Error, Result,
   auth::SyncAuth,
   catalog::CatalogEntry,
-  chunk::{SMALL_FILE_MAX, build_delta_plan, empty_chunk_li},
+  chunk::SMALL_FILE_MAX,
   engine::{
     SyncConfig, SyncStats,
-    common::{TransferCtx, random_nonce},
+    common::{PendingSig, TransferCtx, random_nonce},
   },
   ignore::IgnoreFilter,
   model::{LengthyEntry, Path as WillowPath, SubspaceId},
-  pipeline::{async_remove_optional, async_write_atomic, is_valid_sync_rel, set_file_mtime},
+  pipeline::{async_remove_optional, async_write_atomic, is_valid_sync_rel},
   proto::{ChunkSelection, SyncFrame},
-  space::{SyncScope, rel_to_fs_path, willow_to_rel_path},
+  space::{SyncScope, rel_to_fs_path},
 };
 
 /// Long-lived Willow25 metadata-first subscription & seeding session.
@@ -44,6 +41,7 @@ pub struct SubscriptionSession<A: SyncAuth + 'static> {
   pub(crate) next_req_id: u32,
   pub(crate) active_req_map: HashMap<WillowPath, u32>,
   pub(crate) pending_small_set: HashSet<WillowPath>,
+  pub(crate) pending_sig_map: HashMap<u32, PendingSig>,
   pub(crate) peer_subspace: SubspaceId,
 }
 
@@ -79,7 +77,10 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
         .await?;
     }
 
-    while !self.pending_small_set.is_empty() || !self.ctx.active_dl_map.is_empty() {
+    while !self.pending_small_set.is_empty()
+      || !self.pending_sig_map.is_empty()
+      || !self.ctx.active_dl_map.is_empty()
+    {
       self.drive_once(self.cfg.io_timeout).await?;
     }
 
@@ -98,19 +99,28 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
     if entry.tombstone {
       return Err(Error::NotFound(path.to_string()));
     }
-    let rel = willow_to_rel_path(path);
+    let rel = path.as_rel();
     if entry.lengthy.entry.payload_len == 0 {
-      async_write_atomic(&self.cfg.root, &rel, Bytes::new(), random_nonce()?).await?;
-      let fs_path = rel_to_fs_path(&self.cfg.root, &rel)?;
-      set_file_mtime(&fs_path, entry.lengthy.entry.timestamp.as_u64()).await?;
+      async_write_atomic(
+        &self.cfg.root,
+        rel,
+        Bytes::new(),
+        random_nonce()?,
+        entry.lengthy.entry.timestamp.as_u64(),
+      )
+      .await?;
       self.ctx.catalog.set_available(path, 0);
       self
         .ctx
         .baseline
-        .set(rel, entry.lengthy.entry.payload_digest);
+        .set(rel.to_owned(), entry.lengthy.entry.payload_digest);
       return Ok(0);
     }
 
+    let file_id = self
+      .ctx
+      .remote_id_by_path(path)
+      .ok_or_else(|| Error::NotFound(path.to_string()))?;
     let req_id = self.next_req_id;
     self.next_req_id = self.next_req_id.wrapping_add(1);
     self.active_req_map.insert(path.clone(), req_id);
@@ -124,28 +134,45 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
           self.ctrl_tx,
           &SyncFrame::ChunkNeed {
             req_id,
-            path: path.clone(),
+            file_id,
             expected_root: entry.lengthy.entry.payload_digest,
             stream_class: class,
-            selection: ChunkSelection::IndexList(Vec::new()),
+            retry: false,
+            selection: ChunkSelection::FullFile,
           },
         )
         .await?;
       return Ok(req_id);
     }
 
-    let local_chunk_li = self
+    let has_local_baseline = self
       .ctx
-      .catalog
-      .get(path)
-      .filter(|e| e.lengthy.is_complete())
-      .map(|e| Rc::clone(&e.chunk_li))
-      .unwrap_or_else(empty_chunk_li);
-    let plan = build_delta_plan(&entry.chunk_li, &local_chunk_li);
-
-    if let Some(active) = self.ctx.begin_delta_download(&entry, &plan).await? {
-      let selection = ChunkSelection::from_missing(&plan.missing_index_li, plan.total_chunk_cnt);
-      self.ctx.active_dl_map.insert(path.clone(), active);
+      .cache
+      .get_entry(rel)
+      .is_some_and(|cached| cached.size as usize > SMALL_FILE_MAX);
+    if has_local_baseline {
+      self.pending_sig_map.insert(
+        file_id,
+        PendingSig {
+          remote: entry.clone(),
+          stream_class: class,
+        },
+      );
+      self
+        .ctx
+        .send_frame(
+          self.conn.handle(),
+          self.ctrl_tx,
+          &SyncFrame::GetSig {
+            req_id,
+            file_id,
+            expected_root: entry.lengthy.entry.payload_digest,
+          },
+        )
+        .await?;
+    } else {
+      let active = self.ctx.begin_full_download(file_id, &entry).await?;
+      self.ctx.active_dl_map.insert(file_id, active);
       self
         .ctx
         .send_frame(
@@ -153,22 +180,14 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
           self.ctrl_tx,
           &SyncFrame::ChunkNeed {
             req_id,
-            path: path.clone(),
+            file_id,
             expected_root: entry.lengthy.entry.payload_digest,
             stream_class: class,
-            selection,
+            retry: false,
+            selection: ChunkSelection::FullFile,
           },
         )
         .await?;
-    } else {
-      self
-        .ctx
-        .catalog
-        .set_available(path, entry.lengthy.entry.payload_len);
-      self
-        .ctx
-        .baseline
-        .set(rel, entry.lengthy.entry.payload_digest);
     }
     Ok(req_id)
   }
@@ -176,7 +195,12 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
   /// Fetches `path` on demand (typically `StreamClass::Highspeed`) and awaits completion.
   pub async fn fetch_path(&mut self, path: &WillowPath, class: StreamClass) -> Result<()> {
     let _ = self.start_fetch(path, class).await?;
-    while self.pending_small_set.contains(path) || self.ctx.active_dl_map.contains_key(path) {
+    let file_id = self.ctx.remote_id_by_path(path).unwrap_or(0);
+    while self.pending_small_set.contains(path)
+      || (file_id != 0
+        && (self.pending_sig_map.contains_key(&file_id)
+          || self.ctx.active_dl_map.contains_key(&file_id)))
+    {
       self.drive_once(self.cfg.io_timeout).await?;
     }
     self.ctx.save_local_state().await?;
@@ -205,16 +229,16 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
   /// Dehydrates a locally downloaded entry back to `available == 0` without
   /// deleting the remote copy or emitting a tombstone.
   pub async fn forget_payload(&mut self, path: &WillowPath) -> Result<bool> {
-    let rel = willow_to_rel_path(path);
-    if !is_valid_sync_rel(&rel) {
+    let rel = path.as_rel();
+    if !is_valid_sync_rel(rel) {
       return Err(Error::PathEscape);
     }
     let ok = self.ctx.catalog.forget_payload(path);
     if ok {
-      let fs_path = rel_to_fs_path(&self.cfg.root, &rel)?;
+      let fs_path = rel_to_fs_path(&self.cfg.root, rel)?;
       async_remove_optional(&fs_path).await?;
-      self.ctx.baseline.remove(&rel);
-      self.ctx.cache.remove(&rel);
+      self.ctx.baseline.remove(rel);
+      self.ctx.cache.remove(rel);
       self.ctx.save_local_state().await?;
     }
     Ok(ok)

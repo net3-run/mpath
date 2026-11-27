@@ -1,19 +1,23 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{
-  HighspeedState,
+  HighspeedState, UNSET_US,
   filter::{
-    BW_SLOT_SPAN_MIN, CRUISE_GAIN_PPM, DRAIN_GAIN_PPM, HsPhase, INFLIGHT_LO_RECOVER_DIV,
-    LADR_REPEAT_LOSS_MIN_PPM, LADR_REPEAT_THRESH, LADR_TRIM_PPM, LT_BW_SAFETY_DEN,
-    LT_BW_SAFETY_NUM, LT_CLEAN_BASE_MAX_PPM, LT_CLIFF_DELTA_PPM, LT_CLIFF_LOSS_PPM,
-    LT_COOLDOWN_SPAN, LT_HALF_SPAN_CEIL, LT_HALF_SPAN_FLOOR, LT_LIVE_MIN_BYTE, LT_LIVE_SPAN_FLOOR,
-    LT_LOCK_MIN_ROUNDS, LT_LOCK_MIN_SPAN, LT_MIN_BYTE, LT_PROBE_STEP_MAX, LT_RAMP_BASE_MAX_PPM,
-    LT_RAMP_CLIFF_PPM, LT_RAMP_DELTA_PPM, LT_REFINE_LOSS_PPM, LT_SAMPLE_SPAN_FLOOR,
-    LT_SETTLE_FLOOR, LT_VERIFY_FAIL_PPM, RANDOM_LOSS_CAP_PPM, RANDOM_LOSS_GAIN_MAX,
-    RANDOM_LOSS_QUEUE_MAX, STORM_LOSS_DELTA_PPM, VIVACE_GRAD_THRESH_PPM, VIVACE_QUEUE_FLOOR,
+    CRUISE_GAIN_PPM, DRAIN_GAIN_PPM, HsPhase, INFLIGHT_LO_RECOVER_DIV, LADR_REPEAT_LOSS_MIN_PPM,
+    LADR_REPEAT_THRESH, LADR_TRIM_PPM, LT_BW_SAFETY_DEN, LT_BW_SAFETY_NUM, LT_CLEAN_BASE_MAX_PPM,
+    LT_CLIFF_DELTA_PPM, LT_CLIFF_LOSS_PPM, LT_HALF_SPAN_CEIL_US, LT_HALF_SPAN_FLOOR_US,
+    LT_LIVE_MIN_BYTE, LT_LIVE_SPAN_FLOOR_US, LT_LOCK_MIN_ROUNDS, LT_MIN_BYTE, LT_PROBE_STEP_MAX,
+    LT_RAMP_BASE_MAX_PPM, LT_RAMP_CLIFF_PPM, LT_RAMP_DELTA_PPM, LT_REFINE_LOSS_PPM,
+    LT_SAMPLE_SPAN_FLOOR_US, LT_VERIFY_FAIL_PPM, RANDOM_LOSS_CAP_PPM, RANDOM_LOSS_GAIN_MAX,
+    RANDOM_LOSS_QUEUE_MAX_US, STORM_LOSS_DELTA_PPM, VIVACE_GRAD_THRESH_PPM, VIVACE_QUEUE_FLOOR_US,
   },
+  us_to_ms,
 };
-use crate::{AckSample, CoreState, MSS_BYTE, byte_per_sec, deadline, micro, mul_div};
+use crate::{AckSample, CoreState, MSS_BYTE, byte_per_sec, micro, mul_div, mul_div_ppm};
+
+const LT_SETTLE_FLOOR_MS: u32 = 30;
+const LT_LOCK_MIN_SPAN_MS: u32 = 3_000;
+const LT_COOLDOWN_SPAN_MS: u32 = 4_000;
 
 impl HighspeedState {
   #[inline]
@@ -28,10 +32,9 @@ impl HighspeedState {
   fn target_cwnd(&self, core: &CoreState) -> u64 {
     let floor = core.cfg.min_cwnd.max(1);
     let max = core.cfg.max_cwnd.max(floor);
-    let bdp = mul_div(
+    let bdp = mul_div_ppm(
       core.bdp_byte(self.effective_bw()),
       u64::from(core.tuning.cwnd_gain_ppm),
-      1_000_000,
     );
     bdp.saturating_add(self.extra.value()).max(floor).min(max)
   }
@@ -58,12 +61,7 @@ impl HighspeedState {
       return u64::MAX;
     }
     let floor = core.cfg.min_cwnd.max(1);
-    mul_div(
-      self.inflight_hi,
-      u64::from(core.tuning.headroom_ppm),
-      1_000_000,
-    )
-    .max(floor)
+    mul_div_ppm(self.inflight_hi, u64::from(core.tuning.headroom_ppm)).max(floor)
   }
 
   pub(super) fn bound_cwnd(&mut self, core: &mut CoreState) {
@@ -91,11 +89,7 @@ impl HighspeedState {
       HsPhase::ProbeBwCruise | HsPhase::ProbeBwRefill | HsPhase::ProbeRtt => CRUISE_GAIN_PPM,
       HsPhase::ProbeBwUp => core.tuning.up_gain_ppm,
     };
-    let scaled = mul_div(
-      u64::from(core.cfg.pacing_gain_ppm),
-      u64::from(phase_gain),
-      1_000_000,
-    );
+    let scaled = mul_div_ppm(u64::from(core.cfg.pacing_gain_ppm), u64::from(phase_gain));
     let gain = u32::try_from(scaled).unwrap_or(u32::MAX);
     let srtt_us = micro(core.srtt);
     let eff_bw = self.effective_bw();
@@ -114,23 +108,20 @@ impl HighspeedState {
         core.pace_from_cwnd(gain);
       } else if core.cwnd <= core.cfg.initial_cwnd.saturating_mul(2) {
         let base_bw = eff_bw.max(cwnd_rate);
-        core.pacing_rate = mul_div(base_bw, u64::from(gain), 1_000_000).max(1);
+        core.pacing_rate = mul_div_ppm(base_bw, u64::from(gain)).max(1);
       } else {
-        let from_bw = mul_div(eff_bw.max(min_floor), u64::from(gain), 1_000_000);
+        let from_bw = mul_div_ppm(eff_bw.max(min_floor), u64::from(gain));
         core.pacing_rate = from_bw.max(cwnd_rate).max(1);
       }
     } else {
       let mut base_bw = eff_bw.max(min_floor);
       if !self.lt_is_locked
         && self.random_loss_ppm > 0
-        && core.queue_delay() < RANDOM_LOSS_QUEUE_MAX
+        && micro(core.queue_delay()) < RANDOM_LOSS_QUEUE_MAX_US
       {
-        // Random loss is repaired, not absorbed: inject `bw / (1 - loss)` so the
-        // delivered rate stays at the measured bandwidth, bounded to +25% so a
-        // transient miscount never doubles the offered load.
         let loss = u64::from(self.random_loss_ppm.min(RANDOM_LOSS_CAP_PPM));
         let factor = mul_div(1_000_000, 1_000_000, 1_000_000 - loss).min(RANDOM_LOSS_GAIN_MAX);
-        base_bw = mul_div(base_bw, factor, 1_000_000);
+        base_bw = mul_div_ppm(base_bw, factor);
       }
       let min_rtt = core.min_rtt();
       if self.phase != HsPhase::ProbeRtt && !min_rtt.is_zero() {
@@ -138,7 +129,7 @@ impl HighspeedState {
         base_bw = base_bw.min(cwnd_cap);
       }
       if base_bw > 0 {
-        core.pacing_rate = mul_div(base_bw, u64::from(gain), 1_000_000).max(1);
+        core.pacing_rate = mul_div_ppm(base_bw, u64::from(gain)).max(1);
       } else {
         core.pace_from_cwnd(gain);
       }
@@ -166,27 +157,27 @@ impl HighspeedState {
     }
   }
 
-  pub(super) fn tighten_inflight_lo(&mut self, core: &mut CoreState, now: Instant) {
-    let span = core.srtt.max(Duration::from_millis(10));
-    if now.saturating_duration_since(self.lo_stamp) < span {
+  pub(super) fn tighten_inflight_lo(&mut self, core: &mut CoreState, now_ms: u32) {
+    let span_ms = us_to_ms(micro(core.srtt)).max(10);
+    if now_ms.saturating_sub(self.lo_stamp_ms) < span_ms {
       return;
     }
-    self.lo_stamp = now;
+    self.lo_stamp_ms = now_ms;
     self.queue_grad_ppm = 0;
     self.loss_delta_ppm = 0;
     self.repeat_loss_cnt = 0;
     let floor = core.cfg.min_cwnd.max(1);
     let base = core.cwnd.min(self.inflight_lo);
-    self.inflight_lo = mul_div(base, u64::from(core.tuning.beta_ppm), 1_000_000).max(floor);
+    self.inflight_lo = mul_div_ppm(base, u64::from(core.tuning.beta_ppm)).max(floor);
     core.cwnd = core.cwnd.min(self.inflight_lo);
   }
 
-  pub(super) fn advance_loss_round(&mut self, core: &CoreState, now: Instant) {
-    let span = core.srtt.max(Duration::from_millis(10));
-    if now.saturating_duration_since(self.loss_round_stamp) < span {
+  pub(super) fn advance_loss_round(&mut self, core: &CoreState, now_ms: u32) {
+    let span_ms = us_to_ms(micro(core.srtt)).max(10);
+    if now_ms.saturating_sub(self.loss_round_stamp_ms) < span_ms {
       return;
     }
-    self.loss_round_stamp = now;
+    self.loss_round_stamp_ms = now_ms;
     if core.loss_ppm >= core.tuning.loss_thresh_ppm {
       self.loss_streak = self.loss_streak.saturating_add(1);
     } else {
@@ -194,48 +185,47 @@ impl HighspeedState {
     }
   }
 
-  pub(super) fn back_down_inflight_hi(&mut self, core: &mut CoreState, now: Instant) {
+  pub(super) fn back_down_inflight_hi(&mut self, core: &mut CoreState, now_ms: u32) {
     self.loss_streak = 0;
     let floor = core.cfg.min_cwnd.max(1);
     let base = core.cwnd.min(self.inflight_hi);
-    self.inflight_hi = mul_div(base, u64::from(core.tuning.beta_ppm), 1_000_000).max(floor);
+    self.inflight_hi = mul_div_ppm(base, u64::from(core.tuning.beta_ppm)).max(floor);
     self.inflight_lo = self.inflight_lo.min(self.inflight_hi);
     core.ssthresh = self.inflight_hi;
     core.cwnd = core.cwnd.min(self.inflight_hi).max(floor);
     match self.phase {
-      HsPhase::Startup => self.enter_drain(core, now),
-      HsPhase::ProbeBwUp => self.start_probe_down(core, now),
+      HsPhase::Startup => self.enter_drain(core, now_ms),
+      HsPhase::ProbeBwUp => self.start_probe_down(core, now_ms),
       _ => {}
     }
     self.update_pacing(core);
   }
 
-  pub(super) fn maybe_trim_ladr_vivace(&mut self, core: &mut CoreState, now: Instant) {
+  pub(super) fn maybe_trim_ladr_vivace(&mut self, core: &mut CoreState, now_us: u64) {
     if self.phase == HsPhase::Startup {
       return;
     }
-    let span = core.srtt.max(Duration::from_millis(10));
-    if now.saturating_duration_since(self.lo_stamp) < span {
+    let now_ms = us_to_ms(now_us);
+    let span_ms = us_to_ms(micro(core.srtt)).max(10);
+    if now_ms.saturating_sub(self.lo_stamp_ms) < span_ms {
       return;
     }
-    let min_rtt = core.min_rtt();
-    let q_delay = core.queue_delay();
-    let queue_spike = !min_rtt.is_zero()
-      && q_delay >= VIVACE_QUEUE_FLOOR
-      && q_delay > min_rtt / 3
+    let min_rtt_us = micro(core.min_rtt());
+    let q_delay_us = micro(core.queue_delay());
+    let queue_spike = min_rtt_us > 0
+      && q_delay_us >= VIVACE_QUEUE_FLOOR_US
+      && q_delay_us > min_rtt_us / 3
       && self.queue_grad_ppm > VIVACE_GRAD_THRESH_PPM;
-    // A loss slope jump only means congestion while the queue is building;
-    // queue-free loss is random and must never trim the rate.
-    let queue_rising = !min_rtt.is_zero() && q_delay >= RANDOM_LOSS_QUEUE_MAX;
+    let queue_rising = min_rtt_us > 0 && q_delay_us >= RANDOM_LOSS_QUEUE_MAX_US;
     let loss_jump = queue_rising
       && self.loss_delta_ppm >= STORM_LOSS_DELTA_PPM
       && core.loss_ppm >= core.tuning.loss_thresh_ppm;
-    let repeat_burst =
-      self.repeat_loss_cnt >= LADR_REPEAT_THRESH && core.loss_ppm >= LADR_REPEAT_LOSS_MIN_PPM;
+    let repeat_burst = u32::from(self.repeat_loss_cnt) >= LADR_REPEAT_THRESH
+      && core.loss_ppm >= LADR_REPEAT_LOSS_MIN_PPM;
     if !queue_spike && !loss_jump && !repeat_burst {
       return;
     }
-    self.lo_stamp = now;
+    self.lo_stamp_ms = now_ms;
     self.queue_grad_ppm = 0;
     self.loss_delta_ppm = 0;
     self.repeat_loss_cnt = 0;
@@ -246,35 +236,39 @@ impl HighspeedState {
       core.bdp_byte(self.effective_bw()).max(floor)
     };
     let base = core.cwnd.min(self.inflight_lo);
-    let trimmed = mul_div(base, LADR_TRIM_PPM, 1_000_000).max(trim_floor);
+    let trimmed = mul_div_ppm(base, LADR_TRIM_PPM).max(trim_floor);
     self.inflight_lo = trimmed;
     core.cwnd = core.cwnd.min(trimmed).max(floor);
     if self.phase == HsPhase::ProbeBwUp && (queue_spike || loss_jump) {
-      self.start_probe_down(core, now);
+      self.start_probe_down(core, now_ms);
     }
     self.update_pacing(core);
   }
 
-  fn live_lt_bw(&self, now: Instant) -> u64 {
+  fn live_lt_bw(&self, now_us: u64) -> u64 {
     let cap = |rate: u64| if self.bw > 0 { rate.min(self.bw) } else { rate };
-    let cur_rate = self.lt_interval_start.map_or(0, |start| {
-      let elapsed = now.saturating_duration_since(start);
+    let cur_rate = if self.lt_interval_start_us != UNSET_US {
+      let elapsed_us = now_us.saturating_sub(self.lt_interval_start_us);
       let delta = self.lt_last_delivered.saturating_sub(self.lt_interval_base);
-      if delta >= LT_LIVE_MIN_BYTE && elapsed >= LT_LIVE_SPAN_FLOOR {
-        cap(byte_per_sec(delta, elapsed))
+      if delta >= LT_LIVE_MIN_BYTE && elapsed_us >= LT_LIVE_SPAN_FLOOR_US {
+        cap(byte_per_sec(delta, Duration::from_micros(elapsed_us)))
       } else {
         0
       }
-    });
-    let prev_rate = self.lt_prev_start.map_or(0, |start| {
-      let elapsed = now.saturating_duration_since(start);
+    } else {
+      0
+    };
+    let prev_rate = if self.lt_prev_start_us != UNSET_US {
+      let elapsed_us = now_us.saturating_sub(self.lt_prev_start_us);
       let delta = self.lt_last_delivered.saturating_sub(self.lt_prev_base);
-      if delta >= LT_MIN_BYTE && elapsed >= LT_LIVE_SPAN_FLOOR {
-        cap(byte_per_sec(delta, elapsed))
+      if delta >= LT_MIN_BYTE && elapsed_us >= LT_LIVE_SPAN_FLOOR_US {
+        cap(byte_per_sec(delta, Duration::from_micros(elapsed_us)))
       } else {
         0
       }
-    });
+    } else {
+      0
+    };
     let live = cur_rate.max(prev_rate);
     if live > 0 {
       live
@@ -290,51 +284,50 @@ impl HighspeedState {
     app_limited: bool,
   ) {
     if self.lt_is_locked {
-      self.lt_lock_acked = self
-        .lt_lock_acked
-        .saturating_add(u64::from(sample.acked_byte));
+      self.lt_lock_acked = self.lt_lock_acked.saturating_add(sample.acked_byte);
     }
     if app_limited {
-      self.lt_interval_start = None;
-      self.lt_prev_start = None;
+      self.lt_interval_start_us = UNSET_US;
+      self.lt_prev_start_us = UNSET_US;
       self.lt_sustained_bw = 0;
       return;
     }
+    let deliv_us = core.rel_us(sample.delivered_time);
     self.lt_last_delivered = sample.delivered;
-    let Some(start) = self.lt_interval_start else {
-      self.lt_interval_start = Some(sample.delivered_time);
+    if self.lt_interval_start_us == UNSET_US {
+      self.lt_interval_start_us = deliv_us;
       self.lt_interval_base = sample.delivered;
       return;
-    };
-    let elapsed = sample.delivered_time.saturating_duration_since(start);
+    }
+    let start_us = self.lt_interval_start_us;
+    let elapsed_us = deliv_us.saturating_sub(start_us);
     let delta = sample.delivered.saturating_sub(self.lt_interval_base);
-    let half_span = (core.srtt / 2).clamp(LT_HALF_SPAN_FLOOR, LT_HALF_SPAN_CEIL);
-    if elapsed >= half_span && delta >= LT_LIVE_MIN_BYTE {
-      let (anchor_start, anchor_base) = self
-        .lt_prev_start
-        .map_or((start, self.lt_interval_base), |prev_start| {
-          (prev_start, self.lt_prev_base)
-        });
-      let span = sample
-        .delivered_time
-        .saturating_duration_since(anchor_start);
+    let half_span_us = (micro(core.srtt) / 2).clamp(LT_HALF_SPAN_FLOOR_US, LT_HALF_SPAN_CEIL_US);
+    if elapsed_us >= half_span_us && delta >= LT_LIVE_MIN_BYTE {
+      let (anchor_start_us, anchor_base) = if self.lt_prev_start_us != UNSET_US {
+        (self.lt_prev_start_us, self.lt_prev_base)
+      } else {
+        (start_us, self.lt_interval_base)
+      };
+      let span_us = deliv_us.saturating_sub(anchor_start_us);
       let span_delta = sample.delivered.saturating_sub(anchor_base);
-      let rate = byte_per_sec(span_delta, span);
+      let rate = byte_per_sec(span_delta, Duration::from_micros(span_us));
       if rate > 0 {
         self.lt_sustained_bw = rate;
       }
-      self.lt_prev_start = self.lt_interval_start;
+      self.lt_prev_start_us = self.lt_interval_start_us;
       self.lt_prev_base = self.lt_interval_base;
-      self.lt_interval_start = Some(sample.delivered_time);
+      self.lt_interval_start_us = deliv_us;
       self.lt_interval_base = sample.delivered;
     }
   }
 
-  pub(super) fn maybe_lock_policer(&mut self, core: &mut CoreState, now: Instant) {
-    if self.lt_is_locked || now < self.lt_cooldown_until || self.prev_round_srtt_us == 0 {
+  pub(super) fn maybe_lock_policer(&mut self, core: &mut CoreState, now_us: u64) {
+    let now_ms = us_to_ms(now_us);
+    if self.lt_is_locked || now_ms < self.lt_cooldown_until_ms || self.prev_round_srtt_us == 0 {
       return;
     }
-    let live = self.live_lt_bw(now);
+    let live = self.live_lt_bw(now_us);
     let measured = if live > 0 {
       live
     } else {
@@ -343,9 +336,10 @@ impl HighspeedState {
     if measured == 0 {
       return;
     }
-    let min_rtt = core.min_rtt();
-    let q_delay = core.queue_delay();
-    let queueing = !min_rtt.is_zero() && q_delay >= VIVACE_QUEUE_FLOOR && q_delay > min_rtt / 3;
+    let min_rtt_us = micro(core.min_rtt());
+    let q_delay_us = micro(core.queue_delay());
+    let queueing =
+      min_rtt_us > 0 && q_delay_us >= VIVACE_QUEUE_FLOOR_US && q_delay_us > min_rtt_us / 3;
     if queueing {
       return;
     }
@@ -370,10 +364,10 @@ impl HighspeedState {
     self.lt_is_locked = true;
     self.random_loss_ppm = 0;
     self.lt_bw = locked;
-    self.lt_lock_stamp = now;
-    self.lt_verify_stamp = now;
-    let settle = core.srtt.saturating_mul(2).max(LT_SETTLE_FLOOR);
-    self.lt_settle_until = deadline(now, settle);
+    self.lt_lock_stamp_ms = now_ms;
+    self.lt_verify_stamp_us = now_us;
+    let settle_ms = us_to_ms(micro(core.srtt).saturating_mul(2)).max(LT_SETTLE_FLOOR_MS);
+    self.lt_settle_until_ms = now_ms.saturating_add(settle_ms);
     self.lt_lock_rounds = 0;
     self.lt_lock_refines = 0;
     self.lt_lock_acked = 0;
@@ -387,39 +381,43 @@ impl HighspeedState {
     } else {
       self.set_phase(core, HsPhase::ProbeBwCruise);
     }
-    self.cycle_stamp = now;
+    self.cycle_stamp_ms = now_ms;
     self.update_pacing(core);
   }
 
-  pub(super) fn verify_lt_lock(&mut self, core: &mut CoreState, now: Instant) {
+  pub(super) fn verify_lt_lock(&mut self, core: &mut CoreState, now_us: u64) {
     if !self.lt_is_locked {
       return;
     }
+    let now_ms = us_to_ms(now_us);
     if self.phase == HsPhase::Drain || core.inflight > self.target_cwnd(core) {
-      let settle = core.srtt.saturating_mul(2).max(LT_SETTLE_FLOOR);
-      self.lt_settle_until = deadline(now, settle);
+      let settle_ms = us_to_ms(micro(core.srtt).saturating_mul(2)).max(LT_SETTLE_FLOOR_MS);
+      self.lt_settle_until_ms = now_ms.saturating_add(settle_ms);
       self.lt_lock_acked = 0;
       self.lt_lock_lost = 0;
-      self.lt_verify_stamp = now;
+      self.lt_verify_stamp_us = now_us;
       return;
     }
     self.lt_lock_rounds = self.lt_lock_rounds.saturating_add(1);
-    if now < self.lt_settle_until {
+    if now_ms < self.lt_settle_until_ms {
       self.lt_lock_acked = 0;
       self.lt_lock_lost = 0;
-      self.lt_verify_stamp = now;
+      self.lt_verify_stamp_us = now_us;
       return;
     }
-    let elapsed = now.saturating_duration_since(self.lt_verify_stamp);
-    let total = self.lt_lock_acked.saturating_add(self.lt_lock_lost);
-    let verify_span = core.srtt.max(LT_SAMPLE_SPAN_FLOOR);
-    if total >= LT_MIN_BYTE && elapsed >= verify_span {
-      let post_bw = byte_per_sec(self.lt_lock_acked, elapsed);
+    let elapsed_us = now_us.saturating_sub(self.lt_verify_stamp_us);
+    let total = u64::from(self.lt_lock_acked).saturating_add(u64::from(self.lt_lock_lost));
+    let verify_span_us = micro(core.srtt).max(LT_SAMPLE_SPAN_FLOOR_US);
+    if total >= LT_MIN_BYTE && elapsed_us >= verify_span_us {
+      let post_bw = byte_per_sec(
+        u64::from(self.lt_lock_acked),
+        Duration::from_micros(elapsed_us),
+      );
       let loss_ppm =
-        u32::try_from(mul_div(self.lt_lock_lost, 1_000_000, total)).unwrap_or(1_000_000);
+        u32::try_from(mul_div(u64::from(self.lt_lock_lost), 1_000_000, total)).unwrap_or(1_000_000);
       self.lt_lock_acked = 0;
       self.lt_lock_lost = 0;
-      self.lt_verify_stamp = now;
+      self.lt_verify_stamp_us = now_us;
       if self.lt_lock_refines == 0 && loss_ppm >= LT_REFINE_LOSS_PPM {
         self.lt_lock_refines = 1;
         let cap_step = mul_div(self.lt_bw, 88, 100);
@@ -432,8 +430,8 @@ impl HighspeedState {
         let refined = cap_step.min(by_post).max(floor_step).max(1);
         self.lt_bw = refined;
         self.bw = refined;
-        let settle = core.srtt.saturating_mul(2).max(LT_SETTLE_FLOOR);
-        self.lt_settle_until = deadline(now, settle);
+        let settle_ms = us_to_ms(micro(core.srtt).saturating_mul(2)).max(LT_SETTLE_FLOOR_MS);
+        self.lt_settle_until_ms = now_ms.saturating_add(settle_ms);
         let floor = core.cfg.min_cwnd.max(1);
         let cap = self.target_cwnd(core).max(floor);
         core.cwnd = core.cwnd.min(cap);
@@ -447,33 +445,23 @@ impl HighspeedState {
         return;
       }
       if self.lt_lock_refines >= 1 && loss_ppm >= LT_VERIFY_FAIL_PPM {
-        let slot_span = core.srtt.max(BW_SLOT_SPAN_MIN);
         let restored = self.pre_lt_bw.max(self.lt_sustained_bw);
         if restored > 0 {
-          self.bw = self.bw_win.record(restored, slot_span, now);
+          self.record_bw(core, restored, now_us);
         }
-        self.release_lock(core, now, false);
+        self.release_lock(core, now_us, false);
         return;
       }
     }
     if self.lt_lock_rounds >= LT_LOCK_MIN_ROUNDS
-      && now.saturating_duration_since(self.lt_lock_stamp) >= LT_LOCK_MIN_SPAN
+      && now_ms.saturating_sub(self.lt_lock_stamp_ms) >= LT_LOCK_MIN_SPAN_MS
     {
-      // The lock held long enough to be a policer rather than congestion:
-      // unlock and climb one controlled step so a lifted policer is found.
-      self.release_lock(core, now, true);
+      self.release_lock(core, now_us, true);
     }
   }
 
-  /// Releases the policer lock.
-  ///
-  /// With `probe` the delivered-rate model is re-armed at `lt_bw * lt_probe_mul`
-  /// (doubling per unlock, capped at 8x and at the pre-lock rate) and the
-  /// controller re-enters up-probing, so a token bucket that was lifted or
-  /// re-shaped climbs 10M -> 20M -> 40M -> 100M across cycles instead of staying
-  /// pinned at the stale cap. Without `probe` the lock was a false positive and
-  /// the pre-lock rate resumes.
-  fn release_lock(&mut self, core: &mut CoreState, now: Instant, probe: bool) {
+  fn release_lock(&mut self, core: &mut CoreState, now_us: u64, probe: bool) {
+    let now_ms = us_to_ms(now_us);
     let pre_bw = self.pre_lt_bw;
     let base = self.lt_bw.max(self.bw);
     let pre_phase = self.pre_lt_phase;
@@ -484,35 +472,35 @@ impl HighspeedState {
     self.lt_bw = 0;
     self.lt_lock_rounds = 0;
     self.lt_lock_refines = 0;
-    self.lt_settle_until = now;
-    self.lt_interval_start = None;
+    self.lt_settle_until_ms = now_ms;
+    self.lt_interval_start_us = UNSET_US;
     self.lt_interval_base = 0;
-    self.lt_prev_start = None;
+    self.lt_prev_start_us = UNSET_US;
     self.lt_prev_base = 0;
     self.lt_sustained_bw = 0;
-    self.lt_cooldown_until = deadline(now, LT_COOLDOWN_SPAN);
+    self.lt_cooldown_until_ms = now_ms.saturating_add(LT_COOLDOWN_SPAN_MS);
     self.pre_lt_bw = 0;
     self.pre_lt_inflight_hi = u64::MAX;
     self.pre_lt_phase = HsPhase::Startup;
-    // A policer-era window cap must not survive the unlock.
     self.inflight_hi = self.inflight_hi.max(pre_hi);
-    let mul = u64::from(self.lt_probe_mul.clamp(1, LT_PROBE_STEP_MAX));
+    let mul = u64::from(u32::from(self.lt_probe_mul).clamp(1, LT_PROBE_STEP_MAX));
     if probe {
       let raw_step = mul_div(base.max(1), mul, 1);
-      // Only clamp to `pre_bw` when the flow actually had a higher baseline
-      // before locking; links that started under a policer can probe beyond it.
       let step = if pre_bw > mul_div(base.max(1), 5, 4) {
         raw_step.min(target.max(1))
       } else {
         raw_step
       };
-      let slot_span = core.srtt.max(BW_SLOT_SPAN_MIN);
-      self.bw = self.bw_win.record(step, slot_span, now);
+      self.record_bw(core, step, now_us);
       self.lt_probe_mul = if step >= target && pre_bw > base {
         1
       } else {
-        let next = self.lt_probe_mul.saturating_mul(2);
-        if next > LT_PROBE_STEP_MAX { 1 } else { next }
+        let next = u32::from(self.lt_probe_mul).saturating_mul(2);
+        if next > LT_PROBE_STEP_MAX {
+          1
+        } else {
+          next as u8
+        }
       };
       if pre_phase == HsPhase::Startup {
         self.set_phase(core, HsPhase::Startup);

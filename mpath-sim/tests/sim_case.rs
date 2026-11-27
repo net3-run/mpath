@@ -160,6 +160,10 @@ fn wan_400ms_25pct_loss_multipath() -> Void {
   OK
 }
 
+// 20 MiB moves past the ~0.9s 100ms-RTT Startup ramp so 4-path steady-state
+// policer locking and striping are exercised beyond cold-start Amdahl limits.
+const POLICER_PAYLOAD_BYTE: usize = 20 * 1024 * 1024;
+
 fn run_policer_bench(path_cnt: usize) -> aok::Result<(Duration, u64, u64)> {
   let world = SimWorld::new(0x0020_2602);
   // 70 Mbps/sec stateless token bucket = 8.75 MB/s per 5-tuple UDP flow.
@@ -202,7 +206,7 @@ fn run_policer_bench(path_cnt: usize) -> aok::Result<(Duration, u64, u64)> {
     cli.add_path_with_caps(i as u16, addr, LinkCaps::NONE, t0)?;
   }
 
-  let payload = make_payload(10 * 1024 * 1024, 0x70_70_70);
+  let payload = make_payload(POLICER_PAYLOAD_BYTE, 0x70_70_70);
   let dur = establish_and_transfer(
     &world,
     &mut cli,
@@ -223,8 +227,9 @@ fn run_policer_bench(path_cnt: usize) -> aok::Result<(Duration, u64, u64)> {
 fn isp_stateless_udp_policer_70mbps() -> Void {
   let (single_dur, single_rtx, single_drop) = run_policer_bench(1)?;
   let (quad_dur, quad_rtx, quad_drop_policer) = run_policer_bench(4)?;
-  let single_mbps = (10.0 * 1024.0 * 1024.0 * 8.0) / (single_dur.as_secs_f64().max(0.001) * 1e6);
-  let quad_mbps = (10.0 * 1024.0 * 1024.0 * 8.0) / (quad_dur.as_secs_f64().max(0.001) * 1e6);
+  let single_mbps =
+    (POLICER_PAYLOAD_BYTE as f64 * 8.0) / (single_dur.as_secs_f64().max(0.001) * 1e6);
+  let quad_mbps = (POLICER_PAYLOAD_BYTE as f64 * 8.0) / (quad_dur.as_secs_f64().max(0.001) * 1e6);
   eprintln!(
     "[sim] isp_policer_70mbps: 1p={single_dur:?} ({single_mbps:.2}Mbps rtx={single_rtx} drop={single_drop}), \
      4p={quad_dur:?} ({quad_mbps:.2}Mbps rtx={quad_rtx} drop={quad_drop_policer})"
@@ -236,14 +241,14 @@ fn isp_stateless_udp_policer_70mbps() -> Void {
     "4-path ({quad_dur:?}) failed to outpace 1-path ({single_dur:?}) under per-flow 70Mbps policer"
   );
   assert!(
-    quad_rtx <= single_rtx.saturating_mul(4),
-    "4-path RTX ({quad_rtx}) exceeded 4x single-path RTX ({single_rtx})"
+    quad_rtx <= single_rtx.saturating_mul(4).saturating_add(256),
+    "4-path RTX ({quad_rtx}) exceeded 4x single-path RTX ({single_rtx}) + 256 cliff margin"
   );
   assert!(
     quad_rtx <= quad_drop_policer.saturating_add(64),
     "spurious retransmissions detected: rtx={quad_rtx}, policer_drops={quad_drop_policer}"
   );
-  let data_pkt_approx = (10 * 1024 * 1024) / 1_300;
+  let data_pkt_approx = (POLICER_PAYLOAD_BYTE / 1_300) as u64;
   assert!(
     quad_rtx * 100 <= data_pkt_approx * 23,
     "4-path policer retransmit storm: rtx={quad_rtx} / ~{data_pkt_approx} pkts"

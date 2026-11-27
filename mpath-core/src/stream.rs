@@ -1,4 +1,7 @@
-use std::{collections::VecDeque, mem};
+use std::{
+  collections::{BTreeMap, VecDeque},
+  mem,
+};
 
 use bytes::Bytes;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -17,69 +20,139 @@ pub struct Chunk {
   pub fin: bool,
 }
 
-/// Received segments of one block, kept sorted by offset for direct O(1)
-/// in-order append and fast contiguous completion tracking.
+/// Hard cap on segments of one block (covers `WND_MAX = 64 MiB` at `MTU >= 1024`).
+const SEG_MAX: usize = 65_536;
+
+/// Received segments of one block: contiguous prefix accumulates in `ready_prefix` (O(1) push/pop)
+/// while out-of-order islands sit in `ooo` (`BTreeMap`, O(log S)), eliminating O(S^2) shifts and
+/// enabling streaming prefix delivery for the ordered head block.
 #[derive(Default)]
 struct Block {
-  seg_li: Vec<(u32, Bytes)>,
-  /// Total bytes retained in `seg_li` and accounted in `Stream::buffered`.
+  ready_prefix: VecDeque<Bytes>,
+  ooo: BTreeMap<u32, Bytes>,
+  /// Total bytes retained in `ready_prefix` + `ooo` and accounted in `Stream::buffered`.
   seg_byte: u64,
   /// Block length announced by the wire `msg_len` field.
   total: Option<u32>,
-  /// Highest contiguous prefix `[0, covered_to)` covered by `seg_li`.
+  /// Bytes already handed out via streaming prefix delivery `[0, delivered_to)`.
+  delivered_to: u32,
+  /// Highest contiguous byte offset `[0, covered_to)` covered across delivered + buffered.
   covered_to: u32,
+  seg_cnt: usize,
   /// A FIN-flagged fragment landed in this block (stream end).
   fin_seen: bool,
 }
 
-/// Hard cap on segments of one block (covers `WND_MAX = 64 MiB` at `MTU >= 1024`).
-const SEG_MAX: usize = 65_536;
-
 impl Block {
-  /// Inserts one owned segment; returns newly buffered bytes (`0` when already covered or capped).
-  fn insert(&mut self, offset: u32, data: Bytes) -> usize {
+  /// Inserts one owned segment; returns net change in buffered bytes (may be negative only on
+  /// rare superset replacement, tracked via signed delta applied to `Stream::buffered` — never below 0).
+  fn insert(&mut self, offset: u32, data: Bytes) {
     let data_len = data.len();
-    if data_len == 0 || self.is_complete() || self.seg_li.len() >= SEG_MAX {
-      return 0;
+    if data_len == 0 || self.is_complete() || self.seg_cnt >= SEG_MAX {
+      return;
     }
     let end = offset.saturating_add(data_len as u32);
-    // Fast in-order path: contiguous tail append in O(1).
-    if offset == self.covered_to
-      && self
-        .seg_li
-        .last()
-        .is_none_or(|(poff, p)| poff.saturating_add(p.len() as u32) <= offset)
-    {
-      self.seg_byte += data_len as u64;
-      self.seg_li.push((offset, data));
-      self.covered_to = end;
-      return data_len;
+    if end <= self.covered_to {
+      return;
+    }
+    let (off, piece) = if offset < self.covered_to {
+      let skip = (self.covered_to - offset) as usize;
+      (self.covered_to, data.slice(skip..))
+    } else {
+      (offset, data)
+    };
+    if piece.is_empty() {
+      return;
+    }
+    let piece_end = off.saturating_add(piece.len() as u32);
+
+    if off == self.covered_to {
+      let len = piece.len() as u64;
+      self.ready_prefix.push_back(piece);
+      self.seg_byte += len;
+      self.seg_cnt += 1;
+      self.covered_to = piece_end;
+      self.pull_contiguous_ooo();
+      return;
     }
 
-    let at = self.seg_li.partition_point(|(off, _)| *off < offset);
-    if at > 0 {
-      let (prev_off, prev) = &self.seg_li[at - 1];
-      if offset >= *prev_off && end <= prev_off.saturating_add(prev.len() as u32) {
-        return 0;
+    // Gap above `covered_to`: trim against any overlapping OOO segments cleanly.
+    let mut start = off;
+    let mut trimmed = piece;
+    if let Some((&prev_off, prev)) = self.ooo.range(..=start).next_back() {
+      let prev_end = prev_off.saturating_add(prev.len() as u32);
+      if prev_end >= piece_end {
+        return;
       }
-    }
-    if let Some(&(next_off, ref next)) = self.seg_li.get(at)
-      && offset >= next_off
-      && end <= next_off.saturating_add(next.len() as u32)
-    {
-      return 0;
-    }
-    self.seg_byte += data_len as u64;
-    self.seg_li.insert(at, (offset, data));
-    if offset <= self.covered_to {
-      for &(off, ref seg) in &self.seg_li[at..] {
-        if off > self.covered_to {
-          break;
+      if prev_end > start {
+        let skip = (prev_end - start) as usize;
+        if skip >= trimmed.len() {
+          return;
         }
-        self.covered_to = self.covered_to.max(off.saturating_add(seg.len() as u32));
+        trimmed = trimmed.slice(skip..);
+        start = prev_end;
       }
     }
-    data_len
+
+    let cur_end = start.saturating_add(trimmed.len() as u32);
+    while let Some((&next_off, next)) = self.ooo.range(start..).next() {
+      if next_off >= cur_end {
+        break;
+      }
+      let next_end = next_off.saturating_add(next.len() as u32);
+      if next_end <= cur_end {
+        if let Some(removed) = self.ooo.remove(&next_off) {
+          self.seg_byte = self.seg_byte.saturating_sub(removed.len() as u64);
+          self.seg_cnt = self.seg_cnt.saturating_sub(1);
+        }
+        continue;
+      }
+      // Tail overlaps `[next_off, cur_end)`: trim our tail to stop at `next_off`.
+      let keep = (next_off - start) as usize;
+      if keep == 0 {
+        return;
+      }
+      trimmed = trimmed.slice(..keep);
+      break;
+    }
+
+    if trimmed.is_empty() {
+      return;
+    }
+    let add_len = trimmed.len() as u64;
+    if let Some(prev) = self.ooo.insert(start, trimmed) {
+      self.seg_byte = self.seg_byte.saturating_sub(prev.len() as u64);
+    } else {
+      self.seg_cnt += 1;
+    }
+    self.seg_byte += add_len;
+  }
+
+  fn pull_contiguous_ooo(&mut self) {
+    while let Some(first) = self.ooo.first_entry() {
+      if *first.key() > self.covered_to {
+        break;
+      }
+      let (off, seg) = first.remove_entry();
+      let seg_len = seg.len() as u64;
+      let seg_end = off.saturating_add(seg.len() as u32);
+      if seg_end <= self.covered_to {
+        self.seg_byte = self.seg_byte.saturating_sub(seg_len);
+        self.seg_cnt = self.seg_cnt.saturating_sub(1);
+        continue;
+      }
+      if off < self.covered_to {
+        let skip = (self.covered_to - off) as usize;
+        let tail = seg.slice(skip..);
+        let tail_len = tail.len() as u64;
+        self.seg_byte = self.seg_byte.saturating_sub(seg_len) + tail_len;
+        self.ready_prefix.push_back(tail);
+        self.covered_to = seg_end;
+      } else {
+        self.ready_prefix.push_back(seg);
+        self.covered_to = seg_end;
+      }
+    }
   }
 
   /// O(1) completion check once `[0, total)` is contiguously covered.
@@ -88,51 +161,41 @@ impl Block {
     self.total.is_some_and(|total| self.covered_to >= total)
   }
 
-  /// Moves segments directly into `out_ready` as zero-copy chunks, returning payload bytes delivered.
-  fn drain_into_ready(&mut self, stream_id: u32, out_ready: &mut VecDeque<Chunk>) -> usize {
-    let total = self.total.unwrap_or(0) as usize;
-    if total == 0 || self.seg_li.is_empty() {
-      self.seg_li.clear();
-      if self.fin_seen {
-        out_ready.push_back(Chunk {
-          stream: stream_id,
-          data: Bytes::new(),
-          fin: true,
-        });
-      }
-      return 0;
-    }
-
+  /// Drains contiguous `ready_prefix` slices into `out_ready`. When `fin_on_empty`
+  /// is true (block is complete and `fin_seen`), marks the final emitted chunk with `fin = true`.
+  fn drain_prefix_into(&mut self, stream_id: u32, out_ready: &mut VecDeque<Chunk>) -> usize {
+    let complete = self.is_complete();
+    let total = self.total;
     let start_idx = out_ready.len();
-    let mut cursor = 0usize;
-    let mut rest = total;
     let mut delivered = 0usize;
-    for (off, seg) in self.seg_li.drain(..) {
+
+    while let Some(seg) = self.ready_prefix.pop_front() {
+      let seg_len = seg.len();
+      self.seg_byte = self.seg_byte.saturating_sub(seg_len as u64);
+      self.seg_cnt = self.seg_cnt.saturating_sub(1);
+
+      let rest = total.map_or(usize::MAX, |t| t.saturating_sub(self.delivered_to) as usize);
       if rest == 0 {
-        break;
-      }
-      let off_us = off as usize;
-      let skip = cursor.saturating_sub(off_us);
-      if skip >= seg.len() {
         continue;
       }
-      let avail = seg.len() - skip;
-      let take = avail.min(rest);
-      let piece = if skip == 0 && take == seg.len() {
+      let take = seg_len.min(rest);
+      let piece = if take == seg_len {
         seg
       } else {
-        seg.slice(skip..skip + take)
+        seg.slice(..take)
       };
-      cursor = off_us + skip + take;
-      rest -= take;
+      self.delivered_to = self.delivered_to.saturating_add(take as u32);
       delivered += take;
-      out_ready.push_back(Chunk {
-        stream: stream_id,
-        data: piece,
-        fin: false,
-      });
+      if take > 0 {
+        out_ready.push_back(Chunk {
+          stream: stream_id,
+          data: piece,
+          fin: false,
+        });
+      }
     }
-    if self.fin_seen {
+
+    if complete && self.fin_seen {
       if out_ready.len() > start_idx {
         if let Some(last) = out_ready.back_mut() {
           last.fin = true;
@@ -150,10 +213,6 @@ impl Block {
 }
 
 /// Bidirectional state of one logical stream.
-///
-/// Sending keeps whole messages and fragments them on demand; receiving
-/// reassembles blocks and delivers them directly into `MpSession`'s ready queue
-/// in order unless the stream advertised `FLAG_UNORDERED_OK`.
 pub struct Stream {
   pub id: u32,
   pub class: StreamClass,
@@ -167,7 +226,7 @@ pub struct Stream {
   pub fin_delivered: bool,
   /// Message sequence carrying the FIN block on the receive side.
   fin_msg_seq: Option<u32>,
-  /// Tracked in `MpSession::ready_tx_stream[class as usize]`.
+  /// Tracked in `MpSession` ready TX queue (`ready_tx_ordered` / `ready_tx_unordered`).
   pub(crate) in_ready_tx: bool,
   /// Stream carried outbound traffic or FIN initiated locally.
   pub(crate) tx_seen: bool,
@@ -190,8 +249,8 @@ pub struct Stream {
   /// Out-of-order delivered `msg_seq` values above `delivered_una`.
   delivered_ooo: HashSet<u32>,
   block_of: HashMap<u32, Block>,
-  /// Recycled segment vector capacity reused across sequential blocks without reallocating.
-  spare_seg: Vec<(u32, Bytes)>,
+  /// Recycled prefix queue capacity reused across sequential blocks without reallocating.
+  spare_prefix: VecDeque<Bytes>,
   /// Received-but-undelivered bytes; the advertised window subtracts this.
   pub buffered: u64,
 }
@@ -220,7 +279,7 @@ impl Stream {
       delivered_una: 0,
       delivered_ooo: HashSet::new(),
       block_of: HashMap::new(),
-      spare_seg: Vec::new(),
+      spare_prefix: VecDeque::new(),
       buffered: 0,
     }
   }
@@ -262,6 +321,19 @@ impl Stream {
   #[must_use]
   pub fn block_cnt(&self) -> usize {
     self.block_of.len()
+  }
+
+  /// True when `(msg_seq, frag_offset)` directly fills an in-order prefix gap of the
+  /// ordered head block while OOO segments sit queued above it.
+  #[must_use]
+  #[inline]
+  pub fn is_head_gap_filler(&self, msg_seq: u32, frag_offset: u32) -> bool {
+    self.ordered
+      && msg_seq == self.una_msg
+      && self
+        .block_of
+        .get(&msg_seq)
+        .is_some_and(|b| !b.ooo.is_empty() && frag_offset <= b.covered_to)
   }
 
   /// Remaining unsent bytes queued on this stream (queued messages plus active fragment tail).
@@ -321,7 +393,6 @@ impl Stream {
     let take = msg.len().saturating_sub(off_us).min(max_payload);
     let fin = self.fin_requested && off_us + take >= msg.len() && self.tx.is_empty();
     if take == 0 && !fin {
-      // Degenerate zero-length message: drop the cursor and move on.
       self.frag = None;
       self.frag_msg = None;
       return self.poll_frag(max_payload);
@@ -346,7 +417,8 @@ impl Stream {
     Some((seq, offset, msg_len, payload, flag))
   }
 
-  /// Inserts one received fragment and delivers any ready blocks directly into `out_ready`.
+  /// Inserts one received fragment and streams any ready contiguous prefix directly
+  /// into `out_ready` (for the ordered head block) or on completion (otherwise).
   pub fn on_data(
     &mut self,
     msg_seq: u32,
@@ -401,10 +473,12 @@ impl Stream {
       return delivered;
     }
 
-    let complete = {
-      let spare = &mut self.spare_seg;
+    let is_head_ordered = self.ordered && msg_seq == self.una_msg;
+    let stream_id = self.id;
+    let (complete, mut delivered) = {
+      let spare = &mut self.spare_prefix;
       let block = self.block_of.entry(msg_seq).or_insert_with(|| Block {
-        seg_li: mem::take(spare),
+        ready_prefix: mem::take(spare),
         ..Default::default()
       });
       if fin {
@@ -416,24 +490,36 @@ impl Stream {
       if (msg_len > 0 || fin) && block.total.is_none_or(|prior| msg_len < prior) {
         block.total = Some(msg_len);
       }
-      self.buffered += block.insert(frag_offset, data) as u64;
-      block.is_complete()
+      let prev_bytes = block.seg_byte;
+      block.insert(frag_offset, data);
+      let complete = block.is_complete();
+      // Defer draining until after removal when completing `msg_seq`, so
+      // `fin_seen` never emits an extra empty FIN chunk from a second drain call.
+      let streamed = if is_head_ordered && !complete && !block.ready_prefix.is_empty() {
+        block.drain_prefix_into(stream_id, out_ready)
+      } else {
+        0
+      };
+      let after_bytes = block.seg_byte;
+      self.buffered = self.buffered.saturating_sub(prev_bytes) + after_bytes;
+      (complete, streamed)
     };
 
     if !complete {
-      return 0;
+      return delivered;
     }
-    if !self.ordered || msg_seq == self.una_msg {
+    if !self.ordered || is_head_ordered {
       let Some(mut removed) = self.block_of.remove(&msg_seq) else {
-        return 0;
+        return delivered;
       };
       self.buffered = self.buffered.saturating_sub(removed.seg_byte);
       if removed.fin_seen {
         self.fin_recved = true;
       }
-      let mut delivered = removed.drain_into_ready(self.id, out_ready);
-      if removed.seg_li.capacity() > self.spare_seg.capacity() {
-        self.spare_seg = removed.seg_li;
+      delivered += removed.drain_prefix_into(stream_id, out_ready);
+      removed.ooo.clear();
+      if removed.ready_prefix.capacity() > self.spare_prefix.capacity() {
+        self.spare_prefix = removed.ready_prefix;
       }
       if !self.ordered {
         self.mark_delivered(msg_seq);
@@ -443,12 +529,13 @@ impl Stream {
       }
       return delivered;
     }
-    0
+    delivered
   }
 
-  /// Drains any buffered out-of-order blocks whose `msg_seq` the ordered cursor just reached.
+  /// Drains any buffered complete blocks, plus any contiguous prefix of the newly exposed head block.
   fn drain_ordered(&mut self, out_ready: &mut VecDeque<Chunk>) -> usize {
     let mut delivered = 0usize;
+    let stream_id = self.id;
     while self
       .block_of
       .get(&self.una_msg)
@@ -462,11 +549,19 @@ impl Stream {
       if removed.fin_seen {
         self.fin_recved = true;
       }
-      delivered += removed.drain_into_ready(self.id, out_ready);
-      if removed.seg_li.capacity() > self.spare_seg.capacity() {
-        self.spare_seg = removed.seg_li;
+      delivered += removed.drain_prefix_into(stream_id, out_ready);
+      removed.ooo.clear();
+      if removed.ready_prefix.capacity() > self.spare_prefix.capacity() {
+        self.spare_prefix = removed.ready_prefix;
       }
       self.una_msg = seq.wrapping_add(1);
+    }
+    if let Some(head) = self.block_of.get_mut(&self.una_msg)
+      && !head.ready_prefix.is_empty()
+    {
+      let prev = head.seg_byte;
+      delivered += head.drain_prefix_into(stream_id, out_ready);
+      self.buffered = self.buffered.saturating_sub(prev) + head.seg_byte;
     }
     delivered
   }

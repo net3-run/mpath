@@ -1,7 +1,4 @@
-use std::{
-  mem,
-  time::{Duration, Instant},
-};
+use std::mem;
 
 use ihash::HashMap;
 
@@ -17,10 +14,6 @@ const INIT_CAP: usize = 64;
 const MAX_RING_CAP: usize = 65_536;
 
 /// O(1) circular in-flight tracker keyed by monotonic per-path `pkt_seq`.
-///
-/// Monotonic fresh sends index directly via `seq & mask` without hashing or
-/// per-packet heap nodes. Rare out-of-window or `seq_reused` repairs spill into
-/// `overflow` so `head_seq..tail_seq` stays strictly ordered by send time.
 #[derive(Default)]
 pub struct FlightRing {
   slot_li: Vec<Option<(u32, SentPacket)>>,
@@ -239,7 +232,7 @@ impl FlightRing {
     None
   }
 
-  /// Drains `overflow` entries covered by any `sack_li` range in O(|overflow| * |sack_li|).
+  /// Drains `overflow` entries covered by any `sack_li` range.
   pub fn drain_overflow_sack(
     &mut self,
     sack_li: &[SackRange],
@@ -344,7 +337,7 @@ impl FlightRing {
       return best;
     }
     for (&seq, pkt) in &self.overflow {
-      if best.is_none_or(|(_, cur)| pkt.at < cur.at) {
+      if best.is_none_or(|(_, cur)| pkt.sent_ns < cur.sent_ns) {
         best = Some((seq, pkt));
       }
     }
@@ -356,12 +349,12 @@ impl FlightRing {
   /// non-expired packet is reached or enough victims are queued.
   pub fn collect_pto_victims(
     &self,
-    now: Instant,
-    pto_high: Duration,
-    pto_smooth: Duration,
+    now_ns: u64,
+    pto_high_ns: u64,
+    pto_smooth_ns: u64,
     out: &mut [u32],
   ) -> (usize, bool) {
-    let min_pto = pto_high.min(pto_smooth);
+    let min_pto_ns = pto_high_ns.min(pto_smooth_ns);
     let mut cnt = 0usize;
     let mut expired_total = 0usize;
 
@@ -372,11 +365,11 @@ impl FlightRing {
         if let Some((stored, pkt)) = &self.slot_li[(seq as usize) & mask]
           && !pkt.is_handshake()
         {
-          let elapsed = now.saturating_duration_since(pkt.at);
+          let elapsed = now_ns.saturating_sub(pkt.sent_ns);
           let pto = if pkt.class.lane_high() {
-            pto_high
+            pto_high_ns
           } else {
-            pto_smooth
+            pto_smooth_ns
           };
           if elapsed >= pto {
             if cnt < out.len() {
@@ -387,8 +380,7 @@ impl FlightRing {
             if expired_total >= 4 && cnt >= out.len() && self.overflow.is_empty() {
               return (cnt, true);
             }
-          } else if elapsed < min_pto {
-            // Ring seqs are monotonically ordered by send time, so no later entry can expire.
+          } else if elapsed < min_pto_ns {
             break;
           }
         }
@@ -397,21 +389,21 @@ impl FlightRing {
     }
 
     if !self.overflow.is_empty() {
-      let mut ov_victims: [(Instant, u32); 32] = [(now, 0); 32];
+      let mut ov_victims: [(u64, u32); 32] = [(0, 0); 32];
       let mut ov_cnt = 0usize;
       for (&seq, pkt) in &self.overflow {
         if pkt.is_handshake() {
           continue;
         }
         let pto = if pkt.class.lane_high() {
-          pto_high
+          pto_high_ns
         } else {
-          pto_smooth
+          pto_smooth_ns
         };
-        if now.saturating_duration_since(pkt.at) >= pto {
+        if now_ns.saturating_sub(pkt.sent_ns) >= pto {
           expired_total += 1;
           if ov_cnt < ov_victims.len() {
-            ov_victims[ov_cnt] = (pkt.at, seq);
+            ov_victims[ov_cnt] = (pkt.sent_ns, seq);
             ov_cnt += 1;
           }
         }
@@ -461,12 +453,12 @@ impl FlightRing {
     }
   }
 
-  /// Marks and returns the oldest non-handshake data packet exceeding `threshold`
+  /// Marks and returns the oldest non-handshake data packet exceeding `threshold_ns`
   /// without removing it from flight (for non-destructive deadline reinjection).
   pub fn take_deadline_victim(
     &mut self,
-    now: Instant,
-    threshold: Duration,
+    now_ns: u64,
+    threshold_ns: u64,
   ) -> Option<(u32, PacketKind, StreamClass, SentBody, u16)> {
     if self.data_cnt == 0 {
       return None;
@@ -477,8 +469,8 @@ impl FlightRing {
       while seq_ahead(self.tail_seq, seq) {
         let idx = (seq as usize) & mask;
         if let Some((stored, pkt)) = &mut self.slot_li[idx] {
-          let elapsed = now.saturating_duration_since(pkt.at);
-          if elapsed < threshold {
+          let elapsed = now_ns.saturating_sub(pkt.sent_ns);
+          if elapsed < threshold_ns {
             break;
           }
           if pkt.kind == PacketKind::Data && !pkt.is_handshake() && !pkt.is_deadline_cloned() {
@@ -489,15 +481,15 @@ impl FlightRing {
         seq = seq.wrapping_add(1);
       }
     }
-    let mut oldest_seq: Option<(Instant, u32)> = None;
+    let mut oldest_seq: Option<(u64, u32)> = None;
     for (&seq, pkt) in &self.overflow {
       if pkt.kind == PacketKind::Data
         && !pkt.is_handshake()
         && !pkt.is_deadline_cloned()
-        && now.saturating_duration_since(pkt.at) >= threshold
-        && oldest_seq.is_none_or(|(best_at, _)| pkt.at < best_at)
+        && now_ns.saturating_sub(pkt.sent_ns) >= threshold_ns
+        && oldest_seq.is_none_or(|(best_ns, _)| pkt.sent_ns < best_ns)
       {
-        oldest_seq = Some((pkt.at, seq));
+        oldest_seq = Some((pkt.sent_ns, seq));
       }
     }
     if let Some((_, seq)) = oldest_seq
@@ -532,7 +524,6 @@ impl FlightRing {
     }
     if !self.overflow.is_empty() && self.handshake_cnt > 0 {
       self.overflow.retain(|_, pkt| !pkt.is_handshake());
-      // Recount precisely for any overflow removals.
       let mut d = 0usize;
       let mut h = 0usize;
       if self.ring_len > 0 {

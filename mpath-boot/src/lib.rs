@@ -10,7 +10,7 @@ mod race;
 mod session;
 mod tcp;
 
-pub use carrier::{BootCarrier, ObfsCarrier, PlainCarrier};
+pub use carrier::{AeadCarrier, BootCarrier, ObfsCarrier, PlainCarrier};
 pub use error::{Error, Result};
 pub use pool::{
   BootPortSpec, BoundUdpPool, OVERLAY_INITIAL_MTU, PreparedDualPunch, SharedBootPool,

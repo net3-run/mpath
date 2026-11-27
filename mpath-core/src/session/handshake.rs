@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bytes::Bytes;
 use mpath_cc::CongestionMode;
@@ -7,19 +7,19 @@ use mpath_codec::Writer;
 use crate::{
   class::StreamClass,
   error::Result,
-  path::{SentBody, SentPacket},
+  path::{SentBody, SentPacket, UNSET_NS},
   session::{
     MpSession, Role, SessionState,
     tx::{TxOut, TxSink},
   },
   wire::{
-    AckFrame, CAP_MTU_PROBE, CAP_MULTI_PATH, CloseReason, Frame, HEADER_LEN, Header, Hello,
-    HelloAck, PacketKind, SkipSeq,
+    AckFrame, CAP_FEC, CAP_MTU_PROBE, CAP_MULTI_PATH, CloseReason, Frame, HEADER_LEN, Header,
+    Hello, HelloAck, PacketKind, SkipSeq,
   },
 };
 
-/// Retransmission interval of un-acked handshake packets.
-pub(crate) const HELLO_RTX: Duration = Duration::from_millis(300);
+/// Retransmission interval of un-acked handshake packets in nanoseconds (300ms).
+pub(crate) const HELLO_RTX_NS: u64 = 300_000_000;
 pub(crate) const HELLO_RTX_MAX: u8 = 10;
 
 /// Peer facts learned from the handshake.
@@ -32,7 +32,10 @@ pub(crate) struct PeerIntro {
 }
 
 fn hello_frame(session: &MpSession) -> Hello {
-  let cap_bits = CAP_MULTI_PATH | CAP_MTU_PROBE;
+  let mut cap_bits = CAP_MULTI_PATH | CAP_MTU_PROBE;
+  if session.cfg.fec_parity_cnt > 0 {
+    cap_bits |= CAP_FEC;
+  }
   Hello {
     nonce: session.nonce_raw(),
     port_li: session.local_port_li.clone(),
@@ -44,7 +47,10 @@ fn hello_frame(session: &MpSession) -> Hello {
 }
 
 fn hello_ack_frame(session: &MpSession, intro: &PeerIntro) -> HelloAck {
-  let cap_bits = CAP_MULTI_PATH | CAP_MTU_PROBE;
+  let mut cap_bits = CAP_MULTI_PATH | CAP_MTU_PROBE;
+  if session.cfg.fec_parity_cnt > 0 {
+    cap_bits |= CAP_FEC;
+  }
   HelloAck {
     nonce: session.nonce_raw(),
     nonce_echo: intro.nonce,
@@ -62,8 +68,6 @@ impl MpSession {
     self.nonce
   }
 
-  /// Registers `(base.ip, port)` for every peer-advertised port so inbound
-  /// packets on any cross-port pair are recognized immediately.
   fn record_peer_port_li(&mut self, base_path_id: usize, port_li: &[u16]) {
     let Some(base) = self.path_li.get(base_path_id).map(|p| p.remote) else {
       return;
@@ -75,7 +79,6 @@ impl MpSession {
     }
   }
 
-  /// Queues one `Hello` on every path still without a handshake packet.
   pub(crate) fn ensure_hello<S: TxSink>(&mut self, now: Instant, txo: &mut TxOut<S>) {
     if self.state != SessionState::Handshaking || self.role != Role::Client {
       return;
@@ -89,12 +92,13 @@ impl MpSession {
     }
   }
 
-  /// Retransmits the oldest handshake packet per path when due.
   pub(crate) fn retransmit_hello<S: TxSink>(&mut self, now: Instant, txo: &mut TxOut<S>) {
     if self.state != SessionState::Handshaking {
       return;
     }
-    if now.saturating_duration_since(self.base) > self.cfg.handshake_timeout {
+    let now_ns = self.rel_ns(now).min(UNSET_NS - 1);
+    let timeout_ns = u64::try_from(self.cfg.handshake_timeout.as_nanos()).unwrap_or(u64::MAX);
+    if now_ns > timeout_ns {
       self.close(CloseReason::Timeout, now);
       return;
     }
@@ -104,7 +108,7 @@ impl MpSession {
         let Some((seq, sent)) = path.oldest_entry() else {
           continue;
         };
-        if !sent.is_handshake() || now.saturating_duration_since(sent.at) < HELLO_RTX {
+        if !sent.is_handshake() || now_ns.saturating_sub(sent.sent_ns) < HELLO_RTX_NS {
           continue;
         }
         if sent.nack_cnt >= HELLO_RTX_MAX {
@@ -112,7 +116,6 @@ impl MpSession {
         }
         seq
       };
-      let ts = self.ts_us(now);
       let (sent, seq, slot, wire_cap) = {
         let path = &mut self.path_li[path_id];
         let Some(sent) = path.take_sent(due) else {
@@ -121,7 +124,7 @@ impl MpSession {
         let wire_cap = usize::from(path.mtu).max(usize::from(self.peer_mtu)) + HEADER_LEN + 8;
         (sent, path.seq, path.slot, wire_cap)
       };
-      let header = Header::new(PacketKind::Hello, 0, seq, ts).with_slot(slot);
+      let header = Header::new(PacketKind::Hello, 0, seq).with_slot(slot);
       if self
         .emit_encoded(path_id, wire_cap, false, now, txo, |w| {
           header.encode(w)?;
@@ -132,8 +135,7 @@ impl MpSession {
         let mut next_sent = sent;
         next_sent.nack_cnt = next_sent.nack_cnt.saturating_add(1);
         next_sent.reinject = next_sent.reinject.saturating_add(1);
-        next_sent.at = now;
-        next_sent.ts_us = ts;
+        next_sent.sent_ns = now_ns;
         if let Some(path) = self.path_li.get_mut(path_id) {
           let _ = path.next_seq();
           path.track_sent(seq, next_sent);
@@ -145,7 +147,6 @@ impl MpSession {
     }
   }
 
-  /// Server-side acceptance of a `Hello` on `path_id`.
   pub(crate) fn handle_hello(&mut self, path_id: usize, hello: Hello, _now: Instant) -> Result<()> {
     let intro = PeerIntro {
       nonce: hello.nonce,
@@ -166,6 +167,13 @@ impl MpSession {
           self.cfg.max_wnd_clamped(),
         );
         self.state = SessionState::Active;
+        if (intro.cap_bits & CAP_FEC) != 0 {
+          for path in &mut self.path_li {
+            if !path.reliable {
+              let _ = path.ensure_fec_dec();
+            }
+          }
+        }
         let frame_li = vec![wrap_hello_ack(&hello_ack_frame(self, &intro))];
         self.queue_ctl(path_id, PacketKind::HelloAck, frame_li);
         if let Some(remote) = self.path_li.get(path_id).map(|p| p.remote)
@@ -175,7 +183,6 @@ impl MpSession {
         }
       }
       SessionState::Active => {
-        // Duplicate hello of a lost ack: re-ack with the same conv id.
         if intro.nonce == self.peer_nonce {
           let frame_li = vec![wrap_hello_ack(&hello_ack_frame(self, &intro))];
           self.queue_ctl(path_id, PacketKind::HelloAck, frame_li);
@@ -186,7 +193,6 @@ impl MpSession {
     Ok(())
   }
 
-  /// Client-side acceptance of a `HelloAck`; returns true on establishment.
   pub(crate) fn handle_hello_ack(
     &mut self,
     path_id: usize,
@@ -212,8 +218,14 @@ impl MpSession {
         self.cfg.max_wnd_clamped(),
       );
       self.state = SessionState::Active;
+      if (hello_ack.caps & CAP_FEC) != 0 {
+        for path in &mut self.path_li {
+          if !path.reliable {
+            let _ = path.ensure_fec_dec();
+          }
+        }
+      }
       if let Some(path) = self.path_li.get_mut(path_id) {
-        // Trigger an immediate conv-carrying ACK to validate the server's path in 1 RTT.
         path.rcv.ack_due = true;
         path.rcv.ack_immediate = true;
       }
@@ -221,7 +233,6 @@ impl MpSession {
     Ok(established)
   }
 
-  /// Encodes directly into a `TxSink`-acquired buffer and commits in one pass.
   pub(crate) fn emit_encoded<S, E>(
     &mut self,
     path_id: usize,
@@ -279,8 +290,6 @@ impl MpSession {
     }
   }
 
-  /// Encodes and emits an `Ack` + optional `SkipSeq` batch directly through `txo`
-  /// without boxing `AckFrame` or allocating temporary frame vectors.
   pub(crate) fn send_ack_packet<S: TxSink>(
     &mut self,
     path_id: usize,
@@ -290,7 +299,7 @@ impl MpSession {
     txo: &mut TxOut<S>,
   ) -> bool {
     let eliciting = !skip_li.is_empty();
-    let ts = self.ts_us(now);
+    let now_ns = self.rel_ns(now).min(UNSET_NS - 1);
     let conv = self.conv();
     let (seq, slot, wire_cap) = {
       let Some(path) = self.path_li.get(path_id) else {
@@ -300,7 +309,7 @@ impl MpSession {
       let wire_cap = HEADER_LEN + usize::from(path.mtu);
       (seq, path.slot, wire_cap)
     };
-    let header = Header::new(PacketKind::Ack, conv, seq, ts).with_slot(slot);
+    let header = Header::new(PacketKind::Ack, conv, seq).with_slot(slot);
     let Some((total_len, raw_opt)) =
       self.emit_encoded(path_id, wire_cap, eliciting, now, txo, |w| {
         header.encode(w)?;
@@ -321,24 +330,22 @@ impl MpSession {
       let size = body_len.min(u16::MAX as usize) as u16;
       if let Some(path) = self.path_li.get_mut(path_id) {
         let _ = path.next_seq();
-        path.track_sent(
+        path.track_sent_at(
           seq,
           SentPacket::new(
             PacketKind::Ack,
             StreamClass::Control,
             size,
             SentBody::Raw(raw),
-            now,
-            ts,
+            now_ns,
           ),
+          false,
         );
       }
     }
     true
   }
 
-  /// Sends a control-only packet now, registering ack-eliciting frames in
-  /// the flight table. `txo == None` queues instead (receive context).
   pub(crate) fn send_control_packet<S: TxSink>(
     &mut self,
     path_id: usize,
@@ -351,7 +358,7 @@ impl MpSession {
       self.queue_ctl(path_id, kind, frame_li.to_vec());
       return false;
     };
-    let ts = self.ts_us(now);
+    let now_ns = self.rel_ns(now).min(UNSET_NS - 1);
     let conv = self.conv();
     let eliciting = kind != PacketKind::PathProbe
       && kind != PacketKind::PathProbeAck
@@ -368,7 +375,7 @@ impl MpSession {
       };
       (seq, path.slot, wire_cap)
     };
-    let header = Header::new(kind, conv, seq, ts).with_slot(slot);
+    let header = Header::new(kind, conv, seq).with_slot(slot);
     let handshake = matches!(kind, PacketKind::Hello | PacketKind::HelloAck);
     let Some((total_len, raw_opt)) =
       self.emit_encoded(path_id, wire_cap, eliciting, now, txo, |w| {
@@ -397,24 +404,18 @@ impl MpSession {
       }
       if let Some(path) = self.path_li.get_mut(path_id) {
         let _ = path.next_seq();
-        let mut pkt = SentPacket::new(
-          kind,
-          StreamClass::Control,
-          size,
-          SentBody::Raw(raw),
-          now,
-          ts,
-        );
+        let mut pkt = SentPacket::new(kind, StreamClass::Control, size, SentBody::Raw(raw), now_ns);
         if handshake {
           pkt = pkt.with_handshake();
+          path.track_sent(seq, pkt);
+        } else {
+          path.track_sent_at(seq, pkt, false);
         }
-        path.track_sent(seq, pkt);
       }
     }
     true
   }
 
-  /// Drops handshake packets from every flight table after establishment.
   pub(crate) fn drop_handshake_flight(&mut self) {
     if !self.handshake_flight_live {
       return;
@@ -426,7 +427,6 @@ impl MpSession {
   }
 }
 
-/// Helpers keeping frame construction terse.
 fn wrap_hello(frame: &Hello) -> Frame {
   Frame::Hello(frame.clone())
 }

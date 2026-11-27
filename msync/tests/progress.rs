@@ -1,8 +1,9 @@
 use std::time::Duration;
 
-use mpath_codec::{Decode, Reader};
+use mpath_codec::{Decode, Encode, Reader, Writer};
+use mpath_core::StreamClass;
 use msync::{
-  SyncFrame,
+  PayloadDigest, SyncFrame,
   progress_fmt::{ProgressSample, format_bytes, format_eta, format_progress_line},
 };
 
@@ -73,4 +74,24 @@ fn decode_vec_rejects_inflated_length_without_oom() {
   let raw_delta = [15u8, 0, 0, 0, 0, 0, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
   let mut r2 = Reader::new(&raw_delta);
   assert!(SyncFrame::decode(&mut r2).is_err());
+
+  // Tag 14 (PackNeed) -> u32 req_id + u8 StreamClass + item_li varint length exceeding payload.
+  let raw_pack = [14u8, 0, 0, 0, 1, 1, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
+  let mut r3 = Reader::new(&raw_pack);
+  assert!(SyncFrame::decode(&mut r3).is_err());
+
+  let pack_need = SyncFrame::PackNeed {
+    req_id: 42,
+    stream_class: StreamClass::Highspeed,
+    item_li: vec![(7, PayloadDigest::hash(b"small-a"))],
+  };
+  let mut buf = [0u8; 128];
+  let len = {
+    let mut w = Writer::new(&mut buf);
+    assert!(pack_need.encode(&mut w).is_ok());
+    w.position()
+  };
+  let mut r4 = Reader::new(&buf[..len]);
+  assert_eq!(SyncFrame::decode(&mut r4).ok(), Some(pack_need));
+  assert!(r4.is_empty());
 }

@@ -2,15 +2,26 @@ use std::iter::from_fn;
 
 use mpath_codec::{Decode, Encode, Reader, Writer};
 
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  wire::varint::{VARINT_MAX, decode_varint, encode_varint},
+};
 
 /// SACK ranges carried in one ack. Sized to keep a fully-sacked window
 /// reportable even while the receiver's `una` waits on a cross-path repair.
-pub const SACK_MAX: usize = 64;
+pub const SACK_MAX: usize = 250;
 /// Explicit missing-seq NACK entries carried in one ack.
 pub const NACK_MAX: usize = 8;
 /// Target slot sentinel meaning the ACK describes the path it arrives on.
 pub const SLOT_SELF: u8 = 0xFF;
+
+const ACK_FLAG_SACK: u8 = 1 << 0;
+const ACK_FLAG_NACK: u8 = 1 << 1;
+const ACK_FLAG_GAP: u8 = 1 << 2;
+const ACK_FLAG_TARGET: u8 = 1 << 3;
+const ACK_FLAG_WND: u8 = 1 << 4;
+const ACK_FLAG_KNOWN: u8 =
+  ACK_FLAG_SACK | ACK_FLAG_NACK | ACK_FLAG_GAP | ACK_FLAG_TARGET | ACK_FLAG_WND;
 
 /// Contiguous out-of-order confirmation `[start, start + len)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,8 +32,7 @@ pub struct SackRange {
 
 /// Path-level acknowledgement: cumulative `una` over the per-path wire seq
 /// space, selective-ack ranges, an explicit missing list (the receiver pushes
-/// NACKs the moment a hole exists), an RTT timestamp echo plus receiver-side
-/// delivery rate and window credit.
+/// NACKs the moment a hole exists), receive dwell delay, and window credit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AckFrame {
   /// Next expected `pkt_seq`; every seq below it is confirmed.
@@ -31,12 +41,8 @@ pub struct AckFrame {
   pub sack_cnt: u8,
   pub nack_li: [u32; NACK_MAX],
   pub nack_cnt: u8,
-  /// `ts_us` of the received packet this ack responds to.
-  pub ts_echo_us: u32,
   /// Receive-side dwell time excluded from RTT samples.
   pub ack_delay_us: u32,
-  /// Receiver-side application delivery rate, bytes per second.
-  pub recv_rate_bps: u64,
   /// Receiver byte-window credit currently available.
   pub wnd_bytes: u64,
   /// Sender `path_slot` this ACK describes ([`SLOT_SELF`] = receiving path).
@@ -47,16 +53,14 @@ pub struct AckFrame {
 
 impl AckFrame {
   #[must_use]
-  pub const fn new(una: u32, ts_echo_us: u32, ack_delay_us: u32) -> Self {
+  pub const fn new(una: u32, ack_delay_us: u32) -> Self {
     Self {
       una,
       sack_li: [SackRange { start: 0, len: 0 }; SACK_MAX],
       sack_cnt: 0,
       nack_li: [0; NACK_MAX],
       nack_cnt: 0,
-      ts_echo_us,
       ack_delay_us,
-      recv_rate_bps: 0,
       wnd_bytes: 0,
       target_slot: SLOT_SELF,
       gap_bitmap: 0,
@@ -65,13 +69,11 @@ impl AckFrame {
 
   /// Resets metadata and active counts in place without zeroing unused SACK/NACK tail storage.
   #[inline]
-  pub fn reset(&mut self, una: u32, ts_echo_us: u32, ack_delay_us: u32) {
+  pub fn reset(&mut self, una: u32, ack_delay_us: u32) {
     self.una = una;
     self.sack_cnt = 0;
     self.nack_cnt = 0;
-    self.ts_echo_us = ts_echo_us;
     self.ack_delay_us = ack_delay_us;
-    self.recv_rate_bps = 0;
     self.wnd_bytes = 0;
     self.target_slot = SLOT_SELF;
     self.gap_bitmap = 0;
@@ -126,56 +128,99 @@ impl AckFrame {
     if sack_cnt > SACK_MAX || nack_cnt > NACK_MAX {
       return Err(Error::Frame);
     }
+    let mut flags = 0u8;
+    if sack_cnt > 0 {
+      flags |= ACK_FLAG_SACK;
+    }
+    if nack_cnt > 0 {
+      flags |= ACK_FLAG_NACK;
+    }
+    if self.gap_bitmap != 0 {
+      flags |= ACK_FLAG_GAP;
+    }
+    if self.target_slot != SLOT_SELF {
+      flags |= ACK_FLAG_TARGET;
+    }
+    if self.wnd_bytes != 0 {
+      flags |= ACK_FLAG_WND;
+    }
+    w.u8(flags)?;
     w.u32_be(self.una)?;
-    w.u8(self.sack_cnt)?;
-    for range in &self.sack_li[..sack_cnt] {
-      w.u32_be(range.start)?;
-      w.u16_be(range.len)?;
+    encode_varint(w, u64::from(self.ack_delay_us))?;
+    if (flags & ACK_FLAG_WND) != 0 {
+      encode_varint(w, self.wnd_bytes.min(VARINT_MAX))?;
     }
-    w.u8(self.nack_cnt)?;
-    for seq in &self.nack_li[..nack_cnt] {
-      w.u32_be(*seq)?;
+    if (flags & ACK_FLAG_TARGET) != 0 {
+      w.u8(self.target_slot)?;
     }
-    w.u32_be(self.ts_echo_us)?;
-    w.u32_be(self.ack_delay_us)?;
-    w.u64_be(self.recv_rate_bps)?;
-    w.u64_be(self.wnd_bytes)?;
-    w.u8(self.target_slot)?;
-    w.u64_be(self.gap_bitmap)?;
+    if (flags & ACK_FLAG_GAP) != 0 {
+      w.u64_be(self.gap_bitmap)?;
+    }
+    if (flags & ACK_FLAG_SACK) != 0 {
+      w.u8(self.sack_cnt)?;
+      let mut cursor = self.una;
+      for range in &self.sack_li[..sack_cnt] {
+        let gap = range.start.wrapping_sub(cursor);
+        encode_varint(w, u64::from(gap))?;
+        encode_varint(w, u64::from(range.len))?;
+        cursor = range.start.wrapping_add(u32::from(range.len));
+      }
+    }
+    if (flags & ACK_FLAG_NACK) != 0 {
+      w.u8(self.nack_cnt)?;
+      for seq in &self.nack_li[..nack_cnt] {
+        w.u32_be(*seq)?;
+      }
+    }
     Ok(())
   }
 
   /// Decodes an ACK frame into an existing scratch instance without re-zeroing array storage.
   pub fn decode_into(&mut self, r: &mut Reader<'_>) -> Result<()> {
+    let flags = r.u8()?;
+    if (flags & !ACK_FLAG_KNOWN) != 0 {
+      return Err(Error::Frame);
+    }
     let una = r.u32_be()?;
-    self.reset(una, 0, 0);
-    let sack_cnt = usize::from(r.u8()?);
-    if sack_cnt > SACK_MAX {
-      return Err(Error::Frame);
+    let ack_delay_us = u32::try_from(decode_varint(r)?).map_err(|_| Error::Frame)?;
+    self.reset(una, ack_delay_us);
+    if (flags & ACK_FLAG_WND) != 0 {
+      self.wnd_bytes = decode_varint(r)?;
     }
-    for _ in 0..sack_cnt {
-      let start = r.u32_be()?;
-      let len = r.u16_be()?;
-      self.push_sack(start, len);
+    if (flags & ACK_FLAG_TARGET) != 0 {
+      self.target_slot = r.u8()?;
     }
-    let nack_cnt = usize::from(r.u8()?);
-    if nack_cnt > NACK_MAX {
-      return Err(Error::Frame);
+    if (flags & ACK_FLAG_GAP) != 0 {
+      self.gap_bitmap = r.u64_be()?;
     }
-    for _ in 0..nack_cnt {
-      self.push_nack(r.u32_be()?);
+    if (flags & ACK_FLAG_SACK) != 0 {
+      let sack_cnt = usize::from(r.u8()?);
+      if sack_cnt == 0 || sack_cnt > SACK_MAX {
+        return Err(Error::Frame);
+      }
+      let mut cursor = una;
+      for _ in 0..sack_cnt {
+        let gap = u32::try_from(decode_varint(r)?).map_err(|_| Error::Frame)?;
+        let len = u16::try_from(decode_varint(r)?).map_err(|_| Error::Frame)?;
+        let start = cursor.wrapping_add(gap);
+        self.push_sack(start, len);
+        cursor = start.wrapping_add(u32::from(len));
+      }
     }
-    self.ts_echo_us = r.u32_be()?;
-    self.ack_delay_us = r.u32_be()?;
-    self.recv_rate_bps = r.u64_be()?;
-    self.wnd_bytes = r.u64_be()?;
-    self.target_slot = r.u8()?;
-    self.gap_bitmap = r.u64_be()?;
+    if (flags & ACK_FLAG_NACK) != 0 {
+      let nack_cnt = usize::from(r.u8()?);
+      if nack_cnt == 0 || nack_cnt > NACK_MAX {
+        return Err(Error::Frame);
+      }
+      for _ in 0..nack_cnt {
+        self.push_nack(r.u32_be()?);
+      }
+    }
     Ok(())
   }
 
   pub fn decode(r: &mut Reader<'_>) -> Result<Self> {
-    let mut frame = Self::new(0, 0, 0);
+    let mut frame = Self::new(0, 0);
     frame.decode_into(r)?;
     Ok(frame)
   }

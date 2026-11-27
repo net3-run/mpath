@@ -1,15 +1,117 @@
 use std::{
   cell::RefCell,
   collections::VecDeque,
+  future::Future,
   net::{Ipv4Addr, SocketAddr},
+  pin::pin,
   rc::Rc,
+  task::{Context, Poll, Waker},
 };
 
 use aok::{OK, Result};
 use ctor::ctor;
 use ihash::{HashMap, HashMapExt};
-use mpath_link::{AsyncLink, Error, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta, RxMeta};
-use mpath_obfs::{Error as ObfsError, OBFS_HDR_LEN, ObfsKey, ObfsLink};
+use mpath_link::{
+  AsyncLink, Error, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta, OwnedBuf, RxMeta,
+};
+use mpath_obfs::{
+  Error as ObfsError, OBFS_AEAD_HDR_LEN, OBFS_HDR_LEN, ObfsKey, ObfsLink, ReplayWindow,
+};
+
+fn block_ready<F: Future>(fut: F) -> F::Output {
+  let fut = pin!(fut);
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  match fut.poll(&mut cx) {
+    Poll::Ready(out) => out,
+    Poll::Pending => panic!("mock future unexpectedly returned Pending"),
+  }
+}
+
+#[derive(Clone, Default)]
+struct HeadBuf {
+  raw: Vec<u8>,
+  head: usize,
+}
+
+impl HeadBuf {
+  fn with_cap(cap: usize) -> Self {
+    Self {
+      raw: Vec::with_capacity(cap),
+      head: 0,
+    }
+  }
+}
+
+impl OwnedBuf for HeadBuf {
+  fn as_slice(&self) -> &[u8] {
+    &self.raw[self.head..]
+  }
+
+  fn as_mut_slice(&mut self) -> &mut [u8] {
+    &mut self.raw[self.head..]
+  }
+
+  fn clear(&mut self) {
+    self.head = 0;
+    self.raw.clear();
+  }
+
+  fn copy_from(&mut self, src: &[u8]) {
+    self.head = 0;
+    self.raw.clear();
+    self.raw.extend_from_slice(src);
+  }
+
+  fn truncate(&mut self, len: usize) {
+    self.raw.truncate(self.head.saturating_add(len));
+  }
+
+  fn capacity(&self) -> usize {
+    self.raw.capacity().saturating_sub(self.head)
+  }
+
+  fn ensure_cap(&mut self, cap: usize) -> bool {
+    if self.capacity() < cap {
+      self.raw.reserve(cap - self.capacity());
+    }
+    true
+  }
+
+  fn headroom(&self) -> usize {
+    self.head
+  }
+
+  fn reserve_head(&mut self, head: usize, cap: usize) {
+    self.head = head;
+    self.raw.resize(head.saturating_add(cap), 0);
+  }
+
+  fn advance(&mut self, n: usize) {
+    self.head = self.head.saturating_add(n).min(self.raw.len());
+  }
+
+  fn unadvance(&mut self, n: usize) -> bool {
+    if self.head >= n {
+      self.head -= n;
+      true
+    } else {
+      false
+    }
+  }
+
+  fn prepend(&mut self, prefix: &[u8]) {
+    if self.unadvance(prefix.len()) {
+      self.as_mut_slice()[..prefix.len()].copy_from_slice(prefix);
+      return;
+    }
+    let tail = self.as_slice().to_vec();
+    self.head = 0;
+    self.raw.clear();
+    self.raw.extend_from_slice(prefix);
+    self.raw.extend_from_slice(&tail);
+  }
+}
 
 #[ctor(unsafe)]
 fn init() {
@@ -270,5 +372,450 @@ fn obfs_link_send_recv_gso_and_mmsg() -> Result<()> {
   assert_eq!(key.open_in_place(&mut buf_li[0][..seg_wire])?, &seg_a);
   assert_eq!(key.open_in_place(&mut buf_li[0][seg_wire..])?, &seg_b);
   let _ = meta_li;
+  OK
+}
+
+type RxItem = (Vec<u8>, RxMeta);
+
+struct RxSimLink {
+  meta: LinkMeta,
+  rx_meta_q: RefCell<VecDeque<RxItem>>,
+  mmsg_q: RefCell<VecDeque<Vec<RxItem>>>,
+  tx_q: RefCell<VecDeque<Vec<u8>>>,
+}
+
+impl RxSimLink {
+  fn new(port: u16) -> Self {
+    Self {
+      meta: LinkMeta {
+        id: LinkId(u32::from(port)),
+        kind: LinkKind::UdpV4,
+        caps: LinkCaps::GRO | LinkCaps::BATCH_RECV,
+        mtu: 1472,
+        gso_max_seg: 16,
+        local: udp_loopback(port),
+      },
+      rx_meta_q: RefCell::new(VecDeque::new()),
+      mmsg_q: RefCell::new(VecDeque::new()),
+      tx_q: RefCell::new(VecDeque::new()),
+    }
+  }
+}
+
+impl AsyncLink<HeadBuf> for RxSimLink {
+  fn meta(&self) -> &LinkMeta {
+    &self.meta
+  }
+
+  async fn send_to(&self, _dst: &LinkAddr, buf: HeadBuf) -> (mpath_link::Result<usize>, HeadBuf) {
+    let n = buf.len();
+    self.tx_q.borrow_mut().push_back(buf.as_slice().to_vec());
+    (Ok(n), buf)
+  }
+
+  async fn recv_from(&self, mut buf: HeadBuf) -> (mpath_link::Result<(usize, LinkAddr)>, HeadBuf) {
+    match self.rx_meta_q.borrow_mut().pop_front() {
+      Some((data, meta)) => {
+        buf.copy_from(&data);
+        (Ok((data.len(), meta.src)), buf)
+      }
+      None => (Err(Error::Closed), buf),
+    }
+  }
+
+  async fn recv_meta_from(&self, mut buf: HeadBuf) -> (mpath_link::Result<RxMeta>, HeadBuf) {
+    match self.rx_meta_q.borrow_mut().pop_front() {
+      Some((data, meta)) => {
+        buf.copy_from(&data);
+        (Ok(meta), buf)
+      }
+      None => (Err(Error::Closed), buf),
+    }
+  }
+
+  fn try_send_to(&self, _dst: &LinkAddr, buf: &[u8]) -> Option<mpath_link::Result<usize>> {
+    self.tx_q.borrow_mut().push_back(buf.to_vec());
+    Some(Ok(buf.len()))
+  }
+
+  fn try_recv_mmsg(
+    &self,
+    buf_li: &mut [&mut [u8]],
+    out_li: &mut [RxMeta],
+  ) -> Option<mpath_link::Result<usize>> {
+    let Some(batch) = self.mmsg_q.borrow_mut().pop_front() else {
+      return Some(Ok(0));
+    };
+    let cnt = batch.len().min(buf_li.len()).min(out_li.len());
+    for (idx, (data, meta)) in batch.into_iter().take(cnt).enumerate() {
+      let n = data.len().min(buf_li[idx].len());
+      buf_li[idx][..n].copy_from_slice(&data[..n]);
+      out_li[idx] = meta;
+    }
+    Some(Ok(cnt))
+  }
+}
+
+#[test]
+fn obfs_gro_single_bad_segment_isolation() -> Result<()> {
+  let key = ObfsKey::from_uuid([0x77; 16]);
+  let inner = RxSimLink::new(31001);
+  let p0 = b"seg-zero-16bytes";
+  let p1 = b"seg-ones-16bytes";
+  let p2 = b"seg-twos-16bytes";
+  let seg_wire = OBFS_HDR_LEN + 16;
+
+  let mut gro = vec![0u8; seg_wire * 3];
+  key.seal_into(true, 1, p0, &mut gro[..seg_wire])?;
+  key.seal_into(true, 2, p1, &mut gro[seg_wire..seg_wire * 2])?;
+  key.seal_into(true, 3, p2, &mut gro[seg_wire * 2..])?;
+  // Corrupt middle segment only; sibling segments must survive cleanly.
+  gro[seg_wire + OBFS_HDR_LEN + 2] ^= 0x80;
+
+  inner.rx_meta_q.borrow_mut().push_back((
+    gro.clone(),
+    RxMeta {
+      len: gro.len(),
+      src: udp_loopback(31000),
+      gso_seg: seg_wire as u16,
+      ecn: 0x03,
+    },
+  ));
+
+  let srv = ObfsLink::new(inner, key, false);
+  let (res, out_buf) = block_ready(srv.recv_meta_from(HeadBuf::with_cap(512)));
+  let meta = res?;
+  assert_eq!(meta.len, 32);
+  assert_eq!(meta.gso_seg, 16);
+  assert_eq!(meta.ecn, 0x03);
+  assert_eq!(&out_buf.as_slice()[..16], p0);
+  assert_eq!(&out_buf.as_slice()[16..32], p2);
+  OK
+}
+
+#[test]
+fn obfs_mmsg_all_bad_batch_retry() -> Result<()> {
+  let key = ObfsKey::from_uuid([0x55; 16]);
+  let inner = RxSimLink::new(31002);
+  let bad_pkt = vec![0xAAu8; OBFS_HDR_LEN + 12];
+  let bad_meta = RxMeta {
+    len: bad_pkt.len(),
+    src: udp_loopback(39999),
+    gso_seg: 0,
+    ecn: 0,
+  };
+  let mut good1 = vec![0u8; OBFS_HDR_LEN + 8];
+  let mut good2 = vec![0u8; OBFS_HDR_LEN + 8];
+  key.seal_into(true, 10, b"valid-01", &mut good1)?;
+  key.seal_into(true, 11, b"valid-02", &mut good2)?;
+  let good_meta1 = RxMeta {
+    len: good1.len(),
+    src: udp_loopback(31000),
+    gso_seg: 0,
+    ecn: 0,
+  };
+  let good_meta2 = RxMeta {
+    len: good2.len(),
+    src: udp_loopback(31000),
+    gso_seg: 0,
+    ecn: 1,
+  };
+
+  inner.mmsg_q.borrow_mut().push_back(vec![
+    (bad_pkt.clone(), bad_meta),
+    (bad_pkt.clone(), bad_meta),
+  ]);
+  inner
+    .mmsg_q
+    .borrow_mut()
+    .push_back(vec![(bad_pkt, bad_meta)]);
+  inner
+    .mmsg_q
+    .borrow_mut()
+    .push_back(vec![(good1, good_meta1), (good2, good_meta2)]);
+
+  let srv = ObfsLink::new(inner, key, false);
+  let mut b0 = [0u8; 128];
+  let mut b1 = [0u8; 128];
+  let mut b2 = [0u8; 128];
+  let mut slice_arr: [&mut [u8]; 3] = [&mut b0, &mut b1, &mut b2];
+  let empty_meta = RxMeta {
+    len: 0,
+    src: udp_loopback(0),
+    gso_seg: 0,
+    ecn: 0,
+  };
+  let mut meta_arr = [empty_meta; 3];
+  let cnt = srv
+    .try_recv_mmsg(&mut slice_arr, &mut meta_arr)
+    .expect("mmsg")?;
+  assert_eq!(cnt, 2);
+  assert_eq!(&b0[..meta_arr[0].len], b"valid-01");
+  assert_eq!(&b1[..meta_arr[1].len], b"valid-02");
+  assert_eq!(meta_arr[1].ecn, 1);
+  OK
+}
+
+#[test]
+fn obfs_replay_window_and_direction_guard() -> Result<()> {
+  let mut rw = ReplayWindow::new();
+  assert!(rw.check_and_accept(0));
+  assert!(!rw.check_and_accept(0));
+  assert!(rw.check_and_accept(5));
+  assert!(rw.check_and_accept(3));
+  assert!(!rw.check_and_accept(3));
+  assert!(rw.check_and_accept(64));
+  // Window [1..=64]: 0 is now outside the 64-bit window.
+  assert!(!rw.check_and_accept(0));
+  assert!(rw.check_and_accept(1));
+  assert!(rw.check_and_accept(200));
+  assert!(!rw.check_and_accept(136));
+  assert!(rw.check_and_accept(137));
+
+  let key = ObfsKey::from_uuid([0x88; 16]);
+  let cli = ObfsLink::new(RxSimLink::new(31010), key, true);
+  let srv = ObfsLink::new(RxSimLink::new(31011), key, false).with_replay_guard();
+
+  let mut pkt = vec![0u8; OBFS_HDR_LEN + 9];
+  key.seal_into(true, 42, b"fresh-pkt", &mut pkt)?;
+  let src = udp_loopback(31010);
+  srv.inner().rx_meta_q.borrow_mut().push_back((
+    pkt.clone(),
+    RxMeta {
+      len: pkt.len(),
+      src,
+      gso_seg: 0,
+      ecn: 0,
+    },
+  ));
+  srv.inner().rx_meta_q.borrow_mut().push_back((
+    pkt,
+    RxMeta {
+      len: OBFS_HDR_LEN + 9,
+      src,
+      gso_seg: 0,
+      ecn: 0,
+    },
+  ));
+
+  // Same-direction spoofed packet (`dir_client = false` arriving at server) must be rejected.
+  let mut reflected = vec![0u8; OBFS_HDR_LEN + 9];
+  key.seal_into(false, 99, b"reflected", &mut reflected)?;
+  srv.inner().rx_meta_q.borrow_mut().push_back((
+    reflected,
+    RxMeta {
+      len: OBFS_HDR_LEN + 9,
+      src,
+      gso_seg: 0,
+      ecn: 0,
+    },
+  ));
+  let _ = cli;
+
+  let (r1, buf1) = block_ready(srv.recv_meta_from(HeadBuf::with_cap(128)));
+  assert_eq!(r1?.len, 9);
+  assert_eq!(buf1.as_slice(), b"fresh-pkt");
+
+  let (r2, _) = block_ready(srv.recv_meta_from(HeadBuf::with_cap(128)));
+  assert!(r2.is_err(), "replayed packet must be rejected");
+
+  let (r3, _) = block_ready(srv.recv_meta_from(HeadBuf::with_cap(128)));
+  assert!(r3.is_err(), "same-direction packet must be rejected");
+  OK
+}
+
+#[test]
+fn obfs_aead_zero_copy_prepared_tx_and_tamper() -> Result<()> {
+  let key = ObfsKey::from_uuid([0x99; 16]);
+  let cli = ObfsLink::new_aead(RxSimLink::new(31020), key, true).with_replay_guard();
+  let srv = ObfsLink::new_aead(RxSimLink::new(31021), key, false).with_replay_guard();
+  assert_eq!(cli.tx_headroom(), OBFS_AEAD_HDR_LEN);
+  assert_eq!(OBFS_AEAD_HDR_LEN, 32);
+
+  let payload = b"zero-copy aes-128-gcm payload";
+  let mut buf = HeadBuf::with_cap(128);
+  buf.reserve_head(cli.tx_headroom(), payload.len());
+  buf.as_mut_slice().copy_from_slice(payload);
+  cli.seal_tx_buf(&mut buf)?;
+  assert_eq!(buf.headroom(), 0);
+  assert_eq!(buf.len(), OBFS_AEAD_HDR_LEN + payload.len());
+
+  let dst = udp_loopback(31021);
+  let (sent_res, _returned) = block_ready(cli.send_prepared_to(&dst, buf));
+  assert_eq!(sent_res?, payload.len());
+
+  let wire = cli.inner().tx_q.borrow_mut().pop_front().expect("tx");
+  // Deliver intact copy, tampered-AAD copy, and replay copy.
+  let mut bad_aad = wire.clone();
+  bad_aad[16] ^= 0x01;
+  let mut q = srv.inner().rx_meta_q.borrow_mut();
+  let meta = RxMeta {
+    len: wire.len(),
+    src: udp_loopback(31020),
+    gso_seg: 0,
+    ecn: 0,
+  };
+  q.push_back((wire.clone(), meta));
+  q.push_back((bad_aad, meta));
+  q.push_back((wire, meta));
+  drop(q);
+
+  let (r_ok, rx_buf) = block_ready(srv.recv_meta_from(HeadBuf::with_cap(128)));
+  assert_eq!(r_ok?.len, payload.len());
+  assert_eq!(rx_buf.headroom(), OBFS_AEAD_HDR_LEN);
+  assert_eq!(rx_buf.as_slice(), payload);
+
+  let (r_tamper, _) = block_ready(srv.recv_meta_from(HeadBuf::with_cap(128)));
+  assert!(r_tamper.is_err(), "tampered AEAD tag must be rejected");
+
+  let (r_replay, _) = block_ready(srv.recv_meta_from(HeadBuf::with_cap(128)));
+  assert!(r_replay.is_err(), "replayed AEAD packet must be rejected");
+  OK
+}
+
+#[test]
+fn aead256_directional_auth_replay_and_multi_sender() -> Result<()> {
+  let key = ObfsKey::from_uuid([0x31; 16]);
+  let c2s_key = [0xA1u8; 32];
+  let s2c_key = [0xB2u8; 32];
+  let cli_a = ObfsLink::new_aead256(RxSimLink::new(32001), key, c2s_key, s2c_key, true);
+  let cli_b = ObfsLink::new_aead256(RxSimLink::new(32002), key, c2s_key, s2c_key, true);
+  let srv = ObfsLink::new_aead256(RxSimLink::new(32003), key, s2c_key, c2s_key, false);
+  let srv_addr = udp_loopback(32003);
+  let cli_addr = udp_loopback(32001);
+
+  let seal_pkt =
+    |link: &ObfsLink<RxSimLink, HeadBuf>, dst: &LinkAddr, plain: &[u8]| -> Result<Vec<u8>> {
+      let mut buf = HeadBuf::with_cap(128);
+      buf.reserve_head(link.tx_headroom(), plain.len());
+      buf.as_mut_slice().copy_from_slice(plain);
+      link.seal_tx_buf(&mut buf)?;
+      let _ = block_ready(link.send_prepared_to(dst, buf));
+      Ok(
+        link
+          .inner()
+          .tx_q
+          .borrow_mut()
+          .pop_front()
+          .expect("sealed packet"),
+      )
+    };
+
+  // 1. Directional c2s and s2c round-trips + wire ciphertext secrecy.
+  let plain_c2s = b"directional aes-256-gcm client->server payload";
+  let wire_c2s = seal_pkt(&cli_a, &srv_addr, plain_c2s)?;
+  assert_ne!(&wire_c2s[OBFS_AEAD_HDR_LEN..], plain_c2s);
+  assert_ne!(&wire_c2s[OBFS_AEAD_HDR_LEN..], &plain_c2s[..]);
+
+  let plain_s2c = b"directional aes-256-gcm server->client payload";
+  let wire_s2c = seal_pkt(&srv, &cli_addr, plain_s2c)?;
+
+  srv.inner().rx_meta_q.borrow_mut().push_back((
+    wire_c2s.clone(),
+    RxMeta {
+      len: wire_c2s.len(),
+      src: cli_addr,
+      gso_seg: 0,
+      ecn: 0,
+    },
+  ));
+  let (r_srv, srv_buf) = block_ready(srv.recv_meta_from(HeadBuf::with_cap(128)));
+  assert_eq!(r_srv?.len, plain_c2s.len());
+  assert_eq!(srv_buf.as_slice(), plain_c2s);
+
+  cli_a.inner().rx_meta_q.borrow_mut().push_back((
+    wire_s2c,
+    RxMeta {
+      len: OBFS_AEAD_HDR_LEN + plain_s2c.len(),
+      src: srv_addr,
+      gso_seg: 0,
+      ecn: 0,
+    },
+  ));
+  let (r_cli, cli_buf) = block_ready(cli_a.recv_meta_from(HeadBuf::with_cap(128)));
+  assert_eq!(r_cli?.len, plain_s2c.len());
+  assert_eq!(cli_buf.as_slice(), plain_s2c);
+
+  // 2. Reflection into same-direction receiver and 1-bit flips in header/tag/body must fail.
+  cli_a.inner().rx_meta_q.borrow_mut().push_back((
+    wire_c2s.clone(),
+    RxMeta {
+      len: wire_c2s.len(),
+      src: srv_addr,
+      gso_seg: 0,
+      ecn: 0,
+    },
+  ));
+  assert!(
+    block_ready(cli_a.recv_meta_from(HeadBuf::with_cap(128)))
+      .0
+      .is_err()
+  );
+
+  for flip_pos in [0usize, 8, 16, OBFS_AEAD_HDR_LEN + 1] {
+    let mut bad = wire_c2s.clone();
+    bad[flip_pos] ^= 0x01;
+    srv.inner().rx_meta_q.borrow_mut().push_back((
+      bad,
+      RxMeta {
+        len: wire_c2s.len(),
+        src: cli_addr,
+        gso_seg: 0,
+        ecn: 0,
+      },
+    ));
+    assert!(
+      block_ready(srv.recv_meta_from(HeadBuf::with_cap(128)))
+        .0
+        .is_err(),
+      "bit flip at {flip_pos} must be rejected"
+    );
+  }
+
+  // 3. Exact replay of wire_c2s must be rejected by ReplayTable.
+  srv.inner().rx_meta_q.borrow_mut().push_back((
+    wire_c2s.clone(),
+    RxMeta {
+      len: wire_c2s.len(),
+      src: cli_addr,
+      gso_seg: 0,
+      ecn: 0,
+    },
+  ));
+  assert!(
+    block_ready(srv.recv_meta_from(HeadBuf::with_cap(128)))
+      .0
+      .is_err()
+  );
+
+  // 4. Two independent sender sockets produce distinct nonces and interleave with 0 drops.
+  let a1 = seal_pkt(&cli_a, &srv_addr, b"sender-a-1")?;
+  let b1 = seal_pkt(&cli_b, &srv_addr, b"sender-b-1")?;
+  let a2 = seal_pkt(&cli_a, &srv_addr, b"sender-a-2")?;
+  let b2 = seal_pkt(&cli_b, &srv_addr, b"sender-b-2")?;
+  assert_ne!(&a1[8..16], &b1[8..16]);
+
+  for pkt in [a1, b1, a2, b2] {
+    let len = pkt.len();
+    srv.inner().rx_meta_q.borrow_mut().push_back((
+      pkt,
+      RxMeta {
+        len,
+        src: cli_addr,
+        gso_seg: 0,
+        ecn: 0,
+      },
+    ));
+  }
+  for expect in [
+    b"sender-a-1".as_slice(),
+    b"sender-b-1".as_slice(),
+    b"sender-a-2".as_slice(),
+    b"sender-b-2".as_slice(),
+  ] {
+    let (res, out) = block_ready(srv.recv_meta_from(HeadBuf::with_cap(128)));
+    assert_eq!(res?.len, expect.len());
+    assert_eq!(out.as_slice(), expect);
+  }
   OK
 }

@@ -1,6 +1,5 @@
 use std::{
   mem,
-  rc::Rc,
   time::{Duration, Instant},
 };
 
@@ -14,11 +13,14 @@ use mpath_qio::{QioMpConn, SlabPage};
 use crate::{
   Error, Result,
   catalog::CatalogEntry,
-  chunk::{FileChunkIndex, build_delta_plan, empty_chunk_li},
+  chunk::SMALL_FILE_MAX,
   engine::{
     SyncConfig,
     client::plan::{SyncPlan, queue_push_entry},
-    common::{MAX_EAGER_PUSH_BYTES, MAX_RX_PIPELINE, TransferCtx, random_nonce},
+    common::{
+      EarlyDataFrame, InboundChunkSig, MAX_EAGER_PUSH_BYTES, MAX_RX_PIPELINE, PendingSig,
+      TransferCtx, random_nonce,
+    },
   },
   model::{Path as WillowPath, PayloadDigest, SubspaceId},
   pipeline::{
@@ -26,7 +28,7 @@ use crate::{
   },
   proto::{ChunkSelection, SyncEntryMeta, SyncFrame, decode_manifest_list},
   slab::DECODE_LIMIT_MAX,
-  space::{SyncScope, willow_to_rel_path},
+  space::SyncScope,
 };
 
 const STALL_TIMEOUT_MARGIN: Duration = Duration::from_secs(2);
@@ -59,11 +61,15 @@ pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
     plan.push_large_map.len()
   );
   let mut pending_small_pull_set: HashSet<WillowPath> = HashSet::new();
+  let mut pending_sig_map: HashMap<u32, PendingSig> = HashMap::new();
   let mut next_need_id = 1u32;
 
   for small in &plan.pull_small_li {
     let rid = next_need_id;
     next_need_id = next_need_id.wrapping_add(1);
+    let file_id = ctx
+      .remote_id_by_path(&small.lengthy.entry.path)
+      .ok_or(Error::Protocol)?;
     pending_small_pull_set.insert(small.lengthy.entry.path.clone());
     ctx
       .send_frame(
@@ -71,10 +77,10 @@ pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
         ctrl_tx,
         &SyncFrame::ChunkNeed {
           req_id: rid,
-          path: small.lengthy.entry.path.clone(),
+          file_id,
           expected_root: small.lengthy.entry.payload_digest,
           stream_class: StreamClass::Highspeed,
-          selection: ChunkSelection::IndexList(Vec::new()),
+          selection: ChunkSelection::FullFile,
         },
       )
       .await?;
@@ -82,71 +88,68 @@ pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
 
   for large in &plan.pull_large_li {
     let path = large.lengthy.entry.path.clone();
+    let file_id = ctx.remote_id_by_path(&path).ok_or(Error::Protocol)?;
     let target_rel = plan
       .conflict_remap
       .get(&path)
       .cloned()
-      .unwrap_or_else(|| willow_to_rel_path(&path));
-    let local_chunk_li = if plan.conflict_remap.contains_key(&path) {
-      empty_chunk_li()
-    } else {
-      ctx
-        .catalog
-        .get(&path)
-        .map(|e| Rc::clone(&e.chunk_li))
-        .unwrap_or_else(empty_chunk_li)
-    };
-    let delta_plan = build_delta_plan(&large.chunk_li, &local_chunk_li);
+      .unwrap_or_else(|| path.as_rel().to_owned());
+    let has_local_baseline = !plan.conflict_remap.contains_key(&path)
+      && ctx.catalog.get(&path).is_some_and(|e| {
+        !e.tombstone
+          && e.lengthy.is_complete()
+          && e.lengthy.entry.payload_len as usize > SMALL_FILE_MAX
+      });
     let rid = next_need_id;
     next_need_id = next_need_id.wrapping_add(1);
     let mut staged_remote = large.clone();
     if plan.conflict_remap.contains_key(&path) {
       staged_remote.lengthy.entry.path = WillowPath::parse(&target_rel)?;
     }
-    if let Some(mut active) = ctx
-      .begin_delta_download(&staged_remote, &delta_plan)
-      .await?
-    {
-      active.willow_path = path.clone();
-      let selection =
-        ChunkSelection::from_missing(&delta_plan.missing_index_li, delta_plan.total_chunk_cnt);
-      ctx.active_dl_map.insert(path.clone(), active);
+    if has_local_baseline {
+      pending_sig_map.insert(
+        file_id,
+        PendingSig {
+          remote: staged_remote,
+          stream_class: StreamClass::Highspeed,
+        },
+      );
+      ctx
+        .send_frame(
+          handle,
+          ctrl_tx,
+          &SyncFrame::GetSig {
+            req_id: rid,
+            file_id,
+            expected_root: large.lengthy.entry.payload_digest,
+          },
+        )
+        .await?;
+    } else {
+      let mut active = ctx.begin_full_download(file_id, &staged_remote).await?;
+      active.willow_path = path;
+      ctx.active_dl_map.insert(file_id, active);
       ctx
         .send_frame(
           handle,
           ctrl_tx,
           &SyncFrame::ChunkNeed {
             req_id: rid,
-            path,
+            file_id,
             expected_root: large.lengthy.entry.payload_digest,
             stream_class: StreamClass::Highspeed,
-            selection,
+            selection: ChunkSelection::FullFile,
           },
         )
         .await?;
-    } else {
-      let mut complete = staged_remote;
-      complete
-        .lengthy
-        .set_available(complete.lengthy.entry.payload_len);
-      ctx.catalog.put(complete);
-      ctx
-        .baseline
-        .set(target_rel.clone(), large.lengthy.entry.payload_digest);
-      ctx.cache.upsert(
-        target_rel,
-        FileChunkIndex {
-          mtime_ns: large.lengthy.entry.timestamp.as_u64(),
-          size: large.lengthy.entry.payload_len,
-          root_digest: large.lengthy.entry.payload_digest,
-          chunk_li: Rc::clone(&large.chunk_li),
-        },
-      );
     }
   }
 
   let mut decompress_inflight: HashSet<u64> = HashSet::new();
-  while !pending_small_pull_set.is_empty() || !ctx.active_dl_map.is_empty() {
+  while !pending_small_pull_set.is_empty()
+    || !pending_sig_map.is_empty()
+    || !ctx.active_dl_map.is_empty()
+  {
     ctx.sync_net_speed(conn);
     // Poll the wire first; when it is momentarily idle keep consuming one
     // completed decompress/write at a time instead of draining the whole
@@ -212,7 +215,7 @@ pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
               continue;
             }
             let write_willow = WillowPath::parse(&write_rel)?;
-            write_li.push((write_rel.clone(), data, random_nonce()?));
+            write_li.push((write_rel.clone(), data, random_nonce()?, meta.mtime_ns));
             commit_li.push((orig_path, write_willow, write_rel, meta));
           }
           async_write_atomic_batch(
@@ -229,17 +232,50 @@ pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
               .await?;
           }
         }
+        SyncFrame::ChunkSig {
+          file_id,
+          chunk_avg_len,
+          comp_type,
+          payload,
+          ..
+        } => {
+          let _ = ctx
+            .complete_pending_sig(
+              handle,
+              ctrl_tx,
+              InboundChunkSig {
+                file_id,
+                chunk_avg_len,
+                comp_type,
+                payload,
+              },
+              &mut pending_sig_map,
+              &mut decompress_inflight,
+            )
+            .await?;
+        }
         SyncFrame::DataFrame {
-          path,
+          file_id,
           chunk_index,
           offset,
+          raw_len,
           chunk_digest,
           comp_type,
           payload,
           ..
         } => {
           if let Some(job_id) = ctx
-            .submit_inbound_data_frame(&path, chunk_index, offset, chunk_digest, comp_type, payload)
+            .submit_inbound_data_frame(
+              file_id,
+              EarlyDataFrame {
+                chunk_index,
+                offset,
+                raw_len,
+                chunk_digest,
+                comp_type,
+                payload,
+              },
+            )
             .await?
           {
             decompress_inflight.insert(job_id);
@@ -267,7 +303,9 @@ pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
   for (_orig, conflict_rel) in mem::take(&mut plan.conflict_extra_push) {
     let cw = WillowPath::parse(&conflict_rel)?;
     if let Some(entry) = ctx.catalog.get(&cw).cloned() {
+      let file_id = ctx.alloc_local_file_id(&cw);
       queue_push_entry(
+        file_id,
         entry,
         &mut plan.push_meta_li,
         &mut plan.push_small_li,
@@ -293,7 +331,7 @@ pub(crate) async fn execute_push<L: AsyncLink<SlabPage> + 'static>(
       .send_manifest_batch_li(handle, ctrl_tx, &plan.push_meta_li, 1)
       .await?;
     for meta in &plan.push_meta_li {
-      let rel = willow_to_rel_path(&meta.lengthy.entry.path);
+      let rel = meta.lengthy.entry.path.as_rel().to_owned();
       if !meta.tombstone {
         ctx.baseline.set(rel, meta.lengthy.entry.payload_digest);
       } else {
@@ -307,10 +345,9 @@ pub(crate) async fn execute_push<L: AsyncLink<SlabPage> + 'static>(
       .await?;
   }
 
-  // Zero-RTT eager push: stream chunks the peer cannot already own before `Done`,
-  // so a modified large file costs only its delta instead of a request round trip.
-  // Sort candidates by canonical path so budget selection is deterministic
-  // instead of depending on hash map iteration order.
+  // Zero-RTT eager push for large files when the peer does NOT already hold a
+  // large baseline (skip delta candidates, which use 2-phase GetSig/ChunkSig).
+  // Sort candidates by canonical path so budget selection is deterministic.
   let eager_budget = MAX_EAGER_PUSH_BYTES as u64;
   let mut candidate_li: Vec<&CatalogEntry> = plan
     .push_large_map
@@ -318,51 +355,31 @@ pub(crate) async fn execute_push<L: AsyncLink<SlabPage> + 'static>(
     .filter(|entry| !entry.chunk_li.is_empty())
     .collect();
   candidate_li.sort_by(|a, b| a.lengthy.entry.path.cmp(&b.lengthy.entry.path));
-  let mut eager_li: Vec<(&CatalogEntry, Option<Vec<u32>>)> = Vec::new();
+  let mut eager_li: Vec<(u32, &CatalogEntry)> = Vec::new();
   let mut eager_bytes = 0u64;
   for entry in candidate_li {
     let path = &entry.lengthy.entry.path;
-    let Some(remote) = ctx.remote_meta_map.get(path).filter(|item| !item.tombstone) else {
-      // New or recreated peer file: the peer needs every chunk.
-      let sz = entry.lengthy.entry.payload_len;
-      if eager_bytes.saturating_add(sz) <= eager_budget {
-        eager_bytes = eager_bytes.saturating_add(sz);
-        eager_li.push((entry, None));
-      }
-      continue;
-    };
-    let delta = build_delta_plan(&entry.chunk_li, &remote.chunk_li);
-    if delta.missing_index_li.is_empty()
-      || eager_bytes.saturating_add(delta.missing_len) > eager_budget
-    {
+    let has_remote_large = ctx.remote_meta_map.get(path).is_some_and(|item| {
+      !item.tombstone && item.lengthy.entry.payload_len as usize > SMALL_FILE_MAX
+    });
+    if has_remote_large {
       continue;
     }
-    eager_bytes = eager_bytes.saturating_add(delta.missing_len);
-    if delta.missing_index_li.len() == entry.chunk_li.len() {
-      eager_li.push((entry, None));
-    } else {
-      eager_li.push((entry, Some(delta.missing_index_li)));
+    let sz = entry.lengthy.entry.payload_len;
+    if eager_bytes.saturating_add(sz) <= eager_budget {
+      eager_bytes = eager_bytes.saturating_add(sz);
+      let file_id = ctx.alloc_local_file_id(path);
+      eager_li.push((file_id, entry));
     }
   }
-  let mut eager_sent_map: HashMap<WillowPath, EagerSent> = HashMap::with_capacity(eager_li.len());
-  for (entry, missing_opt) in eager_li {
-    let path = entry.lengthy.entry.path.clone();
-    match missing_opt {
-      None => {
-        eager_sent_map.insert(path, EagerSent::All);
-        let index_li = all_chunk_index_li(entry);
-        ctx
-          .stream_file_chunk_li(conn, high_tx, 0, entry, &index_li)
-          .await?;
-      }
-      Some(missing_li) => {
-        let sent_set: HashSet<u32> = missing_li.iter().copied().collect();
-        eager_sent_map.insert(path, EagerSent::IndexSet(sent_set));
-        ctx
-          .stream_file_chunk_li(conn, high_tx, 0, entry, &missing_li)
-          .await?;
-      }
-    }
+  ctx.remote_meta_map.clear();
+  let mut eager_sent_map: HashMap<u32, EagerSent> = HashMap::with_capacity(eager_li.len());
+  for (file_id, entry) in eager_li {
+    eager_sent_map.insert(file_id, EagerSent::All);
+    let index_li = all_chunk_index_li(entry);
+    ctx
+      .stream_file_chunk_li(conn, high_tx, 0, file_id, entry, &index_li)
+      .await?;
   }
 
   let (file_cnt, logical_byte_cnt) = ctx.catalog.logical_total(&scope.area.path_prefix);
@@ -414,23 +431,45 @@ pub(crate) async fn execute_push<L: AsyncLink<SlabPage> + 'static>(
     let mut done_ack = false;
     for (_, frame) in frame_li {
       match frame {
-        SyncFrame::ChunkNeed {
+        SyncFrame::GetSig {
           req_id,
-          path,
-          selection,
-          ..
+          file_id,
+          expected_root,
         } => {
+          let Some(path) = ctx.local_path_by_id(file_id).cloned() else {
+            continue;
+          };
           let Some(entry) = plan.push_large_map.get(&path) else {
             continue;
           };
-          let sent = eager_sent_map.get(&path);
+          if entry.lengthy.entry.payload_digest == expected_root {
+            ctx
+              .send_chunk_sig(handle, ctrl_tx, req_id, file_id, entry)
+              .await?;
+            min_backlog = u64::MAX;
+            last_progress = Instant::now();
+          }
+        }
+        SyncFrame::ChunkNeed {
+          req_id,
+          file_id,
+          selection,
+          ..
+        } => {
+          let Some(path) = ctx.local_path_by_id(file_id).cloned() else {
+            continue;
+          };
+          let Some(entry) = plan.push_large_map.get(&path) else {
+            continue;
+          };
+          let sent = eager_sent_map.get(&file_id);
           if matches!(sent, Some(EagerSent::All)) {
             continue;
           }
           let index_li = pending_chunk_index_li(entry, &selection, sent);
           if !index_li.is_empty() {
             ctx
-              .stream_file_chunk_li(conn, high_tx, req_id, entry, &index_li)
+              .stream_file_chunk_li(conn, high_tx, req_id, file_id, entry, &index_li)
               .await?;
             min_backlog = u64::MAX;
             last_progress = Instant::now();
@@ -477,7 +516,6 @@ pub(crate) async fn decompress_manifest(
 /// Chunks already streamed eagerly before the peer's `ChunkNeed` request.
 enum EagerSent {
   All,
-  IndexSet(HashSet<u32>),
 }
 
 /// Expands every chunk index of `entry` in ascending order.
@@ -486,18 +524,18 @@ fn all_chunk_index_li(entry: &CatalogEntry) -> Vec<u32> {
   (0..cnt).collect()
 }
 
-/// Resolves the requested chunk indices, dropping chunks already sent eagerly.
+/// Resolves the requested chunk indices, skipping already-streamed eager pushes.
 fn pending_chunk_index_li(
   entry: &CatalogEntry,
   selection: &ChunkSelection,
   sent: Option<&EagerSent>,
 ) -> Vec<u32> {
+  if matches!(sent, Some(EagerSent::All)) {
+    return Vec::new();
+  }
   let mut index_li = selection.to_index_li();
   if index_li.is_empty() {
     index_li = all_chunk_index_li(entry);
-  }
-  if let Some(EagerSent::IndexSet(sent_set)) = sent {
-    index_li.retain(|idx| !sent_set.contains(idx));
   }
   index_li
 }

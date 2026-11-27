@@ -13,6 +13,7 @@ use crate::{
   error::{Error, Result},
   path::LinkPath,
   stream::{Chunk, Stream},
+  wire::CAP_FEC,
 };
 
 /// Decoded inbound stream fragment passed from `rx::on_data` into `MpSession::on_rx_data`.
@@ -30,27 +31,21 @@ const MAX_RX_STREAM: usize = 4096;
 const CLOSED_RX_OOO_MAX: usize = 4096;
 
 impl MpSession {
-  /// Records a verified peer address so inbound replies on cross-port pairs
-  /// are accepted rather than silently dropped.
   pub fn register_peer_addr(&mut self, addr: LinkAddr) {
     if !self.known_peer_li.contains(&addr) {
       self.known_peer_li.push(addr);
     }
   }
 
-  /// Returns `true` when `addr` matches a configured or handshake-verified peer.
   #[must_use]
   pub fn is_known_peer(&self, addr: LinkAddr) -> bool {
     self.known_peer_li.contains(&addr) || self.path_li.iter().any(|p| p.remote == addr)
   }
 
-  /// Registers one `(link, remote)` pair as a path; returns its path id.
   pub fn add_path(&mut self, link_idx: u16, remote: LinkAddr, now: Instant) -> Result<usize> {
     self.add_path_with_caps(link_idx, remote, LinkCaps::NONE, now)
   }
 
-  /// Registers one `(link, remote)` pair carrying capability bits (`caps`) so
-  /// reliable stream transports bypass packet-level ARQ and pacing.
   pub fn add_path_with_caps(
     &mut self,
     link_idx: u16,
@@ -61,12 +56,6 @@ impl MpSession {
     self.add_path_with_meta(link_idx, remote, caps, self.cfg.mtu_base, now)
   }
 
-  /// Registers a path with a datagram-size hint.
-  ///
-  /// A non-zero `mtu_hint` caps the initial budget at `min(mtu_base, hint)` so a
-  /// 1200-byte overlay (Tailscale, WireGuard, 1280-MTU tunnels) never starts by
-  /// blackholing full-size packets; the PMTUD climb still probes upward. A zero
-  /// hint keeps the configured base budget.
   pub fn add_path_with_meta(
     &mut self,
     link_idx: u16,
@@ -98,12 +87,16 @@ impl MpSession {
       }
     };
     self.register_peer_addr(remote);
-    let mut path = LinkPath::new(link_idx, remote, slot, mtu, caps, &self.cfg, now);
-    if !path.reliable
-      && let Some(mode) = self.cc_mode
-    {
-      path.lane[0].switch_mode(mode, now);
-      path.lane[1].switch_mode(mode, now);
+    let now_ns = self.rel_ns(now);
+    let mut path = LinkPath::new(link_idx, remote, slot, mtu, caps, &self.cfg, (now, now_ns));
+    if !path.reliable {
+      if let Some(mode) = self.cc_mode {
+        path.lane[0].switch_mode(mode, now);
+        path.lane[1].switch_mode(mode, now);
+      }
+      if (self.peer_cap_bits & CAP_FEC) != 0 {
+        let _ = path.ensure_fec_dec();
+      }
     }
     path.validated = self.role == super::Role::Client;
     self.path_li.push(path);
@@ -115,40 +108,43 @@ impl MpSession {
     self.path_li.len()
   }
 
-  /// Path bind info `(link_idx, remote)` of one path id.
   #[must_use]
   pub fn path_bind(&self, path_id: usize) -> Option<(u16, LinkAddr)> {
     self.path_li.get(path_id).map(|p| (p.link_idx, p.remote))
   }
 
-  /// Cumulative acked bytes delivered on `path_id`.
   #[must_use]
   pub fn path_delivered(&self, path_id: usize) -> u64 {
     self.path_li.get(path_id).map_or(0, |p| p.delivered)
   }
 
-  /// Current datagram-size budget (including the fixed header) of `path_id`.
   #[must_use]
   pub fn path_mtu(&self, path_id: usize) -> Option<u16> {
     self.path_li.get(path_id).map(|p| p.mtu)
   }
 
-  /// Smoothed RTT currently measured on `path_id`.
   #[must_use]
   pub fn path_srtt(&self, path_id: usize) -> Option<Duration> {
     self.path_li.get(path_id).map(|p| p.sensor.srtt())
   }
 
-  /// Total accepted data payload bytes received on `path_id`.
   #[must_use]
   pub fn path_rx_byte(&self, path_id: usize) -> u64 {
     self.path_li.get(path_id).map_or(0, |p| p.rcv.rx_byte)
   }
 
-  /// Total datagrams received on `path_id`.
   #[must_use]
   pub fn path_recv_pkt(&self, path_id: usize) -> u64 {
     self.path_li.get(path_id).map_or(0, |p| p.rcv.recv_pkt)
+  }
+
+  #[inline]
+  fn push_ready_tx(&mut self, stream_id: u32, cidx: usize, ordered: bool) {
+    if ordered {
+      self.ready_tx_ordered[cidx].push_back(stream_id);
+    } else {
+      self.ready_tx_unordered[cidx].push_back(stream_id);
+    }
   }
 
   fn take_frag_from_stream(
@@ -162,6 +158,7 @@ impl MpSession {
     if stream.class != class {
       return None;
     }
+    let ordered = stream.ordered;
     let before_pending = stream.pending_byte();
     let before_queued = stream.tx_queued_byte;
     let out = stream.poll_frag(budget);
@@ -172,10 +169,15 @@ impl MpSession {
     self.total_tx_queued_byte = self
       .total_tx_queued_byte
       .saturating_sub(before_queued.saturating_sub(after_queued));
+    let q = if ordered {
+      &mut self.ready_tx_ordered[cidx]
+    } else {
+      &mut self.ready_tx_unordered[cidx]
+    };
     if stream.frag.is_some() {
-      self.ready_tx_stream[cidx].push_front(id);
+      q.push_front(id);
     } else if stream.has_tx_work() {
-      self.ready_tx_stream[cidx].push_back(id);
+      q.push_back(id);
     } else {
       stream.in_ready_tx = false;
     }
@@ -184,14 +186,46 @@ impl MpSession {
     })
   }
 
-  /// Pops the next fragment from the active stream queue of `class` in O(1).
+  /// Pops the next fragment from `class` in O(1), alternating fairly across ordered/unordered queues.
   pub(crate) fn poll_stream_frag(
     &mut self,
     class: StreamClass,
     budget: usize,
   ) -> Option<(u32, u32, u32, u32, Bytes, u8)> {
     let cidx = class as usize;
-    while let Some(id) = self.ready_tx_stream[cidx].pop_front() {
+    let prefer_unord = self.ready_tx_prefer_unordered[cidx];
+    self.ready_tx_prefer_unordered[cidx] = !prefer_unord;
+
+    let order = if prefer_unord {
+      [false, true]
+    } else {
+      [true, false]
+    };
+    for pick_ordered in order {
+      let pop = if pick_ordered {
+        self.ready_tx_ordered[cidx].pop_front()
+      } else {
+        self.ready_tx_unordered[cidx].pop_front()
+      };
+      if let Some(id) = pop {
+        if let Some(res) = self.take_frag_from_stream(id, class, cidx, budget) {
+          return Some(res);
+        }
+        // Retry same queue cleanly if stale id was removed.
+        return self.poll_stream_frag(class, budget);
+      }
+    }
+    None
+  }
+
+  /// Pops the next unordered fragment from `class` in strict O(1), bypassing ordered HoL streams.
+  pub(crate) fn poll_unordered_stream_frag(
+    &mut self,
+    class: StreamClass,
+    budget: usize,
+  ) -> Option<(u32, u32, u32, u32, Bytes, u8)> {
+    let cidx = class as usize;
+    while let Some(id) = self.ready_tx_unordered[cidx].pop_front() {
       if let Some(res) = self.take_frag_from_stream(id, class, cidx, budget) {
         return Some(res);
       }
@@ -199,54 +233,37 @@ impl MpSession {
     None
   }
 
-  /// Pops the first unordered fragment from `class`, bypassing HoL-blocked ordered streams.
-  pub(crate) fn poll_unordered_stream_frag(
-    &mut self,
-    class: StreamClass,
-    budget: usize,
-  ) -> Option<(u32, u32, u32, u32, Bytes, u8)> {
-    let cidx = class as usize;
-    let pos = self.ready_tx_stream[cidx].iter().position(|id| {
-      self
-        .stream_of
-        .get(id)
-        .is_some_and(|s| s.class == class && !s.ordered)
-    })?;
-    let id = self.ready_tx_stream[cidx].remove(pos)?;
-    self.take_frag_from_stream(id, class, cidx, budget)
-  }
-
-  /// True when `class` holds at least one queued unordered stream (O(ready_len)).
+  /// True when `class` holds at least one queued unordered stream (O(1)).
+  #[inline]
   pub(crate) fn has_unordered_pending(&self, class: StreamClass) -> bool {
-    self.ready_tx_stream[class as usize].iter().any(|id| {
-      self
-        .stream_of
-        .get(id)
-        .is_some_and(|s| s.class == class && !s.ordered)
-    })
+    !self.ready_tx_unordered[class as usize].is_empty()
   }
 
   /// True when any stream of `class` holds transmit work (O(1)).
   #[inline]
   pub(crate) fn has_pending(&self, class: StreamClass) -> bool {
-    !self.ready_tx_stream[class as usize].is_empty()
+    let cidx = class as usize;
+    !self.ready_tx_ordered[cidx].is_empty() || !self.ready_tx_unordered[cidx].is_empty()
   }
 
-  /// True when the next pending stream of `class` requires in-order delivery (O(1)).
+  /// True when the next scheduled stream of `class` requires in-order delivery (O(1)).
+  #[inline]
   pub(crate) fn next_stream_ordered(&self, class: StreamClass) -> bool {
-    self.ready_tx_stream[class as usize]
-      .front()
-      .and_then(|id| self.stream_of.get(id))
-      .is_some_and(|s| s.ordered)
+    let cidx = class as usize;
+    let ord_nonempty = !self.ready_tx_ordered[cidx].is_empty();
+    let unord_nonempty = !self.ready_tx_unordered[cidx].is_empty();
+    if self.ready_tx_prefer_unordered[cidx] && unord_nonempty {
+      false
+    } else {
+      ord_nonempty
+    }
   }
 
-  /// Total remaining unsent bytes across all streams of `class` (O(1)).
   #[inline]
   pub(crate) const fn pending_tx_byte(&self, class: StreamClass) -> u64 {
     self.pending_tx_byte_by_class[class as usize]
   }
 
-  /// Number of currently tracked active streams.
   #[must_use]
   pub fn stream_cnt(&self) -> usize {
     self.stream_of.len()
@@ -287,7 +304,6 @@ impl MpSession {
     }
   }
 
-  /// Reclaims a completed stream from `stream_of` when all TX and/or RX state has drained.
   pub(crate) fn try_reclaim_stream(&mut self, id: u32) {
     let Some(stream) = self.stream_of.get(&id) else {
       return;
@@ -305,14 +321,18 @@ impl MpSession {
     if let Some(removed) = self.stream_of.remove(&id)
       && removed.in_ready_tx
     {
-      self.ready_tx_stream[removed.class as usize].retain(|&sid| sid != id);
+      let q = if removed.ordered {
+        &mut self.ready_tx_ordered[removed.class as usize]
+      } else {
+        &mut self.ready_tx_unordered[removed.class as usize]
+      };
+      q.retain(|&sid| sid != id);
     }
     if mark_rx {
       self.mark_rx_stream_closed(id);
     }
   }
 
-  /// Opens a stream and returns its id (client odd, server even).
   pub fn open_stream(&mut self, class: StreamClass, ordered: bool) -> u32 {
     let id = self.next_stream;
     self.next_stream = self.next_stream.wrapping_add(2);
@@ -322,18 +342,23 @@ impl MpSession {
     id
   }
 
-  /// Current lane class of a stream.
   #[must_use]
   pub fn stream_class(&self, stream_id: u32) -> Option<StreamClass> {
     self.stream_of.get(&stream_id).map(|s| s.class)
   }
 
-  /// Feeds one received data fragment into its stream with zero intermediate copies,
-  /// updating buffered accounting directly. Returns `None` if `recv_wnd` would overflow.
+  /// Feeds one received data fragment into its stream with zero intermediate copies.
   pub(crate) fn on_rx_data(&mut self, frag: RxFrag, recv_wnd: u64) -> Option<usize> {
     let len = frag.data.len() as u64;
     if self.total_rx_buffered.saturating_add(len) > recv_wnd {
-      return None;
+      let head_filler = frag.ordered
+        && self
+          .stream_of
+          .get(&frag.stream_id)
+          .is_some_and(|s| s.is_head_gap_filler(frag.msg_seq, frag.frag_offset));
+      if !head_filler {
+        return None;
+      }
     }
     if !self.stream_of.contains_key(&frag.stream_id) && self.stream_of.len() >= MAX_RX_STREAM {
       return None;
@@ -360,10 +385,8 @@ impl MpSession {
     Some(delivered)
   }
 
-  /// Hot-switches the lane class of a live stream; future packets ride the
-  /// other congestion engine without renegotiation.
   pub fn set_stream_class(&mut self, stream_id: u32, class: StreamClass) -> Result<()> {
-    let (old_class, was_in_ready, need_ready, pending_byte) = {
+    let (old_class, ordered, was_in_ready, need_ready, pending_byte) = {
       let stream = self
         .stream_of
         .get_mut(&stream_id)
@@ -377,7 +400,7 @@ impl MpSession {
       let need = stream.has_tx_work();
       stream.class = class;
       stream.in_ready_tx = need;
-      (old, was_in, need, pending)
+      (old, stream.ordered, was_in, need, pending)
     };
     let old_idx = old_class as usize;
     let new_idx = class as usize;
@@ -386,16 +409,19 @@ impl MpSession {
     self.pending_tx_byte_by_class[new_idx] =
       self.pending_tx_byte_by_class[new_idx].saturating_add(pending_byte);
     if was_in_ready {
-      self.ready_tx_stream[old_idx].retain(|&id| id != stream_id);
+      let old_q = if ordered {
+        &mut self.ready_tx_ordered[old_idx]
+      } else {
+        &mut self.ready_tx_unordered[old_idx]
+      };
+      old_q.retain(|&id| id != stream_id);
     }
     if need_ready {
-      self.ready_tx_stream[new_idx].push_back(stream_id);
+      self.push_ready_tx(stream_id, new_idx, ordered);
     }
     Ok(())
   }
 
-  /// Queues one message (a block) for transmission; returns the input `Bytes`
-  /// alongside the error on failure so zero-copy callers avoid pre-cloning.
   pub fn queue_send_or_return(
     &mut self,
     stream_id: u32,
@@ -410,6 +436,7 @@ impl MpSession {
     }
     let len = data.len();
     let cidx = stream.class as usize;
+    let ordered = stream.ordered;
     stream.tx_seen = true;
     stream.tx_queued_byte += len as u64;
     stream.tx.push_back(data);
@@ -421,22 +448,19 @@ impl MpSession {
       self.pending_tx_byte_by_class[cidx].saturating_add(len as u64);
     self.total_tx_queued_byte = self.total_tx_queued_byte.saturating_add(len as u64);
     if need_push {
-      self.ready_tx_stream[cidx].push_back(stream_id);
+      self.push_ready_tx(stream_id, cidx, ordered);
     }
     Ok(len)
   }
 
-  /// Queues one message (a block) for transmission; unbounded blocks are
-  /// fragmented per-MTU at transmit time.
   pub fn queue_send(&mut self, stream_id: u32, data: Bytes) -> Result<usize> {
     self
       .queue_send_or_return(stream_id, data)
       .map_err(|(err, _)| err)
   }
 
-  /// Requests FIN on a stream once its queue drains.
   pub fn finish_stream(&mut self, stream_id: u32) -> Result<()> {
-    let (cidx, need_push) = {
+    let (cidx, ordered, need_push) = {
       let stream = self
         .stream_of
         .get_mut(&stream_id)
@@ -447,15 +471,14 @@ impl MpSession {
       if push {
         stream.in_ready_tx = true;
       }
-      (stream.class as usize, push)
+      (stream.class as usize, stream.ordered, push)
     };
     if need_push {
-      self.ready_tx_stream[cidx].push_back(stream_id);
+      self.push_ready_tx(stream_id, cidx, ordered);
     }
     Ok(())
   }
 
-  /// Pops one delivered application chunk and reclaims finished RX streams.
   pub fn poll_chunk(&mut self) -> Option<Chunk> {
     let chunk = self.ready.pop_front()?;
     if chunk.fin {

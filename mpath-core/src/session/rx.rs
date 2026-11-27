@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::{mem, time::Instant};
 
 use bytes::Bytes;
 use mpath_codec::Reader;
@@ -6,7 +6,8 @@ use mpath_codec::Reader;
 use super::rx_seq::{on_ack, on_skip_seq, record_seq};
 use crate::{
   error::{Error, Result},
-  path::{LinkPath, PathState},
+  fec::FecParityFrame,
+  path::{LinkPath, PathState, UNSET_NS},
   session::{MpSession, Role, SessionState},
   wire::{
     AckFrame, DataFrame, Frame, HEADER_LEN, Header, PING_ECHO_BIT, PacketKind, SkipSeq,
@@ -15,7 +16,7 @@ use crate::{
 };
 
 /// Minimum ack-interval for delivery-rate sampling.
-pub(crate) const RATE_MIN_DT: Duration = Duration::from_millis(10);
+pub(crate) const RATE_MIN_DT_NS: u64 = 10_000_000;
 /// NACK early trigger: holes are pushed after this many out-of-order pkts.
 pub(crate) const OOO_NACK_RUN: u8 = 2;
 /// Wire tag for trailing `SkipSeq` frames inside `Data` / `Ack` datagrams.
@@ -73,12 +74,12 @@ pub(crate) fn on_datagram(
     PacketKind::Datagram => {
       on_dgram_pkt(session, path_id, header, data, raw_bytes, &mut reader, now)
     }
+    PacketKind::FecParity => on_fec_pkt(session, path_id, header, &mut reader, now),
     _ => on_ctl_pkt(session, path_id, header, &mut reader, now),
   }
 }
 
 /// Validates and tallies trailing piggybacked `(Ack | SkipSeq)` frames into a reusable `AckFrame`.
-/// Returns `(cnt, has_skip, single_ack)`. When `single_ack` is true, `ack` already holds the decoded frame.
 fn validate_trailing(tail: &[u8], ack: &mut AckFrame) -> Result<(usize, bool, bool)> {
   let mut r = Reader::new(tail);
   let mut cnt = 0usize;
@@ -132,6 +133,7 @@ fn apply_rx_seq(
   ack_eliciting: bool,
   now: Instant,
 ) {
+  let now_ns = session.rel_ns(now).min(UNSET_NS - 1);
   session.note_recv(now);
   let fresh_seq = {
     let path = &mut session.path_li[path_id];
@@ -142,30 +144,71 @@ fn apply_rx_seq(
         PathState::Active
       };
     }
-    path.activate_at = None;
+    path.activate_at_ns = UNSET_NS;
     path.activate_try_cnt = 0;
     if is_unreliable_ctl {
       if header.kind != PacketKind::Ack {
         path.rcv.recv_pkt = path.rcv.recv_pkt.saturating_add(1);
       }
-      path.rcv.last_recv = Some(now);
+      path.rcv.last_recv_ns = now_ns;
       if path.rcv.peer_slot.is_none() {
         path.rcv.peer_slot = Some(header.path_slot);
       }
       true
     } else {
-      record_seq(path, header.pkt_seq, header.ts_us, header.path_slot, now)
+      record_seq(path, header.pkt_seq, header.path_slot, now_ns)
     }
   };
   if ack_eliciting {
     let path = &mut session.path_li[path_id];
     path.rcv.ack_due = true;
     path.rcv.ack_eliciting_cnt = path.rcv.ack_eliciting_cnt.saturating_add(1);
-    if path.rcv.ack_from.is_none() {
-      path.rcv.ack_from = Some(now);
+    if path.rcv.ack_from_ns == UNSET_NS {
+      path.rcv.ack_from_ns = now_ns;
     }
     if !fresh_seq {
       path.rcv.ack_immediate = true;
+    }
+  }
+}
+
+fn deliver_fec_recovered(
+  session: &mut MpSession,
+  path_id: usize,
+  recovered: &[(u32, Bytes)],
+  now: Instant,
+) {
+  if recovered.is_empty() {
+    return;
+  }
+  let now_ns = session.rel_ns(now).min(UNSET_NS - 1);
+  for (rec_seq, rec_bytes) in recovered {
+    let mut r = Reader::new(rec_bytes);
+    let Ok(tag) = r.u8() else {
+      continue;
+    };
+    if tag != PacketKind::Data.to_u8() {
+      continue;
+    }
+    let Ok(frame) = DataFrame::decode_bytes(&mut r, rec_bytes) else {
+      continue;
+    };
+    let novel = if let Some(path) = session.path_li.get_mut(path_id) {
+      let slot = path.rcv.peer_slot.unwrap_or(0);
+      let novel = record_seq(path, *rec_seq, slot, now_ns);
+      if novel {
+        path.rcv.ack_due = true;
+        path.rcv.ack_eliciting_cnt = path.rcv.ack_eliciting_cnt.saturating_add(1);
+        if path.rcv.ack_from_ns == UNSET_NS {
+          path.rcv.ack_from_ns = now_ns;
+        }
+      }
+      novel
+    } else {
+      false
+    };
+    if novel {
+      on_data(session, path_id, frame, now);
     }
   }
 }
@@ -192,16 +235,38 @@ fn on_data_pkt(
   if tail.is_empty() {
     apply_rx_seq(session, path_id, &header, false, true, now);
     on_data(session, path_id, frame, now);
+    if session.path_li[path_id].fec_dec.is_some() {
+      let mut recovered = mem::take(&mut session.sc.fec_recovered);
+      recovered.clear();
+      if let Some(dec) = session.path_li[path_id].fec_dec.as_mut() {
+        dec.on_data_pkt(header.pkt_seq, &data[HEADER_LEN..tail_off], &mut recovered);
+      }
+      deliver_fec_recovered(session, path_id, &recovered, now);
+      recovered.clear();
+      session.sc.fec_recovered = recovered;
+    }
     return Ok(1);
   }
-  let mut ack = AckFrame::new(0, 0, 0);
+  let mut ack = session.sc.ack1;
   let (tail_cnt, _has_skip, single_ack) = validate_trailing(tail, &mut ack)?;
+  session.sc.ack1 = ack;
   apply_rx_seq(session, path_id, &header, false, true, now);
   on_data(session, path_id, frame, now);
   if single_ack {
     on_ack(session, path_id, &ack, now);
   } else if tail_cnt > 0 {
     dispatch_trailing(session, path_id, tail, &mut ack, now)?;
+    session.sc.ack1 = ack;
+  }
+  if session.path_li[path_id].fec_dec.is_some() {
+    let mut recovered = mem::take(&mut session.sc.fec_recovered);
+    recovered.clear();
+    if let Some(dec) = session.path_li[path_id].fec_dec.as_mut() {
+      dec.on_data_pkt(header.pkt_seq, &data[HEADER_LEN..tail_off], &mut recovered);
+    }
+    deliver_fec_recovered(session, path_id, &recovered, now);
+    recovered.clear();
+    session.sc.fec_recovered = recovered;
   }
   Ok(1 + tail_cnt)
 }
@@ -218,8 +283,9 @@ fn on_ack_pkt(
   if reader.u8()? != PacketKind::Ack.to_u8() {
     return Err(Error::Frame);
   }
-  let mut ack = AckFrame::new(0, 0, 0);
+  let mut ack = session.sc.ack1;
   ack.decode_into(reader)?;
+  session.sc.ack1 = ack;
   let tail_off = reader.position();
   let tail = &data[tail_off..];
   if tail.is_empty() {
@@ -227,14 +293,16 @@ fn on_ack_pkt(
     on_ack(session, path_id, &ack, now);
     return Ok(1);
   }
-  let mut ack2 = AckFrame::new(0, 0, 0);
+  let mut ack2 = session.sc.ack2;
   let (tail_cnt, has_skip_seq, single_ack) = validate_trailing(tail, &mut ack2)?;
+  session.sc.ack2 = ack2;
   apply_rx_seq(session, path_id, &header, !has_skip_seq, has_skip_seq, now);
   on_ack(session, path_id, &ack, now);
   if single_ack {
     on_ack(session, path_id, &ack2, now);
   } else if tail_cnt > 0 {
     dispatch_trailing(session, path_id, tail, &mut ack2, now)?;
+    session.sc.ack2 = ack2;
   }
   Ok(1 + tail_cnt)
 }
@@ -265,16 +333,45 @@ fn on_dgram_pkt(
     session.push_ready_dgram(payload);
     return Ok(1);
   }
-  let mut ack = AckFrame::new(0, 0, 0);
+  let mut ack = session.sc.ack1;
   let (tail_cnt, _has_skip, single_ack) = validate_trailing(tail, &mut ack)?;
+  session.sc.ack1 = ack;
   apply_rx_seq(session, path_id, &header, false, true, now);
   session.push_ready_dgram(payload);
   if single_ack {
     on_ack(session, path_id, &ack, now);
   } else if tail_cnt > 0 {
     dispatch_trailing(session, path_id, tail, &mut ack, now)?;
+    session.sc.ack1 = ack;
   }
   Ok(1 + tail_cnt)
+}
+
+/// Receive handler for systematic GF(256) parity packets.
+fn on_fec_pkt(
+  session: &mut MpSession,
+  path_id: usize,
+  header: Header,
+  reader: &mut Reader<'_>,
+  now: Instant,
+) -> Result<usize> {
+  if reader.u8()? != PacketKind::FecParity.to_u8() {
+    return Err(Error::Frame);
+  }
+  let frame = FecParityFrame::decode(reader)?;
+  apply_rx_seq(session, path_id, &header, true, false, now);
+  if session.path_li[path_id].reliable {
+    return Ok(1);
+  }
+  let mut recovered = mem::take(&mut session.sc.fec_recovered);
+  recovered.clear();
+  session.path_li[path_id]
+    .ensure_fec_dec()
+    .on_parity(&frame, &mut recovered);
+  deliver_fec_recovered(session, path_id, &recovered, now);
+  recovered.clear();
+  session.sc.fec_recovered = recovered;
+  Ok(1)
 }
 
 /// Fallback path for rare control packets (`Hello`, `HelloAck`, `PathProbe`, `WindowUpdate`, `Ping`, `Close`).
@@ -298,6 +395,7 @@ fn on_ctl_pkt(
       | PacketKind::PathProbe
       | PacketKind::PathProbeAck
       | PacketKind::ObservedAddr
+      | PacketKind::FecParity
   );
   apply_rx_seq(
     session,
@@ -329,7 +427,6 @@ fn dispatch(session: &mut MpSession, path_id: usize, frame: Frame, now: Instant)
     Frame::Data(data) => on_data(session, path_id, data, now),
     Frame::Ack(ack) => on_ack(session, path_id, &ack, now),
     Frame::PathProbe(probe) => {
-      // Answer immediately; the probe doubles as the peer's MTU probe.
       let frame_li = vec![Frame::PathProbeAck(probe.token)];
       session.queue_ctl(path_id, PacketKind::PathProbeAck, frame_li);
     }
@@ -362,11 +459,22 @@ fn dispatch(session: &mut MpSession, path_id: usize, frame: Frame, now: Instant)
     Frame::Datagram(payload) => {
       session.push_ready_dgram(payload);
     }
+    Frame::FecParity(parity) => {
+      if let Some(path) = session.path_li.get_mut(path_id)
+        && !path.reliable
+      {
+        let mut recovered = mem::take(&mut session.sc.fec_recovered);
+        recovered.clear();
+        path.ensure_fec_dec().on_parity(&parity, &mut recovered);
+        deliver_fec_recovered(session, path_id, &recovered, now);
+        recovered.clear();
+        session.sc.fec_recovered = recovered;
+      }
+    }
   }
   Ok(())
 }
 
-/// Inserts a data fragment into its stream and flags immediate ack on FIN or window pressure.
 fn on_data(session: &mut MpSession, path_id: usize, data: DataFrame, now: Instant) {
   let len = data.payload.len();
   let is_fin = data.fin();
@@ -389,7 +497,6 @@ fn on_data(session: &mut MpSession, path_id: usize, data: DataFrame, now: Instan
     },
     recv_wnd,
   ) else {
-    // Beyond the advertised window: drop the bytes but flush ACKs promptly.
     if let Some(path) = session.path_li.get_mut(path_id) {
       path.rcv.ack_immediate = true;
     }
@@ -405,13 +512,11 @@ fn on_data(session: &mut MpSession, path_id: usize, data: DataFrame, now: Instan
   if is_fin && let Some(path) = session.path_li.get_mut(path_id) {
     path.rcv.ack_immediate = true;
   }
-  // Announce credit growth so a drained peer never stalls.
   session.maybe_announce_wnd();
 }
 
-/// Confirms one PMTUD probe. Token `0` is a lightweight reactivation probe the
-/// generic path activation already handled, so it confirms no size.
 fn on_probe_ack(session: &mut MpSession, path_id: usize, token: u64, now: Instant) {
+  let now_ns = session.rel_ns(now);
   let Some(path) = session.path_li.get_mut(path_id) else {
     return;
   };
@@ -419,32 +524,53 @@ fn on_probe_ack(session: &mut MpSession, path_id: usize, token: u64, now: Instan
     path.probe_token = 0;
     path.validated = true;
   }
-  if let Some(size) = path.pmtud.on_ack(token, now) {
+  if let Some(size) = path.pmtud.on_ack(token, now_ns) {
     path.mtu = size;
   }
 }
 
-/// Feeds the ack-interval delivery rate into the path sensor without advancing
-/// `ack_stamp` while `dt < RATE_MIN_DT`, so high-rate ACKs never starve sampling.
-pub(crate) fn feed_rate(path: &mut LinkPath, now: Instant) {
-  let delivered = path.delivered;
-  let Some((prev_byte, prev_at)) = path.ack_stamp else {
-    path.ack_stamp = Some((delivered, now));
-    return;
-  };
-  let dt = now.saturating_duration_since(prev_at);
-  if dt < RATE_MIN_DT {
+/// Delivery-rate sensor updater paced at `RATE_MIN_DT_NS` so high-rate ACKs
+/// never starve sampling or over-decay `PathDelaySensor::bw_bps`.
+pub(crate) fn feed_rate(path: &mut LinkPath, now_ns: u64, rs: Option<&mpath_cc::RateSample>) {
+  if let Some(sample) = rs
+    && sample.valid
+    && sample.delivery_rate > 0
+  {
+    if sample.is_app_limited && sample.delivery_rate < path.sensor.bw_bps() {
+      return;
+    }
+    if path.ack_stamp_ns != UNSET_NS && now_ns.saturating_sub(path.ack_stamp_ns) < RATE_MIN_DT_NS {
+      if sample.delivery_rate > path.sensor.bw_bps() {
+        path.sensor.on_rate(sample.delivery_rate);
+      }
+      return;
+    }
+    path.ack_stamp_byte = path.delivered;
+    path.ack_stamp_ns = now_ns.min(UNSET_NS - 1);
+    path.sensor.on_rate(sample.delivery_rate);
     return;
   }
-  path.ack_stamp = Some((delivered, now));
+  let delivered = path.delivered;
+  if path.ack_stamp_ns == UNSET_NS {
+    path.ack_stamp_byte = delivered;
+    path.ack_stamp_ns = now_ns.min(UNSET_NS - 1);
+    return;
+  }
+  let dt_ns = now_ns.saturating_sub(path.ack_stamp_ns);
+  if dt_ns < RATE_MIN_DT_NS {
+    return;
+  }
+  let prev_byte = path.ack_stamp_byte;
+  path.ack_stamp_byte = delivered;
+  path.ack_stamp_ns = now_ns.min(UNSET_NS - 1);
   let delta = delivered.saturating_sub(prev_byte);
   if delta > 0 {
-    let bps = delta.saturating_mul(1_000_000) / dt.as_micros().max(1) as u64;
+    let dt_us = (dt_ns / 1_000).max(1);
+    let bps = delta.saturating_mul(1_000_000) / dt_us;
     path.sensor.on_rate(bps);
   }
 }
 
-/// Early-NACK trigger: `ooo_run` crossed the out-of-order mark while holes changed.
 #[must_use]
 pub(crate) fn early_nack(session: &MpSession, path_id: usize) -> bool {
   session.path_li.get(path_id).is_some_and(|p| {

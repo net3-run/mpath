@@ -12,9 +12,8 @@ use crate::{
   catalog::CatalogEntry,
   chunk::SMALL_FILE_MAX,
   engine::common::{TransferCtx, stream_for_class},
-  model::{AreaSlice, Path as WillowPath, PayloadDigest, Summary},
-  proto::{ChunkSelection, SyncEntryMeta, SyncFrame},
-  space::willow_to_rel_path,
+  model::{AreaSlice, PayloadDigest, Summary},
+  proto::{ChunkSelection, SyncFrame},
 };
 
 const RBSR_LEAF_MAX: u64 = 256;
@@ -32,10 +31,89 @@ pub(crate) struct ServerPeer<'a, L: AsyncLink<SlabPage> + 'static, A: SyncAuth> 
 
 pub(crate) struct ChunkNeedReq {
   pub req_id: u32,
-  pub path: WillowPath,
+  pub file_id: u32,
   pub expected_root: PayloadDigest,
   pub stream_class: StreamClass,
   pub selection: ChunkSelection,
+}
+
+async fn lookup_authorized_entry<L: AsyncLink<SlabPage> + 'static, A: SyncAuth>(
+  ctx: &mut TransferCtx,
+  peer: &ServerPeer<'_, L, A>,
+  seed_policy: SeedPolicy,
+  file_id: u32,
+  expected_root: PayloadDigest,
+) -> Result<Option<CatalogEntry>> {
+  let handle = peer.conn.handle();
+  let Some(path) = ctx.local_path_by_id(file_id).cloned() else {
+    ctx
+      .send_frame(
+        handle,
+        peer.ctrl_tx,
+        &SyncFrame::ErrorMsg {
+          code: 404,
+          message: format!("unknown file_id: {file_id}"),
+        },
+      )
+      .await?;
+    return Ok(None);
+  };
+  if !peer.auth.can_read(peer.session, &path) {
+    ctx
+      .send_frame(
+        handle,
+        peer.ctrl_tx,
+        &SyncFrame::ErrorMsg {
+          code: 403,
+          message: format!("read denied for {path}"),
+        },
+      )
+      .await?;
+    return Ok(None);
+  }
+  if !peer.auth.can_seed(peer.session, seed_policy) {
+    ctx
+      .send_frame(
+        handle,
+        peer.ctrl_tx,
+        &SyncFrame::ErrorMsg {
+          code: 403,
+          message: "seeding disabled".to_owned(),
+        },
+      )
+      .await?;
+    return Ok(None);
+  }
+  let Some(entry) = ctx.catalog.get(&path).cloned() else {
+    ctx
+      .send_frame(
+        handle,
+        peer.ctrl_tx,
+        &SyncFrame::ErrorMsg {
+          code: 404,
+          message: format!("not found: {path}"),
+        },
+      )
+      .await?;
+    return Ok(None);
+  };
+  if entry.tombstone
+    || !entry.lengthy.is_complete()
+    || entry.lengthy.entry.payload_digest != expected_root
+  {
+    ctx
+      .send_frame(
+        handle,
+        peer.ctrl_tx,
+        &SyncFrame::ErrorMsg {
+          code: 404,
+          message: format!("payload unavailable: {path}"),
+        },
+      )
+      .await?;
+    return Ok(None);
+  }
+  Ok(Some(entry))
 }
 
 pub(crate) async fn handle_rbsr_req<L: AsyncLink<SlabPage> + 'static, A: SyncAuth>(
@@ -50,8 +128,10 @@ pub(crate) async fn handle_rbsr_req<L: AsyncLink<SlabPage> + 'static, A: SyncAut
   if local_sum == summary {
     for entry in ctx.catalog.iter_slice(slice) {
       if !entry.tombstone && entry.lengthy.is_complete() {
-        let rel = willow_to_rel_path(&entry.lengthy.entry.path);
-        ctx.baseline.set(rel, entry.lengthy.entry.payload_digest);
+        ctx.baseline.set(
+          entry.lengthy.entry.path.as_rel().to_owned(),
+          entry.lengthy.entry.payload_digest,
+        );
       }
     }
     ctx
@@ -110,6 +190,24 @@ pub(crate) async fn handle_rbsr_req<L: AsyncLink<SlabPage> + 'static, A: SyncAut
   Ok(())
 }
 
+pub(crate) async fn handle_get_sig<L: AsyncLink<SlabPage> + 'static, A: SyncAuth>(
+  ctx: &mut TransferCtx,
+  peer: &ServerPeer<'_, L, A>,
+  seed_policy: SeedPolicy,
+  req_id: u32,
+  file_id: u32,
+  expected_root: PayloadDigest,
+) -> Result<()> {
+  debug!("server: GetSig req={req_id} file_id={file_id}");
+  let Some(entry) = lookup_authorized_entry(ctx, peer, seed_policy, file_id, expected_root).await?
+  else {
+    return Ok(());
+  };
+  ctx
+    .send_chunk_sig(peer.conn.handle(), peer.ctrl_tx, req_id, file_id, &entry)
+    .await
+}
+
 pub(crate) async fn handle_chunk_need<L: AsyncLink<SlabPage> + 'static, A: SyncAuth>(
   ctx: &mut TransferCtx,
   peer: &ServerPeer<'_, L, A>,
@@ -120,80 +218,28 @@ pub(crate) async fn handle_chunk_need<L: AsyncLink<SlabPage> + 'static, A: SyncA
 ) -> Result<bool> {
   let ChunkNeedReq {
     req_id,
-    path,
+    file_id,
     expected_root,
     stream_class,
     selection,
   } = req;
-  debug!("server: ChunkNeed req={req_id} path={path}");
-  let handle = peer.conn.handle();
-  if !peer.auth.can_read(peer.session, &path) {
-    ctx
-      .send_frame(
-        handle,
-        peer.ctrl_tx,
-        &SyncFrame::ErrorMsg {
-          code: 403,
-          message: format!("read denied for {path}"),
-        },
-      )
-      .await?;
-    return Ok(false);
-  }
-  if !peer.auth.can_seed(peer.session, seed_policy) {
-    ctx
-      .send_frame(
-        handle,
-        peer.ctrl_tx,
-        &SyncFrame::ErrorMsg {
-          code: 403,
-          message: "seeding disabled".to_owned(),
-        },
-      )
-      .await?;
-    return Ok(false);
-  }
-  let Some(entry) = ctx.catalog.get(&path).cloned() else {
-    ctx
-      .send_frame(
-        handle,
-        peer.ctrl_tx,
-        &SyncFrame::ErrorMsg {
-          code: 404,
-          message: format!("not found: {path}"),
-        },
-      )
-      .await?;
+  debug!("server: ChunkNeed req={req_id} file_id={file_id}");
+  let Some(entry) = lookup_authorized_entry(ctx, peer, seed_policy, file_id, expected_root).await?
+  else {
     return Ok(false);
   };
-  if entry.tombstone
-    || !entry.lengthy.is_complete()
-    || entry.lengthy.entry.payload_digest != expected_root
-  {
-    ctx
-      .send_frame(
-        handle,
-        peer.ctrl_tx,
-        &SyncFrame::ErrorMsg {
-          code: 404,
-          message: format!("payload unavailable: {path}"),
-        },
-      )
-      .await?;
-    return Ok(false);
-  }
+  let handle = peer.conn.handle();
+  let rel = entry.lengthy.entry.path.as_rel();
   if entry.lengthy.entry.payload_len as usize <= SMALL_FILE_MAX {
-    ctx.baseline.set(
-      willow_to_rel_path(&path),
-      entry.lengthy.entry.payload_digest,
-    );
+    ctx
+      .baseline
+      .set(rel.to_owned(), entry.lengthy.entry.payload_digest);
     small_need_li.push((stream_class, entry));
     return Ok(true);
   }
-  ctx.baseline.set(
-    willow_to_rel_path(&path),
-    entry.lengthy.entry.payload_digest,
-  );
+  ctx
+    .baseline
+    .set(rel.to_owned(), entry.lengthy.entry.payload_digest);
   let out_stream = match req_stream_map.get(&req_id) {
     Some(&s) => s,
     None => {
@@ -207,7 +253,7 @@ pub(crate) async fn handle_chunk_need<L: AsyncLink<SlabPage> + 'static, A: SyncA
     index_li = (0..u32::try_from(entry.chunk_li.len()).unwrap_or(u32::MAX)).collect();
   }
   ctx
-    .stream_file_chunk_li(peer.conn, out_stream, req_id, &entry, &index_li)
+    .stream_file_chunk_li(peer.conn, out_stream, req_id, file_id, &entry, &index_li)
     .await?;
   Ok(false)
 }
@@ -218,12 +264,17 @@ async fn send_slice_manifest<L: AsyncLink<SlabPage> + 'static, A: SyncAuth>(
   slice: &AreaSlice,
   base_batch_id: u32,
 ) -> Result<()> {
-  let meta_li: Vec<SyncEntryMeta> = ctx
+  let entry_li: Vec<CatalogEntry> = ctx
     .catalog
     .iter_slice(slice)
     .filter(|e| peer.auth.can_read(peer.session, &e.lengthy.entry.path))
-    .map(|e| e.to_sync_meta())
+    .cloned()
     .collect();
+  let mut meta_li = Vec::with_capacity(entry_li.len());
+  for entry in entry_li {
+    let file_id = ctx.alloc_local_file_id(&entry.lengthy.entry.path);
+    meta_li.push(entry.to_sync_meta(file_id));
+  }
   ctx
     .send_manifest_batch_li(peer.conn.handle(), peer.ctrl_tx, &meta_li, base_batch_id)
     .await

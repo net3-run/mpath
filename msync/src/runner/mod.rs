@@ -18,6 +18,7 @@ use mpath_pubip::{
   LocalNetInfo, PubIpCfg, PubIpService, PubIpSnapshot, current as current_pubip,
   scan_local_iface_li,
 };
+pub use watch::collect_watch_dir_li_for_root;
 use watch::{watch_bidi_loop, watch_push_loop};
 
 use crate::{

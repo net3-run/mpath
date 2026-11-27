@@ -15,7 +15,6 @@ use crate::{
   ignore::IgnoreConfig,
   model::Path as WillowPath,
   proto::{SyncEntryMeta, SyncFrame, TombstoneMeta},
-  space::willow_to_rel_path,
 };
 
 impl<A: SyncAuth + 'static> SubscriptionSession<A> {
@@ -53,7 +52,8 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
         }
       };
       if changed {
-        upsert_meta_li.push(fresh.to_sync_meta());
+        let file_id = self.ctx.alloc_local_file_id(path);
+        upsert_meta_li.push(fresh.to_sync_meta(file_id));
         if fresh.lengthy.entry.payload_len > 0 {
           if fresh.lengthy.entry.payload_len as usize <= SMALL_FILE_MAX {
             small_push_li.push(fresh.clone());
@@ -61,7 +61,7 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
             large_push_map.insert(path.clone(), fresh.clone());
           }
         }
-        let rel = willow_to_rel_path(path);
+        let rel = path.as_rel().to_owned();
         self
           .ctx
           .baseline
@@ -80,9 +80,9 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
     );
     let mut tombstone_li: Vec<TombstoneMeta> = Vec::with_capacity(deleted_li.len());
     for del in deleted_li {
-      let rel = willow_to_rel_path(&del.lengthy.entry.path);
-      self.ctx.baseline.remove(&rel);
-      self.ctx.cache.remove(&rel);
+      let rel = del.lengthy.entry.path.as_rel();
+      self.ctx.baseline.remove(rel);
+      self.ctx.cache.remove(rel);
       self.ctx.catalog.put(del.clone());
       tombstone_li.push(TombstoneMeta {
         subspace: local_subspace,
@@ -134,22 +134,49 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
         Err(err) => return Err(err),
       };
       for (_, frame) in frame_li {
-        if let SyncFrame::ChunkNeed {
-          req_id,
-          path,
-          selection,
-          ..
-        } = frame
-          && let Some(entry) = large_push_map.remove(&path)
-        {
-          let mut index_li = selection.to_index_li();
-          if index_li.is_empty() && !entry.chunk_li.is_empty() {
-            index_li = (0..u32::try_from(entry.chunk_li.len()).unwrap_or(u32::MAX)).collect();
+        match frame {
+          SyncFrame::GetSig {
+            req_id,
+            file_id,
+            expected_root,
+          } => {
+            if let Some(path) = self.ctx.local_path_by_id(file_id).cloned()
+              && let Some(entry) = large_push_map.get(&path)
+              && entry.lengthy.entry.payload_digest == expected_root
+            {
+              self
+                .ctx
+                .send_chunk_sig(self.conn.handle(), self.ctrl_tx, req_id, file_id, entry)
+                .await?;
+            }
           }
-          self
-            .ctx
-            .stream_file_chunk_li(&self.conn, self.smooth_tx, req_id, &entry, &index_li)
-            .await?;
+          SyncFrame::ChunkNeed {
+            req_id,
+            file_id,
+            selection,
+            ..
+          } => {
+            if let Some(path) = self.ctx.local_path_by_id(file_id).cloned()
+              && let Some(entry) = large_push_map.remove(&path)
+            {
+              let mut index_li = selection.to_index_li();
+              if index_li.is_empty() && !entry.chunk_li.is_empty() {
+                index_li = (0..u32::try_from(entry.chunk_li.len()).unwrap_or(u32::MAX)).collect();
+              }
+              self
+                .ctx
+                .stream_file_chunk_li(
+                  &self.conn,
+                  self.smooth_tx,
+                  req_id,
+                  file_id,
+                  &entry,
+                  &index_li,
+                )
+                .await?;
+            }
+          }
+          _ => {}
         }
       }
     }

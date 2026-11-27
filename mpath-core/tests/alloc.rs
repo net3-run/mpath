@@ -323,7 +323,7 @@ fn stream_reclamation_and_late_dup_drop() -> Void {
 
   // Also synthesize an out-of-order FIN on an unordered stream, verify all blocks drain first.
   let u_sid = cli.open_stream(StreamClass::Highspeed, false);
-  let h0 = Header::new(PacketKind::Data, srv.conv(), 50_000, 1).with_slot(0);
+  let h0 = Header::new(PacketKind::Data, srv.conv(), 50_000).with_slot(0);
   let f1 = DataFrame {
     stream_id: u_sid,
     msg_seq: 1,
@@ -345,7 +345,7 @@ fn stream_reclamation_and_late_dup_drop() -> Void {
   assert!(tail_chunk.fin);
   assert!(srv.poll_chunk().is_none());
   // Feed msg_seq 0 now.
-  let h1 = Header::new(PacketKind::Data, srv.conv(), 50_001, 2).with_slot(0);
+  let h1 = Header::new(PacketKind::Data, srv.conv(), 50_001).with_slot(0);
   let f0 = DataFrame {
     stream_id: u_sid,
     msg_seq: 0,

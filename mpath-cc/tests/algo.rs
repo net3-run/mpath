@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use aok::{OK, Void};
 use mpath_cc::{
-  AckSample, Congestion, CongestionConfig, CongestionMode, CongestionState, CoreState, LossSample,
-  MSS_BYTE, WindowedMax, mul_div,
+  AckSample, Congestion, CongestionConfig, CongestionMode, CongestionState, CoreState,
+  DeliveryRateEstimator, LossSample, MSS_BYTE, MinMax, RateSample, WindowedMax, mul_div,
 };
 
 #[ctor::ctor(unsafe)]
@@ -273,5 +273,200 @@ fn bucket_cap_tiers_ecn_ce_and_spurious_refund_work() -> Void {
   );
   assert_eq!(mul_div(12_000, 3, 4), 9_000);
   assert_eq!(mul_div(u64::MAX / 2, 5, 2), u64::MAX);
+  OK
+}
+
+#[test]
+fn delivery_rate_ack_compression_fairness() -> Void {
+  let mut est = DeliveryRateEstimator::new();
+  let mut flight1 = Vec::with_capacity(11);
+  // Flight 1: 11 x 1,200 B packets paced at 1.2 MB/s over 0..=10 ms.
+  for seq in 0..=10u32 {
+    let sent_ns = u64::from(seq) * 1_000_000;
+    let st = est.on_packet_sent(seq, sent_ns, seq == 0);
+    flight1.push((seq, sent_ns, st));
+  }
+  // Flight 1 ACKs stall in reverse queue, then arrive compressed around 20..20.5 ms.
+  let mut rs1 = RateSample::default();
+  for (idx, (seq, sent_ns, st)) in flight1.into_iter().enumerate() {
+    let ack_ns = 20_000_000 + (idx as u64) * 50_000;
+    est.on_packet_acked(seq, 1_200, sent_ns, st, ack_ns, &mut rs1);
+  }
+  est.finalize_sample(&mut rs1);
+  assert!(rs1.valid);
+
+  // Flight 2: 10 x 1,200 B packets sent over 21..=30 ms (1.2 MB/s), immediately
+  // after flight 1 ACKs updated `first_sent_ns = 10 ms` and `delivered_ns = 20.5 ms`.
+  // ACKs compressed to ~10.5 ms (`ack_elapsed_us` < `send_elapsed_us` = 20 ms).
+  let mut flight2 = Vec::with_capacity(10);
+  for seq in 11..=20u32 {
+    let sent_ns = u64::from(seq + 10) * 1_000_000;
+    let st = est.on_packet_sent(seq, sent_ns, false);
+    flight2.push((seq, sent_ns, st));
+  }
+  let mut rs = RateSample::default();
+  for (idx, (seq, sent_ns, st)) in flight2.into_iter().enumerate() {
+    let ack_ns = 30_500_000 + (idx as u64) * 50_000;
+    est.on_packet_acked(seq, 1_200, sent_ns, st, ack_ns, &mut rs);
+  }
+  est.finalize_sample(&mut rs);
+  assert!(rs.valid);
+  assert!(
+    rs.send_elapsed_us > rs.ack_elapsed_us,
+    "expected send_elapsed_us ({}) > ack_elapsed_us ({})",
+    rs.send_elapsed_us,
+    rs.ack_elapsed_us
+  );
+  assert_eq!(rs.interval_us, rs.send_elapsed_us);
+  // 20*1200 - prior_delivered(10*1200) = 12,000 B across >= 20 ms send interval (never compressed 2x/10x).
+  assert!(
+    rs.delivery_rate <= 1_400_000,
+    "ACK compression inflated delivery rate: {}",
+    rs.delivery_rate
+  );
+
+  let t0 = Instant::now();
+  let mut cc = Congestion::new(CongestionMode::Highspeed, CongestionConfig::default(), t0);
+  cc.on_ack_rate(
+    AckSample {
+      now: t0 + Duration::from_millis(31),
+      pkt_num: 20,
+      acked_byte: 12_000,
+      rtt: Duration::from_millis(50),
+      ack_delay: Duration::ZERO,
+      delivered: est.delivered(),
+      delivered_time: t0 + Duration::from_millis(31),
+    },
+    Some(rs),
+    None,
+    false,
+  );
+  assert!(
+    cc.pacing_rate() < 4_000_000,
+    "pacing rate overshot under compressed ACKs: {}",
+    cc.pacing_rate()
+  );
+  OK
+}
+
+#[test]
+fn nichols_minmax_expiry_and_promotion() -> Void {
+  let mut max_f = MinMax::new(10);
+  assert_eq!(max_f.update_max(0, 1_000), 1_000);
+  assert_eq!(max_f.update_max(3, 700), 1_000);
+  assert_eq!(max_f.update_max(6, 400), 1_000);
+  // Once t=0 expires (> 10), 2nd-best 700 must promote immediately.
+  assert_eq!(max_f.update_max(11, 200), 700);
+  // Once t=3 expires (> 10), 3rd-best 400 promotes cleanly.
+  assert_eq!(max_f.update_max(14, 100), 400);
+
+  let mut min_f = MinMax::new(10);
+  assert_eq!(min_f.update_min(0, 100), 100);
+  assert_eq!(min_f.update_min(3, 300), 100);
+  assert_eq!(min_f.update_min(6, 600), 100);
+  assert_eq!(min_f.update_min(11, 900), 300);
+  assert_eq!(min_f.update_min(14, 1_200), 600);
+  OK
+}
+
+#[test]
+fn edt_small_packet_pacing_precision() -> Void {
+  let t0 = Instant::now();
+  let cfg = CongestionConfig {
+    max_cwnd: 1_000_000,
+    ..CongestionConfig::default()
+  };
+  let mut core = CoreState::new(cfg, t0, CongestionState::CongestionAvoidance);
+  core.cwnd = 1_000_000;
+  core.pacing_rate = 1_000_000; // 1 MB/s
+  core.restart_pacing(t0);
+
+  let cap = core.bucket_cap();
+  let mut now = t0;
+  for _ in 0..500 {
+    let wait = core.pacing_wait_for(64, now);
+    if !wait.is_zero() {
+      now += wait;
+    }
+    core.on_sent_at(64, now);
+    core.inflight = 0;
+  }
+  let paced_bytes = (500 * 64u64).saturating_sub(cap);
+  let expect_us = mul_div(paced_bytes, 1_000_000, core.pacing_rate);
+  let actual_us = now.saturating_duration_since(t0).as_micros() as u64;
+  let err_pct = actual_us.abs_diff(expect_us) * 100 / expect_us.max(1);
+  assert!(
+    err_pct <= 3,
+    "EDT small-packet pacing drifted: actual={actual_us}us expect={expect_us}us"
+  );
+  OK
+}
+
+#[test]
+fn rfc9002_pto_and_integer_cubic_growth() -> Void {
+  let t0 = Instant::now();
+  let mut core = CoreState::new(CongestionConfig::default(), t0, CongestionState::SlowStart);
+  assert_eq!(core.pto(), Duration::from_secs(1));
+
+  core.note_rtt(Duration::from_millis(40));
+  core.ack_delay = Duration::from_millis(2);
+  // srtt=40ms, rttvar=20ms => 40 + 4*20 + clamp(2ms, 25ms..50ms) = 145ms.
+  assert_eq!(core.pto(), Duration::from_millis(145));
+
+  core.rttvar = Duration::from_micros(100);
+  core.ack_delay = Duration::from_millis(80);
+  // min_var = 1ms, cap_max_ack_delay = 50ms => 40 + 1 + 50 = 91ms.
+  assert_eq!(core.pto(), Duration::from_millis(91));
+
+  let mut cubic = Congestion::new(CongestionMode::Balanced, CongestionConfig::default(), t0);
+  let rtt = Duration::from_millis(20);
+  let mut delivered = 0u64;
+  let mss32 = MSS_BYTE as u32;
+  for step in 1..=10u64 {
+    delivered += 4 * MSS_BYTE;
+    let now = t0 + rtt * (step as u32);
+    cubic.on_sent_at(4 * MSS_BYTE, now);
+    cubic.on_ack(AckSample {
+      now,
+      pkt_num: step,
+      acked_byte: 4 * mss32,
+      rtt,
+      ack_delay: Duration::ZERO,
+      delivered,
+      delivered_time: now,
+    });
+  }
+  let peak_before_loss = cubic.cwnd();
+  cubic.on_loss(LossSample {
+    now: t0 + Duration::from_millis(220),
+    pkt_num: 11,
+    lost_byte: mss32,
+    persistent: false,
+  });
+  let after_loss = cubic.cwnd();
+  assert!(after_loss < peak_before_loss);
+
+  let mut prev = after_loss;
+  for step in 12..=72u64 {
+    let now = t0 + Duration::from_millis(220) + rtt * ((step - 11) as u32);
+    let acked = 2 * MSS_BYTE;
+    delivered += acked;
+    cubic.on_sent_at(acked, now);
+    cubic.on_ack(AckSample {
+      now,
+      pkt_num: step,
+      acked_byte: 2 * mss32,
+      rtt,
+      ack_delay: Duration::ZERO,
+      delivered,
+      delivered_time: now,
+    });
+    assert!(cubic.cwnd() >= prev, "CUBIC cwnd regressed on step {step}");
+    prev = cubic.cwnd();
+  }
+  assert!(
+    prev > after_loss,
+    "CUBIC failed to grow after loss recovery"
+  );
   OK
 }

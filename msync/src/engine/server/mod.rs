@@ -8,7 +8,9 @@ use std::{
 };
 
 use bytes::Bytes;
-use handler::{ChunkNeedReq, ServerPeer, flush_small_need, handle_chunk_need, handle_rbsr_req};
+use handler::{
+  ChunkNeedReq, ServerPeer, flush_small_need, handle_chunk_need, handle_get_sig, handle_rbsr_req,
+};
 use handshake::server_handshake;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use log::debug;
@@ -25,13 +27,16 @@ use crate::{
   engine::{
     SyncConfig, SyncStats,
     client::{decompress_manifest, transfer_io_timeout},
-    common::{MAX_RX_PIPELINE, PackApply, ProgressHandle, TransferCtx, run_opt_stall},
+    common::{
+      EarlyDataFrame, InboundChunkSig, MAX_RX_PIPELINE, PackApply, PendingSig, ProgressHandle,
+      TransferCtx, run_opt_stall,
+    },
   },
   ignore::IgnoreConfig,
   pipeline::ComputePool,
   proto::SyncFrame,
   slab::PackBatchEntry,
-  space::{SyncScope, willow_to_rel_path},
+  space::SyncScope,
 };
 
 /// Upper bound on pack frames held while waiting for their manifest.
@@ -143,6 +148,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
   }
 
   let mut pending_small_push_set = HashSet::new();
+  let mut pending_sig_map: HashMap<u32, PendingSig> = HashMap::new();
   let mut req_stream_map: HashMap<u32, u32> = HashMap::new();
   let mut next_batch_id = 1u32;
   let mut done_received = false;
@@ -188,6 +194,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
         && ctx.active_dl_map.is_empty()
         && pending_small_push_set.is_empty()
         && deferred_pack_li.is_empty()
+        && pending_sig_map.is_empty()
       {
         break Vec::new();
       }
@@ -221,9 +228,51 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
         } => {
           handle_rbsr_req(&mut ctx, &peer, req_id, &slice, summary).await?;
         }
+        SyncFrame::GetSig {
+          req_id,
+          file_id,
+          expected_root,
+        } => {
+          dirty = true;
+          run_opt_stall(
+            progress.as_ref(),
+            handle_get_sig(
+              &mut ctx,
+              &peer,
+              cfg.seed_policy,
+              req_id,
+              file_id,
+              expected_root,
+            ),
+          )
+          .await?;
+        }
+        SyncFrame::ChunkSig {
+          file_id,
+          chunk_avg_len,
+          comp_type,
+          payload,
+          ..
+        } => {
+          dirty = true;
+          let _ = ctx
+            .complete_pending_sig(
+              handle,
+              ctrl_tx,
+              InboundChunkSig {
+                file_id,
+                chunk_avg_len,
+                comp_type,
+                payload,
+              },
+              &mut pending_sig_map,
+              &mut decompress_inflight,
+            )
+            .await?;
+        }
         SyncFrame::ChunkNeed {
           req_id,
-          path,
+          file_id,
           expected_root,
           stream_class,
           selection,
@@ -247,7 +296,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
               &mut small_need_li,
               ChunkNeedReq {
                 req_id,
-                path,
+                file_id,
                 expected_root,
                 stream_class,
                 selection,
@@ -258,7 +307,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           if queued_small && idx >= frame_li.len() && small_need_li.len() < 512 {
             if let Ok(Some(extra)) = timeout(Duration::from_millis(2), handle.recv()).await {
               ctx.counter.record_wire_rx(extra.data.len());
-              for f in ctx.mux.push(extra.stream, &extra.data)? {
+              for f in ctx.mux.push_bytes(extra.stream, extra.data)? {
                 frame_li.push((extra.stream, f));
               }
             }
@@ -286,6 +335,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
             &peer,
             meta_li,
             &mut pending_small_push_set,
+            &mut pending_sig_map,
             &mut decompress_inflight,
           )
           .await?;
@@ -334,9 +384,10 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           }
         }
         SyncFrame::DataFrame {
-          path,
+          file_id,
           chunk_index,
           offset,
+          raw_len,
           chunk_digest,
           comp_type,
           payload,
@@ -344,7 +395,17 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
         } => {
           dirty = true;
           if let Some(job_id) = ctx
-            .submit_inbound_data_frame(&path, chunk_index, offset, chunk_digest, comp_type, payload)
+            .submit_inbound_data_frame(
+              file_id,
+              EarlyDataFrame {
+                chunk_index,
+                offset,
+                raw_len,
+                chunk_digest,
+                comp_type,
+                payload,
+              },
+            )
             .await?
           {
             decompress_inflight.insert(job_id);
@@ -381,6 +442,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
               &peer,
               upsert_li,
               &mut pending_small_push_set,
+              &mut pending_sig_map,
               &mut decompress_inflight,
             )
             .await?;
@@ -464,6 +526,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
       && ctx.active_dl_map.is_empty()
       && pending_small_push_set.is_empty()
       && deferred_pack_li.is_empty()
+      && pending_sig_map.is_empty()
     {
       if let Some(prog) = progress.take() {
         prog.finish().await;
@@ -471,9 +534,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
       for entry in ctx.catalog.iter_prefix(&scope.area.path_prefix) {
         if entry.tombstone {
           dirty = true;
-          ctx
-            .baseline
-            .remove(&willow_to_rel_path(&entry.lengthy.entry.path));
+          ctx.baseline.remove(entry.lengthy.entry.path.as_rel());
         }
       }
       if !cfg.dry_run && dirty {

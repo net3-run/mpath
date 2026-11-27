@@ -12,6 +12,8 @@ pub enum Error {
   BadSession,
   #[error("integrity tag mismatch")]
   BadTag,
+  #[error("replayed or expired packet counter")]
+  Replay,
   #[error("buffer too small for obfuscated frame")]
   BufferTooSmall,
   #[error(transparent)]

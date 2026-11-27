@@ -1,7 +1,9 @@
 use std::{
+  cell::Cell,
   path::{Path as FsPath, PathBuf},
   rc::Rc,
-  time::Duration,
+  thread::{Builder as ThreadBuilder, JoinHandle},
+  time::{Duration, Instant},
 };
 
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -9,6 +11,7 @@ use mpath_core::SessionStats;
 use mpath_link::AsyncLink;
 use mpath_qio::{MpShardHandle, QioMpConn, SlabPage};
 use qio::{
+  chan::{AsyncRx, mpsc},
   fs::{File, metadata as fs_metadata},
   time::timeout,
 };
@@ -16,29 +19,43 @@ use qio::{
 use crate::{
   Error, Result,
   catalog::{CatalogEntry, SyncCatalog},
-  chunk::{ChunkCache, ChunkMeta, DeltaPlan, FileChunkIndex, empty_chunk_li, rc_chunk_li},
+  chunk::{ChunkCache, DeltaPlan, FileChunkIndex, chunk_offset_li, rc_chunk_li},
   engine::common::{
-    ActiveFileDownload, EarlyDataFrame, TransferCounter, UploadPacer, load_local_state, now_ns,
-    random_nonce, save_local_state,
+    ActiveFileDownload, DownloadChunks, EarlyDataFrame, TransferCounter, UploadPacer,
+    load_local_state, now_ns, random_nonce, save_local_state,
   },
-  ignore::{IgnoreConfig, IgnoreFilter},
+  ignore::{IgnoreConfig, IgnoreFilter, ScanStreamMsg, ScannedFile},
   model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
   pipeline::{
     ComputeOutput, ComputePool, ComputeTask, JOB_QUEUE_CAP, LocalIndexedEntry,
     apply_baseline_delete, async_prepare_part_with_reuse, async_remove_optional, async_rename_part,
-    async_sync_part, is_valid_sync_rel, set_file_mtime,
+    async_sync_part, is_valid_sync_rel, set_open_file_mtime,
   },
   proto::{StreamFrameMux, SyncEntryMeta, SyncFrame, encode_manifest_list, encode_wire_frame},
-  space::{BaselineMap, make_part_path, rel_to_fs_path_cached, willow_to_rel_path},
+  space::{BaselineMap, make_part_path, rel_to_fs_path_cached},
 };
 
 const NET_SPEED_WARM_WIRE_MIN: u64 = 256 * 1024;
+const WALK_STREAM_CAP: usize = 256;
+const MANIFEST_BATCH_BYTE_BUDGET: usize = 2 * 1024 * 1024;
 
-/// Handle returned by [`TransferCtx::start_scan_local_tree`] tying an async
-/// directory walk job to its target Willow subspace.
+/// Handle returned by [`TransferCtx::start_scan_local_tree`] tying a streaming
+/// parallel directory walk to its target Willow subspace.
 pub struct ScanJob {
-  job_id: u64,
+  rx: Option<AsyncRx<mpsc::Ring<ScanStreamMsg>>>,
+  handle: Option<JoinHandle<()>>,
+  filter: Option<IgnoreFilter>,
   subspace: SubspaceId,
+}
+
+impl Drop for ScanJob {
+  fn drop(&mut self) {
+    // Drop receiver before joining so a blocked walker unblocks and exits immediately.
+    self.rx.take();
+    if let Some(handle) = self.handle.take() {
+      let _ = handle.join();
+    }
+  }
 }
 
 /// Shared session state owning the pinned `ComputePool`, catalog, caches,
@@ -53,13 +70,19 @@ pub struct TransferCtx {
   pub counter: TransferCounter,
   pub pacer: UploadPacer,
   pub mux: StreamFrameMux,
-  pub active_dl_map: HashMap<WillowPath, ActiveFileDownload>,
-  pub early_data_map: HashMap<WillowPath, Vec<EarlyDataFrame>>,
+  pub active_dl_map: HashMap<u32, ActiveFileDownload>,
+  pub early_data_map: HashMap<u32, Vec<EarlyDataFrame>>,
   pub early_data_bytes: usize,
   pub remote_meta_map: HashMap<WillowPath, CatalogEntry>,
+  local_id_to_path: HashMap<u32, WillowPath>,
+  path_to_local_id: HashMap<WillowPath, u32>,
+  next_local_file_id: u32,
+  remote_id_to_path: HashMap<u32, WillowPath>,
+  path_to_remote_id: HashMap<WillowPath, u32>,
   pub created_dir_set: HashSet<PathBuf>,
   pub verified_dir_set: HashSet<PathBuf>,
   pub next_req_id: u32,
+  pub logical_progress: Rc<Cell<u64>>,
 }
 
 impl TransferCtx {
@@ -80,10 +103,64 @@ impl TransferCtx {
       early_data_map: HashMap::new(),
       early_data_bytes: 0,
       remote_meta_map: HashMap::new(),
+      local_id_to_path: HashMap::new(),
+      path_to_local_id: HashMap::new(),
+      next_local_file_id: 1,
+      remote_id_to_path: HashMap::new(),
+      path_to_remote_id: HashMap::new(),
       created_dir_set: HashSet::new(),
       verified_dir_set: HashSet::new(),
       next_req_id: 1,
+      logical_progress: Rc::new(Cell::new(0)),
     })
+  }
+
+  /// Increments the shared logical byte progress counter (reused, packed, or chunk bytes).
+  #[inline]
+  pub fn add_logical_progress(&self, byte_cnt: u64) {
+    self
+      .logical_progress
+      .set(self.logical_progress.get().saturating_add(byte_cnt));
+  }
+
+  /// Allocates or returns the stable session `file_id` for a locally offered `path`.
+  pub fn alloc_local_file_id(&mut self, path: &WillowPath) -> u32 {
+    if let Some(&id) = self.path_to_local_id.get(path) {
+      return id;
+    }
+    let id = self.next_local_file_id.max(1);
+    self.next_local_file_id = id.wrapping_add(1).max(1);
+    self.path_to_local_id.insert(path.clone(), id);
+    self.local_id_to_path.insert(id, path.clone());
+    id
+  }
+
+  /// Looks up a locally offered path by session `file_id`.
+  #[must_use]
+  pub fn local_path_by_id(&self, file_id: u32) -> Option<&WillowPath> {
+    self.local_id_to_path.get(&file_id)
+  }
+
+  /// Registers a peer-assigned remote `file_id` for `path`.
+  pub fn register_remote_file_id(&mut self, file_id: u32, path: WillowPath) {
+    if let Some(prev_path) = self.remote_id_to_path.insert(file_id, path.clone())
+      && prev_path != path
+    {
+      self.path_to_remote_id.remove(&prev_path);
+    }
+    self.path_to_remote_id.insert(path, file_id);
+  }
+
+  /// Looks up a remote path by peer-assigned `file_id`.
+  #[must_use]
+  pub fn remote_path_by_id(&self, file_id: u32) -> Option<&WillowPath> {
+    self.remote_id_to_path.get(&file_id)
+  }
+
+  /// Looks up a peer-assigned `file_id` by canonical path.
+  #[must_use]
+  pub fn remote_id_by_path(&self, path: &WillowPath) -> Option<u32> {
+    self.path_to_remote_id.get(path).copied()
   }
 
   /// Propagates warmed transport throughput into the `ComputePool` compressor,
@@ -126,159 +203,194 @@ impl TransferCtx {
     save_local_state(&self.root, &self.cache, &self.baseline).await
   }
 
-  /// Starts an asynchronous local directory tree walk on `ComputePool`.
+  /// Starts a parallel streaming directory tree walk overlapped with `ComputePool`.
   pub async fn start_scan_local_tree(
     &mut self,
     ignore_cfg: IgnoreConfig,
     subdir: Option<WillowPath>,
     subspace: SubspaceId,
   ) -> Result<ScanJob> {
-    let job_id = self.pool.next_id();
-    self
-      .pool
-      .submit(ComputeTask::WalkTree {
-        job_id,
-        root: self.root.clone(),
-        subdir,
-        ignore_cfg,
-      })
-      .await?;
-    Ok(ScanJob { job_id, subspace })
+    let filter = IgnoreFilter::new(&self.root, ignore_cfg)?;
+    let (tx, rx) = mpsc::bounded_block_async::<ScanStreamMsg>(WALK_STREAM_CAP);
+    let worker_filter = filter.clone();
+    let threads = self.pool.worker_cnt();
+    let handle = ThreadBuilder::new()
+      .name("msync-walk".to_owned())
+      .spawn(move || {
+        worker_filter.stream_walk_parallel(subdir.as_ref(), threads, tx);
+      })?;
+    Ok(ScanJob {
+      rx: Some(rx),
+      handle: Some(handle),
+      filter: Some(filter),
+      subspace,
+    })
   }
 
-  /// Awaits a previously started [`Self::start_scan_local_tree`] walk, fans out
-  /// cache-miss files across pinned `ComputePool` workers, and updates `cache`
-  /// and `ignore_filter`.
-  pub async fn finish_scan_local_tree(
+  async fn drain_one_chunk_job(
     &mut self,
-    job: ScanJob,
-  ) -> Result<(Vec<LocalIndexedEntry>, IgnoreFilter)> {
-    let ComputeOutput::WalkTree { result, .. } = self.pool.recv_job(job.job_id).await? else {
+    inflight: &mut HashSet<u64>,
+    pending_meta: &mut HashMap<usize, ScannedFile>,
+    subspace: SubspaceId,
+    out: &mut Vec<LocalIndexedEntry>,
+    first_err: &mut Option<Error>,
+  ) -> Result<()> {
+    let ComputeOutput::ChunkFile {
+      job_id,
+      idx: done_idx,
+      result: chunk_res,
+    } = self.pool.recv_any_in(inflight).await?
+    else {
       return Err(Error::Protocol);
     };
-    let (scanned_li, filter) = result?;
-    self.ignore_filter = Some(filter.clone());
-
-    let mut slot_li: Vec<Option<(PayloadDigest, Rc<[ChunkMeta]>)>> = vec![None; scanned_li.len()];
-    let mut miss_idx_li = Vec::new();
-    for (idx, file) in scanned_li.iter().enumerate() {
-      if let Some(cached) = self
-        .cache
-        .get_if_fresh(&file.rel_path, file.mtime_ns, file.size)
-      {
-        slot_li[idx] = Some((cached.root_digest, Rc::clone(&cached.chunk_li)));
-      } else {
-        miss_idx_li.push(idx);
+    inflight.remove(&job_id);
+    let Some(file) = pending_meta.remove(&done_idx) else {
+      return Ok(());
+    };
+    match chunk_res {
+      Ok((digest, chunk_avg_len, chunk_vec)) if first_err.is_none() => {
+        let chunk_li = rc_chunk_li(chunk_vec);
+        self.cache.upsert(
+          file.rel_path.clone(),
+          FileChunkIndex {
+            mtime_ns: file.mtime_ns,
+            size: file.size,
+            chunk_avg_len,
+            root_digest: digest,
+            chunk_li: Rc::clone(&chunk_li),
+          },
+        );
+        let entry = Entry::new(
+          subspace,
+          file.willow_path,
+          Timestamp::new(file.mtime_ns),
+          file.size,
+          digest,
+        );
+        out.push(LocalIndexedEntry {
+          rel_path: file.rel_path,
+          entry: CatalogEntry::live_with_avg(entry, file.size, chunk_avg_len, chunk_li),
+        });
+      }
+      Ok(_) => {}
+      Err(err) => {
+        if first_err.is_none() {
+          *first_err = Some(err);
+        }
       }
     }
+    Ok(())
+  }
 
-    if !miss_idx_li.is_empty() {
-      let max_inflight = (self.pool.worker_cnt().saturating_mul(4)).clamp(8, JOB_QUEUE_CAP / 2);
-      let mut inflight: HashSet<u64> = HashSet::with_capacity(max_inflight.min(miss_idx_li.len()));
-      let mut first_err: Option<Error> = None;
+  /// Consumes streaming [`ScanStreamMsg`] batches from [`ScanJob`] while
+  /// simultaneously dispatching cache-miss files across `ComputePool` workers.
+  pub async fn finish_scan_local_tree(
+    &mut self,
+    mut job: ScanJob,
+  ) -> Result<(Vec<LocalIndexedEntry>, IgnoreFilter)> {
+    let rx = job.rx.take().ok_or(Error::ChannelClosed)?;
+    let mut filter = job.filter.take().ok_or(Error::ChannelClosed)?;
+    let max_inflight = (self.pool.worker_cnt().saturating_mul(4)).clamp(8, JOB_QUEUE_CAP / 2);
+    let mut inflight: HashSet<u64> = HashSet::with_capacity(max_inflight);
+    let mut pending_meta: HashMap<usize, ScannedFile> = HashMap::with_capacity(max_inflight);
+    let mut gi_map = HashMap::new();
+    let mut out = Vec::new();
+    let mut first_err: Option<Error> = None;
+    let mut next_idx = 0usize;
 
-      for &idx in &miss_idx_li {
-        while inflight.len() >= max_inflight {
-          let ComputeOutput::ChunkFile {
-            job_id,
-            idx: done_idx,
-            result: chunk_res,
-          } = self.pool.recv_any_in(&inflight).await?
-          else {
-            return Err(Error::Protocol);
-          };
-          inflight.remove(&job_id);
-          match chunk_res {
-            Ok((digest, chunk_vec)) => {
-              let chunk_li = rc_chunk_li(chunk_vec);
-              let file = &scanned_li[done_idx];
-              self.cache.upsert(
-                file.rel_path.clone(),
-                FileChunkIndex {
-                  mtime_ns: file.mtime_ns,
-                  size: file.size,
-                  root_digest: digest,
-                  chunk_li: Rc::clone(&chunk_li),
-                },
+    while let Ok(msg) = rx.recv().await {
+      match msg {
+        ScanStreamMsg::Gitignore { rel_dir, gi } => {
+          gi_map.entry(rel_dir).or_insert(gi);
+        }
+        ScanStreamMsg::Err(err) => {
+          if first_err.is_none() {
+            first_err = Some(err);
+          }
+        }
+        ScanStreamMsg::FileBatch(batch) => {
+          if first_err.is_some() {
+            continue;
+          }
+          for file in batch {
+            if let Some(cached) = self
+              .cache
+              .get_if_fresh(&file.rel_path, file.mtime_ns, file.size)
+            {
+              let entry = Entry::new(
+                job.subspace,
+                file.willow_path,
+                Timestamp::new(file.mtime_ns),
+                file.size,
+                cached.root_digest,
               );
-              slot_li[done_idx] = Some((digest, chunk_li));
+              out.push(LocalIndexedEntry {
+                rel_path: file.rel_path,
+                entry: CatalogEntry::live_with_avg(
+                  entry,
+                  file.size,
+                  cached.chunk_avg_len,
+                  Rc::clone(&cached.chunk_li),
+                ),
+              });
+              continue;
             }
-            Err(err) => {
-              if first_err.is_none() {
-                first_err = Some(err);
-              }
+            while inflight.len() >= max_inflight {
+              self
+                .drain_one_chunk_job(
+                  &mut inflight,
+                  &mut pending_meta,
+                  job.subspace,
+                  &mut out,
+                  &mut first_err,
+                )
+                .await?;
             }
+            if first_err.is_some() {
+              break;
+            }
+            let idx = next_idx;
+            next_idx += 1;
+            let job_id = self.pool.next_id();
+            let abs_path = file.abs_path.clone();
+            pending_meta.insert(idx, file);
+            self
+              .pool
+              .submit(ComputeTask::ChunkFile {
+                job_id,
+                idx,
+                path: abs_path,
+                avg_len: None,
+              })
+              .await?;
+            inflight.insert(job_id);
           }
         }
-        if first_err.is_some() {
-          break;
-        }
-        let job_id = self.pool.next_id();
-        self
-          .pool
-          .submit(ComputeTask::ChunkFile {
-            job_id,
-            idx,
-            path: scanned_li[idx].abs_path.clone(),
-          })
-          .await?;
-        inflight.insert(job_id);
-      }
-
-      while !inflight.is_empty() {
-        let ComputeOutput::ChunkFile {
-          job_id,
-          idx: done_idx,
-          result: chunk_res,
-        } = self.pool.recv_any_in(&inflight).await?
-        else {
-          return Err(Error::Protocol);
-        };
-        inflight.remove(&job_id);
-        match chunk_res {
-          Ok((digest, chunk_vec)) if first_err.is_none() => {
-            let chunk_li = rc_chunk_li(chunk_vec);
-            let file = &scanned_li[done_idx];
-            self.cache.upsert(
-              file.rel_path.clone(),
-              FileChunkIndex {
-                mtime_ns: file.mtime_ns,
-                size: file.size,
-                root_digest: digest,
-                chunk_li: Rc::clone(&chunk_li),
-              },
-            );
-            slot_li[done_idx] = Some((digest, chunk_li));
-          }
-          Ok(_) => {}
-          Err(err) => {
-            if first_err.is_none() {
-              first_err = Some(err);
-            }
-          }
-        }
-      }
-      if let Some(err) = first_err {
-        return Err(err);
+        ScanStreamMsg::Done => break,
       }
     }
-
-    let mut out = Vec::with_capacity(scanned_li.len());
-    for (file, hash_opt) in scanned_li.into_iter().zip(slot_li) {
-      let (root_digest, chunk_li) =
-        hash_opt.unwrap_or_else(|| (PayloadDigest::ZERO, empty_chunk_li()));
-      let entry = Entry::new(
-        job.subspace,
-        file.willow_path,
-        Timestamp::new(file.mtime_ns),
-        file.size,
-        root_digest,
-      );
-      out.push(LocalIndexedEntry {
-        rel_path: file.rel_path,
-        entry: CatalogEntry::live(entry, file.size, chunk_li),
-      });
+    drop(rx);
+    if let Some(handle) = job.handle.take() {
+      let _ = handle.join();
     }
+    while !inflight.is_empty() {
+      self
+        .drain_one_chunk_job(
+          &mut inflight,
+          &mut pending_meta,
+          job.subspace,
+          &mut out,
+          &mut first_err,
+        )
+        .await?;
+    }
+    if let Some(err) = first_err {
+      return Err(err);
+    }
+
+    out.sort_by(|a, b| a.entry.lengthy.entry.path.cmp(&b.entry.lengthy.entry.path));
+    filter.set_gi_cache(gi_map);
+    self.ignore_filter = Some(filter.clone());
     Ok((out, filter))
   }
 
@@ -337,12 +449,12 @@ impl TransferCtx {
     };
     let mut out = Vec::new();
     self.counter.record_wire_rx(first.data.len());
-    for frame in self.mux.push(first.stream, &first.data)? {
+    for frame in self.mux.push_bytes(first.stream, first.data)? {
       out.push((first.stream, frame));
     }
     while let Some(chunk) = handle.try_recv() {
       self.counter.record_wire_rx(chunk.data.len());
-      for frame in self.mux.push(chunk.stream, &chunk.data)? {
+      for frame in self.mux.push_bytes(chunk.stream, chunk.data)? {
         out.push((chunk.stream, frame));
       }
     }
@@ -354,42 +466,70 @@ impl TransferCtx {
     let mut out = Vec::new();
     while let Some(chunk) = handle.try_recv() {
       self.counter.record_wire_rx(chunk.data.len());
-      for frame in self.mux.push(chunk.stream, &chunk.data)? {
+      for frame in self.mux.push_bytes(chunk.stream, chunk.data)? {
         out.push((chunk.stream, frame));
       }
     }
     Ok(out)
   }
 
-  /// Flushes the staging file, atomically promotes it to `target_path`, and
-  /// writes back the peer's mtime.
+  /// Closes the staging file, verifies its whole-file BLAKE3 root on a
+  /// worker thread against `expected_root`, atomically promotes it to
+  /// `target_path`, and writes back the peer's mtime.
   ///
-  /// No whole-file re-read happens here: every received chunk was already
-  /// verified against its manifest digest on a compute worker, and locally
-  /// reused chunks matched those digests before being copied.
+  /// On BLAKE3 mismatch, removes the corrupt `.msync.part.*` staging file,
+  /// invalidates `rel_path` in `self.cache`, persists the cleaned cache, and
+  /// returns `Err(Error::DigestMismatch)` so tampered local baselines never slip
+  /// through `(mtime, size)` collisions.
   pub(crate) async fn finalize_part(
     &mut self,
     part_file: File,
     part_path: &FsPath,
     target_path: &FsPath,
+    rel_path: &str,
+    expected_root: PayloadDigest,
     mtime_ns: u64,
   ) -> Result<()> {
+    #[cfg(unix)]
+    set_open_file_mtime(&part_file, mtime_ns)?;
     async_sync_part(part_file).await?;
+    let job_id = self.pool.next_id();
+    self
+      .pool
+      .submit(ComputeTask::VerifyFileBlake3 {
+        job_id,
+        path: part_path.to_path_buf(),
+        expected_root,
+      })
+      .await?;
+    let ComputeOutput::VerifyFileBlake3 { result, .. } = self.pool.recv_job(job_id).await? else {
+      let _ = async_remove_optional(part_path).await;
+      return Err(Error::Protocol);
+    };
+    if let Err(err) = result {
+      let _ = async_remove_optional(part_path).await;
+      self.cache.remove(rel_path);
+      let _ = save_local_state(&self.root, &self.cache, &self.baseline).await;
+      return Err(err);
+    }
     if let Err(err) = async_rename_part(part_path, target_path).await {
       let _ = async_remove_optional(part_path).await;
       return Err(err);
     }
-    set_file_mtime(target_path, mtime_ns).await
+    #[cfg(not(unix))]
+    crate::pipeline::set_file_mtime(target_path, mtime_ns).await?;
+    Ok(())
   }
 
   /// Prepares a staging file for a large-file download using `DeltaPlan`,
   /// returning `Ok(None)` when 100% of chunks were reused locally.
   pub async fn begin_delta_download(
     &mut self,
+    _file_id: u32,
     remote: &CatalogEntry,
     plan: &DeltaPlan,
   ) -> Result<Option<ActiveFileDownload>> {
-    let rel_path = willow_to_rel_path(&remote.lengthy.entry.path);
+    let rel_path = remote.lengthy.entry.path.as_rel().to_owned();
     if !is_valid_sync_rel(&rel_path) {
       return Err(Error::PathEscape);
     }
@@ -402,6 +542,7 @@ impl TransferCtx {
     };
 
     self.counter.reused_byte_cnt = self.counter.reused_byte_cnt.saturating_add(plan.reused_len);
+    self.add_logical_progress(plan.reused_len);
 
     let part_file = async_prepare_part_with_reuse(
       src_path,
@@ -421,12 +562,15 @@ impl TransferCtx {
           part_file,
           &part_path,
           &target_path,
+          &rel_path,
+          remote.lengthy.entry.payload_digest,
           remote.lengthy.entry.timestamp.as_u64(),
         )
         .await?;
       return Ok(None);
     }
 
+    let offset_li = chunk_offset_li(&remote.chunk_li);
     Ok(Some(ActiveFileDownload {
       willow_path: remote.lengthy.entry.path.clone(),
       rel_path,
@@ -434,13 +578,64 @@ impl TransferCtx {
       part_path,
       part_file,
       entry: remote.lengthy.entry.clone(),
-      chunk_li: Rc::clone(&remote.chunk_li),
-      missing_idx_set,
+      chunk_avg_len: remote.chunk_avg_len,
+      chunks: DownloadChunks::Indexed {
+        chunk_li: Rc::clone(&remote.chunk_li),
+        offset_li,
+        missing_idx_set,
+      },
       mtime_ns: remote.lengthy.entry.timestamp.as_u64(),
+      last_rx_at: Instant::now(),
+      last_retry_at: None,
+      retry_cnt: 0,
     }))
   }
 
-  /// Compresses and sends a list of [`SyncEntryMeta`] as `ManifestBatch` frames.
+  /// Prepares a staging file for a 0-RTT full-file download without prior
+  /// signature exchange.
+  pub async fn begin_full_download(
+    &mut self,
+    _file_id: u32,
+    remote: &CatalogEntry,
+  ) -> Result<ActiveFileDownload> {
+    let rel_path = remote.lengthy.entry.path.as_rel().to_owned();
+    if !is_valid_sync_rel(&rel_path) {
+      return Err(Error::PathEscape);
+    }
+    let target_path = rel_to_fs_path_cached(&self.root, &rel_path, &mut self.verified_dir_set)?;
+    let part_path = make_part_path(&self.root, &rel_path, random_nonce()?)?;
+    let part_file =
+      async_prepare_part_with_reuse(None, &part_path, remote.lengthy.entry.payload_len, &[])
+        .await?;
+    let est_chunks = if remote.chunk_avg_len > 0 {
+      usize::try_from(remote.lengthy.entry.payload_len / u64::from(remote.chunk_avg_len))
+        .unwrap_or(16)
+        .saturating_add(4)
+    } else {
+      16
+    };
+    Ok(ActiveFileDownload {
+      willow_path: remote.lengthy.entry.path.clone(),
+      rel_path,
+      target_path,
+      part_path,
+      part_file,
+      entry: remote.lengthy.entry.clone(),
+      chunk_avg_len: remote.chunk_avg_len,
+      chunks: DownloadChunks::FullStream {
+        received_idx_set: HashSet::with_capacity(est_chunks.min(4096)),
+        received_byte_cnt: 0,
+        received_meta_li: Vec::with_capacity(est_chunks.min(4096)),
+      },
+      mtime_ns: remote.lengthy.entry.timestamp.as_u64(),
+      last_rx_at: Instant::now(),
+      last_retry_at: None,
+      retry_cnt: 0,
+    })
+  }
+
+  /// Compresses and sends a list of [`SyncEntryMeta`] as `ManifestBatch` frames
+  /// partitioned by a 2 MiB raw-byte budget.
   pub async fn send_manifest_batch_li(
     &mut self,
     handle: &MpShardHandle,
@@ -448,7 +643,6 @@ impl TransferCtx {
     meta_li: &[SyncEntryMeta],
     base_batch_id: u32,
   ) -> Result<()> {
-    const BATCH_ENTRY_MAX: usize = 256;
     if meta_li.is_empty() {
       let raw = encode_manifest_list(&[])?;
       let job_id = self.pool.next_id();
@@ -482,11 +676,27 @@ impl TransferCtx {
       return Ok(());
     }
 
-    let chunk_cnt = meta_li.len().div_ceil(BATCH_ENTRY_MAX);
-    for (idx, slice) in meta_li.chunks(BATCH_ENTRY_MAX).enumerate() {
-      let batch_id = base_batch_id.wrapping_add(u32::try_from(idx).unwrap_or(0));
-      let is_last = idx + 1 == chunk_cnt;
-      let raw = encode_manifest_list(slice)?;
+    let mut range_li: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    let mut est_bytes = 16usize;
+    for (idx, meta) in meta_li.iter().enumerate() {
+      let item_bytes = 112 + meta.lengthy.entry.path.encoded_len();
+      if idx > start && est_bytes.saturating_add(item_bytes) > MANIFEST_BATCH_BYTE_BUDGET {
+        range_li.push((start, idx));
+        start = idx;
+        est_bytes = 16;
+      }
+      est_bytes = est_bytes.saturating_add(item_bytes);
+    }
+    if start < meta_li.len() {
+      range_li.push((start, meta_li.len()));
+    }
+
+    let range_cnt = range_li.len();
+    for (batch_idx, (lo, hi)) in range_li.into_iter().enumerate() {
+      let batch_id = base_batch_id.wrapping_add(u32::try_from(batch_idx).unwrap_or(0));
+      let is_last = batch_idx + 1 == range_cnt;
+      let raw = encode_manifest_list(&meta_li[lo..hi])?;
       let job_id = self.pool.next_id();
       self
         .pool

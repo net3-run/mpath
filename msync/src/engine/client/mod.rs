@@ -25,7 +25,7 @@ use crate::{
   model::{AreaSlice, Path as WillowPath},
   pipeline::{ComputePool, is_valid_sync_rel},
   proto::{PROTO_VERSION, SyncFrame, SyncMode},
-  space::{SyncScope, willow_to_rel_path},
+  space::SyncScope,
 };
 
 /// Runs a one-shot client sync (`Push`, `Pull`, or `Bidi`) over `conn`.
@@ -195,12 +195,14 @@ pub async fn run_client_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           ctx.counter.record_codec(comp_type, payload.len());
           let meta_li = decompress_manifest(&mut ctx.pool, comp_type, payload).await?;
           for meta in meta_li {
+            let file_id = meta.file_id;
             let entry = CatalogEntry::from_remote_meta(meta);
-            let rel = willow_to_rel_path(&entry.lengthy.entry.path);
+            let rel = entry.lengthy.entry.path.as_rel();
             if scope.includes_path(&entry.lengthy.entry.path)
-              && is_valid_sync_rel(&rel)
-              && !ignore_filter.is_ignored(&rel, false)
+              && is_valid_sync_rel(rel)
+              && !ignore_filter.is_ignored(rel, false)
             {
+              ctx.register_remote_file_id(file_id, entry.lengthy.entry.path.clone());
               ctx
                 .remote_meta_map
                 .insert(entry.lengthy.entry.path.clone(), entry);

@@ -3,23 +3,28 @@ use std::{
   fs,
   net::SocketAddr,
   path::{Path, PathBuf},
-  rc::Rc,
-  time::Duration,
+  thread::sleep,
+  time::{Duration, UNIX_EPOCH},
 };
 
 use aok::{OK, Void, anyhow};
-use autozstd::{Choice, Level, Type};
+use autozstd::{Choice, Level, Type, decode as autozstd_decode, decode_payload_limit};
+use blake3::hash as blake3_hash;
 use bytes::Bytes;
+use fastcdc::v2020::FastCDC;
 use mpath_core::{MpConfig, StreamClass};
 use mpath_qio::{QioMpConn, QioUdpLink};
 use msync::{
-  Compressor, ComputeOutput, ComputePool, ComputeTask, ConflictPolicy, Entry, Error, LengthyEntry,
-  PROTO_VERSION, Path as WillowPath, SeedPolicy, StandaloneSecretAuth, StreamFrameMux, SyncAuth,
-  SyncConfig, SyncEntryMeta, SyncFrame, SyncMode, SyncStats, Timestamp, bind_listener, chunk_bytes,
-  encode_manifest_list, encode_wire_frame, payload_root, run_bidi_sync, run_pull, run_push,
-  serve_conn,
+  AreaSlice, CatalogEntry, ChunkMeta, Compressor, ComputeOutput, ComputePool, ComputeTask,
+  ConflictPolicy, Entry, Error, LengthyEntry, PROTO_VERSION, Path as WillowPath, PayloadDigest,
+  ReconciliationIndex, ReconciliationRange, SeedPolicy, StandaloneSecretAuth, StreamFrameMux,
+  SubspaceId, Summary, SyncAuth, SyncCatalog, SyncConfig, SyncEntryMeta, SyncFrame, SyncMode,
+  SyncStats, Timestamp, adaptive_chunk_spec, bind_listener, chunk_bytes, chunk_file_streaming,
+  chunk_file_with_avg, chunk_offset_li, decode_chunk_list, empty_chunk_li, encode_chunk_list,
+  encode_manifest_list, encode_wire_frame, hash_file_blake3, payload_root, run_bidi_sync, run_pull,
+  run_push, serve_conn,
 };
-use qio::{Runtime, spawn_local};
+use qio::{Runtime, fs::set_time, spawn_local};
 
 #[ctor::ctor(unsafe)]
 fn _log_init() {
@@ -309,19 +314,22 @@ fn duplicate_and_ooo_data_frames_avoid_digest_mismatch() -> Void {
     let payload = make_random_payload(512 * 1024, 0xCAFE_BABE_1234_5678);
     let (root, chunk_li) = chunk_bytes(&payload);
     assert!(chunk_li.len() >= 3, "expected at least 3 chunks");
+    let offset_li = chunk_offset_li(&chunk_li);
+    let avg_len = u32::try_from(adaptive_chunk_spec(payload.len() as u64).1).unwrap_or(65_536);
 
     let path = WillowPath::parse("ooo.bin")?;
     let entry = Entry::new(
       cli_auth.local_subspace(),
-      path.clone(),
+      path,
       Timestamp::new(1_700_000_000_000_000_000),
       payload.len() as u64,
       root,
     );
     let meta = SyncEntryMeta {
+      file_id: 1,
+      chunk_avg_len: avg_len,
       lengthy: LengthyEntry::new(entry, payload.len() as u64),
       tombstone: false,
-      chunk_li: Rc::from(chunk_li.clone()),
     };
     handle
       .send(
@@ -359,15 +367,16 @@ fn duplicate_and_ooo_data_frames_avoid_digest_mismatch() -> Void {
 
     for idx in order {
       let meta = &chunk_li[idx];
-      let slice = &payload[meta.offset as usize..meta.offset as usize + meta.len as usize];
+      let off = offset_li[idx];
+      let slice = &payload[off as usize..off as usize + meta.len as usize];
       handle
         .send(
           high_tx,
           encode_wire_frame(&SyncFrame::DataFrame {
             req_id,
-            path: path.clone(),
+            file_id: 1,
             chunk_index: u32::try_from(idx).unwrap_or(0),
-            offset: meta.offset,
+            offset: off,
             raw_len: meta.len,
             chunk_digest: meta.digest,
             comp_type: 0,
@@ -687,4 +696,602 @@ fn dir_confinement_rejects_escape_over_ctl_and_resolve() -> Void {
     );
     OK
   })
+}
+
+#[test]
+fn bootstrap_over_ctl_transfers_over_aead256() -> Void {
+  use std::net::{IpAddr, Ipv4Addr};
+
+  use mpath_cc::CongestionMode;
+  use mpath_ctl::{ControlChannel, ControlMsg, Error as CtlError, PeerEndpoint};
+  use msync::{SyncSetupReq, bootstrap_client_over_ctl, bootstrap_server_over_ctl};
+  use qio::chan::{AsyncRx, MAsyncTx, mpsc};
+
+  struct CtlPipe {
+    ep: PeerEndpoint,
+    tx: MAsyncTx<mpsc::Ring<ControlMsg>>,
+    rx: AsyncRx<mpsc::Ring<ControlMsg>>,
+  }
+
+  impl ControlChannel for CtlPipe {
+    fn remote_endpoint(&self) -> &PeerEndpoint {
+      &self.ep
+    }
+
+    async fn send(&self, msg: &ControlMsg) -> mpath_ctl::Result<()> {
+      self
+        .tx
+        .send(msg.clone())
+        .await
+        .map_err(|_| CtlError::Closed)
+    }
+
+    async fn recv(&self) -> mpath_ctl::Result<ControlMsg> {
+      self.rx.recv().await.map_err(|_| CtlError::Closed)
+    }
+
+    async fn close(&self) -> mpath_ctl::Result<()> {
+      Ok(())
+    }
+  }
+
+  let srv_dir = TempDir::new("aead-srv")?;
+  let cli_dir = TempDir::new("aead-cli")?;
+  let small_data = b"small payload over aes-256-gcm data plane".to_vec();
+  let large_data = make_random_payload(192 * 1024, 0xAEAD_0256_1234_5678);
+  fs::create_dir_all(cli_dir.path().join("nested"))?;
+  fs::write(cli_dir.path().join("nested/small.txt"), &small_data)?;
+  fs::write(cli_dir.path().join("large.bin"), &large_data)?;
+
+  let srv_root = srv_dir.path().to_path_buf();
+  let cli_root = cli_dir.path().to_path_buf();
+  Runtime::new()?.block_on(async move {
+    let (c2s_tx, c2s_rx) = mpsc::bounded_async::<ControlMsg>(16);
+    let (s2c_tx, s2c_rx) = mpsc::bounded_async::<ControlMsg>(16);
+    let cli_ctl = CtlPipe {
+      ep: PeerEndpoint::ssh(b"srv"),
+      tx: c2s_tx,
+      rx: s2c_rx,
+    };
+    let srv_ctl = CtlPipe {
+      ep: PeerEndpoint::ssh(b"cli"),
+      tx: s2c_tx,
+      rx: c2s_rx,
+    };
+
+    let mut srv_cfg = SyncConfig::new(srv_root.clone());
+    srv_cfg.pin_cpu = false;
+    let mut cli_cfg = SyncConfig::new(cli_root);
+    cli_cfg.pin_cpu = false;
+    cli_cfg.mode = SyncMode::Push;
+
+    let req = SyncSetupReq {
+      mode: SyncMode::Push,
+      remote_path: ".".to_owned(),
+      port_cnt: 2,
+      tcp_conn_cnt: 2,
+      cc_mode: CongestionMode::Highspeed,
+      delete: false,
+      dry_run: false,
+      conflict_policy: ConflictPolicy::Newest,
+      tcp_only: false,
+      compress_disabled: false,
+      compression_level_u8: None,
+      respect_gitignore: true,
+      exclude_li: Vec::new(),
+      subdir: None,
+      secret: [0x7A; 32],
+      peer_visible_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+    };
+
+    let srv_task = spawn_local(async move { bootstrap_server_over_ctl(&srv_ctl, srv_cfg).await });
+    let cli_stats = bootstrap_client_over_ctl(
+      &cli_ctl,
+      Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+      cli_cfg,
+      req,
+    )
+    .await?;
+    let srv_stats = srv_task
+      .await
+      .map_err(|_| anyhow!("bootstrap server task panicked"))??;
+
+    assert_eq!(cli_stats.root_digest, srv_stats.root_digest);
+    assert_eq!(
+      payload_root(&fs::read(srv_dir.path().join("nested/small.txt"))?),
+      payload_root(&small_data)
+    );
+    assert_eq!(
+      payload_root(&fs::read(srv_dir.path().join("large.bin"))?),
+      payload_root(&large_data)
+    );
+    OK
+  })
+}
+
+#[test]
+fn flat_path_ordering_and_rbsr_treap_matches_linear_scan() -> Void {
+  use std::num::NonZeroU8;
+
+  // Component-wise ordering keeps directory children before sibling names containing `-` or `.`.
+  let p_a = WillowPath::parse("a")?;
+  let p_az = WillowPath::parse("a/z")?;
+  let p_ah = WillowPath::parse("a-b")?;
+  assert!(p_a < p_az);
+  assert!(p_az < p_ah);
+  assert!(WillowPath::parse("a/b")? < WillowPath::parse("a/b-c")?);
+  assert!(p_a.is_prefix_of(&p_az));
+  assert!(!p_a.is_prefix_of(&p_ah));
+
+  let sub_a = SubspaceId::from_bytes([0x11; 32]);
+  let mut catalog = SyncCatalog::new();
+  catalog.put(CatalogEntry::live(
+    Entry::new(
+      sub_a,
+      p_a.clone(),
+      Timestamp::new(10),
+      5,
+      PayloadDigest::hash(b"1"),
+    ),
+    5,
+    empty_chunk_li(),
+  ));
+  catalog.put(CatalogEntry::live(
+    Entry::new(
+      sub_a,
+      p_az.clone(),
+      Timestamp::new(20),
+      6,
+      PayloadDigest::hash(b"2"),
+    ),
+    6,
+    empty_chunk_li(),
+  ));
+  catalog.put(CatalogEntry::live(
+    Entry::new(
+      sub_a,
+      p_ah.clone(),
+      Timestamp::new(30),
+      7,
+      PayloadDigest::hash(b"3"),
+    ),
+    7,
+    empty_chunk_li(),
+  ));
+  let prefixed: Vec<WillowPath> = catalog
+    .iter_prefix(&p_a)
+    .map(|e| e.lengthy.entry.path.clone())
+    .collect();
+  assert_eq!(prefixed, vec![p_a, p_az]);
+
+  // 2,000-entry insert/update/remove stress comparing OrderTreap summaries & splits vs linear folding.
+  let mut tree = SyncCatalog::new();
+  let base_ts = 1_700_000_000_000u64;
+  for idx in 0..2_000u64 {
+    let dir = idx % 17;
+    let p = WillowPath::parse(&format!("dir_{dir:02}/file_{idx:04}.dat"))?;
+    let e = Entry::new(
+      sub_a,
+      p,
+      Timestamp::new(base_ts + (idx % 251) * 10 + idx / 251),
+      idx + 1,
+      PayloadDigest::hash(&idx.to_le_bytes()),
+    );
+    tree.put(CatalogEntry::live(e, idx + 1, empty_chunk_li()));
+  }
+  for idx in (0..2_000u64).step_by(10) {
+    let dir = idx % 17;
+    let p = WillowPath::parse(&format!("dir_{dir:02}/file_{idx:04}.dat"))?;
+    let e = Entry::new(
+      sub_a,
+      p,
+      Timestamp::new(base_ts + 9999 + idx),
+      idx + 101,
+      PayloadDigest::hash(&idx.to_be_bytes()),
+    );
+    tree.put(CatalogEntry::live(e, idx + 101, empty_chunk_li()));
+  }
+  for idx in (3..2_000u64).step_by(20) {
+    let dir = idx % 17;
+    let p = WillowPath::parse(&format!("dir_{dir:02}/file_{idx:04}.dat"))?;
+    tree.remove(&p);
+  }
+
+  let check_slice = |cat: &SyncCatalog, slice: &AreaSlice| {
+    let got_sum = cat.summarise_slice(slice);
+    let mut expect_sum = Summary::neutral();
+    let all_entries: Vec<CatalogEntry> = cat
+      .iter()
+      .map(|(_, e)| e.clone())
+      .filter(|e| slice.includes_entry(&e.lengthy.entry))
+      .collect();
+    for item in &all_entries {
+      expect_sum.combine_in_place(&item.summary());
+    }
+    assert_eq!(got_sum, expect_sum);
+
+    let splits = cat.split_slice(slice, NonZeroU8::new(16).expect("nonzero"));
+    let mut combined = Summary::neutral();
+    let mut covered = 0u64;
+    for (subslice, subsum) in &splits {
+      let linear_sub = cat.slice_entry_li(subslice);
+      let mut check = Summary::neutral();
+      for e in &linear_sub {
+        check.combine_in_place(&e.summary());
+      }
+      assert_eq!(subsum, &check);
+      covered += subsum.count;
+      combined.combine_in_place(subsum);
+    }
+    assert_eq!(covered, expect_sum.count);
+    assert_eq!(combined, expect_sum);
+  };
+
+  let full_slice = AreaSlice {
+    subspace: Some(sub_a),
+    path_prefix: WillowPath::root(),
+    range: ReconciliationRange {
+      start: ReconciliationIndex {
+        timestamp: Timestamp::ZERO,
+        path: WillowPath::root(),
+        subspace: SubspaceId::MIN,
+      },
+      end: None,
+    },
+  };
+  check_slice(&tree, &full_slice);
+
+  let mid_slice = AreaSlice {
+    subspace: None,
+    path_prefix: WillowPath::parse("dir_05")?,
+    range: ReconciliationRange {
+      start: ReconciliationIndex {
+        timestamp: Timestamp::new(base_ts + 500),
+        path: WillowPath::root(),
+        subspace: SubspaceId::MIN,
+      },
+      end: Some(ReconciliationIndex {
+        timestamp: Timestamp::new(base_ts + 2000),
+        path: WillowPath::root(),
+        subspace: SubspaceId::MIN,
+      }),
+    },
+  };
+  check_slice(&tree, &mid_slice);
+
+  // Mixed subspaces exercises filtered fallback cleanly.
+  let sub_b = SubspaceId::from_bytes([0x22; 32]);
+  tree.put(CatalogEntry::live(
+    Entry::new(
+      sub_b,
+      WillowPath::parse("dir_05/other.bin")?,
+      Timestamp::new(base_ts + 900),
+      42,
+      PayloadDigest::hash(b"b"),
+    ),
+    42,
+    empty_chunk_li(),
+  ));
+  check_slice(&tree, &full_slice);
+  check_slice(&tree, &mid_slice);
+  OK
+}
+
+#[test]
+fn exclude_dir_pruning_and_gitignore_negation_precedence() -> Void {
+  Runtime::new()?.block_on(async {
+    let srv_dir = TempDir::new("neg-srv")?;
+    let cli_dir = TempDir::new("neg-cli")?;
+
+    fs::write(srv_dir.path().join(".gitignore"), "*.log\nignored_dir/\n")?;
+    fs::create_dir_all(srv_dir.path().join("sub"))?;
+    fs::write(srv_dir.path().join("sub/.gitignore"), "!important.log\n")?;
+    fs::write(srv_dir.path().join("sub/important.log"), b"keep-negated")?;
+    fs::write(srv_dir.path().join("sub/debug.log"), b"drop-log")?;
+
+    fs::create_dir_all(srv_dir.path().join("ignored_dir"))?;
+    fs::write(srv_dir.path().join("ignored_dir/.gitignore"), "!a.txt\n")?;
+    fs::write(
+      srv_dir.path().join("ignored_dir/a.txt"),
+      b"under-ignored-dir",
+    )?;
+
+    fs::create_dir_all(srv_dir.path().join("build"))?;
+    fs::write(srv_dir.path().join("build/release.bin"), b"keep-release")?;
+    fs::write(srv_dir.path().join("build/tmp.o"), b"drop-tmp")?;
+
+    fs::create_dir_all(srv_dir.path().join("node_modules/pkg"))?;
+    fs::write(
+      srv_dir.path().join("node_modules/pkg/index.js"),
+      b"drop-node-modules",
+    )?;
+
+    let rules = vec![
+      "build/*".to_owned(),
+      "!build/release.bin".to_owned(),
+      "node_modules/".to_owned(),
+    ];
+
+    let mut srv_cfg = SyncConfig::new(srv_dir.path().to_path_buf());
+    srv_cfg.pin_cpu = false;
+    srv_cfg.seed_policy = SeedPolicy::Public;
+    srv_cfg.ignore_rule_li = rules.clone();
+
+    let mut cli_cfg = SyncConfig::new(cli_dir.path().to_path_buf());
+    cli_cfg.pin_cpu = false;
+    cli_cfg.ignore_rule_li = rules;
+
+    let _ = run_pair(srv_cfg, cli_cfg, true).await?;
+
+    assert_eq!(
+      fs::read(cli_dir.path().join("sub/important.log"))?,
+      b"keep-negated"
+    );
+    assert_eq!(
+      fs::read(cli_dir.path().join("build/release.bin"))?,
+      b"keep-release"
+    );
+    assert!(!cli_dir.path().join("sub/debug.log").exists());
+    assert!(!cli_dir.path().join("ignored_dir/a.txt").exists());
+    assert!(!cli_dir.path().join("build/tmp.o").exists());
+    assert!(!cli_dir.path().join("node_modules/pkg/index.js").exists());
+    OK
+  })
+}
+
+#[test]
+fn adaptive_40gib_chunk_spec_streaming_cutter_and_parallel_blake3() -> Void {
+  // 1. 40 GiB adapts to 4 MiB average chunks -> ~10,240 x 20B signatures (~205 KiB < 1 MiB).
+  let forty_gib = 40u64 * 1024 * 1024 * 1024;
+  assert_eq!(
+    adaptive_chunk_spec(forty_gib),
+    (1_048_576, 4_194_304, 8_388_608)
+  );
+  let sig_li: Vec<ChunkMeta> = (0..10_240u32)
+    .map(|i| ChunkMeta {
+      len: 4_194_304,
+      digest: [u8::try_from(i % 251).expect("fits u8"); 16],
+    })
+    .collect();
+  let wire_sig = encode_chunk_list(&sig_li)?;
+  assert!(
+    wire_sig.len() < 1_048_576,
+    "40 GiB chunk signature must fit well below 1 MiB, got {}",
+    wire_sig.len()
+  );
+  assert_eq!(decode_chunk_list(&wire_sig)?, sig_li);
+
+  // 2. StreamingCutter matches reference FastCDC::new across multi-refill windows & max_size caps.
+  let dir = TempDir::new("cdc-match")?;
+  let rand_path = dir.path().join("rand.bin");
+  let rand_data = make_random_payload(5 * 1024 * 1024 + 12_345, 0xFEDC_BA98_7654_3211);
+  fs::write(&rand_path, &rand_data)?;
+  for avg in [65_536usize, 131_072] {
+    let min = avg / 4;
+    let max = avg * 4;
+    let ref_cuts: Vec<usize> = FastCDC::new(&rand_data, min, avg, max)
+      .map(|c| c.length)
+      .collect();
+    let (root, stream_li) = chunk_file_with_avg(&rand_path, avg)?;
+    assert_eq!(
+      root,
+      PayloadDigest::from(*blake3_hash(&rand_data).as_bytes())
+    );
+    let got_cuts: Vec<usize> = stream_li.iter().map(|c| c.len as usize).collect();
+    assert_eq!(got_cuts, ref_cuts);
+  }
+
+  let zero_path = dir.path().join("zeros.bin");
+  let zero_data = vec![0u8; 600 * 1024 + 17];
+  fs::write(&zero_path, &zero_data)?;
+  let ref_zero_cuts: Vec<usize> = FastCDC::new(&zero_data, 16_384, 65_536, 262_144)
+    .map(|c| c.length)
+    .collect();
+  let (zroot, zstream_li) = chunk_file_with_avg(&zero_path, 65_536)?;
+  assert_eq!(
+    zroot,
+    PayloadDigest::from(*blake3_hash(&zero_data).as_bytes())
+  );
+  assert_eq!(
+    zstream_li
+      .iter()
+      .map(|c| c.len as usize)
+      .collect::<Vec<_>>(),
+    ref_zero_cuts
+  );
+
+  // 3. Striped parallel blake3::hazmat matches blake3::hash bit-for-bit above 16 MiB.
+  let big_path = dir.path().join("big_18m.bin");
+  let big_data = make_random_payload(18 * 1024 * 1024 + 777, 0xB1A4_E300_1234_9999);
+  fs::write(&big_path, &big_data)?;
+  let expect_big = PayloadDigest::from(*blake3_hash(&big_data).as_bytes());
+  assert_eq!(hash_file_blake3(&big_path)?, expect_big);
+  let (stream_big_root, stream_big_chunks) = chunk_file_streaming(&big_path)?;
+  assert_eq!(stream_big_root, expect_big);
+  assert_eq!(
+    chunk_offset_li(&stream_big_chunks)
+      .last()
+      .copied()
+      .unwrap_or(0)
+      + u64::from(stream_big_chunks.last().map_or(0, |c| c.len)),
+    big_data.len() as u64
+  );
+  OK
+}
+
+#[test]
+fn finalize_part_rejects_tampered_local_baseline_preserving_mtime() -> Void {
+  Runtime::new()?.block_on(async {
+    let srv_dir = TempDir::new("tamper-srv")?;
+    let cli_dir = TempDir::new("tamper-cli")?;
+    let cli_file = cli_dir.path().join("delta.bin");
+    let srv_file = srv_dir.path().join("delta.bin");
+
+    let base = make_random_payload(2 * 1024 * 1024, 0x7A49_E200_0001);
+    fs::write(&cli_file, &base)?;
+
+    let push_once = |srv_root: PathBuf, cli_root: PathBuf| async move {
+      let mut srv_cfg = SyncConfig::new(srv_root);
+      srv_cfg.pin_cpu = false;
+      let mut cli_cfg = SyncConfig::new(cli_root);
+      cli_cfg.pin_cpu = false;
+      let srv_auth = StandaloneSecretAuth::with_node_seed(b"tamper-secret", b"srv-node");
+      let cli_auth = StandaloneSecretAuth::with_node_seed(b"tamper-secret", b"cli-node");
+      let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
+      let peer_addrs = srv_conn.local_addr_li();
+      let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+      let cli_res = run_push(peer_addrs, cli_cfg, cli_auth).await;
+      let srv_res = srv_task
+        .await
+        .map_err(|_| anyhow!("server task panicked"))?;
+      Ok::<_, aok::Error>((srv_res, cli_res))
+    };
+
+    // 1. Initial push populates server file + chunk_cache.bin.
+    let (srv1, cli1) =
+      push_once(srv_dir.path().to_path_buf(), cli_dir.path().to_path_buf()).await?;
+    assert_eq!(srv1?.root_digest, cli1?.root_digest);
+
+    // 2. Corrupt 32 bytes inside chunk 0 on the server while preserving exact mtime & size.
+    let orig_mtime_ns = fs::metadata(&srv_file)?
+      .modified()?
+      .duration_since(UNIX_EPOCH)?
+      .as_nanos();
+    let mut corrupted = fs::read(&srv_file)?;
+    for byte in &mut corrupted[128..160] {
+      *byte ^= 0xFF;
+    }
+    fs::write(&srv_file, &corrupted)?;
+    set_time(
+      &srv_file,
+      None,
+      Some(i64::try_from(orig_mtime_ns).unwrap_or(i64::MAX)),
+    )
+    .await?;
+
+    // 3. Modify 64 KiB in the middle of client file -> delta push reuses chunk 0 on server
+    //    via cached signature, which `finalize_part` must catch via VerifyFileBlake3!
+    let mut updated = base;
+    for (idx, byte) in updated[1_048_576..1_048_576 + 65_536]
+      .iter_mut()
+      .enumerate()
+    {
+      *byte = u8::try_from(idx % 251).expect("fits u8").wrapping_mul(17);
+    }
+    sleep(Duration::from_millis(20));
+    fs::write(&cli_file, &updated)?;
+
+    let (srv2, cli2) =
+      push_once(srv_dir.path().to_path_buf(), cli_dir.path().to_path_buf()).await?;
+    assert!(
+      matches!(srv2, Err(Error::DigestMismatch)),
+      "expected server finalize_part to catch tampered baseline, got: {srv2:?}"
+    );
+    assert!(
+      cli2.is_err(),
+      "client must fail when server aborts finalize"
+    );
+
+    // Staging `.msync.part.*` file must be cleaned up on verification failure.
+    let mut leftover_parts = Vec::new();
+    for entry in fs::read_dir(srv_dir.path())? {
+      let name = entry?.file_name().to_string_lossy().into_owned();
+      if name.starts_with(".msync.part.") {
+        leftover_parts.push(name);
+      }
+    }
+    assert!(
+      leftover_parts.is_empty(),
+      "leftover staging files after DigestMismatch: {leftover_parts:?}"
+    );
+
+    // 4. Subsequent push auto-recovers because the poisoned cache entry was evicted & saved.
+    let (srv3, cli3) =
+      push_once(srv_dir.path().to_path_buf(), cli_dir.path().to_path_buf()).await?;
+    assert_eq!(srv3?.root_digest, cli3?.root_digest);
+    assert_eq!(fs::read(&srv_file)?, updated);
+    OK
+  })
+}
+
+#[cfg(all(unix, feature = "cli"))]
+#[test]
+fn watch_collect_dir_guards_against_symlink_loop() -> Void {
+  use std::os::unix::fs::symlink;
+
+  use msync::runner::collect_watch_dir_li_for_root;
+
+  let root = TempDir::new("watch-loop")?;
+  fs::create_dir_all(root.path().join("a/b"))?;
+  symlink("../../a", root.path().join("a/b/back"))?;
+  symlink(".", root.path().join("self_loop"))?;
+
+  let (dir_li, all_covered) = collect_watch_dir_li_for_root(root.path(), None, true, None, &[]);
+  assert!(all_covered, "expected all real directories covered");
+  assert_eq!(
+    dir_li.len(),
+    3,
+    "expected only root, a, and a/b without symlink traversal: {dir_li:?}"
+  );
+  OK
+}
+
+#[test]
+fn zero_copy_mux_and_mzstd_worker_codec_roundtrip() -> Void {
+  let payload = Bytes::from(make_random_payload(128 * 1024, 0x2E20_C097_0001));
+  let frame = SyncFrame::DataFrame {
+    req_id: 9,
+    file_id: 3,
+    chunk_index: 2,
+    offset: 128,
+    raw_len: u32::try_from(payload.len())?,
+    chunk_digest: [0x11; 16],
+    comp_type: u8::from(Type::Raw),
+    payload: payload.clone(),
+  };
+  let wire = encode_wire_frame(&frame)?;
+  let wire_start = wire.as_ptr().addr();
+  let wire_end = wire_start + wire.len();
+
+  let mut mux = StreamFrameMux::new();
+  let decoded = mux.push_bytes(5, wire.clone())?;
+  assert_eq!(decoded.len(), 1);
+  match &decoded[0] {
+    SyncFrame::DataFrame {
+      payload: got_payload,
+      ..
+    } => {
+      assert_eq!(got_payload, &payload);
+      let ptr_addr = got_payload.as_ptr().addr();
+      assert!(
+        ptr_addr >= wire_start && ptr_addr + got_payload.len() <= wire_end,
+        "expected DataFrame payload to slice zero-copy out of input wire Bytes"
+      );
+    }
+    other => return Err(anyhow!("unexpected frame: {other:?}")),
+  }
+
+  let mid = wire.len() / 2;
+  assert!(mux.push_bytes(7, wire.slice(..mid))?.is_empty());
+  let reassembled = mux.push_bytes(7, wire.slice(mid..))?;
+  assert_eq!(reassembled, vec![frame]);
+
+  // Verify all 3 window-log buckets (<=256K:18, <=1M:20, >1M:21) produced by mzstd
+  // stay wire-compatible with autozstd decoders.
+  let mut comp = Compressor::new(Some(Level::Fast));
+  for size in [64 * 1024usize, 512 * 1024, 2 * 1024 * 1024] {
+    let raw = make_compressible_payload(size);
+    let (kind, encoded) = comp.encode_owned(raw.clone(), 0);
+    assert_eq!(kind, Type::Zstd);
+    assert_eq!(
+      Compressor::decode_payload(u8::from(kind), Bytes::from(encoded.clone()), size)?.as_ref(),
+      raw.as_slice()
+    );
+    assert_eq!(decode_payload_limit(kind, &encoded, size)?, raw);
+    let mut env = Vec::with_capacity(encoded.len() + 1);
+    env.push(u8::from(kind));
+    env.extend_from_slice(&encoded);
+    assert_eq!(autozstd_decode(&env)?, raw);
+  }
+  OK
 }

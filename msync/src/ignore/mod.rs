@@ -7,6 +7,7 @@ use std::{
 };
 
 pub use filter::IgnoreFilter;
+pub(crate) use filter::ScanStreamMsg;
 
 use crate::{Result, model::Path as WillowPath};
 

@@ -4,6 +4,7 @@ use mpath_link::LinkAddr;
 
 use crate::{
   error::{Error, Result},
+  fec::FecParityFrame,
   wire::{
     ack::AckFrame,
     ctrl::{CloseReason, PathProbe, SkipSeq},
@@ -14,7 +15,7 @@ use crate::{
 };
 
 /// Largest frame tag; guards against accidental protocol drift.
-pub const FRAME_TAG_MAX: u8 = 12;
+pub const FRAME_TAG_MAX: u8 = 13;
 /// High bit of `Frame::Ping(ts)` distinguishing a Ping echo (Pong) from a fresh probe.
 pub const PING_ECHO_BIT: u32 = 1u32 << 31;
 
@@ -41,6 +42,8 @@ pub enum Frame {
   ObservedAddr(LinkAddr),
   /// Unreliable low-latency application datagram (acked for RTT/loss, never retransmitted).
   Datagram(Bytes),
+  /// Systematic RS GF(256) parity packet for 0-RTT erasure recovery.
+  FecParity(FecParityFrame),
 }
 
 impl Frame {
@@ -59,6 +62,7 @@ impl Frame {
       Self::Close(_) => 9,
       Self::ObservedAddr(_) => 11,
       Self::Datagram(_) => 12,
+      Self::FecParity(_) => 13,
     }
   }
 
@@ -66,7 +70,7 @@ impl Frame {
   pub const fn ack_eliciting(&self) -> bool {
     !matches!(
       self,
-      Self::Ack(_) | Self::PathProbeAck(_) | Self::ObservedAddr(_)
+      Self::Ack(_) | Self::PathProbeAck(_) | Self::ObservedAddr(_) | Self::FecParity(_)
     )
   }
 
@@ -105,6 +109,7 @@ impl Frame {
         w.buf(payload)?;
         Ok(())
       }
+      Self::FecParity(parity) => parity.encode(w),
     }
   }
 
@@ -147,6 +152,7 @@ impl Frame {
         let len = usize::from(r.u16_be()?);
         Self::Datagram(Bytes::copy_from_slice(r.take(len)?))
       }
+      13 => Self::FecParity(FecParityFrame::decode(r)?),
       _ => return Err(Error::Frame),
     })
   }

@@ -12,11 +12,9 @@ use crate::{
     common::{TransferCtx, now_ns, random_nonce},
   },
   model::{AreaSlice, Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
-  pipeline::{
-    async_copy_atomic, async_remove_optional, async_write_atomic, is_valid_sync_rel, set_file_mtime,
-  },
+  pipeline::{async_copy_atomic, async_remove_optional, async_write_atomic, is_valid_sync_rel},
   proto::{SyncEntryMeta, SyncMode},
-  space::{ConflictOutcome, SyncScope, rel_to_fs_path, resolve_entry, willow_to_rel_path},
+  space::{ConflictOutcome, SyncScope, rel_to_fs_path, resolve_entry},
 };
 
 pub(crate) struct SyncPlan {
@@ -48,14 +46,16 @@ impl SyncPlan {
     }
   }
 
-  fn queue_push(&mut self, entry: CatalogEntry) {
-    let rel = willow_to_rel_path(&entry.lengthy.entry.path);
+  fn queue_push(&mut self, ctx: &mut TransferCtx, entry: CatalogEntry) {
+    let rel = entry.lengthy.entry.path.as_rel().to_owned();
     if entry.tombstone {
       self.planned_delete_li.push(rel);
     } else {
       self.planned_push_li.push(rel);
     }
+    let file_id = ctx.alloc_local_file_id(&entry.lengthy.entry.path);
     queue_push_entry(
+      file_id,
       entry,
       &mut self.push_meta_li,
       &mut self.push_small_li,
@@ -110,7 +110,7 @@ pub(crate) async fn plan_sync(
           && scope.includes_path(&path)
           && pushed_set.insert(path)
         {
-          plan.queue_push(local);
+          plan.queue_push(ctx, local);
         }
       }
     }
@@ -125,14 +125,14 @@ pub(crate) async fn plan_sync(
           && scope.includes_path(&path)
           && delete_set.insert(path.clone())
         {
-          let rel = willow_to_rel_path(&path);
-          if is_valid_sync_rel(&rel) && !ctx.is_ignored_rel(&rel) {
-            plan.planned_delete_li.push(rel.clone());
+          let rel = path.as_rel();
+          if is_valid_sync_rel(rel) && !ctx.is_ignored_rel(rel) {
+            plan.planned_delete_li.push(rel.to_owned());
             if !cfg.dry_run {
-              let fs_path = rel_to_fs_path(&ctx.root, &rel)?;
+              let fs_path = rel_to_fs_path(&ctx.root, rel)?;
               async_remove_optional(&fs_path).await?;
-              ctx.baseline.remove(&rel);
-              ctx.cache.remove(&rel);
+              ctx.baseline.remove(rel);
+              ctx.cache.remove(rel);
             }
           }
           if !cfg.dry_run {
@@ -162,32 +162,34 @@ async fn resolve_remote_map(
   plan: &mut SyncPlan,
 ) -> Result<()> {
   for (path, remote) in remote_map {
-    let rel = willow_to_rel_path(path);
-    if ctx.is_ignored_rel(&rel) {
+    let rel = path.as_rel();
+    if ctx.is_ignored_rel(rel) {
       continue;
     }
     let outcome = resolve_entry(
       ctx.catalog.get(path),
       remote,
-      ctx.baseline.get(&rel),
+      ctx.baseline.get(rel),
       cfg.conflict_policy,
     );
     match outcome {
       ConflictOutcome::Equal => {
         if !remote.tombstone {
-          ctx.baseline.set(rel, remote.lengthy.entry.payload_digest);
+          ctx
+            .baseline
+            .set(rel.to_owned(), remote.lengthy.entry.payload_digest);
         }
       }
       ConflictOutcome::KeepLocal => {
         if cfg.mode != SyncMode::Pull
           && let Some(local) = ctx.catalog.get(path).cloned()
         {
-          plan.queue_push(local);
+          plan.queue_push(ctx, local);
         }
       }
       ConflictOutcome::TakeRemote => {
         if cfg.mode != SyncMode::Push {
-          apply_or_queue_remote_pull(ctx, cfg.dry_run, remote, &rel, plan).await?;
+          apply_or_queue_remote_pull(ctx, cfg.dry_run, remote, rel, plan).await?;
         }
       }
       ConflictOutcome::ConflictKeepBoth {
@@ -196,11 +198,11 @@ async fn resolve_remote_map(
       } => {
         ctx.counter.conflict_cnt += 1;
         if cfg.mode == SyncMode::Pull {
-          apply_or_queue_remote_pull(ctx, cfg.dry_run, remote, &rel, plan).await?;
+          apply_or_queue_remote_pull(ctx, cfg.dry_run, remote, rel, plan).await?;
         } else if cfg.mode == SyncMode::Bidi {
           if local_wins {
             if let Some(local) = ctx.catalog.get(path).cloned() {
-              plan.queue_push(local);
+              plan.queue_push(ctx, local);
             }
             plan
               .conflict_remap
@@ -208,13 +210,13 @@ async fn resolve_remote_map(
             plan
               .conflict_extra_push
               .push((path.clone(), conflict_rel_path));
-            plan.planned_pull_li.push(rel.clone());
+            plan.planned_pull_li.push(rel.to_owned());
             queue_pull_entry(remote, &mut plan.pull_small_li, &mut plan.pull_large_li);
           } else if cfg.dry_run {
             plan.planned_push_li.push(conflict_rel_path);
-            plan.planned_pull_li.push(rel.clone());
+            plan.planned_pull_li.push(rel.to_owned());
           } else {
-            let local_fs = rel_to_fs_path(&ctx.root, &rel)?;
+            let local_fs = rel_to_fs_path(&ctx.root, rel)?;
             async_copy_atomic(&local_fs, &ctx.root, &conflict_rel_path, random_nonce()?).await?;
             if let Some(local) = ctx.catalog.get(path).cloned() {
               let conflict_willow = WillowPath::parse(&conflict_rel_path)?;
@@ -225,12 +227,12 @@ async fn resolve_remote_map(
                 conflict_rel_path,
                 conflict_entry.lengthy.entry.payload_digest,
               );
-              plan.queue_push(conflict_entry);
+              plan.queue_push(ctx, conflict_entry);
             }
-            apply_or_queue_remote_pull(ctx, cfg.dry_run, remote, &rel, plan).await?;
+            apply_or_queue_remote_pull(ctx, cfg.dry_run, remote, rel, plan).await?;
           }
         } else if let Some(local) = ctx.catalog.get(path).cloned() {
-          plan.queue_push(local);
+          plan.queue_push(ctx, local);
         }
       }
     }
@@ -239,12 +241,13 @@ async fn resolve_remote_map(
 }
 
 pub(crate) fn queue_push_entry(
+  file_id: u32,
   entry: CatalogEntry,
   push_meta_li: &mut Vec<SyncEntryMeta>,
   push_small_li: &mut Vec<CatalogEntry>,
   push_large_map: &mut HashMap<WillowPath, CatalogEntry>,
 ) {
-  push_meta_li.push(entry.to_sync_meta());
+  push_meta_li.push(entry.to_sync_meta(file_id));
   if entry.tombstone || entry.lengthy.entry.payload_len == 0 {
     return;
   }
@@ -290,9 +293,8 @@ async fn apply_or_queue_remote_pull(
     return Ok(());
   }
   if remote.lengthy.entry.payload_len == 0 {
-    async_write_atomic(&ctx.root, rel, Bytes::new(), random_nonce()?).await?;
-    let fs_path = rel_to_fs_path(&ctx.root, rel)?;
-    set_file_mtime(&fs_path, remote.lengthy.entry.timestamp.as_u64()).await?;
+    let mtime_ns = remote.lengthy.entry.timestamp.as_u64();
+    async_write_atomic(&ctx.root, rel, Bytes::new(), random_nonce()?, mtime_ns).await?;
     let mut complete = remote.clone();
     complete.lengthy.set_available(0);
     ctx.catalog.put(complete);
@@ -302,8 +304,9 @@ async fn apply_or_queue_remote_pull(
     ctx.cache.upsert(
       rel.to_owned(),
       FileChunkIndex {
-        mtime_ns: remote.lengthy.entry.timestamp.as_u64(),
+        mtime_ns,
         size: 0,
+        chunk_avg_len: 0,
         root_digest: remote.lengthy.entry.payload_digest,
         chunk_li: empty_chunk_li(),
       },

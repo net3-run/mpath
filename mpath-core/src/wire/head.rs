@@ -2,8 +2,8 @@ use mpath_codec::{Decode, Encode, Error as CodecError, Reader, Result as CodecRe
 
 use crate::error::{Error, Result};
 
-/// Fixed header size: `ver_flags + kind + path_slot + reserved + 3 * u32`.
-pub const HEADER_LEN: usize = 16;
+/// Fixed header size: `ver_flags + kind + path_slot + 2 * u32`.
+pub const HEADER_LEN: usize = 11;
 
 /// Version magic in the high nibble of `ver_flags` (`0x90..=0x9F`); orthonal
 /// Distinguish mpath control bytes from adjacent protocol headers
@@ -11,8 +11,6 @@ pub const HEADER_LEN: usize = 16;
 pub const VER_MASK: u8 = 0xF0;
 pub const VER_VALUE: u8 = 0x90;
 
-/// Bit 0 of `ver_flags`: `ts_us` is meaningful for OWD measurement.
-pub const FLAG_HAS_TS: u8 = 1 << 0;
 /// Bit 1 of `ver_flags`: packet closes a coalesced batch tail.
 pub const FLAG_BATCH_TAIL: u8 = 1 << 1;
 /// Bit 2 of `ver_flags`: AEAD-encrypted body (reserved, rejected on decode).
@@ -33,6 +31,7 @@ pub enum PacketKind {
   Close = 9,
   ObservedAddr = 11,
   Datagram = 12,
+  FecParity = 13,
 }
 
 impl PacketKind {
@@ -51,6 +50,7 @@ impl PacketKind {
       9 => Some(Self::Close),
       11 => Some(Self::ObservedAddr),
       12 => Some(Self::Datagram),
+      13 => Some(Self::FecParity),
       _ => None,
     }
   }
@@ -74,7 +74,7 @@ impl<'de> Decode<'de> for PacketKind {
   }
 }
 
-/// 16-byte fixed packet header.
+/// 11-byte fixed packet header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
   /// Low-nibble flag bits (`FLAG_*`); the high nibble must be `0x9`.
@@ -82,27 +82,22 @@ pub struct Header {
   pub kind: PacketKind,
   /// `0..=254` path index hint for probe matching; informational.
   pub path_slot: u8,
-  pub reserved: u8,
   /// Session conversation id; `0` on a client `Hello` before assignment.
   pub conv_id: u32,
   /// Monotonic per-path wire packet number.
   pub pkt_seq: u32,
-  /// Truncated microsecond monotonic timestamp for RTT/OWD echo.
-  pub ts_us: u32,
 }
 
 impl Header {
   /// Bare header used as the base of an outgoing packet.
   #[must_use]
-  pub const fn new(kind: PacketKind, conv_id: u32, pkt_seq: u32, ts_us: u32) -> Self {
+  pub const fn new(kind: PacketKind, conv_id: u32, pkt_seq: u32) -> Self {
     Self {
-      flags: FLAG_HAS_TS,
+      flags: 0,
       kind,
       path_slot: 0,
-      reserved: 0,
       conv_id,
       pkt_seq,
-      ts_us,
     }
   }
 
@@ -112,16 +107,14 @@ impl Header {
     self
   }
 
-  /// Encodes the 16-byte header.
+  /// Encodes the 11-byte header.
   pub fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
     let flags = (self.flags & !VER_MASK) | VER_VALUE;
     w.u8(flags)?;
     w.u8(self.kind.to_u8())?;
     w.u8(self.path_slot & 0x7F)?;
-    w.u8(self.reserved)?;
     w.u32_be(self.conv_id)?;
     w.u32_be(self.pkt_seq)?;
-    w.u32_be(self.ts_us)?;
     Ok(())
   }
 
@@ -133,7 +126,6 @@ impl Header {
     }
     let kind = PacketKind::from_u8(r.u8()?).ok_or(Error::Frame)?;
     let path_slot = r.u8()?;
-    let reserved = r.u8()?;
     if flags & FLAG_ENCRYPTED != 0 {
       // AEAD framing is a reserved extension; plaintext peers must reject.
       return Err(Error::Frame);
@@ -142,14 +134,12 @@ impl Header {
       flags: flags & !VER_MASK,
       kind,
       path_slot: path_slot & 0x7F,
-      reserved,
       conv_id: r.u32_be()?,
       pkt_seq: r.u32_be()?,
-      ts_us: r.u32_be()?,
     })
   }
 
-  /// Decodes the leading 16-byte fixed header directly from a raw datagram slice.
+  /// Decodes the leading 11-byte fixed header directly from a raw datagram slice.
   pub fn decode_slice(data: &[u8]) -> Result<Self> {
     let mut r = Reader::new(data);
     Self::decode(&mut r)

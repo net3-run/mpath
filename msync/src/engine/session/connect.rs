@@ -177,7 +177,7 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
             ctx.counter.record_codec(comp_type, payload.len());
             let meta_li = decompress_manifest(&mut ctx.pool, comp_type, payload).await?;
             for meta in meta_li {
-              insert_metadata_placeholder(&scope, &ignore_filter, &mut ctx.catalog, meta);
+              insert_metadata_placeholder(&scope, &ignore_filter, &mut ctx, meta);
             }
           }
           SyncFrame::RbsrRangeResp {
@@ -230,6 +230,7 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
       next_req_id: 100,
       active_req_map: HashMap::new(),
       pending_small_set: HashSet::new(),
+      pending_sig_map: HashMap::new(),
       peer_subspace,
     })
   }

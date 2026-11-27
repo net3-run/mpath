@@ -2,6 +2,7 @@ mod ctx;
 mod progress;
 mod rx_chunk;
 mod transfer;
+pub(crate) mod tx_sched;
 
 use std::{
   cell::Cell,
@@ -18,6 +19,7 @@ use mpath_core::StreamClass;
 pub(crate) use progress::{ProgressHandle, run_opt_stall};
 use qio::{fs::File, time::sleep};
 pub(crate) use transfer::PackApply;
+pub(crate) use tx_sched::TxScheduler;
 
 use crate::{
   Result,
@@ -25,11 +27,12 @@ use crate::{
   chunk::{ChunkCache, ChunkMeta},
   model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
   pipeline::{async_read_optional, async_save_state_file},
-  space::{BaselineMap, willow_to_rel_path},
+  space::BaselineMap,
 };
 
 pub(crate) const MAX_RX_PIPELINE: usize = 32;
 pub(crate) const MAX_EAGER_PUSH_BYTES: usize = 24 * 1024 * 1024;
+pub(crate) const MAX_ACTIVE_LARGE_FILES: usize = 16;
 
 thread_local! {
   static NONCE_STATE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
@@ -139,6 +142,36 @@ impl TransferCounter {
   }
 }
 
+/// Chunk tracking mode for an active large-file download.
+pub(crate) enum DownloadChunks {
+  /// Signature-verified delta download with precomputed chunk offsets and missing set.
+  Indexed {
+    chunk_li: Rc<[ChunkMeta]>,
+    offset_li: Vec<u64>,
+    missing_idx_set: HashSet<u32>,
+  },
+  /// 0-RTT full-file download without prior signature exchange.
+  FullStream {
+    received_idx_set: HashSet<u32>,
+    received_byte_cnt: u64,
+    received_meta_li: Vec<(u32, u32, [u8; 16])>,
+  },
+}
+
+/// Pending 2-phase `GetSig -> ChunkSig` signature exchange on the receiver side.
+pub(crate) struct PendingSig {
+  pub remote: CatalogEntry,
+  pub stream_class: StreamClass,
+}
+
+/// Inbound `ChunkSig` wire parameters passed to [`TransferCtx::complete_pending_sig`].
+pub(crate) struct InboundChunkSig {
+  pub file_id: u32,
+  pub chunk_avg_len: u32,
+  pub comp_type: u8,
+  pub payload: Bytes,
+}
+
 /// In-flight large-file staging state on the receiver side.
 pub struct ActiveFileDownload {
   pub willow_path: WillowPath,
@@ -147,15 +180,19 @@ pub struct ActiveFileDownload {
   pub part_path: PathBuf,
   pub part_file: File,
   pub entry: Entry,
-  pub chunk_li: Rc<[ChunkMeta]>,
-  pub missing_idx_set: HashSet<u32>,
+  pub chunk_avg_len: u32,
+  pub(crate) chunks: DownloadChunks,
   pub mtime_ns: u64,
+  pub last_rx_at: Instant,
+  pub last_retry_at: Option<Instant>,
+  pub retry_cnt: u8,
 }
 
-/// Early large-file data chunk buffered before its `ManifestBatch` arrives.
+/// Early large-file data chunk buffered before its download state opens.
 pub struct EarlyDataFrame {
   pub chunk_index: u32,
   pub offset: u64,
+  pub raw_len: u32,
   pub chunk_digest: [u8; 16],
   pub comp_type: u8,
   pub payload: Bytes,
@@ -208,8 +245,8 @@ pub fn detect_deleted_li(
 ) -> Vec<CatalogEntry> {
   let mut deleted_li = Vec::new();
   for (path, item) in prev_catalog.iter() {
-    let rel = willow_to_rel_path(path);
-    let was_present = item.lengthy.entry.payload_len > 0 || baseline.get(&rel).is_some();
+    let rel = path.as_rel();
+    let was_present = item.lengthy.entry.payload_len > 0 || baseline.get(rel).is_some();
     if !item.tombstone
       && item.lengthy.is_complete()
       && was_present

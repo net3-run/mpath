@@ -7,6 +7,8 @@ use crate::error::{Error, Result};
 pub const CAP_MULTI_PATH: u32 = 1 << 0;
 /// Advertises the MTU probe machinery.
 pub const CAP_MTU_PROBE: u32 = 1 << 1;
+/// Advertises fixed-block systematic GF(256) parity support.
+pub const CAP_FEC: u32 = 1 << 2;
 
 /// Largest port list carried by one hello frame.
 const PORT_MAX: usize = 16;

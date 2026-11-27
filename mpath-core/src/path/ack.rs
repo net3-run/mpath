@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
-use mpath_cc::{AckSample, LossSample};
+use mpath_cc::{AckSample, LossSample, RateSample};
 
-use super::{LOST_ENTRY_TTL, LinkPath, PathState, SentPacket};
+use super::{LOST_ENTRY_TTL_US, LinkPath, PathState, SentPacket, UNSET_NS, UNSET_U32};
 use crate::{
   class::StreamClass,
   config::MTU_MIN,
@@ -10,36 +10,53 @@ use crate::{
 };
 
 /// Cap on sender-side locally detected holes per ack batch.
-pub(crate) const LOST_MAX: usize = 32;
+pub(crate) const LOST_MAX: usize = 256;
 /// Reordering threshold (in packets) before SACK holes declare loss.
 pub(crate) const REORDER_PKT: u32 = 3;
-/// Quiet span after which one observed reorder event is forgotten, so a healed
-/// path returns to the fast monotonic-loss rule instead of staying conservative.
-const REORDER_MEMORY: Duration = Duration::from_secs(2);
+/// Quiet span after which one observed reorder event is forgotten (2s in ns).
+const REORDER_MEMORY_NS: u64 = 2_000_000_000;
 
-/// Per-lane confirmation totals of one ack batch, keeping the congestion
-/// lanes independently accounted.
-#[derive(Default)]
+/// Per-lane confirmation totals of one ack batch, reused across calls in `SessionScratch`.
 pub struct AckBatch {
   pub cnt: usize,
   pub high_byte: u32,
   pub smooth_byte: u32,
   pub high_seq: Option<u32>,
   pub smooth_seq: Option<u32>,
-  /// Send instant of the newest RTT-eligible clean (single-transmission)
-  /// packet, or `None` when this batch produced no usable RTT sample.
-  pub high_at: Option<Instant>,
-  pub smooth_at: Option<Instant>,
+  /// Relative send timestamp (ns) of the newest RTT-eligible clean packet (`UNSET_NS` = None).
+  pub high_sent_ns: u64,
+  pub smooth_sent_ns: u64,
   /// Peer-window bytes freed by confirmed or loss-taken data packets.
   pub wnd_credit: u64,
   /// Largest confirmed data datagram size, feeding PMTUD blackhole recovery.
   pub max_size: u16,
-  /// Newest send instant of an acknowledged small (`<= MTU_MIN`) data datagram.
-  pub small_sent_at: Option<Instant>,
+  /// Newest send timestamp (ns) of an acknowledged small (`<= MTU_MIN`) data datagram.
+  pub small_sent_ns: u64,
+  pub rate_sample: RateSample,
   /// Packets the ack proves lost: holes below the highest sacked seq.
   pub lost: Vec<(u32, SentPacket)>,
   /// Original seqs to retire on the receiver (cross-path repairs acked).
   pub retired: Vec<SkipSeq>,
+}
+
+impl Default for AckBatch {
+  fn default() -> Self {
+    Self {
+      cnt: 0,
+      high_byte: 0,
+      smooth_byte: 0,
+      high_seq: None,
+      smooth_seq: None,
+      high_sent_ns: UNSET_NS,
+      smooth_sent_ns: UNSET_NS,
+      wnd_credit: 0,
+      max_size: 0,
+      small_sent_ns: UNSET_NS,
+      rate_sample: RateSample::default(),
+      lost: Vec::new(),
+      retired: Vec::new(),
+    }
+  }
 }
 
 /// Per-lane metadata passed when feeding an ack or RTT sample into `LinkPath`.
@@ -50,20 +67,42 @@ pub struct AckMeta {
   pub highest: u32,
   pub ack_delay: Duration,
   pub app_limited: bool,
+  pub rate: Option<RateSample>,
   pub now: Instant,
+  pub now_ns: u64,
 }
 
 impl AckBatch {
+  /// Clears scalar counters and drains `lost`/`retired` in place while retaining heap capacity.
+  #[inline]
+  pub fn reset(&mut self) {
+    self.cnt = 0;
+    self.high_byte = 0;
+    self.smooth_byte = 0;
+    self.high_seq = None;
+    self.smooth_seq = None;
+    self.high_sent_ns = UNSET_NS;
+    self.smooth_sent_ns = UNSET_NS;
+    self.wnd_credit = 0;
+    self.max_size = 0;
+    self.small_sent_ns = UNSET_NS;
+    self.rate_sample = RateSample::default();
+    self.lost.clear();
+    self.retired.clear();
+  }
+
   fn feed(&mut self, sent: &SentPacket, seq: u32, rtt_eligible: bool) {
     self.cnt += 1;
     if sent.kind == PacketKind::Data {
       self.wnd_credit += u64::from(sent.size);
       self.max_size = self.max_size.max(sent.size);
-      if sent.size <= MTU_MIN && self.small_sent_at.is_none_or(|t| sent.at > t) {
-        self.small_sent_at = Some(sent.at);
+      if sent.size <= MTU_MIN
+        && (self.small_sent_ns == UNSET_NS || sent.sent_ns > self.small_sent_ns)
+      {
+        self.small_sent_ns = sent.sent_ns;
       }
     }
-    if let Some(skip) = sent.retire_skip {
+    if let Some(skip) = sent.retire_skip() {
       self.retired.push(skip);
     }
     if sent.class.lane_high() {
@@ -71,70 +110,90 @@ impl AckBatch {
       if self.high_seq.is_none_or(|h| seq_ahead(seq, h)) {
         self.high_seq = Some(seq);
       }
-      if rtt_eligible && sent.reinject == 0 && self.high_at.is_none_or(|at| sent.at > at) {
-        self.high_at = Some(sent.at);
+      if rtt_eligible
+        && sent.reinject == 0
+        && (self.high_sent_ns == UNSET_NS || sent.sent_ns > self.high_sent_ns)
+      {
+        self.high_sent_ns = sent.sent_ns;
       }
     } else {
       self.smooth_byte += u32::from(sent.size);
       if self.smooth_seq.is_none_or(|h| seq_ahead(seq, h)) {
         self.smooth_seq = Some(seq);
       }
-      if rtt_eligible && sent.reinject == 0 && self.smooth_at.is_none_or(|at| sent.at > at) {
-        self.smooth_at = Some(sent.at);
+      if rtt_eligible
+        && sent.reinject == 0
+        && (self.smooth_sent_ns == UNSET_NS || sent.sent_ns > self.smooth_sent_ns)
+      {
+        self.smooth_sent_ns = sent.sent_ns;
       }
     }
   }
 }
 
 impl LinkPath {
-  /// Applies one ack frame to the flight table: drains the cumulative space
-  /// plus the selective ranges, tallied per lane. Returns `None` when
-  /// nothing was newly confirmed.
-  #[must_use]
-  pub fn apply_ack(
+  /// Applies one ack frame into a caller-supplied `AckBatch` scratch buffer;
+  /// returns `true` when at least one in-flight packet was newly confirmed.
+  pub fn apply_ack_into(
     &mut self,
     una: u32,
     sack_li: &[SackRange],
     rtx_avail: usize,
     same_path: bool,
-    now: Instant,
-  ) -> Option<AckBatch> {
-    let mut batch = AckBatch::default();
+    clock: (Instant, u64),
+    batch: &mut AckBatch,
+  ) -> bool {
+    let (now, now_ns) = clock;
+    batch.reset();
+    let stamp_ns = now_ns.min(UNSET_NS - 1);
     let mut reordered_cnt = self.reordered_cnt;
-    let mut reorder_at = self.reorder_at;
+    let mut reorder_at_ns = self.reorder_at_ns;
     let mut highest_acked = self.highest_acked_seq;
-    let mut latest_at = self.latest_acked_at;
-    let mut note = |seq: u32, sent: &SentPacket| {
-      if same_path
-        && sent.kind == PacketKind::Data
-        && sent.class != StreamClass::Control
-        && !sent.is_seq_reused()
-        && !sent.is_tail_clone()
-      {
-        if let Some(prev) = highest_acked {
-          if seq_ahead(prev, seq) {
-            reordered_cnt = reordered_cnt.saturating_add(1);
-            reorder_at = Some(now);
+    let mut has_highest_acked = self.has_highest_acked;
+    let mut latest_at_ns = self.latest_acked_at_ns;
+    let prev_highest = self.has_highest_acked.then_some(self.highest_acked_seq);
+    let reliable = self.reliable;
+
+    macro_rules! record_ack {
+      ($seq:expr, $sent:expr) => {{
+        let rtt_eligible = prev_highest.is_none_or(|prev| seq_ahead($seq, prev));
+        if !reliable && $sent.kind != PacketKind::Hello && $sent.kind != PacketKind::HelloAck {
+          self.rate_est.on_packet_acked(
+            $seq,
+            u64::from($sent.size),
+            $sent.sent_ns,
+            $sent.rate_state(),
+            stamp_ns,
+            &mut batch.rate_sample,
+          );
+        }
+        if same_path
+          && $sent.kind == PacketKind::Data
+          && $sent.class != StreamClass::Control
+          && !$sent.is_seq_reused()
+          && !$sent.is_tail_clone()
+        {
+          if has_highest_acked {
+            if seq_ahead(highest_acked, $seq) {
+              reordered_cnt = reordered_cnt.saturating_add(1);
+              reorder_at_ns = stamp_ns;
+            } else {
+              highest_acked = $seq;
+            }
           } else {
-            highest_acked = Some(seq);
+            highest_acked = $seq;
+            has_highest_acked = true;
           }
-        } else {
-          highest_acked = Some(seq);
+          if latest_at_ns == UNSET_NS || $sent.sent_ns > latest_at_ns {
+            latest_at_ns = $sent.sent_ns;
+          }
         }
-        if latest_at.is_none_or(|t| sent.at > t) {
-          latest_at = Some(sent.at);
-        }
-      }
-    };
-    // RFC 9002 §5.1: only packets strictly ahead of the highest sequence
-    // acknowledged before this frame produce clean RTT samples. Packets
-    // retired by a cumulative `una` sweep that follows a SACK truncation
-    // may have been sent long ago, so their instants would inflate SRTT.
-    let prev_highest = self.highest_acked_seq;
+        batch.feed($sent, $seq, rtt_eligible);
+      }};
+    }
+
     self.flight.drain_below(una, |seq, sent| {
-      let rtt_eligible = prev_highest.is_none_or(|prev| seq_ahead(seq, prev));
-      note(seq, sent);
-      batch.feed(sent, seq, rtt_eligible);
+      record_ack!(seq, sent);
     });
     if !self.flight.is_empty() {
       for range in sack_li {
@@ -159,83 +218,90 @@ impl LinkPath {
         for off in 0..clamped_len {
           let seq = start.wrapping_add(off);
           if let Some(sent) = self.flight.remove_ring(seq) {
-            let rtt_eligible = prev_highest.is_none_or(|prev| seq_ahead(seq, prev));
-            note(seq, &sent);
-            batch.feed(&sent, seq, rtt_eligible);
+            record_ack!(seq, &sent);
           }
         }
       }
       self.flight.drain_overflow_sack(sack_li, |seq, sent| {
-        let rtt_eligible = prev_highest.is_none_or(|prev| seq_ahead(seq, prev));
-        note(seq, sent);
-        batch.feed(sent, seq, rtt_eligible);
+        record_ack!(seq, sent);
       });
     }
-    if batch.cnt > 0 && !self.reliable {
+
+    if batch.cnt > 0 && !reliable {
+      self.rate_est.finalize_sample(&mut batch.rate_sample);
       self.pto_backoff = 0;
       if self.state == PathState::Draining && self.flight.is_empty() {
         self.state = PathState::Closed;
       }
-      if self.lost_active != 0 {
-        let half_min = self.sensor.min_rtt().unwrap_or(Duration::ZERO) / 2;
+      if self.lost_active != 0
+        && let Some(ring) = self.lost_ring.as_ref()
+      {
+        let half_min_us = self.sensor.min_rtt_us() / 2;
+        let now_us = (stamp_ns / 1_000) as u32;
         let mut mask = self.lost_active;
         while mask != 0 {
           let idx = mask.trailing_zeros() as usize;
           mask &= mask - 1;
-          let (lseq, lsize, lhigh, lmarked, lretired) = self.lost_ring[idx];
-          if now.saturating_duration_since(lmarked) >= LOST_ENTRY_TTL {
+          let entry = ring[idx];
+          if now_us.wrapping_sub(entry.marked_us) >= LOST_ENTRY_TTL_US {
             self.lost_active &= !(1u32 << idx);
             continue;
           }
-          let covered = seq_ahead(una, lseq)
+          let covered = seq_ahead(una, entry.seq)
             || sack_li
               .iter()
-              .any(|r| r.len > 0 && lseq.wrapping_sub(r.start) < u32::from(r.len));
+              .any(|r| r.len > 0 && entry.seq.wrapping_sub(r.start) < u32::from(r.len));
           if covered {
             self.lost_active &= !(1u32 << idx);
-            if lretired.is_none_or(|ret| now.saturating_duration_since(ret) < half_min) {
+            let spurious = entry.retired_delta_us == UNSET_U32
+              || now_us.wrapping_sub(entry.marked_us.wrapping_add(entry.retired_delta_us))
+                < half_min_us;
+            if spurious {
               reordered_cnt = reordered_cnt.saturating_add(1);
-              reorder_at = Some(now);
-              self.lane[usize::from(!lhigh)].refund_spurious_loss(u32::from(lsize));
+              reorder_at_ns = stamp_ns;
+              self.lane[usize::from(!entry.lane_high)].refund_spurious_loss(u32::from(entry.size));
             }
           }
         }
       }
     }
     if reordered_cnt > 0
-      && reorder_at.is_some_and(|at| now.saturating_duration_since(at) >= REORDER_MEMORY)
+      && reorder_at_ns != UNSET_NS
+      && stamp_ns.saturating_sub(reorder_at_ns) >= REORDER_MEMORY_NS
     {
       reordered_cnt = reordered_cnt.saturating_sub(1);
-      reorder_at = (reordered_cnt > 0).then_some(now);
+      reorder_at_ns = if reordered_cnt > 0 {
+        stamp_ns
+      } else {
+        UNSET_NS
+      };
     }
     self.reordered_cnt = reordered_cnt;
-    self.reorder_at = reorder_at;
+    self.reorder_at_ns = reorder_at_ns;
     self.highest_acked_seq = highest_acked;
-    self.latest_acked_at = latest_at;
+    self.has_highest_acked = has_highest_acked;
+    self.latest_acked_at_ns = latest_at_ns;
     if batch.cnt == 0 {
-      None
+      false
     } else {
       self.delivered += u64::from(batch.high_byte + batch.smooth_byte);
       if batch.max_size > 0 {
         self
           .pmtud
-          .on_data_ack(batch.max_size, batch.small_sent_at, now);
+          .on_data_ack(batch.max_size, batch.small_sent_ns, stamp_ns);
       }
-      self.mark_local_loss_li(una, sack_li, rtx_avail, now, &mut batch);
-      Some(batch)
+      self.mark_local_loss_li(una, sack_li, rtx_avail, now, stamp_ns, batch);
+      true
     }
   }
 
-  /// Sender-side loss detection: any in-flight seq sufficiently below the
-  /// highest contiguous sacked seq and outside the sacked ranges has been
-  /// proven lost. Truncated SACK tails are excluded so omitted middle ranges
-  /// never trigger spurious losses.
   fn mark_local_loss_li(
     &mut self,
     una: u32,
     sack_li: &[SackRange],
     rtx_avail: usize,
     now: Instant,
+    now_ns: u64,
     batch: &mut AckBatch,
   ) {
     if self.reliable {
@@ -245,8 +311,6 @@ impl LinkPath {
     if cap == 0 || sack_li.is_empty() {
       return;
     }
-    // When `sack_li` hits `SACK_MAX`, the final entry is the newest tail after
-    // a possible omission gap; stop local hole scanning before that gap.
     let prefix_len = if sack_li.len() >= SACK_MAX {
       sack_li.len() - 1
     } else {
@@ -290,7 +354,7 @@ impl LinkPath {
         } else {
           r_start
         };
-        self.scan_loss_gap(cursor, gap_end, cap, now, batch);
+        self.scan_loss_gap(cursor, gap_end, cap, now, now_ns, batch);
         if batch.lost.len() >= cap || !seq_ahead(limit, r_start) {
           return;
         }
@@ -303,19 +367,19 @@ impl LinkPath {
       }
     }
     if sorted {
-      self.scan_loss_gap(cursor, limit, cap, now, batch);
+      self.scan_loss_gap(cursor, limit, cap, now, now_ns, batch);
     } else {
-      self.scan_loss_gap(una, limit, cap, now, batch);
+      self.scan_loss_gap(una, limit, cap, now, now_ns, batch);
     }
   }
 
-  /// Scans an unsacked gap `[check, end)` clamped to live ring bounds for eligible lost packets.
   fn scan_loss_gap(
     &mut self,
     mut check: u32,
     mut end: u32,
     cap: usize,
     now: Instant,
+    now_ns: u64,
     batch: &mut AckBatch,
   ) {
     const OVERFLOW_SCAN_MAX: u32 = 8192;
@@ -338,7 +402,7 @@ impl LinkPath {
       if self
         .flight
         .get(check)
-        .is_some_and(|s| self.is_loss_eligible(check, s, now))
+        .is_some_and(|s| self.is_loss_eligible(check, s, now_ns))
         && let Some(sent) = self.flight.remove(check)
       {
         let repeat_loss = sent.reinject > 0 && !sent.is_tail_clone();
@@ -353,7 +417,7 @@ impl LinkPath {
         );
         if sent.kind == PacketKind::Data {
           batch.wnd_credit += u64::from(sent.size);
-          self.record_lost(check, sent.size, sent.class.lane_high(), now);
+          self.record_lost(check, sent.size, sent.class.lane_high(), now_ns);
         }
         batch.lost.push((check, sent));
       }
@@ -361,30 +425,33 @@ impl LinkPath {
     }
   }
 
-  /// Loss event for one seq an explicit SNACK/NACK reported, subject to the
-  /// lighter peer-driven RACK gate.
   pub fn loss_take_if_eligible(
     &mut self,
     seq: u32,
     persistent: bool,
     now: Instant,
+    now_ns: u64,
   ) -> Option<SentPacket> {
     if !self
       .flight
       .get(seq)
-      .is_some_and(|s| self.is_nack_eligible(s, now))
+      .is_some_and(|s| self.is_nack_eligible(s, now_ns))
     {
       return None;
     }
-    self.loss_take(seq, persistent, now)
+    self.loss_take(seq, persistent, now, now_ns)
   }
 
-  /// Loss event for one seq: feeds the owning lane and hands back the
-  /// retained body for reinjection.
-  pub fn loss_take(&mut self, seq: u32, persistent: bool, now: Instant) -> Option<SentPacket> {
+  pub fn loss_take(
+    &mut self,
+    seq: u32,
+    persistent: bool,
+    now: Instant,
+    now_ns: u64,
+  ) -> Option<SentPacket> {
     let sent = self.flight.remove(seq)?;
     if sent.kind == PacketKind::Data {
-      self.record_lost(seq, sent.size, sent.class.lane_high(), now);
+      self.record_lost(seq, sent.size, sent.class.lane_high(), now_ns);
     }
     let repeat_loss = sent.reinject > 0 && !sent.is_tail_clone();
     self.lane_of_mut(sent.class).on_loss_detail(
@@ -411,7 +478,7 @@ impl LinkPath {
     };
     self
       .lane_of_mut(meta.class)
-      .on_ack_with(sample, None, meta.app_limited);
+      .on_ack_rate(sample, meta.rate, None, meta.app_limited);
   }
 
   /// Credits acked bytes to the owning lane when no clean RTT sample exists.
@@ -422,7 +489,7 @@ impl LinkPath {
 
   /// Feeds one clean RTT sample into the shared sensor and the owning lane.
   pub fn on_rtt_sample(&mut self, meta: AckMeta, rtt: Duration) {
-    self.sensor.on_rtt(rtt, meta.now);
+    self.sensor.on_rtt(rtt, meta.now_ns);
     self.feed_lane(meta, rtt);
   }
 }

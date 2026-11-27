@@ -1,7 +1,8 @@
 use std::{
   cell::{Cell, RefCell},
-  collections::VecDeque,
-  io::Error as IoError,
+  cmp::Reverse,
+  collections::{BinaryHeap, VecDeque},
+  io::{Error as IoError, ErrorKind},
   mem,
   net::SocketAddr,
   pin::pin,
@@ -16,34 +17,40 @@ use mpath_core::{
   Chunk, Error, MpConfig, MpSession, Result, Role, SessionState, SessionStats, StreamClass, TxSink,
   wire::{CloseReason, Header, PacketKind},
 };
-use mpath_link::{AsyncLink, LinkAddr, LinkId};
+use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkId, RxMeta};
 use mpath_obfs::{OBFS_HDR_LEN, ObfsKey, ObfsLink};
 use mpath_punch::{PUNCH_PKT_LEN, PunchPacket, PunchProbeKind};
 use qio::{
   Either,
-  chan::{OneshotTx, TryRecvErr, TrySendErr},
+  chan::{TryRecvErr, TrySendErr},
   select, spawn_local,
   sync::{AbortSource, Notify},
-  time::{timeout, timeout_at},
+  time::{sleep, timeout, timeout_at},
   yield_now,
 };
 
 use super::{
-  driver::{ConnView, RX_ARENA_CAP, SLAB_PREALLOC},
-  shard::{ChunkTx, CmdRx, DgramTx, MpShardHandle, ShardCmd, SigRx, SigTx, shard_pair_full},
+  driver::ConnView,
+  pump::{
+    RX_ARENA_CAP, RxDrainBuf, SLAB_PREALLOC, TxProgress, flush_queue_async, flush_queue_sync,
+    is_fatal_rx_err,
+  },
+  shard::{
+    ChunkTx, CloseTx, CmdRx, DgramTx, MpShardHandle, ShardCmd, SigRx, SigTx, close_chan,
+    shard_data_chan_li, sig_chan,
+  },
   slab::{LocalSlabPool, SlabPage},
   tcp::{TcpLink, TcpListener},
   udp::QioUdpLink,
 };
 
-const MUX_TICK_MAX: Duration = Duration::from_millis(25);
+const MUX_SIG_CAP: usize = 4096;
 const MUX_SPIN_FLOOR: Duration = Duration::from_micros(150);
+const MUX_BURST_ROUND_MAX: u16 = 4;
 const MUX_TCP_ATTACH_TIMEOUT: Duration = Duration::from_secs(3);
 const MUX_TCP_ATTACH_MAGIC: [u8; 4] = *b"UMXA";
 const MUX_TCP_ATTACH_ACK: [u8; 4] = *b"UMXK";
 const MUX_ATTACH_FRAME_LEN: usize = 12;
-const MUX_TX_MMSG_BATCH: usize = 64;
-const MUX_RX_DRAIN_MAX: usize = 64;
 const MUX_PUB_INTERVAL: Duration = Duration::from_millis(20);
 const MUX_SHRINK_INTERVAL: Duration = Duration::from_secs(5);
 const MUX_DISCONNECT_DRAIN_MAX: Duration = Duration::from_millis(300);
@@ -52,6 +59,13 @@ const MUX_DISCONNECT_DRAIN_MAX: Duration = Duration::from_millis(300);
 enum MuxTarget {
   Udp { link: Rc<QioUdpLink> },
   Tcp { link: Rc<TcpLink> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TimerNode {
+  at: Instant,
+  sid: u64,
+  epoch: u64,
 }
 
 struct ObfsMuxTxSink<'a> {
@@ -68,12 +82,9 @@ impl TxSink for ObfsMuxTxSink<'_> {
   fn acquire(&mut self, _path_id: usize, cap: usize) -> Option<&mut [u8]> {
     let total_cap = OBFS_HDR_LEN.checked_add(cap)?;
     let mut page = self.pool.take_for(total_cap)?;
-    page.prepare_len(total_cap);
+    page.reserve_head(OBFS_HDR_LEN, cap);
     self.staged = Some(page);
-    self
-      .staged
-      .as_mut()
-      .map(|p| &mut p.as_mut_slice()[OBFS_HDR_LEN..])
+    self.staged.as_mut().map(SlabPage::as_mut_slice)
   }
 
   #[inline]
@@ -81,6 +92,11 @@ impl TxSink for ObfsMuxTxSink<'_> {
     let Some(mut page) = self.staged.take() else {
       return false;
     };
+    page.truncate(len);
+    if !page.unadvance(OBFS_HDR_LEN) {
+      self.pool.put(page);
+      return false;
+    }
     let ctr = *self.tx_ctr;
     *self.tx_ctr = ctr.wrapping_add(1);
     let total = match self.key.seal_in_place(false, ctr, page.as_mut_slice(), len) {
@@ -121,11 +137,15 @@ struct MuxEntry {
   dgram_tx: DgramTx,
   cmd_rx: CmdRx,
   session_stop: Rc<AbortSource>,
-  close_waiter_li: Vec<OneshotTx<()>>,
+  close_tx: CloseTx,
   disconnected_deadline: Option<Instant>,
   tx_close_deadline: Option<Instant>,
   last_pub: Instant,
   last_pub_state: u8,
+  last_pub_busy: bool,
+  dirty: bool,
+  timer_gen: u64,
+  timer_at: Option<Instant>,
   view: Rc<ConnView>,
 }
 
@@ -173,8 +193,7 @@ impl MuxEntry {
           let id = self.session.open_stream(class, ordered);
           let _ = reply.send(id);
         }
-        Ok(ShardCmd::Close { reply }) => {
-          self.close_waiter_li.push(reply);
+        Ok(ShardCmd::Close) => {
           self.session.close(CloseReason::Normal, now);
         }
         Err(TryRecvErr::Empty) => return,
@@ -333,8 +352,15 @@ impl MuxEntry {
     Some(path_id)
   }
 
-  fn deliver_plain(&mut self, path_id: usize, plain: &[u8], rx_arena: &mut BytesMut, now: Instant) {
-    let _ = if plain.len() >= 2
+  fn deliver_plain(
+    &mut self,
+    path_id: usize,
+    plain: &[u8],
+    ecn: u8,
+    rx_arena: &mut BytesMut,
+    now: Instant,
+  ) {
+    let accepted = if plain.len() >= 2
       && (plain[1] == PacketKind::Data.to_u8() || plain[1] == PacketKind::Datagram.to_u8())
     {
       if rx_arena.capacity() < plain.len() {
@@ -346,6 +372,12 @@ impl MuxEntry {
     } else {
       self.session.on_datagram(path_id, plain, now)
     };
+    if let Ok(n) = accepted
+      && n > 0
+      && (ecn & 0x03) == 0x03
+    {
+      self.session.on_ecn_ce(path_id, now);
+    }
   }
 }
 
@@ -354,7 +386,8 @@ struct MuxInner {
   tcp_listener_li: Vec<Rc<TcpListener>>,
   pool: LocalSlabPool,
   entry_map: RefCell<HashMap<u64, MuxEntry>>,
-  dead_buf: RefCell<Vec<u64>>,
+  dirty_q: RefCell<VecDeque<u64>>,
+  timer_heap: RefCell<BinaryHeap<Reverse<TimerNode>>>,
   rx_arena: RefCell<BytesMut>,
   wake_tx: SigTx,
   local_notify: Notify,
@@ -368,37 +401,97 @@ impl MuxInner {
     self.local_notify.notify_one();
   }
 
-  fn flush_udp_sync(&self, link: &QioUdpLink, remote: LinkAddr, queue: &mut VecDeque<SlabPage>) {
-    while queue.len() >= 2 {
-      let batch_cnt = queue.len().min(MUX_TX_MMSG_BATCH);
-      let mut pkt_arr: [&[u8]; MUX_TX_MMSG_BATCH] = [&[]; MUX_TX_MMSG_BATCH];
-      for (slot, page) in pkt_arr.iter_mut().zip(queue.iter()).take(batch_cnt) {
-        *slot = page.as_slice();
-      }
-      match link.try_send_mmsg(&remote, &pkt_arr[..batch_cnt]) {
-        Some(Ok(sent)) if sent > 0 => {
-          for _ in 0..sent.min(batch_cnt) {
-            if let Some(page) = queue.pop_front() {
-              self.pool.put(page);
-            }
-          }
-        }
-        _ => break,
+  #[inline]
+  fn enqueue_dirty_locked(sid: u64, entry: &mut MuxEntry, dirty_q: &RefCell<VecDeque<u64>>) {
+    if !entry.dirty {
+      entry.dirty = true;
+      dirty_q.borrow_mut().push_back(sid);
+    }
+  }
+
+  fn mark_dirty(&self, sid: u64) {
+    if let Some(entry) = self.entry_map.borrow_mut().get_mut(&sid) {
+      Self::enqueue_dirty_locked(sid, entry, &self.dirty_q);
+    }
+  }
+
+  fn mark_all_dirty(&self) {
+    let mut map = self.entry_map.borrow_mut();
+    for (&sid, entry) in map.iter_mut() {
+      Self::enqueue_dirty_locked(sid, entry, &self.dirty_q);
+    }
+  }
+
+  fn update_timer(&self, sid: u64, entry: &mut MuxEntry, desired: Option<Instant>) {
+    if entry.timer_at == desired {
+      return;
+    }
+    entry.timer_at = desired;
+    entry.timer_gen = entry.timer_gen.wrapping_add(1);
+    if let Some(at) = desired {
+      self.timer_heap.borrow_mut().push(Reverse(TimerNode {
+        at,
+        sid,
+        epoch: entry.timer_gen,
+      }));
+    }
+  }
+
+  fn compact_timer_heap(&self) {
+    let heap_len = self.timer_heap.borrow().len();
+    let entry_cnt = self.entry_map.borrow().len();
+    if heap_len <= entry_cnt * 4 + 256 {
+      return;
+    }
+    let map = self.entry_map.borrow();
+    let mut heap = self.timer_heap.borrow_mut();
+    let mut fresh = BinaryHeap::with_capacity(map.len());
+    for (&sid, entry) in map.iter() {
+      if let Some(at) = entry.timer_at {
+        fresh.push(Reverse(TimerNode {
+          at,
+          sid,
+          epoch: entry.timer_gen,
+        }));
       }
     }
-    while let Some(page) = queue.front() {
-      match link.try_send_to(&remote, page.as_slice()) {
-        Some(Ok(_)) => {
-          if let Some(page) = queue.pop_front() {
-            self.pool.put(page);
-          }
-        }
-        _ => break,
+    *heap = fresh;
+  }
+
+  fn pop_expired_timers(&self, now: Instant) {
+    let mut map = self.entry_map.borrow_mut();
+    let mut heap = self.timer_heap.borrow_mut();
+    while let Some(&Reverse(node)) = heap.peek() {
+      if node.at > now {
+        break;
+      }
+      heap.pop();
+      if let Some(entry) = map.get_mut(&node.sid)
+        && entry.timer_at == Some(node.at)
+        && entry.timer_gen == node.epoch
+      {
+        entry.timer_at = None;
+        Self::enqueue_dirty_locked(node.sid, entry, &self.dirty_q);
       }
     }
   }
 
-  fn dispatch_entry_tx(inner: &Rc<Self>, sid: u64, entry: &mut MuxEntry) {
+  fn next_timer_deadline(&self) -> Option<Instant> {
+    let map = self.entry_map.borrow();
+    let mut heap = self.timer_heap.borrow_mut();
+    while let Some(&Reverse(node)) = heap.peek() {
+      if let Some(entry) = map.get(&node.sid)
+        && entry.timer_at == Some(node.at)
+        && entry.timer_gen == node.epoch
+      {
+        return Some(node.at);
+      }
+      heap.pop();
+    }
+    None
+  }
+
+  fn dispatch_entry_tx(inner: &Rc<Self>, sid: u64, entry: &mut MuxEntry, now: Instant) {
     let path_cnt = entry.bind_li.len().min(entry.tx_bucket_li.len());
     if entry.tx_busy.len() < path_cnt {
       entry.tx_busy.resize(path_cnt, false);
@@ -408,22 +501,42 @@ impl MuxInner {
         continue;
       }
       let Some((target, remote)) = entry.bind_li.get(path_id).cloned() else {
-        entry.tx_bucket_li[path_id].clear();
+        for page in entry.tx_bucket_li[path_id].drain(..) {
+          inner.pool.put(page);
+        }
         continue;
       };
-      match &target {
-        MuxTarget::Udp { link, .. } => {
-          inner.flush_udp_sync(link, remote, &mut entry.tx_bucket_li[path_id]);
-          if entry.tx_bucket_li[path_id].is_empty() {
+      if let MuxTarget::Udp { ref link } = target {
+        let mut emsg = false;
+        let progress = flush_queue_sync(
+          link.as_ref(),
+          remote,
+          &inner.pool,
+          &mut entry.tx_bucket_li[path_id],
+          |pkt_len| {
+            emsg = true;
+            entry
+              .session
+              .on_path_emsgsize(path_id, pkt_len.saturating_sub(OBFS_HDR_LEN), now);
+          },
+        );
+        if emsg {
+          Self::enqueue_dirty_locked(sid, entry, &inner.dirty_q);
+        }
+        match progress {
+          TxProgress::Drained => continue,
+          TxProgress::Fatal => {
+            for page in entry.tx_bucket_li[path_id].drain(..) {
+              inner.pool.put(page);
+            }
             continue;
           }
+          TxProgress::Blocked => {}
         }
-        MuxTarget::Tcp { .. } => {}
       }
       entry.tx_busy[path_id] = true;
       let inner_c = Rc::clone(inner);
       let sess_stop = Rc::clone(&entry.session_stop);
-      let is_tcp = matches!(target, MuxTarget::Tcp { .. });
       spawn_local(async move {
         let mut stop_fut = pin!(inner_c.stop.aborted());
         let mut sess_stop_fut = pin!(sess_stop.aborted());
@@ -441,39 +554,68 @@ impl MuxInner {
           if queue.is_empty() {
             break;
           }
-          while let Some(page) = queue.pop_front() {
-            let fut = async {
-              match &target {
-                MuxTarget::Udp { link, .. } => link.send_to(&remote, page).await,
-                MuxTarget::Tcp { link } => link.send_to(&remote, page).await,
-              }
-            };
-            let res_page =
-              match select(stop_fut.as_mut(), select(sess_stop_fut.as_mut(), fut)).await {
+          match &target {
+            MuxTarget::Udp { link } => {
+              let flush_fut = flush_queue_async(
+                link.as_ref(),
+                remote,
+                &inner_c.pool,
+                &mut queue,
+                |pkt_len| {
+                  if let Some(e) = inner_c.entry_map.borrow_mut().get_mut(&sid) {
+                    e.session.on_path_emsgsize(
+                      path_id,
+                      pkt_len.saturating_sub(OBFS_HDR_LEN),
+                      Instant::now(),
+                    );
+                    MuxInner::enqueue_dirty_locked(sid, e, &inner_c.dirty_q);
+                    inner_c.wake();
+                  }
+                },
+              );
+              match select(stop_fut.as_mut(), select(sess_stop_fut.as_mut(), flush_fut)).await {
                 Either::Left(()) | Either::Right(Either::Left(())) => {
                   for rem in queue.drain(..) {
                     inner_c.pool.put(rem);
                   }
                   break 'tx_loop;
                 }
-                Either::Right(Either::Right(rp)) => rp,
-              };
-            inner_c.pool.put(res_page.1);
-            if res_page.0.is_err() {
-              for rem in queue.drain(..) {
-                inner_c.pool.put(rem);
+                Either::Right(Either::Right(fatal)) => {
+                  if fatal {
+                    break 'tx_loop;
+                  }
+                }
               }
-              if is_tcp && let Some(e) = inner_c.entry_map.borrow_mut().get_mut(&sid) {
-                e.session.on_path_lost(path_id, Instant::now());
+            }
+            MuxTarget::Tcp { link } => {
+              let flush_fut =
+                flush_queue_async(link.as_ref(), remote, &inner_c.pool, &mut queue, |_| {});
+              match select(stop_fut.as_mut(), select(sess_stop_fut.as_mut(), flush_fut)).await {
+                Either::Left(()) | Either::Right(Either::Left(())) => {
+                  for rem in queue.drain(..) {
+                    inner_c.pool.put(rem);
+                  }
+                  break 'tx_loop;
+                }
+                Either::Right(Either::Right(fatal)) => {
+                  if fatal {
+                    if let Some(e) = inner_c.entry_map.borrow_mut().get_mut(&sid) {
+                      e.session.on_path_lost(path_id, Instant::now());
+                      MuxInner::enqueue_dirty_locked(sid, e, &inner_c.dirty_q);
+                    }
+                    inner_c.wake();
+                    break 'tx_loop;
+                  }
+                }
               }
-              break 'tx_loop;
             }
           }
         }
-        if let Some(e) = inner_c.entry_map.borrow_mut().get_mut(&sid)
-          && let Some(busy) = e.tx_busy.get_mut(path_id)
-        {
-          *busy = false;
+        if let Some(e) = inner_c.entry_map.borrow_mut().get_mut(&sid) {
+          if let Some(busy) = e.tx_busy.get_mut(path_id) {
+            *busy = false;
+          }
+          MuxInner::enqueue_dirty_locked(sid, e, &inner_c.dirty_q);
         }
         inner_c.wake();
       })
@@ -481,25 +623,22 @@ impl MuxInner {
     }
   }
 
-  fn handle_inbound_udp(
+  fn process_udp_segment(
     self: &Rc<Self>,
     udp_idx: usize,
     src: LinkAddr,
-    mut page: SlabPage,
+    ecn: u8,
+    seg: &mut [u8],
     now: Instant,
   ) {
-    let slice = page.as_mut_slice();
-    let Some(sid) = ObfsKey::peek_session_id(slice) else {
-      self.pool.put(page);
+    let Some(sid) = ObfsKey::peek_session_id(seg) else {
       return;
     };
     let mut map = self.entry_map.borrow_mut();
     let Some(entry) = map.get_mut(&sid) else {
-      self.pool.put(page);
       return;
     };
-    let Ok(plain) = entry.key.open_in_place(slice) else {
-      self.pool.put(page);
+    let Ok(plain) = entry.key.open_in_place(seg) else {
       return;
     };
     if plain.len() == PUNCH_PKT_LEN
@@ -529,108 +668,164 @@ impl MuxInner {
           }
         }
       }
-      self.pool.put(page);
       return;
     }
 
     let link = Rc::clone(&self.udp_li[udp_idx]);
     if let Some(path_id) = entry.route_udp(udp_idx, &link, src, plain, now) {
       let mut arena = self.rx_arena.borrow_mut();
-      entry.deliver_plain(path_id, plain, &mut arena, now);
+      entry.deliver_plain(path_id, plain, ecn, &mut arena, now);
+      Self::enqueue_dirty_locked(sid, entry, &self.dirty_q);
+    }
+  }
+
+  fn handle_inbound_udp(
+    self: &Rc<Self>,
+    udp_idx: usize,
+    meta: RxMeta,
+    mut page: SlabPage,
+    now: Instant,
+  ) {
+    let slice = page.as_mut_slice();
+    let seg_len = usize::from(meta.gso_seg);
+    if seg_len > 0 && slice.len() > seg_len {
+      for seg in slice.chunks_mut(seg_len) {
+        self.process_udp_segment(udp_idx, meta.src, meta.ecn, seg, now);
+      }
+    } else {
+      self.process_udp_segment(udp_idx, meta.src, meta.ecn, slice, now);
     }
     self.pool.put(page);
   }
 
-  fn drive_all(inner: &Rc<Self>, now: Instant) -> (Option<Instant>, bool) {
-    let mut next_dl: Option<Instant> = None;
-    let mut did_any_tx = false;
-    let mut dead_li = inner.dead_buf.borrow_mut();
-    dead_li.clear();
+  /// Drives one dirty session and returns `(did_tx, want_yield)`.
+  fn drive_one(inner: &Rc<Self>, sid: u64, now: Instant) -> (bool, bool) {
+    let mut map = inner.entry_map.borrow_mut();
+    let Some(entry) = map.get_mut(&sid) else {
+      return (false, false);
+    };
+    entry.dirty = false;
+    entry.apply_cmd_li(now);
+    if let Some(dl) = entry.disconnected_deadline
+      && !entry.session.is_closed()
+      && (now >= dl || (entry.pending_send.is_empty() && !entry.session.has_tx_backlog()))
     {
-      let mut map = inner.entry_map.borrow_mut();
-      for (&sid, entry) in map.iter_mut() {
-        entry.apply_cmd_li(now);
-        if let Some(dl) = entry.disconnected_deadline
-          && !entry.session.is_closed()
-          && (now >= dl || (entry.pending_send.is_empty() && !entry.session.has_tx_backlog()))
-        {
-          entry.session.close(CloseReason::Normal, now);
-        }
-        entry.deliver_dgram_li();
-        entry.deliver_chunk_li();
-
-        let mut sink = ObfsMuxTxSink {
-          pool: &inner.pool,
-          key: &entry.key,
-          tx_ctr: &mut entry.tx_ctr,
-          bucket_li: &mut entry.tx_bucket_li,
-          staged: None,
-          did_tx: false,
-        };
-        entry.session.poll_transmit_into(now, &mut sink);
-        if sink.did_tx {
-          did_any_tx = true;
-          Self::dispatch_entry_tx(inner, sid, entry);
-        }
-
-        let state_tag = match entry.session.state() {
-          SessionState::Handshaking => 0u8,
-          SessionState::Active => 1u8,
-          SessionState::Closed(_) => 2u8,
-        };
-        if state_tag != entry.last_pub_state
-          || now.saturating_duration_since(entry.last_pub) >= MUX_PUB_INTERVAL
-        {
-          entry.last_pub_state = state_tag;
-          entry.last_pub = now;
-          entry.view.publish(&entry.session);
-        }
-
-        let tx_idle =
-          entry.tx_busy.iter().all(|b| !*b) && entry.tx_bucket_li.iter().all(VecDeque::is_empty);
-        let session_closed = entry.session.is_closed() && !entry.session.close_pending();
-        let ready_close = if !session_closed {
-          entry.tx_close_deadline = None;
-          false
-        } else if tx_idle {
-          true
-        } else {
-          let dl = *entry
-            .tx_close_deadline
-            .get_or_insert(now + MUX_DISCONNECT_DRAIN_MAX);
-          now >= dl
-        };
-        if ready_close {
-          for waiter in entry.close_waiter_li.drain(..) {
-            let _ = waiter.send(());
-          }
-          dead_li.push(sid);
-        } else if let Some(t) = entry.session.next_timer(now)
-          && next_dl.is_none_or(|b| t < b)
-        {
-          next_dl = Some(t);
-        }
-      }
+      entry.session.close(CloseReason::Normal, now);
     }
-    if !dead_li.is_empty() {
-      let mut map = inner.entry_map.borrow_mut();
-      for &sid in dead_li.iter() {
-        if let Some(mut entry) = map.remove(&sid) {
-          entry.session_stop.abort();
-          for q in &mut entry.tx_bucket_li {
-            for p in q.drain(..) {
-              inner.pool.put(p);
-            }
+    entry.deliver_dgram_li();
+    entry.deliver_chunk_li();
+
+    let mut sink = ObfsMuxTxSink {
+      pool: &inner.pool,
+      key: &entry.key,
+      tx_ctr: &mut entry.tx_ctr,
+      bucket_li: &mut entry.tx_bucket_li,
+      staged: None,
+      did_tx: false,
+    };
+    entry.session.poll_transmit_into(now, &mut sink);
+    let did_tx = sink.did_tx;
+    if did_tx {
+      Self::dispatch_entry_tx(inner, sid, entry, now);
+    }
+
+    let state_tag = match entry.session.state() {
+      SessionState::Handshaking => 0u8,
+      SessionState::Active => 1u8,
+      SessionState::Closed(_) => 2u8,
+    };
+    let drained_to_idle =
+      entry.last_pub_busy && entry.pending_send.is_empty() && !entry.session.has_tx_backlog();
+    if state_tag != entry.last_pub_state
+      || drained_to_idle
+      || now.saturating_duration_since(entry.last_pub) >= MUX_PUB_INTERVAL
+    {
+      entry.last_pub_state = state_tag;
+      entry.last_pub = now;
+      entry.last_pub_busy = entry.view.publish(&entry.session);
+    }
+
+    let tx_idle =
+      entry.tx_busy.iter().all(|b| !*b) && entry.tx_bucket_li.iter().all(VecDeque::is_empty);
+    let session_closed = entry.session.is_closed() && !entry.session.close_pending();
+    let ready_close = if !session_closed {
+      entry.tx_close_deadline = None;
+      false
+    } else if tx_idle {
+      true
+    } else {
+      let dl = *entry
+        .tx_close_deadline
+        .get_or_insert(now + MUX_DISCONNECT_DRAIN_MAX);
+      now >= dl
+    };
+
+    if ready_close {
+      if let Some(mut removed) = map.remove(&sid) {
+        while removed.cmd_rx.try_recv().is_ok() {}
+        drop(removed.close_tx);
+        removed.session_stop.abort();
+        for q in &mut removed.tx_bucket_li {
+          for p in q.drain(..) {
+            inner.pool.put(p);
           }
         }
       }
+      return (did_tx, false);
     }
-    if now.saturating_duration_since(inner.last_shrink.get()) >= MUX_SHRINK_INTERVAL {
+
+    let mut desired = entry.session.next_timer(now);
+    if !entry.session.is_closed()
+      && let Some(dis) = entry.disconnected_deadline
+    {
+      desired = Some(desired.map_or(dis, |cur| cur.min(dis)));
+    }
+    if let Some(close_dl) = entry.tx_close_deadline {
+      desired = Some(desired.map_or(close_dl, |cur| cur.min(close_dl)));
+    }
+    if entry.pending_chunk.is_some() && !entry.chunk_tx.is_full() {
+      let retry = now + MUX_SPIN_FLOOR;
+      desired = Some(desired.map_or(retry, |cur| cur.min(retry)));
+    }
+
+    if desired.is_some_and(|t| t <= now) {
+      if did_tx {
+        Self::enqueue_dirty_locked(sid, entry, &inner.dirty_q);
+        inner.update_timer(sid, entry, None);
+        return (true, true);
+      }
+      inner.update_timer(sid, entry, Some(now + MUX_SPIN_FLOOR));
+    } else {
+      inner.update_timer(sid, entry, desired);
+    }
+    (did_tx, false)
+  }
+
+  /// Processes expired timers and queued dirty sessions in O(dirty + log M);
+  /// returns `(did_any_tx, want_yield)`.
+  fn drive_dirty(inner: &Rc<Self>, now: Instant) -> (bool, bool) {
+    inner.pop_expired_timers(now);
+    let batch_cnt = inner.dirty_q.borrow().len();
+    let mut did_any_tx = false;
+    let mut want_yield = false;
+    for _ in 0..batch_cnt {
+      let Some(sid) = inner.dirty_q.borrow_mut().pop_front() else {
+        break;
+      };
+      let (did_tx, yield_req) = Self::drive_one(inner, sid, now);
+      did_any_tx |= did_tx;
+      want_yield |= yield_req;
+    }
+    inner.compact_timer_heap();
+    let is_empty = inner.entry_map.borrow().is_empty();
+    if (is_empty && batch_cnt > 0)
+      || now.saturating_duration_since(inner.last_shrink.get()) >= MUX_SHRINK_INTERVAL
+    {
       inner.last_shrink.set(now);
       let now_ns = now.saturating_duration_since(inner.base).as_nanos() as u64;
       let _ = inner.pool.trim_idle_rss(now_ns);
     }
-    (next_dl, did_any_tx)
+    (did_any_tx, want_yield)
   }
 }
 
@@ -767,14 +962,15 @@ impl QioMpMux {
     if udp_li.is_empty() && tcp_listener_li.is_empty() {
       return Err(Error::NoPath);
     }
-    let (_, _, _, _, _, _, wake_tx, wake_rx) = shard_pair_full();
+    let (wake_tx, wake_rx) = sig_chan(MUX_SIG_CAP);
     let now = Instant::now();
     let inner = Rc::new(MuxInner {
       udp_li: udp_li.into_iter().map(Rc::new).collect(),
       tcp_listener_li: tcp_listener_li.into_iter().map(Rc::new).collect(),
       pool: LocalSlabPool::new(SLAB_PREALLOC),
       entry_map: RefCell::new(HashMap::new()),
-      dead_buf: RefCell::new(Vec::new()),
+      dirty_q: RefCell::new(VecDeque::new()),
+      timer_heap: RefCell::new(BinaryHeap::new()),
       rx_arena: RefCell::new(BytesMut::with_capacity(RX_ARENA_CAP)),
       wake_tx,
       local_notify: Notify::new(),
@@ -842,9 +1038,10 @@ impl QioMpMux {
     // mixed-family local UDP ports inside HelloAck.
     let mut session = MpSession::new(Role::Server, cfg, Vec::new(), now)?;
     session.mark_expanded();
-    let (cmd_tx, cmd_rx, chunk_tx, chunk_rx, dgram_tx, dgram_rx, ..) = shard_pair_full();
+    let (cmd_tx, cmd_rx, chunk_tx, chunk_rx, dgram_tx, dgram_rx) = shard_data_chan_li();
+    let (close_tx, close_rx) = close_chan();
     let view = Rc::new(ConnView::new());
-    view.publish(&session);
+    let last_pub_busy = view.publish(&session);
     let entry = MuxEntry {
       key,
       session,
@@ -859,16 +1056,28 @@ impl QioMpMux {
       dgram_tx,
       cmd_rx,
       session_stop: Rc::new(AbortSource::new()),
-      close_waiter_li: Vec::new(),
+      close_tx,
       disconnected_deadline: None,
       tx_close_deadline: None,
       last_pub: now,
       last_pub_state: 0,
+      last_pub_busy,
+      dirty: false,
+      timer_gen: 0,
+      timer_at: None,
       view: Rc::clone(&view),
     };
     self.inner.entry_map.borrow_mut().insert(sid, entry);
+    self.inner.mark_dirty(sid);
     self.inner.wake();
-    let handle = MpShardHandle::from_parts(cmd_tx, chunk_rx, dgram_rx, self.inner.wake_tx.clone());
+    let handle = MpShardHandle::from_parts(
+      cmd_tx,
+      chunk_rx,
+      dgram_rx,
+      self.inner.wake_tx.clone(),
+      sid,
+      close_rx,
+    );
     Ok(MuxSessionHandle {
       session_id: sid,
       handle,
@@ -889,6 +1098,7 @@ impl QioMpMux {
       let pid = entry
         .attach_tcp_path(Rc::clone(&link_rc), Instant::now())
         .ok_or(Error::NoPath)?;
+      MuxInner::enqueue_dirty_locked(session_id, entry, &self.inner.dirty_q);
       (pid, Rc::clone(&entry.session_stop))
     };
     self.inner.wake();
@@ -924,6 +1134,7 @@ impl QioMpMux {
           Instant::now(),
         )
         .ok_or(Error::NoPath)?;
+      MuxInner::enqueue_dirty_locked(session_id, entry, &self.inner.dirty_q);
       (path_id, map_idx, Rc::clone(&entry.session_stop))
     };
     self.inner.wake();
@@ -939,6 +1150,8 @@ impl QioMpMux {
   pub fn unregister(&self, session_id: u64) -> bool {
     let removed = self.inner.entry_map.borrow_mut().remove(&session_id);
     if let Some(mut entry) = removed {
+      while entry.cmd_rx.try_recv().is_ok() {}
+      drop(entry.close_tx);
       entry.view.state.set(2);
       entry.view.state_notify.notify_waiter_li();
       entry.session_stop.abort();
@@ -1041,51 +1254,36 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
     let link_c = Rc::clone(link);
     spawn_local(async move {
       let mut stop_fut = pin!(inner_c.stop.aborted());
-      let mut cap = usize::from(link_c.meta().mtu).max(1600) + OBFS_HDR_LEN + 64;
-      if cap < 2048 {
-        cap = 2048;
-      }
+      let mut rx_buf = RxDrainBuf::new(link_c.meta(), OBFS_HDR_LEN);
       loop {
-        let Some(mut page) = inner_c.pool.take_for(cap) else {
+        let page = rx_buf.alloc_page(&inner_c.pool);
+        let rx_fut = link_c.recv_meta_from(page);
+        let Either::Right((res, mut page)) = select(stop_fut.as_mut(), rx_fut).await else {
           break;
         };
-        let rx_fut = link_c.recv_from(page);
-        let outcome = select(stop_fut.as_mut(), rx_fut).await;
-        let (res, returned) = match outcome {
-          Either::Left(()) => break,
-          Either::Right(pair) => pair,
-        };
-        page = returned;
         match res {
-          Ok((n, src)) => {
+          Ok(meta) => {
             let now = Instant::now();
-            page.truncate(n);
-            inner_c.handle_inbound_udp(udp_idx, src, page, now);
-            for _ in 1..MUX_RX_DRAIN_MAX {
-              let Some(mut extra) = inner_c.pool.take_for(cap) else {
-                break;
-              };
-              extra.prepare_for_rx();
-              let extra_res = link_c.try_recv_from(extra.as_mut_slice());
-              match extra_res {
-                Some(Ok((m, s))) => {
-                  extra.truncate(m);
-                  inner_c.handle_inbound_udp(udp_idx, s, extra, now);
-                }
-                Some(Err(_)) | None => {
-                  inner_c.pool.put(extra);
-                  break;
-                }
-              }
-            }
+            page.truncate(meta.len);
+            inner_c.handle_inbound_udp(udp_idx, meta, page, now);
+            rx_buf.drain_after_first(link_c.as_ref(), &inner_c.pool, |extra_page, extra_meta| {
+              inner_c.handle_inbound_udp(udp_idx, extra_meta, extra_page, now);
+            });
             inner_c.wake();
           }
-          Err(ref e) if e.is_would_block() => {
+          Err(err) => {
             inner_c.pool.put(page);
-          }
-          Err(_) => {
-            inner_c.pool.put(page);
-            break;
+            if inner_c.stop.is_aborted() || is_fatal_rx_err(&err, false) {
+              break;
+            }
+            let retry_now = matches!(
+              err,
+              LinkError::Io(ref io_err)
+                if matches!(io_err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock)
+            );
+            if !retry_now {
+              let _ = select(stop_fut.as_mut(), sleep(Duration::from_millis(1))).await;
+            }
           }
         }
       }
@@ -1118,26 +1316,66 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
   }
 
   spawn_local(async move {
+    let mut stop_fut = pin!(inner.stop.aborted());
+    let mut burst_round = 0u16;
     let mut now = Instant::now();
     loop {
       if inner.stop.is_aborted() {
         break;
       }
-      while wake_rx.try_recv().is_ok() {}
-      let (next_timer, did_tx) = MuxInner::drive_all(&inner, now);
-      let horizon = now + MUX_TICK_MAX;
-      let target = next_timer.map_or(horizon, |at| at.min(horizon));
-      if target <= now && did_tx {
-        yield_now().await;
+      let saturated = wake_rx.len() >= MUX_SIG_CAP - 64;
+      let mut drained = 0usize;
+      while let Ok(sid) = wake_rx.try_recv() {
+        inner.mark_dirty(sid);
+        drained += 1;
+      }
+      if saturated || drained >= MUX_SIG_CAP / 2 {
+        inner.mark_all_dirty();
+      }
+      let (_, want_yield) = MuxInner::drive_dirty(&inner, now);
+      if !inner.dirty_q.borrow().is_empty() {
+        if want_yield || burst_round >= MUX_BURST_ROUND_MAX {
+          burst_round = 0;
+          if matches!(
+            select(stop_fut.as_mut(), yield_now()).await,
+            Either::Left(())
+          ) {
+            break;
+          }
+        } else {
+          burst_round += 1;
+        }
         now = Instant::now();
         continue;
       }
-      let effective = target.max(now + MUX_SPIN_FLOOR);
-      let _ = timeout_at(
-        effective,
-        select(inner.local_notify.notified(), wake_rx.recv()),
-      )
-      .await;
+      burst_round = 0;
+      let wake_outcome = match inner.next_timer_deadline() {
+        Some(dl) => {
+          let wait_fut = timeout_at(
+            dl.max(now + MUX_SPIN_FLOOR),
+            select(inner.local_notify.notified(), wake_rx.recv()),
+          );
+          match select(stop_fut.as_mut(), wait_fut).await {
+            Either::Left(()) => break,
+            Either::Right(Ok(sel)) => Some(sel),
+            Either::Right(Err(_)) => None,
+          }
+        }
+        None => {
+          match select(
+            stop_fut.as_mut(),
+            select(inner.local_notify.notified(), wake_rx.recv()),
+          )
+          .await
+          {
+            Either::Left(()) => break,
+            Either::Right(sel) => Some(sel),
+          }
+        }
+      };
+      if let Some(Either::Right(Ok(sid))) = wake_outcome {
+        inner.mark_dirty(sid);
+      }
       now = Instant::now();
     }
   })
@@ -1209,7 +1447,10 @@ async fn handle_mux_tcp_conn(inner: Rc<MuxInner>, link: TcpLink) {
     };
     entry
       .attach_tcp_path(Rc::clone(&link_rc), Instant::now())
-      .map(|pid| (pid, Rc::clone(&entry.session_stop)))
+      .map(|pid| {
+        MuxInner::enqueue_dirty_locked(sid, entry, &inner.dirty_q);
+        (pid, Rc::clone(&entry.session_stop))
+      })
   };
   let Some((path_id, sess_stop)) = attached_opt else {
     return;
@@ -1242,6 +1483,7 @@ async fn spawn_mux_tcp_rx(
       inner.pool.put(page);
       if let Some(e) = inner.entry_map.borrow_mut().get_mut(&sid) {
         e.session.on_path_lost(path_id, Instant::now());
+        MuxInner::enqueue_dirty_locked(sid, e, &inner.dirty_q);
       }
       inner.wake();
       break;
@@ -1255,12 +1497,52 @@ async fn spawn_mux_tcp_rx(
       };
       if let Ok(plain) = entry.key.open_in_place(page.as_mut_slice()) {
         let mut arena = inner.rx_arena.borrow_mut();
-        entry.deliver_plain(path_id, plain, &mut arena, Instant::now());
+        entry.deliver_plain(path_id, plain, 0, &mut arena, Instant::now());
+        MuxInner::enqueue_dirty_locked(sid, entry, &inner.dirty_q);
       }
     }
     inner.pool.put(page);
     inner.wake();
   }
+}
+
+fn deliver_session_udp_pkt(
+  inner: &Rc<MuxInner>,
+  sid: u64,
+  map_idx: usize,
+  default_path_id: usize,
+  meta: RxMeta,
+  mut page: SlabPage,
+  now: Instant,
+) -> bool {
+  let mut map = inner.entry_map.borrow_mut();
+  let Some(entry) = map.get_mut(&sid) else {
+    drop(map);
+    inner.pool.put(page);
+    return false;
+  };
+  let pid = entry
+    .udp_path_map
+    .get(&(map_idx, meta.src))
+    .copied()
+    .unwrap_or(default_path_id);
+  let mut arena = inner.rx_arena.borrow_mut();
+  let slice = page.as_mut_slice();
+  let seg_len = usize::from(meta.gso_seg);
+  if seg_len > 0 && slice.len() > seg_len {
+    for seg in slice.chunks_mut(seg_len) {
+      if let Ok(plain) = entry.key.open_in_place(seg) {
+        entry.deliver_plain(pid, plain, meta.ecn, &mut arena, now);
+      }
+    }
+  } else if let Ok(plain) = entry.key.open_in_place(slice) {
+    entry.deliver_plain(pid, plain, meta.ecn, &mut arena, now);
+  }
+  MuxInner::enqueue_dirty_locked(sid, entry, &inner.dirty_q);
+  drop(arena);
+  drop(map);
+  inner.pool.put(page);
+  true
 }
 
 async fn spawn_mux_session_udp_rx(
@@ -1273,50 +1555,61 @@ async fn spawn_mux_session_udp_rx(
 ) {
   let mut stop_fut = pin!(inner.stop.aborted());
   let mut sess_stop_fut = pin!(sess_stop.aborted());
-  let cap = (usize::from(link_rc.meta().mtu).max(1600) + OBFS_HDR_LEN + 64).max(2048);
+  let mut rx_buf = RxDrainBuf::new(link_rc.meta(), OBFS_HDR_LEN);
   loop {
-    let Some(mut page) = inner.pool.take_for(cap) else {
-      break;
-    };
-    let rx_fut = link_rc.recv_from(page);
-    let (res, returned) =
+    let page = rx_buf.alloc_page(&inner.pool);
+    let rx_fut = link_rc.recv_meta_from(page);
+    let (res, mut returned) =
       match select(stop_fut.as_mut(), select(sess_stop_fut.as_mut(), rx_fut)).await {
         Either::Left(()) | Either::Right(Either::Left(())) => break,
         Either::Right(Either::Right(pair)) => pair,
       };
-    page = returned;
     match res {
-      Ok((n, src)) => {
-        page.truncate(n);
-        let deliver_res = {
-          let mut map = inner.entry_map.borrow_mut();
-          let Some(entry) = map.get_mut(&sid) else {
-            inner.pool.put(page);
-            break;
-          };
-          if let Ok(plain) = entry.key.open_in_place(page.as_mut_slice()) {
-            let pid = entry
-              .udp_path_map
-              .get(&(map_idx, src))
-              .copied()
-              .unwrap_or(default_path_id);
-            let mut arena = inner.rx_arena.borrow_mut();
-            entry.deliver_plain(pid, plain, &mut arena, Instant::now());
-          }
-          true
-        };
-        inner.pool.put(page);
-        if !deliver_res {
+      Ok(meta) => {
+        let now = Instant::now();
+        returned.truncate(meta.len);
+        let mut alive =
+          deliver_session_udp_pkt(&inner, sid, map_idx, default_path_id, meta, returned, now);
+        if !alive {
           break;
         }
+        rx_buf.drain_after_first(link_rc.as_ref(), &inner.pool, |extra_page, extra_meta| {
+          if alive {
+            alive = deliver_session_udp_pkt(
+              &inner,
+              sid,
+              map_idx,
+              default_path_id,
+              extra_meta,
+              extra_page,
+              now,
+            );
+          } else {
+            inner.pool.put(extra_page);
+          }
+        });
         inner.wake();
+        if !alive {
+          break;
+        }
       }
-      Err(ref e) if e.is_would_block() => {
-        inner.pool.put(page);
-      }
-      Err(_) => {
-        inner.pool.put(page);
-        break;
+      Err(err) => {
+        inner.pool.put(returned);
+        if inner.stop.is_aborted() || is_fatal_rx_err(&err, false) {
+          break;
+        }
+        let retry_now = matches!(
+          err,
+          LinkError::Io(ref io_err)
+            if matches!(io_err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock)
+        );
+        if !retry_now {
+          let _ = select(
+            stop_fut.as_mut(),
+            select(sess_stop_fut.as_mut(), sleep(Duration::from_millis(1))),
+          )
+          .await;
+        }
       }
     }
   }

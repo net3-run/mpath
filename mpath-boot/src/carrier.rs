@@ -76,3 +76,66 @@ impl BootCarrier for ObfsCarrier {
     ObfsLink::new(QioLink::Tcp(link), self.key, self.dir_client)
   }
 }
+
+/// Authenticated and encrypted directional AES-256-GCM carrier with per-socket
+/// unique nonces and anti-replay protection, used for `msync` P2P/SSH data planes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AeadCarrier {
+  key: ObfsKey,
+  tx_key: [u8; 32],
+  rx_key: [u8; 32],
+  dir_client: bool,
+}
+
+impl AeadCarrier {
+  /// Client-side directional AES-256-GCM carrier (`tx = c2s_key`, `rx = s2c_key`).
+  #[must_use]
+  pub fn client(sid_uuid: [u8; 16], c2s_key: [u8; 32], s2c_key: [u8; 32]) -> Self {
+    Self {
+      key: ObfsKey::from_uuid(sid_uuid),
+      tx_key: c2s_key,
+      rx_key: s2c_key,
+      dir_client: true,
+    }
+  }
+
+  /// Server-side directional AES-256-GCM carrier (`tx = s2c_key`, `rx = c2s_key`).
+  #[must_use]
+  pub fn server(sid_uuid: [u8; 16], c2s_key: [u8; 32], s2c_key: [u8; 32]) -> Self {
+    Self {
+      key: ObfsKey::from_uuid(sid_uuid),
+      tx_key: s2c_key,
+      rx_key: c2s_key,
+      dir_client: false,
+    }
+  }
+}
+
+impl BootCarrier for AeadCarrier {
+  type Link = ObfsLink<QioLink, SlabPage>;
+  type Host = ObfsPunchHost;
+
+  fn make_host(&self) -> Self::Host {
+    ObfsPunchHost::new_aead256(self.key, self.tx_key, self.rx_key, self.dir_client)
+  }
+
+  fn wrap_udp(&self, link: QioUdpLink) -> Self::Link {
+    ObfsLink::new_aead256(
+      QioLink::Udp(link),
+      self.key,
+      self.tx_key,
+      self.rx_key,
+      self.dir_client,
+    )
+  }
+
+  fn wrap_tcp(&self, link: TcpLink) -> Self::Link {
+    ObfsLink::new_aead256(
+      QioLink::Tcp(link),
+      self.key,
+      self.tx_key,
+      self.rx_key,
+      self.dir_client,
+    )
+  }
+}

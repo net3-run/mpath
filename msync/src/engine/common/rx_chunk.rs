@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{rc::Rc, time::Instant};
 
 use bytes::Bytes;
 use ihash::HashSet;
@@ -6,10 +6,13 @@ use ihash::HashSet;
 use crate::{
   Error, Result,
   catalog::CatalogEntry,
-  chunk::FileChunkIndex,
-  engine::common::{EarlyDataFrame, MAX_EAGER_PUSH_BYTES, MAX_RX_PIPELINE, TransferCtx},
+  chunk::{ChunkMeta, FileChunkIndex, rc_chunk_li},
+  engine::common::{
+    DownloadChunks, EarlyDataFrame, MAX_EAGER_PUSH_BYTES, MAX_RX_PIPELINE, TransferCtx,
+  },
   model::Path as WillowPath,
-  pipeline::{ComputeOutput, ComputeTask, async_write_chunk},
+  pipeline::{ComputeOutput, ComputeTask, async_remove_optional, async_write_chunk},
+  slab::DECODE_LIMIT_MAX,
 };
 
 const MAX_EARLY_DATA_BYTES: usize = MAX_EAGER_PUSH_BYTES;
@@ -17,30 +20,62 @@ const MAX_EARLY_DATA_BYTES: usize = MAX_EAGER_PUSH_BYTES;
 impl TransferCtx {
   async fn submit_active_frame(
     &mut self,
-    path: &WillowPath,
+    file_id: u32,
     frame: EarlyDataFrame,
   ) -> Result<Option<u64>> {
-    let Some(active) = self.active_dl_map.get(path) else {
+    let Some(active) = self.active_dl_map.get_mut(&file_id) else {
       return Ok(None);
     };
-    let Some(meta) = active.chunk_li.get(frame.chunk_index as usize) else {
-      return Err(Error::Protocol);
+    let is_fresh = match &active.chunks {
+      DownloadChunks::Indexed {
+        chunk_li,
+        offset_li,
+        missing_idx_set,
+      } => {
+        let Some(meta) = chunk_li.get(frame.chunk_index as usize) else {
+          return Err(Error::Protocol);
+        };
+        let expect_off = offset_li
+          .get(frame.chunk_index as usize)
+          .copied()
+          .ok_or(Error::Protocol)?;
+        if expect_off != frame.offset
+          || meta.len != frame.raw_len
+          || meta.digest != frame.chunk_digest
+        {
+          return Err(Error::DigestMismatch);
+        }
+        missing_idx_set.contains(&frame.chunk_index)
+      }
+      DownloadChunks::FullStream {
+        received_idx_set, ..
+      } => {
+        if frame.raw_len == 0
+          || frame.raw_len as usize > DECODE_LIMIT_MAX
+          || frame
+            .offset
+            .checked_add(u64::from(frame.raw_len))
+            .is_none_or(|end| end > active.entry.payload_len)
+        {
+          return Err(Error::DigestMismatch);
+        }
+        !received_idx_set.contains(&frame.chunk_index)
+      }
     };
-    if meta.offset != frame.offset || meta.digest != frame.chunk_digest {
-      return Err(Error::DigestMismatch);
-    }
-    if !active.missing_idx_set.contains(&frame.chunk_index) {
+    if !is_fresh {
       return Ok(None);
     }
+    active.last_rx_at = Instant::now();
     let job_id = self.pool.next_id();
     self
       .pool
       .submit(ComputeTask::DecompressChunk {
         job_id,
         req_id: 0,
-        path: path.clone(),
+        file_id,
         chunk_index: frame.chunk_index,
         offset: frame.offset,
+        raw_len: frame.raw_len,
         expected_digest: frame.chunk_digest,
         comp_type: frame.comp_type,
         payload: frame.payload,
@@ -49,9 +84,9 @@ impl TransferCtx {
     Ok(Some(job_id))
   }
 
-  /// Discards any buffered early `DataFrame`s for `path` (e.g. empty or matched file).
-  pub fn discard_early_data_for_path(&mut self, path: &WillowPath) {
-    if let Some(frame_li) = self.early_data_map.remove(path) {
+  /// Discards any buffered early `DataFrame`s for `file_id`.
+  pub fn discard_early_data(&mut self, file_id: u32) {
+    if let Some(frame_li) = self.early_data_map.remove(&file_id) {
       for frame in frame_li {
         self.early_data_bytes = self.early_data_bytes.saturating_sub(frame.payload.len());
       }
@@ -59,66 +94,60 @@ impl TransferCtx {
   }
 
   /// Validates and enqueues an inbound `DataFrame` onto `ComputePool` for
-  /// concurrent multi-core decompression + BLAKE3 verification. Buffers early
-  /// chunks into `early_data_map` if they race ahead of `ManifestBatch`.
+  /// concurrent multi-core decompression + digest verification. Buffers early
+  /// chunks into `early_data_map` if they race ahead of `ManifestBatch` or `ChunkSig`.
   pub async fn submit_inbound_data_frame(
     &mut self,
-    path: &WillowPath,
-    chunk_index: u32,
-    offset: u64,
-    chunk_digest: [u8; 16],
-    comp_type: u8,
-    payload: Bytes,
+    file_id: u32,
+    frame: EarlyDataFrame,
   ) -> Result<Option<u64>> {
     self.counter.data_frame_cnt += 1;
-    self.counter.record_codec(comp_type, payload.len());
-    let frame = EarlyDataFrame {
-      chunk_index,
-      offset,
-      chunk_digest,
-      comp_type,
-      payload,
-    };
-    if !self.active_dl_map.contains_key(path) {
-      // Drop only frames whose chunk is already persisted on disk. Eager delta
-      // chunks for an outdated complete entry must still be buffered so they can
-      // be drained once the matching `ManifestBatch` opens the download.
-      if self.catalog.get(path).is_some_and(|e| {
-        !e.tombstone
-          && e.lengthy.is_complete()
-          && e
-            .chunk_li
-            .get(chunk_index as usize)
-            .is_some_and(|m| m.offset == offset && m.digest == chunk_digest)
-      }) {
-        return Ok(None);
+    self
+      .counter
+      .record_codec(frame.comp_type, frame.payload.len());
+    if !self.active_dl_map.contains_key(&file_id) {
+      // Drop only frames whose chunk is already persisted on disk for a
+      // complete entry. Outdated files await `ManifestBatch`/`ChunkSig`.
+      if let Some(path) = self
+        .remote_path_by_id(file_id)
+        .or_else(|| self.local_path_by_id(file_id))
+        && let Some(entry) = self.catalog.get(path)
+        && !entry.tombstone
+        && entry.lengthy.is_complete()
+        && let Some(meta) = entry.chunk_li.get(frame.chunk_index as usize)
+        && meta.len == frame.raw_len
+        && meta.digest == frame.chunk_digest
+      {
+        let expect_off: u64 = entry.chunk_li[..frame.chunk_index as usize]
+          .iter()
+          .map(|m| u64::from(m.len))
+          .sum();
+        if expect_off == frame.offset {
+          return Ok(None);
+        }
       }
       if self.early_data_bytes.saturating_add(frame.payload.len()) <= MAX_EARLY_DATA_BYTES {
         self.early_data_bytes = self.early_data_bytes.saturating_add(frame.payload.len());
-        self
-          .early_data_map
-          .entry(path.clone())
-          .or_default()
-          .push(frame);
+        self.early_data_map.entry(file_id).or_default().push(frame);
       }
       return Ok(None);
     }
-    self.submit_active_frame(path, frame).await
+    self.submit_active_frame(file_id, frame).await
   }
 
-  /// Drains any buffered early `DataFrame`s for `path` right after
-  /// `active_dl_map[path]` has been opened.
-  pub async fn drain_early_data_for_path(
+  /// Drains any buffered early `DataFrame`s for `file_id` right after
+  /// `active_dl_map[file_id]` has been opened.
+  pub async fn drain_early_data(
     &mut self,
-    path: &WillowPath,
+    file_id: u32,
     decompress_inflight: &mut HashSet<u64>,
   ) -> Result<()> {
-    let Some(frame_li) = self.early_data_map.remove(path) else {
+    let Some(frame_li) = self.early_data_map.remove(&file_id) else {
       return Ok(());
     };
     for frame in frame_li {
       self.early_data_bytes = self.early_data_bytes.saturating_sub(frame.payload.len());
-      if let Some(job_id) = self.submit_active_frame(path, frame).await? {
+      if let Some(job_id) = self.submit_active_frame(file_id, frame).await? {
         decompress_inflight.insert(job_id);
         if decompress_inflight.len() >= MAX_RX_PIPELINE {
           let _ = self
@@ -130,62 +159,139 @@ impl TransferCtx {
     Ok(())
   }
 
-  /// Applies a completed `DecompressChunk` output, deduplicating via
-  /// `missing_idx_set.remove(&chunk_index)` and finalizing only once empty.
+  /// Applies a completed `DecompressChunk` output, deduplicating by chunk index
+  /// and verifying the full-file BLAKE3 root before promotion.
   pub async fn finish_decompressed_chunk(
     &mut self,
-    path: WillowPath,
+    file_id: u32,
     chunk_index: u32,
     offset: u64,
+    raw_len: u32,
+    chunk_digest: [u8; 16],
     result: Result<Bytes>,
   ) -> Result<Option<WillowPath>> {
     let raw = result?;
-    let Some(active) = self.active_dl_map.get_mut(&path) else {
-      return Ok(None);
-    };
-    let Some(meta) = active.chunk_li.get(chunk_index as usize) else {
-      return Err(Error::Protocol);
-    };
-    if meta.offset != offset || raw.len() != meta.len as usize {
+    if raw.len() != raw_len as usize {
       return Err(Error::DigestMismatch);
     }
-    if !active.missing_idx_set.remove(&chunk_index) {
+    let Some(active) = self.active_dl_map.get_mut(&file_id) else {
+      return Ok(None);
+    };
+    let is_complete = match &mut active.chunks {
+      DownloadChunks::Indexed {
+        chunk_li,
+        offset_li,
+        missing_idx_set,
+      } => {
+        let Some(meta) = chunk_li.get(chunk_index as usize) else {
+          return Err(Error::Protocol);
+        };
+        let expect_off = offset_li
+          .get(chunk_index as usize)
+          .copied()
+          .ok_or(Error::Protocol)?;
+        if expect_off != offset || raw.len() != meta.len as usize {
+          return Err(Error::DigestMismatch);
+        }
+        if !missing_idx_set.remove(&chunk_index) {
+          return Ok(None);
+        }
+        missing_idx_set.is_empty()
+      }
+      DownloadChunks::FullStream {
+        received_idx_set,
+        received_byte_cnt,
+        received_meta_li,
+      } => {
+        if raw_len == 0
+          || offset
+            .checked_add(u64::from(raw_len))
+            .is_none_or(|end| end > active.entry.payload_len)
+        {
+          return Err(Error::DigestMismatch);
+        }
+        if !received_idx_set.insert(chunk_index) {
+          return Ok(None);
+        }
+        *received_byte_cnt = received_byte_cnt.saturating_add(u64::from(raw_len));
+        received_meta_li.push((chunk_index, raw_len, chunk_digest));
+        *received_byte_cnt >= active.entry.payload_len
+      }
+    };
+
+    active.last_rx_at = Instant::now();
+    async_write_chunk(&mut active.part_file, offset, raw).await?;
+    self.add_logical_progress(u64::from(raw_len));
+    if !is_complete {
       return Ok(None);
     }
-    async_write_chunk(&mut active.part_file, offset, raw).await?;
-    if active.missing_idx_set.is_empty() {
-      let Some(finished) = self.active_dl_map.remove(&path) else {
-        return Ok(None);
-      };
-      self.discard_early_data_for_path(&path);
-      let total_len = finished.entry.payload_len;
-      let digest = finished.entry.payload_digest;
-      self
-        .finalize_part(
-          finished.part_file,
-          &finished.part_path,
-          &finished.target_path,
-          finished.mtime_ns,
-        )
-        .await?;
-      self.catalog.put(CatalogEntry::live(
-        finished.entry,
-        total_len,
-        Rc::clone(&finished.chunk_li),
-      ));
-      self.baseline.set(finished.rel_path.clone(), digest);
-      self.cache.upsert(
-        finished.rel_path,
-        FileChunkIndex {
-          mtime_ns: finished.mtime_ns,
-          size: total_len,
-          root_digest: digest,
-          chunk_li: finished.chunk_li,
-        },
-      );
-      return Ok(Some(path));
-    }
-    Ok(None)
+
+    let Some(finished) = self.active_dl_map.remove(&file_id) else {
+      return Ok(None);
+    };
+    self.discard_early_data(file_id);
+    let total_len = finished.entry.payload_len;
+    let chunk_li = match finished.chunks {
+      DownloadChunks::Indexed { chunk_li, .. } => chunk_li,
+      DownloadChunks::FullStream {
+        received_byte_cnt,
+        mut received_meta_li,
+        ..
+      } => {
+        if received_byte_cnt != total_len {
+          let _ = async_remove_optional(&finished.part_path).await;
+          return Err(Error::DigestMismatch);
+        }
+        received_meta_li.sort_unstable_by_key(|(idx, ..)| *idx);
+        let mut chunk_vec = Vec::with_capacity(received_meta_li.len());
+        let mut sum = 0u64;
+        for (expect_idx, (idx, len, digest)) in received_meta_li.into_iter().enumerate() {
+          if idx as usize != expect_idx {
+            let _ = async_remove_optional(&finished.part_path).await;
+            return Err(Error::DigestMismatch);
+          }
+          sum = sum.saturating_add(u64::from(len));
+          chunk_vec.push(ChunkMeta { len, digest });
+        }
+        if sum != total_len {
+          let _ = async_remove_optional(&finished.part_path).await;
+          return Err(Error::DigestMismatch);
+        }
+        rc_chunk_li(chunk_vec)
+      }
+    };
+
+    let digest = finished.entry.payload_digest;
+    self
+      .finalize_part(
+        finished.part_file,
+        &finished.part_path,
+        &finished.target_path,
+        &finished.rel_path,
+        digest,
+        finished.mtime_ns,
+      )
+      .await?;
+
+    let done_path = finished.willow_path.clone();
+    self.catalog.put(CatalogEntry::live_with_avg(
+      finished.entry,
+      total_len,
+      finished.chunk_avg_len,
+      Rc::clone(&chunk_li),
+    ));
+    self.baseline.set(finished.rel_path.clone(), digest);
+    self.cache.upsert(
+      finished.rel_path,
+      FileChunkIndex {
+        mtime_ns: finished.mtime_ns,
+        size: total_len,
+        chunk_avg_len: finished.chunk_avg_len,
+        root_digest: digest,
+        chunk_li,
+      },
+    );
+    Ok(Some(done_path))
   }
 
   /// Drains pipelined `DecompressChunk` jobs from `inflight` down to
@@ -199,9 +305,11 @@ impl TransferCtx {
     while inflight.len() > target_len {
       let ComputeOutput::DecompressChunk {
         job_id,
-        path,
+        file_id,
         chunk_index,
         offset,
+        raw_len,
+        chunk_digest,
         result,
         ..
       } = self.pool.recv_any_in(inflight).await?
@@ -210,7 +318,7 @@ impl TransferCtx {
       };
       inflight.remove(&job_id);
       if let Some(done_path) = self
-        .finish_decompressed_chunk(path, chunk_index, offset, result)
+        .finish_decompressed_chunk(file_id, chunk_index, offset, raw_len, chunk_digest, result)
         .await?
       {
         completed_li.push(done_path);

@@ -33,6 +33,29 @@ pub trait OwnedBuf: Sized + 'static {
     self.capacity() >= cap
   }
 
+  /// Leading headroom currently reserved ahead of initialized payload bytes.
+  #[inline]
+  fn headroom(&self) -> usize {
+    0
+  }
+
+  /// Reserves `head` leading headroom bytes followed by `cap` writable payload bytes.
+  #[inline]
+  fn reserve_head(&mut self, _head: usize, _cap: usize) {}
+
+  /// Advances the front read cursor by `n` bytes without copying when supported.
+  #[inline]
+  fn advance(&mut self, n: usize) {
+    let len = self.len();
+    self.copy_within_front(n.min(len), len);
+  }
+
+  /// Reclaims `n` leading headroom bytes ahead of `as_slice()` in O(1) if available.
+  #[inline]
+  fn unadvance(&mut self, _n: usize) -> bool {
+    false
+  }
+
   /// Shifts `start..end` to offset `0` in-place and truncates to `end - start`.
   #[inline]
   fn copy_within_front(&mut self, start: usize, end: usize) {
@@ -101,6 +124,46 @@ impl OwnedBuf for Vec<u8> {
 /// avoid cross-thread synchronization on the hot path.
 pub trait AsyncLink<B: OwnedBuf> {
   fn meta(&self) -> &LinkMeta;
+
+  /// Required TX header headroom in bytes so callers can pre-reserve space before encoding.
+  #[inline]
+  fn tx_headroom(&self) -> usize {
+    0
+  }
+
+  /// Seals an encoded buffer in place once, reclaiming pre-reserved headroom if present.
+  #[inline]
+  fn seal_tx_buf(&self, _buf: &mut B) -> Result<()> {
+    Ok(())
+  }
+
+  /// Sends a buffer already prepared by [`Self::seal_tx_buf`].
+  fn send_prepared_to(&self, dst: &LinkAddr, buf: B) -> impl Future<Output = (Result<usize>, B)> {
+    self.send_to(dst, buf)
+  }
+
+  /// Non-blocking send of one buffer already prepared by [`Self::seal_tx_buf`].
+  #[inline]
+  fn try_send_prepared_to(&self, dst: &LinkAddr, buf: &[u8]) -> Option<Result<usize>> {
+    self.try_send_to(dst, buf)
+  }
+
+  /// Vectored GSO send of segments already prepared by [`Self::seal_tx_buf`].
+  #[inline]
+  fn try_send_prepared_gso(
+    &self,
+    dst: &LinkAddr,
+    seg_li: &[&[u8]],
+    seg_len: u16,
+  ) -> Option<Result<usize>> {
+    self.try_send_gso_vectored(dst, seg_li, seg_len)
+  }
+
+  /// Batch non-blocking `sendmmsg` send of buffers already prepared by [`Self::seal_tx_buf`].
+  #[inline]
+  fn try_send_prepared_mmsg(&self, dst: &LinkAddr, pkt_li: &[&[u8]]) -> Option<Result<usize>> {
+    self.try_send_mmsg(dst, pkt_li)
+  }
 
   /// Sends initialized bytes of `buf` to `dst`, returning `(result, buf)` so the
   /// caller immediately recycles `buf` back into its slab pool.

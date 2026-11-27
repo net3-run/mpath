@@ -13,10 +13,11 @@ use crate::{
   class::StreamClass,
   config::MpConfig,
   error::{Error, Result},
-  path::{INLINE_SKIP_LEN, LinkPath, PathState, SentBody},
+  path::{AckBatch, INLINE_SKIP_LEN, LinkPath, PathState, SentBody, UNSET_NS, rel_ns},
   stream::{Chunk, Stream},
   wire::{
-    CloseReason, DATA_HEAD_LEN, Frame, HEADER_LEN, PacketKind, PathProbe, SkipSeq, seq_ahead,
+    AckFrame, CloseReason, DATA_HEAD_LEN, Frame, HEADER_LEN, PacketKind, PathProbe, SkipSeq,
+    seq_ahead,
   },
 };
 
@@ -51,6 +52,27 @@ impl<F: FnMut(usize, &[u8]) -> usize> TxSink for ScratchSink<'_, F> {
   }
 }
 
+/// Reusable session-level scratch buffers eliminating hot-path stack clearing and heap allocations.
+pub(crate) struct SessionScratch {
+  pub ack1: AckFrame,
+  pub ack2: AckFrame,
+  pub batch: AckBatch,
+  pub fec_recovered: Vec<(u32, Bytes)>,
+  pub fec_scratch: Vec<u8>,
+}
+
+impl SessionScratch {
+  fn new() -> Self {
+    Self {
+      ack1: AckFrame::new(0, 0),
+      ack2: AckFrame::new(0, 0),
+      batch: AckBatch::default(),
+      fec_recovered: Vec::new(),
+      fec_scratch: Vec::new(),
+    }
+  }
+}
+
 /// Endpoint role; determines stream-id parity and handshake order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -72,7 +94,6 @@ pub enum SessionState {
 pub struct MpSession {
   pub cfg: MpConfig,
   role: Role,
-  /// `ts_us` base of the truncated microsecond clock.
   base: Instant,
   state: SessionState,
   conv: u32,
@@ -86,8 +107,10 @@ pub struct MpSession {
   known_peer_li: Vec<LinkAddr>,
   observed_addr: Option<LinkAddr>,
   stream_of: HashMap<u32, Stream>,
-  /// Active stream queues partitioned by `StreamClass as usize` for O(1) scheduling.
-  ready_tx_stream: [VecDeque<u32>; 3],
+  /// Dual-queue active streams partitioned by `StreamClass as usize` for O(1) HoL-free lookup.
+  ready_tx_ordered: [VecDeque<u32>; 3],
+  ready_tx_unordered: [VecDeque<u32>; 3],
+  ready_tx_prefer_unordered: [bool; 3],
   /// Sum of `Stream::pending_byte()` per `StreamClass` in O(1).
   pending_tx_byte_by_class: [u64; 3],
   /// Sum of `Stream::tx_queued_byte` across all streams in O(1).
@@ -117,6 +140,7 @@ pub struct MpSession {
   /// Application chunks delivered by the receive path.
   ready: VecDeque<Chunk>,
   scratch: Vec<u8>,
+  pub(crate) sc: SessionScratch,
   rate_byte: u64,
   rate_at: Instant,
   rate_bps: u64,
@@ -208,7 +232,9 @@ impl MpSession {
       known_peer_li: Vec::new(),
       observed_addr: None,
       stream_of: HashMap::new(),
-      ready_tx_stream: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+      ready_tx_ordered: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+      ready_tx_unordered: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+      ready_tx_prefer_unordered: [false; 3],
       pending_tx_byte_by_class: [0; 3],
       total_tx_queued_byte: 0,
       total_rx_buffered: 0,
@@ -228,6 +254,7 @@ impl MpSession {
       ready_dgram: VecDeque::new(),
       ready: VecDeque::new(),
       scratch: Vec::new(),
+      sc: SessionScratch::new(),
       rate_byte: 0,
       rate_at: now,
       rate_bps: 0,
@@ -281,6 +308,12 @@ impl MpSession {
   #[must_use]
   pub const fn peer_mtu(&self) -> u16 {
     self.peer_mtu
+  }
+
+  #[must_use]
+  #[inline]
+  pub(crate) fn rel_ns(&self, now: Instant) -> u64 {
+    rel_ns(self.base, now)
   }
 
   /// Marks expansion done, registers all peer-advertised ports on `base.ip`,
@@ -371,10 +404,10 @@ impl MpSession {
   }
 
   /// Queues a wire-seq retirement for reliable batched transmission.
-  pub(crate) fn queue_skip(&mut self, skip: SkipSeq, now: Instant) {
+  pub(crate) fn queue_skip(&mut self, skip: SkipSeq, now_ns: u64) {
     for path in &mut self.path_li {
       if path.slot == skip.slot {
-        path.mark_lost_retired(skip.seq, now);
+        path.mark_lost_retired(skip.seq, now_ns);
       }
     }
     if self.pending_skip.len() < PENDING_SKIP_CAP {
@@ -382,7 +415,6 @@ impl MpSession {
     }
   }
 
-  /// Most recent client external address observed and reported by the peer server.
   #[must_use]
   pub const fn observed_addr(&self) -> Option<LinkAddr> {
     self.observed_addr
@@ -401,13 +433,14 @@ impl MpSession {
     );
   }
 
-  /// Per-path payload budget: `min(path.mtu, peer_mtu)` minus frame & SkipSeq slack.
+  /// Per-path payload budget: `min(path.mtu, peer_mtu)` minus frame, SkipSeq, and optional FEC slack.
   #[must_use]
   pub(crate) fn path_payload_budget(&self, path_id: usize) -> usize {
+    let fec_reserve = if self.cfg.fec_parity_cnt > 0 { 28 } else { 0 };
     self.path_li.get(path_id).map_or(0, |p| {
       usize::from(p.mtu)
         .min(usize::from(self.peer_mtu()))
-        .saturating_sub(HEADER_LEN + DATA_HEAD_LEN + 1 + INLINE_SKIP_LEN)
+        .saturating_sub(HEADER_LEN + DATA_HEAD_LEN + 1 + INLINE_SKIP_LEN + fec_reserve)
     })
   }
 
@@ -421,9 +454,9 @@ impl MpSession {
   }
 
   /// Refills every path's control token bucket.
-  pub(crate) fn refill_ctl_all(&mut self, now: Instant) {
+  pub(crate) fn refill_ctl_all(&mut self, now_ns: u64) {
     for path in &mut self.path_li {
-      path.refill_ctl(&self.cfg, now);
+      path.refill_ctl(&self.cfg, now_ns);
     }
   }
 
@@ -439,21 +472,19 @@ impl MpSession {
     self.close_flush = false;
   }
 
-  pub(crate) fn clear_ack_due(&mut self, path_id: usize, now: Instant) {
+  pub(crate) fn clear_ack_due(&mut self, path_id: usize, now_ns: u64) {
     if let Some(path) = self.path_li.get_mut(path_id) {
       path.rcv.ack_due = false;
-      path.rcv.ack_from = None;
+      path.rcv.ack_from_ns = UNSET_NS;
       path.rcv.ack_eliciting_cnt = 0;
       path.rcv.ack_immediate = false;
       path.rcv.ooo_run = 0;
-      path.rcv.last_ack_at = Some(now);
+      path.rcv.last_ack_at_ns = now_ns.min(UNSET_NS - 1);
     }
   }
 
-  /// Clears pending ACK state and records whether the transmitted ACK reported holes
-  /// so redundant early-NACK wakeups do not fire until `una` or SACK state advances.
-  pub(crate) fn note_ack_sent(&mut self, path_id: usize, has_holes: bool, now: Instant) {
-    self.clear_ack_due(path_id, now);
+  pub(crate) fn note_ack_sent(&mut self, path_id: usize, has_holes: bool, now_ns: u64) {
+    self.clear_ack_due(path_id, now_ns);
     if let Some(path) = self.path_li.get_mut(path_id) {
       if has_holes {
         path.rcv.snack_una = Some(path.rcv.bm.una());
@@ -465,8 +496,6 @@ impl MpSession {
     }
   }
 
-  /// Effective ACK-frequency threshold for `path` (immediate for initial
-  /// 8 slow-start packets, every 2 through 32, then `ack_every_pkt`, scaled up at high BDP).
   #[must_use]
   pub(crate) fn ack_every_thresh(&self, path: &LinkPath) -> u16 {
     let base = self.cfg.ack_every_pkt.max(1);
@@ -481,13 +510,11 @@ impl MpSession {
     }
   }
 
-  /// Count of currently live (`Active` or `Standby`) paths.
   #[must_use]
   pub(crate) fn active_path_cnt(&self) -> usize {
     self.path_li.iter().filter(|p| p.state.is_live()).count()
   }
 
-  /// True when any path other than `exclude` is still live.
   #[must_use]
   pub(crate) fn has_other_live_path(&self, exclude: usize) -> bool {
     self
@@ -497,8 +524,6 @@ impl MpSession {
       .any(|(i, p)| i != exclude && p.state.is_live())
   }
 
-  /// Transitions a live path into `Draining` (no new data scheduled; retires to
-  /// `Closed` once in-flight packets finish draining).
   pub fn drain_path(&mut self, path_id: usize) {
     let Some(path) = self.path_li.get_mut(path_id) else {
       return;
@@ -513,7 +538,7 @@ impl MpSession {
     };
   }
 
-  fn drain_flight_to_rtx(&mut self, path_id: usize, now: Instant) {
+  fn drain_flight_to_rtx(&mut self, path_id: usize, now_ns: u64) {
     let Some(path) = self.path_li.get_mut(path_id) else {
       return;
     };
@@ -521,7 +546,7 @@ impl MpSession {
     let mut flight = mem::take(&mut path.flight);
     flight.drain_non_handshake(|seq, sent| {
       if sent.is_unreliable() {
-        self.queue_skip(SkipSeq { slot, seq }, now);
+        self.queue_skip(SkipSeq { slot, seq }, now_ns);
         return;
       }
       if sent.kind == PacketKind::Data {
@@ -545,9 +570,7 @@ impl MpSession {
     }
   }
 
-  /// Demotes a floor-MTU stalled path back to `Probe` so reactivation probes can
-  /// confirm recovery or retire it via `flush_activate`, draining flight first.
-  pub(crate) fn demote_path_to_probe(&mut self, path_id: usize, now: Instant) {
+  pub(crate) fn demote_path_to_probe(&mut self, path_id: usize, now_ns: u64) {
     let Some(path) = self.path_li.get_mut(path_id) else {
       return;
     };
@@ -556,14 +579,13 @@ impl MpSession {
     }
     path.state = PathState::Probe;
     path.activate_try_cnt = 0;
-    path.activate_at = Some(now);
+    path.activate_at_ns = now_ns.min(UNSET_NS - 1);
     path.pto_backoff = 0;
-    self.drain_flight_to_rtx(path_id, now);
+    self.drain_flight_to_rtx(path_id, now_ns);
   }
 
-  /// Closes `path_id` cleanly while preserving `path_li` indices, draining all
-  /// non-handshake in-flight packets into `rtx_li` for fast failover.
   pub fn on_path_lost(&mut self, path_id: usize, now: Instant) {
+    let now_ns = self.rel_ns(now);
     let Some(path) = self.path_li.get_mut(path_id) else {
       return;
     };
@@ -571,17 +593,14 @@ impl MpSession {
       return;
     }
     path.state = PathState::Closed;
-    path.activate_at = None;
+    path.activate_at_ns = UNSET_NS;
     path.probe_token = 0;
     path.lane[0].on_timeout(now);
     path.lane[1].on_timeout(now);
-    self.drain_flight_to_rtx(path_id, now);
+    path.rate_est.on_timeout(now_ns);
+    self.drain_flight_to_rtx(path_id, now_ns);
   }
 
-  /// Finds an existing path to migrate onto `src` when the peer's NAT mapping
-  /// changed port but kept the same IP. The path must share `link_idx` and the
-  /// wire slot carried by the datagram, so a new peer port on another path
-  /// slot registers as a fresh path instead of hijacking `path 0`.
   #[must_use]
   pub fn find_rebind_path(
     &self,
@@ -604,8 +623,6 @@ impl MpSession {
         return Some((path_id, path.remote));
       }
     }
-    // Single-path client: before the peer's first datagram records `peer_slot`,
-    // accept the sole path so a pre-data NAT rebind still migrates in place.
     if self.role != Role::Server && self.path_li.len() == 1 {
       let path = &self.path_li[0];
       if path.rcv.peer_slot.is_none() && same_peer(path) {
@@ -615,8 +632,6 @@ impl MpSession {
     None
   }
 
-  /// Migrates an existing path in place to `new_remote` (NAT rebinding), resetting
-  /// validation state and emitting a `PathProbe` + `ObservedAddr`.
   pub fn rebind_path(&mut self, path_id: usize, new_remote: LinkAddr, now: Instant) {
     let role = self.role;
     let token = getrandom::u64().unwrap_or(1) | 1;
@@ -647,7 +662,6 @@ impl MpSession {
     }
   }
 
-  /// Notifies non-reliable live paths of a kernel-observed ECN CE mark.
   pub fn on_ecn_ce(&mut self, path_id: usize, now: Instant) {
     let Some(path) = self.path_li.get_mut(path_id) else {
       return;
@@ -659,15 +673,13 @@ impl MpSession {
     path.lane[1].on_ecn_ce(now);
   }
 
-  /// Effective upward probe ceiling for `path` respecting address family and peer cap.
   #[must_use]
   pub(crate) fn path_mtu_ceiling(&self, path: &LinkPath) -> u16 {
     self.cfg.mtu_ceiling(path.ipv6).min(self.peer_mtu())
   }
 
-  /// Feeds a kernel `EMSGSIZE` rejection for `pkt_len` on `path_id` so PMTUD
-  /// shrinks `hi` in 0 RTT without waiting for the probe retry timer.
   pub fn on_path_emsgsize(&mut self, path_id: usize, pkt_len: usize, now: Instant) {
+    let now_ns = self.rel_ns(now);
     let Some(path) = self.path_li.get_mut(path_id) else {
       return;
     };
@@ -675,10 +687,9 @@ impl MpSession {
       return;
     }
     let failed = u16::try_from(pkt_len).unwrap_or(u16::MAX);
-    path.note_emsgsize(failed, now);
+    path.note_emsgsize(failed, now_ns);
   }
 
-  /// True when `stream_id` has no remaining queued or half-fragmented messages.
   #[must_use]
   pub(crate) fn stream_queue_empty(&self, stream_id: u32) -> bool {
     self
@@ -691,18 +702,14 @@ impl MpSession {
     self.last_ping = now;
   }
 
-  /// Releases peer-window credit of acked or lost bytes.
   pub(crate) fn credit_wnd(&mut self, byte: u64) {
     self.peer_wnd_used = self.peer_wnd_used.saturating_sub(byte);
   }
 
-  /// Charges the peer-advertised window with bytes just sent.
   pub(crate) fn charge_wnd(&mut self, byte: u64) {
     self.peer_wnd_used = self.peer_wnd_used.saturating_add(byte);
   }
 
-  /// True when the `Smooth` lane holds data and stayed silent past its
-  /// anti-starvation floor.
   pub(crate) fn smooth_starved(&self, now: Instant) -> bool {
     self.has_pending(StreamClass::Smooth)
       && now.saturating_duration_since(self.last_smooth_tx) >= self.cfg.smooth_floor
@@ -712,26 +719,22 @@ impl MpSession {
     self.last_smooth_tx = now;
   }
 
-  /// Receiver-side application delivery rate of the last window, bps.
   #[must_use]
   pub const fn recv_rate_bps(&self) -> u64 {
     self.rate_bps
   }
 
-  /// Sum of per-path max-filtered delivery rates, bps.
   #[must_use]
   pub fn delivery_rate_bps(&self) -> u64 {
     self.path_li.iter().map(|p| p.sensor.bw_bps()).sum()
   }
 
-  /// Timestamp of the last accepted datagram received on this session.
   #[must_use]
   #[inline]
   pub const fn last_recv_at(&self) -> Instant {
     self.last_recv
   }
 
-  /// Largest application datagram payload currently fitting the tightest live path.
   #[must_use]
   pub fn max_datagram_payload(&self) -> usize {
     let min_mtu = self
@@ -744,7 +747,6 @@ impl MpSession {
     min_mtu.saturating_sub(HEADER_LEN + 3)
   }
 
-  /// Queues an unreliable low-latency datagram; drops the oldest queued entry if full.
   pub fn queue_datagram(&mut self, data: Bytes) -> Result<()> {
     if self.is_closed() {
       return Err(Error::Closed(self.close_reason()));
@@ -759,7 +761,6 @@ impl MpSession {
     Ok(())
   }
 
-  /// Pops the next delivered unreliable datagram, if any.
   pub fn poll_datagram(&mut self) -> Option<Bytes> {
     self.ready_dgram.pop_front()
   }
@@ -771,29 +772,22 @@ impl MpSession {
     self.ready_dgram.push_back(data);
   }
 
-  /// Updates an active path's remote endpoint directly (e.g. after client IP roaming).
   pub fn update_path_remote(&mut self, path_id: usize, new_remote: LinkAddr, now: Instant) {
     self.rebind_path(path_id, new_remote, now);
   }
 
-  /// Applies one incoming datagram received on `path_id`.
   pub fn on_datagram(&mut self, path_id: usize, data: &[u8], now: Instant) -> Result<usize> {
     rx::on_datagram(self, path_id, data, None, now)
   }
 
-  /// Zero-copy receive path slicing `DataFrame` payloads straight out of an owned `Bytes` datagram.
   pub fn on_datagram_bytes(&mut self, path_id: usize, data: Bytes, now: Instant) -> Result<usize> {
     rx::on_datagram(self, path_id, &data, Some(&data), now)
   }
 
-  /// Emits every schedulable datagram directly into caller-owned buffers via [`TxSink`];
-  /// returns the datagram count committed.
   pub fn poll_transmit_into(&mut self, now: Instant, sink: &mut impl TxSink) -> usize {
     tx::poll_transmit(self, now, sink)
   }
 
-  /// Emits every schedulable datagram through `out(path_id, bytes)`; returns
-  /// the datagram count handed out.
   pub fn poll_transmit(
     &mut self,
     now: Instant,
@@ -809,14 +803,11 @@ impl MpSession {
     n
   }
 
-  /// Next deadline worth waking for, or `None` when fully idle.
   #[must_use]
   pub fn next_timer(&self, now: Instant) -> Option<Instant> {
     tx_sched::next_timer(self, now)
   }
 
-  /// Switches the congestion engine family of every non-reliable path and
-  /// remembers the override for paths added later.
   pub fn set_congestion_mode(&mut self, mode: CongestionMode, now: Instant) {
     self.cc_mode = Some(mode);
     for path in &mut self.path_li {
@@ -828,8 +819,6 @@ impl MpSession {
     }
   }
 
-  /// Starts a graceful shutdown; `poll_transmit` flushes one `Close` per
-  /// active path.
   pub fn close(&mut self, reason: CloseReason, now: Instant) {
     if self.is_closed() {
       return;
@@ -839,22 +828,20 @@ impl MpSession {
     let _ = now;
   }
 
-  /// True while `Close` frames still need flushing.
   #[must_use]
   pub const fn close_pending(&self) -> bool {
     self.close_flush
   }
 
-  /// True while queued stream payloads, FINs, retransmissions, or in-flight data packets remain.
   #[must_use]
   pub fn has_tx_backlog(&self) -> bool {
     !self.rtx_li.is_empty()
       || !self.pending_skip.is_empty()
-      || self.ready_tx_stream.iter().any(|q| !q.is_empty())
+      || self.ready_tx_ordered.iter().any(|q| !q.is_empty())
+      || self.ready_tx_unordered.iter().any(|q| !q.is_empty())
       || self.path_li.iter().any(|p| p.flight.has_data())
   }
 
-  /// Truncated microsecond monotonic timestamp of `now`.
   pub(crate) fn ts_us(&self, now: Instant) -> u32 {
     let us = now.saturating_duration_since(self.base).as_micros() as u64;
     (us & 0xFFFF_FFFF) as u32

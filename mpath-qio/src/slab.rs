@@ -11,23 +11,26 @@ pub const SLAB_CAP: usize = SizeClass::K2.block_size();
 /// Maximum pre-warmed pages touched at pool creation.
 const POOL_PREALLOC_MAX: usize = 256;
 
-/// Reusable datagram page owned cleanly across `qio` completion submissions.
+/// Reusable datagram page with an O(1) front headroom cursor so obfuscation/framing
+/// prepends and strips headers without `memmove`.
 #[derive(Debug)]
-#[repr(transparent)]
 pub struct SlabPage {
   buf: PooledBuf,
+  head: usize,
 }
 
 impl SlabPage {
-  /// Resets the initialized length to zero without releasing the arena block.
+  /// Resets the cursor and initialized length to zero without releasing the arena block.
   #[inline]
   pub fn clear(&mut self) {
+    self.head = 0;
     self.buf.clear();
   }
 
   /// Replaces the initialized contents with `src`, reusing the backing block.
   #[inline]
   pub fn copy_from(&mut self, src: &[u8]) {
+    self.head = 0;
     let n = src.len();
     let cap = self.buf.cap();
     assert!(
@@ -43,122 +46,165 @@ impl SlabPage {
     }
   }
 
-  /// Clamps initialized bytes to `len` when `len < self.len()`.
+  /// Clamps visible initialized bytes above `head` to `len`.
   #[inline]
   pub fn truncate(&mut self, len: usize) {
-    self.buf.truncate(len);
+    self.buf.truncate(self.head.saturating_add(len));
   }
 
-  /// Initialized slice currently held in this page.
+  /// Initialized slice currently held in this page starting at `head`.
   #[must_use]
   #[inline]
   pub fn as_slice(&self) -> &[u8] {
-    self.buf.as_slice()
+    let raw = self.buf.as_slice();
+    &raw[self.head.min(raw.len())..]
   }
 
-  /// Mutable view over the initialized bytes in this page.
+  /// Mutable view over the initialized bytes in this page starting at `head`.
   #[must_use]
   #[inline]
   pub fn as_mut_slice(&mut self) -> &mut [u8] {
-    self.buf.as_mut_slice()
+    let raw = self.buf.as_mut_slice();
+    let off = self.head.min(raw.len());
+    &mut raw[off..]
   }
 
-  /// Exposes `min(len, cap)` writable bytes in this block.
+  /// Exposes `min(head + len, cap) - head` writable bytes while preserving `head`.
   /// On Linux (`MAP_ANON` / `MADV_DONTNEED`) OS-mapped arena pages are guaranteed valid;
   /// on other targets or under Miri, the exposed tail is zero-initialized.
   #[inline]
   pub fn prepare_len(&mut self, len: usize) {
-    let clamped = len.min(self.buf.cap());
+    let target = self.head.saturating_add(len).min(self.buf.cap());
     #[cfg(not(all(target_os = "linux", not(miri))))]
     {
       let old = self.buf.len();
-      if clamped > old {
-        IoBufMut::as_uninit(&mut self.buf)[old..clamped].fill(MaybeUninit::new(0));
+      if target > old {
+        IoBufMut::as_uninit(&mut self.buf)[old..target].fill(MaybeUninit::new(0));
       }
     }
     // SAFETY: On Linux non-Miri builds, `qio::buf::BufPool` backs arenas with
     // `MAP_ANON` / `MADV_DONTNEED` whose bytes are always OS-initialized; on other
     // targets and Miri, any extended tail was zero-filled above.
-    unsafe { self.buf.set_len(clamped) };
+    unsafe { self.buf.set_len(target) };
   }
 
-  /// Ensures `capacity()` writable bytes for direct non-blocking `recvfrom`/`recvmmsg`.
+  /// Ensures `capacity()` writable bytes from offset `0` for direct non-blocking `recvfrom`/`recvmmsg`.
   #[inline]
   pub fn prepare_for_rx(&mut self) {
+    self.head = 0;
     self.prepare_len(self.buf.cap());
   }
 
-  /// Current initialized byte count.
+  /// Reserves `head` leading bytes for zero-copy encapsulation and exposes `payload_cap` bytes after it.
+  #[inline]
+  pub fn reserve_head(&mut self, head: usize, payload_cap: usize) {
+    self.head = 0;
+    self.prepare_len(head.saturating_add(payload_cap));
+    self.head = head.min(self.buf.len());
+  }
+
+  /// Advances the front read cursor by `n` bytes in O(1) without copying.
+  #[inline]
+  pub fn advance(&mut self, n: usize) {
+    self.head = self.head.saturating_add(n).min(self.buf.len());
+  }
+
+  /// Reclaims `n` leading headroom bytes ahead of `as_slice()` in O(1).
+  #[inline]
+  pub fn unadvance(&mut self, n: usize) -> bool {
+    if self.head >= n {
+      self.head -= n;
+      true
+    } else {
+      false
+    }
+  }
+
+  /// Current visible initialized byte count.
   #[must_use]
   #[inline]
   pub fn len(&self) -> usize {
-    self.buf.len()
+    self.buf.len().saturating_sub(self.head)
   }
 
-  /// True when zero initialized bytes are present.
+  /// True when zero initialized bytes are present past `head`.
   #[must_use]
   #[inline]
   pub fn is_empty(&self) -> bool {
-    self.buf.is_empty()
+    self.len() == 0
   }
 
-  /// Allocated capacity of the underlying block.
+  /// Remaining allocated capacity after `head`.
   #[must_use]
   #[inline]
   pub fn capacity(&self) -> usize {
-    self.buf.cap()
+    self.buf.cap().saturating_sub(self.head)
   }
 }
 
 // SAFETY: `buf` owns an arena block whose mapping address stays stable while the
-// buffer or its raw token is alive; `as_init`, `into_raw`, and `from_raw` defer directly
-// to `qio::buf::PooledBuf`.
+// buffer or its raw token is alive; `into_raw` offsets `ptr` by `head` inside the
+// initialized prefix and stores `head` inside `Raw` so `from_raw` restores identically.
 unsafe impl IoBuf for SlabPage {
-  type Raw = <PooledBuf as IoBuf>::Raw;
+  type Raw = (<PooledBuf as IoBuf>::Raw, usize);
 
   #[inline]
   fn as_init(&self) -> &[u8] {
-    self.buf.as_init()
+    self.as_slice()
   }
 
   #[inline]
   fn into_raw(self) -> (Self::Raw, *const u8, usize) {
-    IoBuf::into_raw(self.buf)
+    let head = self.head;
+    let (raw, ptr, total_len) = IoBuf::into_raw(self.buf);
+    let clamped = head.min(total_len);
+    // SAFETY: `clamped <= total_len` stays inside the initialized `PooledBuf` slice.
+    let shifted = unsafe { ptr.add(clamped) };
+    ((raw, clamped), shifted, total_len - clamped)
   }
 
   #[inline]
-  unsafe fn from_raw(raw: Self::Raw) -> Self {
+  unsafe fn from_raw((raw, head): Self::Raw) -> Self {
     Self {
       // SAFETY: the caller passes one un-restored token produced by `into_raw` / `into_raw_mut`.
       buf: unsafe { <PooledBuf as IoBuf>::from_raw(raw) },
+      head,
     }
   }
 }
 
-// SAFETY: forwards `set_len` to `PooledBuf`, which upholds the same invariant.
+// SAFETY: forwards `self.head + len` to `PooledBuf`, which upholds the same invariant.
 unsafe impl SetLen for SlabPage {
   #[inline]
   unsafe fn set_len(&mut self, len: usize) {
-    // SAFETY: `PooledBuf` owns `cap()` bytes and the caller guarantees initialization below `len`.
-    unsafe { SetLen::set_len(&mut self.buf, len) };
+    let total = self.head.saturating_add(len);
+    // SAFETY: `PooledBuf` owns `cap()` bytes and the caller guarantees initialization below `self.head + len`.
+    unsafe { SetLen::set_len(&mut self.buf, total) };
   }
 }
 
-// SAFETY: forwards `as_uninit`, `buf_cap`, and `into_raw_mut` directly to `PooledBuf`.
+// SAFETY: exposes writable suffix `[head..cap]` of the stable `PooledBuf` arena block.
 unsafe impl IoBufMut for SlabPage {
   #[inline]
   fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
-    IoBufMut::as_uninit(&mut self.buf)
+    let uninit = IoBufMut::as_uninit(&mut self.buf);
+    let off = self.head.min(uninit.len());
+    &mut uninit[off..]
   }
 
   #[inline]
   fn buf_cap(&self) -> usize {
-    self.buf.buf_cap()
+    self.buf.buf_cap().saturating_sub(self.head)
   }
 
   #[inline]
   fn into_raw_mut(self) -> (Self::Raw, *mut u8, usize) {
-    IoBufMut::into_raw_mut(self.buf)
+    let head = self.head;
+    let (raw, ptr, total_cap) = IoBufMut::into_raw_mut(self.buf);
+    let clamped = head.min(total_cap);
+    // SAFETY: `clamped <= total_cap` stays within the writable arena block.
+    let shifted = unsafe { ptr.add(clamped) };
+    ((raw, clamped), shifted, total_cap - clamped)
   }
 }
 
@@ -193,16 +239,40 @@ impl OwnedBuf for SlabPage {
     SlabPage::capacity(self)
   }
 
-  /// The backing block already holds `capacity()` bytes, so no growth is needed.
+  /// The backing block already holds `capacity()` bytes after `head`.
   #[inline]
   fn ensure_cap(&mut self, cap: usize) -> bool {
     self.capacity() >= cap
   }
 
   #[inline]
+  fn headroom(&self) -> usize {
+    self.head
+  }
+
+  #[inline]
+  fn reserve_head(&mut self, head: usize, cap: usize) {
+    SlabPage::reserve_head(self, head, cap);
+  }
+
+  #[inline]
+  fn advance(&mut self, n: usize) {
+    SlabPage::advance(self, n);
+  }
+
+  #[inline]
+  fn unadvance(&mut self, n: usize) -> bool {
+    SlabPage::unadvance(self, n)
+  }
+
+  #[inline]
   fn prepend(&mut self, prefix: &[u8]) {
-    let old_len = self.len();
     let p_len = prefix.len();
+    if self.unadvance(p_len) {
+      self.as_mut_slice()[..p_len].copy_from_slice(prefix);
+      return;
+    }
+    let old_len = self.len();
     let new_len = old_len
       .checked_add(p_len)
       .expect("SlabPage prepend length overflow");
@@ -211,13 +281,18 @@ impl OwnedBuf for SlabPage {
       "SlabPage prepend ({new_len}) exceeds capacity ({})",
       self.capacity()
     );
+    let head = self.head;
     let uninit = IoBufMut::as_uninit(&mut self.buf);
-    uninit.copy_within(0..old_len, p_len);
-    // SAFETY: `p_len + old_len <= self.capacity() == uninit.len()` was asserted
-    // above, `prefix` does not overlap `self.buf`, and `p_len..new_len` was shifted above.
+    uninit.copy_within(head..head + old_len, head + p_len);
+    // SAFETY: `p_len + old_len <= self.capacity()` was asserted above,
+    // `prefix` does not overlap `self.buf`, and existing bytes shifted right above.
     unsafe {
-      ptr::copy_nonoverlapping(prefix.as_ptr(), uninit.as_mut_ptr().cast::<u8>(), p_len);
-      self.buf.set_len(new_len);
+      ptr::copy_nonoverlapping(
+        prefix.as_ptr(),
+        uninit[head..].as_mut_ptr().cast::<u8>(),
+        p_len,
+      );
+      self.buf.set_len(head + new_len);
     }
   }
 }
@@ -256,6 +331,7 @@ impl LocalSlabPool {
   pub fn take(&self) -> SlabPage {
     SlabPage {
       buf: self.pool.alloc(SizeClass::K2),
+      head: 0,
     }
   }
 
@@ -268,6 +344,7 @@ impl LocalSlabPool {
     } else {
       SizeClass::for_size(cap).map(|class| SlabPage {
         buf: self.pool.alloc(class),
+        head: 0,
       })
     }
   }

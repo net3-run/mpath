@@ -1,15 +1,197 @@
+use aes_gcm::{
+  Aes128Gcm, Aes256Gcm,
+  aead::{AeadInOut, KeyInit, Nonce, Tag},
+};
 use ihash::seed::{hash32, hash64, stream};
 
 use crate::error::{Error, Result};
 
-/// Fixed 20-byte obfuscation header: `wire_sid(8) | nonce(8) | tag(4)`.
+/// Fixed 20-byte obfuscation header (`ihash` mode): `wire_sid(8) | nonce(8) | tag(4)`.
 pub const OBFS_HDR_LEN: usize = 20;
+/// Fixed 32-byte authenticated encryption header (AEAD mode): `wire_sid(8) | nonce(8) | gcm_tag(16)`.
+pub const OBFS_AEAD_HDR_LEN: usize = 32;
+/// Bit width of the per-sender sequence counter inside the 63-bit counter space.
+pub const SENDER_SEQ_BITS: u32 = 40;
+/// Mask extracting the lower 40-bit per-sender packet sequence number.
+pub const SENDER_SEQ_MASK: u64 = (1u64 << SENDER_SEQ_BITS) - 1;
 
 const DOMAIN_SID: u64 = 0x7575_685F_7369_6431;
 const DOMAIN_TAG: u64 = 0x7575_685F_7461_6731;
 const DOMAIN_SALT: u64 = 0x7575_685F_7361_6C31;
 const DOMAIN_MASK: u64 = 0x7575_685F_6D73_6B31;
 const DIR_SERVER_BIT: u64 = 1u64 << 63;
+const REPLAY_CTR_MASK: u64 = !DIR_SERVER_BIT;
+const MAX_REPLAY_SENDER_CNT: usize = 16;
+
+/// Packet protection mode offered by [`crate::ObfsLink`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ObfsMode {
+  /// Ultra-fast keyed `ihash` stream + 32-bit integrity tag (20B header).
+  #[default]
+  Ihash,
+  /// Single-pass hardware AES-128-GCM AEAD over payload with 16-byte header AAD (32B header).
+  Aes128Gcm,
+  /// Directional AES-256-GCM AEAD over payload with 16-byte header AAD (32B header).
+  Aes256Gcm,
+}
+
+/// RFC 6479 64-bit sliding anti-replay bitmap for monotonic `63`-bit counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayWindow {
+  max_ctr: u64,
+  bitmap: u64,
+  init: bool,
+}
+
+impl ReplayWindow {
+  #[must_use]
+  pub const fn new() -> Self {
+    Self {
+      max_ctr: 0,
+      bitmap: 0,
+      init: false,
+    }
+  }
+
+  /// Accepts `ctr` only if strictly fresh within `[max_ctr - 63, ...]`, updating the bitmap.
+  #[inline]
+  pub const fn check_and_accept(&mut self, ctr: u64) -> bool {
+    let ctr = ctr & REPLAY_CTR_MASK;
+    if !self.init {
+      self.init = true;
+      self.max_ctr = ctr;
+      self.bitmap = 1;
+      return true;
+    }
+    if ctr > self.max_ctr {
+      let shift = ctr - self.max_ctr;
+      self.bitmap = if shift >= 64 {
+        1
+      } else {
+        (self.bitmap << shift) | 1
+      };
+      self.max_ctr = ctr;
+      true
+    } else {
+      let diff = self.max_ctr - ctr;
+      if diff >= 64 {
+        return false;
+      }
+      let bit = 1u64 << diff;
+      if (self.bitmap & bit) != 0 {
+        return false;
+      }
+      self.bitmap |= bit;
+      true
+    }
+  }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ReplaySlot {
+  sender_id: u32,
+  last_tick: u64,
+  win: ReplayWindow,
+}
+
+/// Multi-sender sliding anti-replay table tracking up to 16 concurrent sender slots
+/// (`23`-bit `sender_id` in bits `[62..40]` and `40`-bit sequence in `[39..0]`)
+/// with LRU eviction so active paths are never displaced by stale probes.
+#[derive(Clone, Debug)]
+pub struct ReplayTable {
+  slot_li: [Option<ReplaySlot>; MAX_REPLAY_SENDER_CNT],
+  tick: u64,
+}
+
+impl Default for ReplayTable {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl ReplayTable {
+  #[must_use]
+  pub const fn new() -> Self {
+    Self {
+      slot_li: [None; MAX_REPLAY_SENDER_CNT],
+      tick: 0,
+    }
+  }
+
+  /// Accepts `ctr` only if strictly fresh inside the matching `sender_id` window.
+  #[inline]
+  pub fn check_and_accept(&mut self, ctr: u64) -> bool {
+    let masked = ctr & REPLAY_CTR_MASK;
+    let sender_id = (masked >> SENDER_SEQ_BITS) as u32;
+    let seq = masked & SENDER_SEQ_MASK;
+    self.tick = self.tick.wrapping_add(1);
+
+    let mut target_idx = 0usize;
+    let mut oldest_tick = u64::MAX;
+    let mut empty_idx = None;
+    for (idx, slot_opt) in self.slot_li.iter_mut().enumerate() {
+      match slot_opt {
+        Some(slot) if slot.sender_id == sender_id => {
+          slot.last_tick = self.tick;
+          return slot.win.check_and_accept(seq);
+        }
+        Some(slot) if empty_idx.is_none() && slot.last_tick < oldest_tick => {
+          oldest_tick = slot.last_tick;
+          target_idx = idx;
+        }
+        Some(_) => {}
+        None if empty_idx.is_none() => empty_idx = Some(idx),
+        None => {}
+      }
+    }
+
+    let insert_idx = empty_idx.unwrap_or(target_idx);
+    let mut win = ReplayWindow::new();
+    let ok = win.check_and_accept(seq);
+    self.slot_li[insert_idx] = Some(ReplaySlot {
+      sender_id,
+      last_tick: self.tick,
+      win,
+    });
+    ok
+  }
+}
+
+pub(crate) trait ReplayChecker {
+  fn check_and_accept(&mut self, ctr: u64) -> bool;
+}
+
+impl ReplayChecker for ReplayWindow {
+  #[inline]
+  fn check_and_accept(&mut self, ctr: u64) -> bool {
+    Self::check_and_accept(self, ctr)
+  }
+}
+
+impl ReplayChecker for ReplayTable {
+  #[inline]
+  fn check_and_accept(&mut self, ctr: u64) -> bool {
+    Self::check_and_accept(self, ctr)
+  }
+}
+
+#[inline]
+const fn aead_nonce12(nonce_le: &[u8; 8]) -> [u8; 12] {
+  [
+    0,
+    0,
+    0,
+    0,
+    nonce_le[0],
+    nonce_le[1],
+    nonce_le[2],
+    nonce_le[3],
+    nonce_le[4],
+    nonce_le[5],
+    nonce_le[6],
+    nonce_le[7],
+  ]
+}
 
 /// Per-session obfuscation key derived from a 16-byte UUID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +215,12 @@ impl ObfsKey {
       tag_seed,
       nonce_salt,
     }
+  }
+
+  /// Builds a cached `Aes128Gcm` cipher from this key's 16-byte UUID.
+  #[must_use]
+  pub fn aead_cipher(&self) -> Aes128Gcm {
+    Aes128Gcm::new((&self.uuid).into())
   }
 
   /// Raw 16-byte UUID backing this key.
@@ -64,7 +252,32 @@ impl ObfsKey {
   #[inline]
   const fn make_nonce(&self, dir_client: bool, ctr: u64) -> u64 {
     let dir_bit = if dir_client { 0 } else { DIR_SERVER_BIT };
-    dir_bit | ((ctr ^ self.nonce_salt) & !DIR_SERVER_BIT)
+    dir_bit | ((ctr ^ self.nonce_salt) & REPLAY_CTR_MASK)
+  }
+
+  #[inline]
+  const fn parse_nonce(&self, nonce: u64) -> (bool, u64) {
+    let from_client = (nonce & DIR_SERVER_BIT) == 0;
+    let ctr = (nonce ^ self.nonce_salt) & REPLAY_CTR_MASK;
+    (from_client, ctr)
+  }
+
+  /// Extracts `(from_client, counter)` from a verified packet's 8-byte wire nonce.
+  #[must_use]
+  #[inline]
+  pub fn extract_nonce_ctr(&self, pkt: &[u8]) -> Option<(bool, u64)> {
+    let raw: [u8; 8] = pkt.get(8..16)?.try_into().ok()?;
+    Some(self.parse_nonce(u64::from_le_bytes(raw)))
+  }
+
+  #[inline]
+  fn write_wire_prefix(&self, dir_client: bool, ctr: u64, prefix: &mut [u8]) -> (u64, [u8; 8]) {
+    let nonce = self.make_nonce(dir_client, ctr);
+    let nonce_le = nonce.to_le_bytes();
+    let wire_sid = (self.sid ^ hash64(&nonce_le, DOMAIN_MASK)).to_le_bytes();
+    prefix[..8].copy_from_slice(&wire_sid);
+    prefix[8..16].copy_from_slice(&nonce_le);
+    (nonce, nonce_le)
   }
 
   /// Seals plaintext located at `buf[OBFS_HDR_LEN..OBFS_HDR_LEN + payload_len]` in place,
@@ -83,17 +296,12 @@ impl ObfsKey {
     if buf.len() < total {
       return Err(Error::BufferTooSmall);
     }
-    let nonce = self.make_nonce(dir_client, ctr);
-    let nonce_le = nonce.to_le_bytes();
-    let wire_sid = (self.sid ^ hash64(&nonce_le, DOMAIN_MASK)).to_le_bytes();
-
     let (hdr, body) = buf[..total].split_at_mut(OBFS_HDR_LEN);
+    let (nonce, _) = self.write_wire_prefix(dir_client, ctr, hdr);
     if !body.is_empty() {
       stream(&self.uuid, nonce).xor_keystream(body);
     }
     let tag = hash32(body, self.tag_seed ^ nonce).to_le_bytes();
-    hdr[..8].copy_from_slice(&wire_sid);
-    hdr[8..16].copy_from_slice(&nonce_le);
     hdr[16..20].copy_from_slice(&tag);
     Ok(total)
   }
@@ -117,11 +325,96 @@ impl ObfsKey {
     self.seal_in_place(dir_client, ctr, out, payload.len())
   }
 
+  /// Single-pass AES-128-GCM seal in place over `buf[OBFS_AEAD_HDR_LEN..OBFS_AEAD_HDR_LEN + payload_len]`.
+  #[inline]
+  pub fn seal_aead_in_place(
+    &self,
+    cipher: &Aes128Gcm,
+    dir_client: bool,
+    ctr: u64,
+    buf: &mut [u8],
+    payload_len: usize,
+  ) -> Result<usize> {
+    self.seal_gcm_in_place(cipher, dir_client, ctr, buf, payload_len)
+  }
+
+  /// Single-pass AES-256-GCM seal in place over `buf[OBFS_AEAD_HDR_LEN..OBFS_AEAD_HDR_LEN + payload_len]`.
+  #[inline]
+  pub fn seal_aead256_in_place(
+    &self,
+    cipher: &Aes256Gcm,
+    dir_client: bool,
+    ctr: u64,
+    buf: &mut [u8],
+    payload_len: usize,
+  ) -> Result<usize> {
+    self.seal_gcm_in_place(cipher, dir_client, ctr, buf, payload_len)
+  }
+
+  #[inline]
+  fn seal_gcm_in_place<C: AeadInOut>(
+    &self,
+    cipher: &C,
+    dir_client: bool,
+    ctr: u64,
+    buf: &mut [u8],
+    payload_len: usize,
+  ) -> Result<usize>
+  where
+    for<'k> &'k Nonce<C>: From<&'k [u8; 12]>,
+  {
+    let total = OBFS_AEAD_HDR_LEN
+      .checked_add(payload_len)
+      .ok_or(Error::BufferTooSmall)?;
+    if buf.len() < total {
+      return Err(Error::BufferTooSmall);
+    }
+    let (hdr, body) = buf[..total].split_at_mut(OBFS_AEAD_HDR_LEN);
+    let (_, nonce_le) = self.write_wire_prefix(dir_client, ctr, hdr);
+    let gcm_nonce = aead_nonce12(&nonce_le);
+    let tag = cipher
+      .encrypt_inout_detached((&gcm_nonce).into(), &hdr[..16], body.into())
+      .map_err(|_| Error::BadTag)?;
+    hdr[16..32].copy_from_slice(tag.as_slice());
+    Ok(total)
+  }
+
   /// Verifies session id + integrity tag and de-obfuscates `pkt` in place,
   /// returning the plaintext payload slice `&mut pkt[OBFS_HDR_LEN..]`.
   #[inline]
   pub fn open_in_place<'a>(&self, pkt: &'a mut [u8]) -> Result<&'a mut [u8]> {
-    if pkt.len() < OBFS_HDR_LEN {
+    self.open_in_place_inner(pkt, None::<(bool, &mut ReplayWindow)>)
+  }
+
+  /// Verifies session id, direction bit, tag, and 64-bit sliding replay window before decrypting.
+  #[inline]
+  pub fn open_in_place_checked<'a>(
+    &self,
+    pkt: &'a mut [u8],
+    expect_client: bool,
+    replay: &mut ReplayWindow,
+  ) -> Result<&'a mut [u8]> {
+    self.open_in_place_inner(pkt, Some((expect_client, replay)))
+  }
+
+  /// Verifies session id, direction bit, tag, and multi-sender replay table before decrypting.
+  #[inline]
+  pub(crate) fn open_in_place_with_guard<'a, G: ReplayChecker>(
+    &self,
+    pkt: &'a mut [u8],
+    guard: Option<(bool, &mut G)>,
+  ) -> Result<&'a mut [u8]> {
+    self.open_in_place_inner(pkt, guard)
+  }
+
+  #[inline]
+  fn verify_sid_and_dir(
+    &self,
+    pkt: &[u8],
+    hdr_len: usize,
+    expect_client: Option<bool>,
+  ) -> Result<([u8; 8], u64)> {
+    if pkt.len() < hdr_len {
       return Err(Error::Truncated);
     }
     let wire_sid = u64::from_le_bytes(pkt[..8].try_into().map_err(|_| Error::Truncated)?);
@@ -131,14 +424,87 @@ impl ObfsKey {
     if sid != self.sid {
       return Err(Error::BadSession);
     }
+    if let Some(ec) = expect_client {
+      let (from_client, _) = self.parse_nonce(nonce);
+      if from_client != ec {
+        return Err(Error::BadSession);
+      }
+    }
+    Ok((nonce_le, nonce))
+  }
+
+  #[inline]
+  fn open_in_place_inner<'a, G: ReplayChecker>(
+    &self,
+    pkt: &'a mut [u8],
+    guard: Option<(bool, &mut G)>,
+  ) -> Result<&'a mut [u8]> {
+    let (_, nonce) =
+      self.verify_sid_and_dir(pkt, OBFS_HDR_LEN, guard.as_ref().map(|(ec, _)| *ec))?;
     let tag = u32::from_le_bytes(pkt[16..20].try_into().map_err(|_| Error::Truncated)?);
     let body = &mut pkt[OBFS_HDR_LEN..];
     let expected = hash32(body, self.tag_seed ^ nonce);
     if tag != expected {
       return Err(Error::BadTag);
     }
+    if let Some((_, replay)) = guard {
+      let (_, ctr) = self.parse_nonce(nonce);
+      if !replay.check_and_accept(ctr) {
+        return Err(Error::Replay);
+      }
+    }
     if !body.is_empty() {
       stream(&self.uuid, nonce).xor_keystream(body);
+    }
+    Ok(body)
+  }
+
+  /// Single-pass AES-128-GCM verification + decryption in place, returning `&mut pkt[OBFS_AEAD_HDR_LEN..]`.
+  #[inline]
+  pub fn open_aead_in_place<'a>(
+    &self,
+    cipher: &Aes128Gcm,
+    pkt: &'a mut [u8],
+    guard: Option<(bool, &mut ReplayWindow)>,
+  ) -> Result<&'a mut [u8]> {
+    self.open_gcm_in_place(cipher, pkt, guard)
+  }
+
+  /// Single-pass AES-256-GCM verification + decryption in place with multi-sender anti-replay.
+  #[inline]
+  pub fn open_aead256_in_place<'a>(
+    &self,
+    cipher: &Aes256Gcm,
+    pkt: &'a mut [u8],
+    guard: Option<(bool, &mut ReplayTable)>,
+  ) -> Result<&'a mut [u8]> {
+    self.open_gcm_in_place(cipher, pkt, guard)
+  }
+
+  #[inline]
+  pub(crate) fn open_gcm_in_place<'a, C: AeadInOut, G: ReplayChecker>(
+    &self,
+    cipher: &C,
+    pkt: &'a mut [u8],
+    guard: Option<(bool, &mut G)>,
+  ) -> Result<&'a mut [u8]>
+  where
+    for<'k> &'k Nonce<C>: From<&'k [u8; 12]>,
+    for<'k> &'k Tag<C>: From<&'k [u8; 16]>,
+  {
+    let (nonce_le, nonce) =
+      self.verify_sid_and_dir(pkt, OBFS_AEAD_HDR_LEN, guard.as_ref().map(|(ec, _)| *ec))?;
+    let (hdr, body) = pkt.split_at_mut(OBFS_AEAD_HDR_LEN);
+    let tag: [u8; 16] = hdr[16..32].try_into().map_err(|_| Error::Truncated)?;
+    let gcm_nonce = aead_nonce12(&nonce_le);
+    cipher
+      .decrypt_inout_detached((&gcm_nonce).into(), &hdr[..16], body.into(), (&tag).into())
+      .map_err(|_| Error::BadTag)?;
+    if let Some((_, replay)) = guard {
+      let (_, ctr) = self.parse_nonce(nonce);
+      if !replay.check_and_accept(ctr) {
+        return Err(Error::Replay);
+      }
     }
     Ok(body)
   }

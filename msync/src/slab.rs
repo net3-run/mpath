@@ -1,12 +1,15 @@
-use std::time::Instant;
+use std::{cell::RefCell, time::Instant};
 
 use autozstd::{
-  Adaptive, Choice, ContentBucket, DEFAULT_MAX_WINDOW_LOG, EncodeOpt, Error as AutozstdError,
-  Level, NetSignal, Type, classify, decode_payload_limit, encode_owned_opt,
+  Adaptive, Choice, ContentBucket, DEFAULT_MAX_WINDOW_LOG, Error as AutozstdError, Level,
+  NetSignal, Type, classify, decode_payload_limit,
 };
 use bytes::Bytes;
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, varint,
+};
+use mzstd::{
+  CompressionParams, Compressor as MzCompressor, EncoderConfig, FrameFormat, Level as ZLevel,
 };
 
 use crate::{
@@ -236,6 +239,91 @@ pub(crate) struct CompressTelemetry {
   pub elapsed_ns: u64,
 }
 
+const MAGICLESS_CFG: EncoderConfig = EncoderConfig::new().with_format(FrameFormat::Magicless);
+const SLACK: usize = 16;
+const SCRATCH_RETAIN_MAX: usize = 4 * 1024 * 1024;
+const WLOG_MIN: u32 = 10;
+const WLOG_MAX: u32 = 27;
+
+#[inline]
+fn bucket_window_log(data_len: usize, max_window_log: u32) -> u32 {
+  let bucket = if data_len <= 256 * 1024 {
+    18
+  } else if data_len <= 1024 * 1024 {
+    20
+  } else {
+    21
+  };
+  bucket.min(max_window_log.clamp(WLOG_MIN, WLOG_MAX))
+}
+
+/// Reusable per-worker Zstd compressor and scratch buffer avoiding `autozstd`
+/// double `classify()` calls, per-chunk `windowLog` churn, and `shrink_to_fit`.
+pub(crate) struct WorkerCodec {
+  enc: Option<MzCompressor>,
+  scratch: Vec<u8>,
+}
+
+impl WorkerCodec {
+  pub(crate) const fn new() -> Self {
+    Self {
+      enc: None,
+      scratch: Vec::new(),
+    }
+  }
+
+  pub(crate) fn compress_raw(
+    &mut self,
+    data: Vec<u8>,
+    level: Level,
+    max_window_log: u32,
+  ) -> (Type, Vec<u8>) {
+    if data.len() > isize::MAX as usize - SLACK - 1 {
+      return (Type::Raw, data);
+    }
+    let Ok(zlevel) = ZLevel::try_from(level.get()) else {
+      return (Type::Raw, data);
+    };
+    let wlog = bucket_window_log(data.len(), max_window_log);
+    let cfg = MAGICLESS_CFG
+      .with_level(zlevel)
+      .with_params(CompressionParams::default().with_window_log(wlog));
+
+    let compressor = match self.enc {
+      Some(ref mut c) => {
+        if *c.config() != cfg && c.reconfigure(cfg).is_err() {
+          return (Type::Raw, data);
+        }
+        c
+      }
+      None => match MzCompressor::new(cfg) {
+        Ok(c) => self.enc.insert(c),
+        Err(_) => return (Type::Raw, data),
+      },
+    };
+
+    let limit = data.len().saturating_add(SLACK);
+    if self.scratch.len() < limit {
+      self.scratch.resize(limit, 0);
+    }
+    let res = match compressor.compress_to_slice(&data, &mut self.scratch[..limit]) {
+      Ok(written) if written < data.len() && written <= limit => {
+        (Type::Zstd, self.scratch[..written].to_vec())
+      }
+      _ => (Type::Raw, data),
+    };
+    if self.scratch.len() > SCRATCH_RETAIN_MAX {
+      self.scratch.truncate(SCRATCH_RETAIN_MAX);
+      self.scratch.shrink_to(SCRATCH_RETAIN_MAX);
+    }
+    res
+  }
+}
+
+thread_local! {
+  static LOCAL_CODEC: RefCell<WorkerCodec> = const { RefCell::new(WorkerCodec::new()) };
+}
+
 /// Core 0 precomputed compression policy dispatched with each worker task.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CompressPlan {
@@ -247,16 +335,23 @@ pub(crate) enum CompressPlan {
   },
 }
 
-/// Stateless worker compression helper executing a Core 0 [`CompressPlan`].
+/// Stateless worker compression helper executing a Core 0 [`CompressPlan`]
+/// with a single `classify()` pass and zero per-chunk Zstd re-allocation.
 pub(crate) fn compress_owned_with_plan(
   data: Vec<u8>,
   plan: CompressPlan,
+  codec: &mut WorkerCodec,
 ) -> ((Type, Vec<u8>), Option<CompressTelemetry>) {
   match plan {
     CompressPlan::Disabled => ((Type::Raw, data), None),
     CompressPlan::Fixed(level) => {
-      let opt = EncodeOpt::new(level).with_max_window_log(DEFAULT_MAX_WINDOW_LOG);
-      (encode_owned_opt(data, opt).into_parts(), None)
+      if classify(&data) == ContentBucket::Incompressible {
+        return ((Type::Raw, data), None);
+      }
+      (
+        codec.compress_raw(data, level, DEFAULT_MAX_WINDOW_LOG),
+        None,
+      )
     }
     CompressPlan::Adaptive {
       choice_li,
@@ -271,8 +366,7 @@ pub(crate) fn compress_owned_with_plan(
         return ((Type::Raw, data), None);
       };
       let start = (raw_len >= MIN_TIMED_LEN).then(Instant::now);
-      let opt = EncodeOpt::new(level).with_max_window_log(max_window_log);
-      let (kind, out) = encode_owned_opt(data, opt).into_parts();
+      let (kind, out) = codec.compress_raw(data, level, max_window_log);
       let telemetry = if kind == Type::Zstd
         && let Some(t0) = start
       {
@@ -362,20 +456,23 @@ impl Compressor {
       return (Type::Raw, data);
     }
     if let Some(level) = self.fixed_level {
-      return encode_owned_opt(
-        data,
-        EncodeOpt::new(level).with_max_window_log(sig.max_window_log),
-      )
-      .into_parts();
+      if classify(&data) == ContentBucket::Incompressible {
+        return (Type::Raw, data);
+      }
+      return LOCAL_CODEC
+        .with_borrow_mut(|codec| codec.compress_raw(data, level, sig.max_window_log));
     }
     let choice_li = self.adaptive.plan_buckets(data.len(), sig);
-    let (out, tel_opt) = compress_owned_with_plan(
-      data,
-      CompressPlan::Adaptive {
-        choice_li,
-        max_window_log: sig.max_window_log,
-      },
-    );
+    let (out, tel_opt) = LOCAL_CODEC.with_borrow_mut(|codec| {
+      compress_owned_with_plan(
+        data,
+        CompressPlan::Adaptive {
+          choice_li,
+          max_window_log: sig.max_window_log,
+        },
+        codec,
+      )
+    });
     if let Some(tel) = tel_opt {
       self.adaptive.observe_bucket(
         tel.level,

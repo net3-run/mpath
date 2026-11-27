@@ -32,6 +32,53 @@ impl AsyncLink<SlabPage> for QioLink {
     }
   }
 
+  fn tx_headroom(&self) -> usize {
+    match self {
+      Self::Udp(link) => link.tx_headroom(),
+      Self::Tcp(link) => <TcpLink as AsyncLink<SlabPage>>::tx_headroom(link),
+    }
+  }
+
+  fn seal_tx_buf(&self, buf: &mut SlabPage) -> LinkResult<()> {
+    match self {
+      Self::Udp(link) => link.seal_tx_buf(buf),
+      Self::Tcp(link) => <TcpLink as AsyncLink<SlabPage>>::seal_tx_buf(link, buf),
+    }
+  }
+
+  async fn send_prepared_to(&self, dst: &LinkAddr, buf: SlabPage) -> (LinkResult<usize>, SlabPage) {
+    match self {
+      Self::Udp(link) => link.send_prepared_to(dst, buf).await,
+      Self::Tcp(link) => link.send_prepared_to(dst, buf).await,
+    }
+  }
+
+  fn try_send_prepared_to(&self, dst: &LinkAddr, buf: &[u8]) -> Option<LinkResult<usize>> {
+    match self {
+      Self::Udp(link) => link.try_send_prepared_to(dst, buf),
+      Self::Tcp(_) => None,
+    }
+  }
+
+  fn try_send_prepared_gso(
+    &self,
+    dst: &LinkAddr,
+    seg_li: &[&[u8]],
+    seg_len: u16,
+  ) -> Option<LinkResult<usize>> {
+    match self {
+      Self::Udp(link) => link.try_send_prepared_gso(dst, seg_li, seg_len),
+      Self::Tcp(_) => None,
+    }
+  }
+
+  fn try_send_prepared_mmsg(&self, dst: &LinkAddr, pkt_li: &[&[u8]]) -> Option<LinkResult<usize>> {
+    match self {
+      Self::Udp(link) => link.try_send_prepared_mmsg(dst, pkt_li),
+      Self::Tcp(_) => None,
+    }
+  }
+
   async fn send_to(&self, dst: &LinkAddr, buf: SlabPage) -> (LinkResult<usize>, SlabPage) {
     match self {
       Self::Udp(link) => link.send_to(dst, buf).await,
@@ -205,12 +252,19 @@ impl PunchHost for QioPunchHost {
   }
 }
 
-/// Zero-encryption `ihash` obfuscated [`PunchHost`] reusing [`QioPunchHost`],
-/// enabling every `mpath-punch` strategy (`Cone`, `SymToCone`, `BothEasySym`, `TcpPuncher`)
+#[derive(Clone, Copy)]
+enum ObfsHostMode {
+  Ihash,
+  Aes256Gcm { tx_key: [u8; 32], rx_key: [u8; 32] },
+}
+
+/// Obfuscated / AEAD [`PunchHost`] reusing [`QioPunchHost`], enabling every
+/// `mpath-punch` strategy (`Cone`, `SymToCone`, `BothEasySym`, `TcpPuncher`)
 /// to run transparently over [`ObfsLink`].
 pub struct ObfsPunchHost {
   inner: QioPunchHost,
   key: ObfsKey,
+  mode: ObfsHostMode,
   dir_client: bool,
 }
 
@@ -220,7 +274,28 @@ impl ObfsPunchHost {
     Self {
       inner: QioPunchHost::new(),
       key,
+      mode: ObfsHostMode::Ihash,
       dir_client,
+    }
+  }
+
+  /// Creates an AES-256-GCM AEAD host using directional 256-bit keys and anti-replay.
+  #[must_use]
+  pub fn new_aead256(key: ObfsKey, tx_key: [u8; 32], rx_key: [u8; 32], dir_client: bool) -> Self {
+    Self {
+      inner: QioPunchHost::new(),
+      key,
+      mode: ObfsHostMode::Aes256Gcm { tx_key, rx_key },
+      dir_client,
+    }
+  }
+
+  fn wrap(&self, link: QioLink) -> ObfsLink<QioLink, SlabPage> {
+    match self.mode {
+      ObfsHostMode::Ihash => ObfsLink::new(link, self.key, self.dir_client),
+      ObfsHostMode::Aes256Gcm { tx_key, rx_key } => {
+        ObfsLink::new_aead256(link, self.key, tx_key, rx_key, self.dir_client)
+      }
     }
   }
 }
@@ -239,16 +314,12 @@ impl PunchHost for ObfsPunchHost {
 
   async fn bind_udp(&self, local: &LinkAddr) -> PunchResult<Self::Link> {
     let link = self.inner.bind_udp(local).await?;
-    Ok(ObfsLink::new(link, self.key, self.dir_client))
+    Ok(self.wrap(link))
   }
 
   async fn bind_udp_pool(&self, local: &LinkAddr, cnt: usize) -> PunchResult<Vec<Self::Link>> {
     let li = self.inner.bind_udp_pool(local, cnt).await?;
-    Ok(
-      li.into_iter()
-        .map(|link| ObfsLink::new(link, self.key, self.dir_client))
-        .collect(),
-    )
+    Ok(li.into_iter().map(|link| self.wrap(link)).collect())
   }
 
   async fn tcp_sim_open(
@@ -258,7 +329,7 @@ impl PunchHost for ObfsPunchHost {
     dur: Duration,
   ) -> PunchResult<Self::Link> {
     let link = self.inner.tcp_sim_open(local, remote, dur).await?;
-    Ok(ObfsLink::new(link, self.key, self.dir_client))
+    Ok(self.wrap(link))
   }
 
   async fn sleep(&self, dur: Duration) {

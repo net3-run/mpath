@@ -1,6 +1,6 @@
 # Issue 026: 热路径剖面优化、`bbb-term` 滚动渲染与并发 SSH/STUN 启动
 
-状态：Todo
+状态：Done
 优先级：P0
 依赖：`025`
 
@@ -28,6 +28,11 @@
 3. **SSH 控制面与双栈 STUN 并发建联**
    - `mpath-boot/src/pool.rs` 新增 `inject_peer_hint_into_prepared` 供 SSH 获悉 `peer_ip` 后零开销注入路径提示（含 loopback 快路径），并在 `mpath-boot/tests/boot.rs` 添加单元测试。
    - `bbb/src/client.rs` 与 `msync/src/bootstrap.rs` 在发出 SSH 建联/握手前并发启动 `prepare_dual_stack_punch`。
+
+## 实测结果（AFTER vs BEFORE）
+
+- `detect_scroll_up` 预哈希方案在 `bbb_bench` 实测中导致 `diff_us`（`22.45 -> 48.70 us`）与 `render_ansi_us` 退化（整行扫描无法在首列失配时短路），已按实测结果回退为短路切片比对并保留 `row_has_non_blank` 守卫与 Mosh 风格全屏滚动序列。
+- `local`（AMD RYZEN AI MAX+ 395）`vt_parse`：`794.09 us`（`355.48 MiB/s`）提升至 `603.3 us`（`467.9 MiB/s`，`+31.6%`）；`n1`（Linux ARM64）提升至 `166.9 MiB/s`（`+32.2%`）；新增 `m2`（macOS Apple M2 Max）实机通过 7 crate `rs.test` 并完成 9 机 `bbb_bench` 全员 `parity` 校验与发布部署。
 
 ## 验收标准
 

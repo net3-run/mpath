@@ -1,6 +1,5 @@
 use std::{
-  array,
-  cell::{Cell, RefCell, RefMut},
+  cell::{Cell, Ref, RefCell, RefMut},
   collections::VecDeque,
   io::ErrorKind,
   mem,
@@ -11,19 +10,15 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use ihash::HashMap;
-#[cfg(unix)]
-use libc::{EBADF, EMSGSIZE};
 use mpath_core::{
   Chunk, Error, MpSession, Role, SessionState, SessionStats, TxSink,
   wire::{CloseReason, Header, PacketKind},
 };
-use mpath_link::{
-  AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkKind, Result as LinkResult, RxMeta,
-};
+use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, RxMeta};
 use mpath_punch::PunchedPath;
 use qio::{
   Either,
-  chan::{OneshotTx, TryRecvErr, TrySendErr},
+  chan::{TryRecvErr, TrySendErr},
   select, spawn_local,
   sync::{AbortSource, Notify},
   time::{sleep, timeout_at},
@@ -31,65 +26,46 @@ use qio::{
 };
 
 use super::{
-  shard::{CmdRx, DgramTx, ShardCmd, SigRx},
+  pump::{
+    RX_ARENA_CAP, RxDrainBuf, TxProgress, flush_queue_async, flush_queue_sync, is_fatal_rx_err,
+  },
+  shard::{CloseTx, CmdRx, DgramTx, ShardCmd, SigRx},
   slab::{LocalSlabPool, SlabPage},
 };
 
-/// Reactor tick cap so command channels stay responsive without busy spin.
-const TICK_MAX: Duration = Duration::from_millis(50);
 /// Sub-ms sleep floor when `next_timer` sits in the past yet nothing could be emitted.
 const SPIN_FLOOR: Duration = Duration::from_micros(150);
 /// Maximum consecutive non-yielding burst rounds before yielding to sibling tasks.
 const BURST_ROUND_MAX: u16 = 4;
-/// Pages preallocated per reactor `LocalSlabPool`.
-pub(super) const SLAB_PREALLOC: usize = 64;
-/// Payload buffer cap for `UDP_GRO` batched socket receives (64 KiB).
-const GRO_RX_CAP: usize = 65_536;
-#[cfg(windows)]
-const WSAEMSGSIZE: i32 = 10040;
-/// Contiguous arena chunk capacity for zero-copy inbound `PacketKind::Data` slicing.
-pub(super) const RX_ARENA_CAP: usize = 256 * 1024;
-/// Max non-blocking UDP datagrams drained per RX completion wakeup.
-const RX_DRAIN_MAX: usize = 64;
-/// Batch size for non-blocking `recvmmsg` / `sendmmsg` calls (matches `qio_udp::BATCH_CAP`).
-const RX_MMSG_BATCH: usize = 64;
-/// Bounded `recvmmsg` batch when `UDP_GRO` uses 64 KiB pages (8 * 64 KiB = 512 KiB per socket).
-const GRO_MMSG_BATCH: usize = 8;
-const TX_MMSG_BATCH: usize = 64;
-/// Max UDP segments packed into a single Linux `UDP_SEGMENT` GSO send.
-const GSO_SEG_MAX: usize = 44;
-/// Total payload ceiling per GSO batch (matches Linux 64 KiB `UDP_SEGMENT` limit).
-const GSO_BYTE_MAX: usize = 64_000;
-/// Minimum datagram payload eligible for GSO coalescing.
-const GSO_SEG_MIN: usize = 64;
 /// Grace period to flush already-queued outbound data when all shard handles drop.
 const DISCONNECT_DRAIN_MAX: Duration = Duration::from_secs(1);
 /// Minimum interval between unchanged state snapshots published to callers.
 const PUB_INTERVAL: Duration = Duration::from_millis(20);
 
-/// Outcome of one non-blocking transmit drain pass.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TxProgress {
-  /// Every queued page was accepted by the carrier.
-  Drained,
-  /// The carrier cannot make progress without waiting.
-  Blocked,
-  /// The carrier reported an unrecoverable send error.
-  Fatal,
-}
-
-struct SlabTxSink<'a> {
+struct SlabTxSink<'a, L: AsyncLink<SlabPage>> {
   pool: &'a LocalSlabPool,
   bucket_li: RefMut<'a, Vec<VecDeque<SlabPage>>>,
+  link_li: Ref<'a, Vec<Rc<L>>>,
+  bind_li: Ref<'a, Vec<(usize, LinkAddr)>>,
   staged: Option<SlabPage>,
   did_tx: bool,
 }
 
-impl TxSink for SlabTxSink<'_> {
+impl<L: AsyncLink<SlabPage>> SlabTxSink<'_, L> {
   #[inline]
-  fn acquire(&mut self, _path_id: usize, cap: usize) -> Option<&mut [u8]> {
-    let mut page = self.pool.take_for(cap)?;
-    page.prepare_len(cap);
+  fn link_for(&self, path_id: usize) -> Option<&L> {
+    let &(link_idx, _) = self.bind_li.get(path_id)?;
+    self.link_li.get(link_idx).map(Rc::as_ref)
+  }
+}
+
+impl<L: AsyncLink<SlabPage>> TxSink for SlabTxSink<'_, L> {
+  #[inline]
+  fn acquire(&mut self, path_id: usize, cap: usize) -> Option<&mut [u8]> {
+    let headroom = self.link_for(path_id).map_or(0, AsyncLink::tx_headroom);
+    let total_cap = headroom.checked_add(cap)?;
+    let mut page = self.pool.take_for(total_cap)?;
+    page.reserve_head(headroom, cap);
     self.staged = Some(page);
     self.staged.as_mut().map(SlabPage::as_mut_slice)
   }
@@ -100,6 +76,14 @@ impl TxSink for SlabTxSink<'_> {
       return false;
     };
     page.truncate(len);
+    let Some(link) = self.link_for(path_id) else {
+      self.pool.put(page);
+      return false;
+    };
+    if link.seal_tx_buf(&mut page).is_err() {
+      self.pool.put(page);
+      return false;
+    }
     if self.bucket_li.len() <= path_id {
       self.bucket_li.resize_with(path_id + 1, VecDeque::new);
     }
@@ -110,60 +94,10 @@ impl TxSink for SlabTxSink<'_> {
 
   #[inline]
   fn abort(&mut self, _path_id: usize) {
-    self.staged = None;
-  }
-}
-
-/// True only when a socket error means the link/fd is permanently dead;
-/// transient ICMP errors (`ECONNREFUSED`, `EMSGSIZE`, `EHOSTUNREACH`,
-/// `EAGAIN`, `EINTR`) must never tear down an RX loop.
-fn is_fatal_rx_err(err: &LinkError, is_reliable: bool) -> bool {
-  match err {
-    LinkError::Closed => true,
-    LinkError::MsgTooLarge { .. } if is_reliable => true,
-    LinkError::Io(io_err) => {
-      #[cfg(unix)]
-      let bad_fd = io_err.raw_os_error() == Some(EBADF);
-      #[cfg(not(unix))]
-      let bad_fd = false;
-      io_err.kind() == ErrorKind::BrokenPipe || bad_fd
+    if let Some(page) = self.staged.take() {
+      self.pool.put(page);
     }
-    _ => false,
   }
-}
-
-#[inline]
-fn is_emsgsize_err(err: &LinkError) -> bool {
-  match err {
-    LinkError::MsgTooLarge { .. } => true,
-    LinkError::Io(io_err) => {
-      #[cfg(unix)]
-      {
-        io_err.raw_os_error() == Some(EMSGSIZE)
-      }
-      #[cfg(windows)]
-      {
-        io_err.raw_os_error() == Some(WSAEMSGSIZE)
-      }
-      #[cfg(not(any(unix, windows)))]
-      {
-        let _ = io_err;
-        false
-      }
-    }
-    _ => false,
-  }
-}
-
-fn is_fatal_tx_err(err: &LinkError) -> bool {
-  matches!(
-    err,
-    LinkError::Closed
-      | LinkError::Unsupported
-      | LinkError::Addr
-      | LinkError::SegLen
-      | LinkError::Config
-  )
 }
 
 /// One inbound datagram (or GRO-coalesced run) waiting for the driver.
@@ -195,7 +129,7 @@ impl ConnView {
     }
   }
 
-  pub fn publish(&self, session: &MpSession) {
+  pub fn publish(&self, session: &MpSession) -> bool {
     self.conv.set(session.conv());
     self.last_recv_at.set(session.last_recv_at());
     let next_state = match session.state() {
@@ -204,10 +138,13 @@ impl ConnView {
       SessionState::Closed(_) => 2,
     };
     self.state.set(next_state);
-    self.stats.replace(session.stats());
+    let stats = session.stats();
+    let busy = stats.send_queue > 0 || stats.inflight > 0 || stats.buffered > 0;
+    self.stats.replace(stats);
     if next_state != 0 {
       self.state_notify.notify_waiter_li();
     }
+    busy
   }
 
   pub fn state(&self) -> u8 {
@@ -231,7 +168,8 @@ pub(crate) struct Core<L: AsyncLink<SlabPage>> {
   pub tx_close_deadline: Cell<Option<Instant>>,
   pub last_pub: Cell<Instant>,
   pub last_pub_state: Cell<u8>,
-  pub close_waiter_li: RefCell<Vec<OneshotTx<()>>>,
+  pub last_pub_busy: Cell<bool>,
+  pub close_tx: RefCell<Option<CloseTx>>,
   pub link_li: RefCell<Vec<Rc<L>>>,
   /// Path id -> `(link_idx, remote)`; mirrored for the transmit pump.
   pub bind_li: RefCell<Vec<(usize, LinkAddr)>>,
@@ -241,8 +179,10 @@ pub(crate) struct Core<L: AsyncLink<SlabPage>> {
   pub pending_chunk: RefCell<Option<Chunk>>,
   pub chunk_tx: super::shard::ChunkTx,
   pub dgram_tx: DgramTx,
-  pub cmd_rx: CmdRx,
+  pub cmd_rx: RefCell<Option<CmdRx>>,
   pub local_notify: Notify,
+  pub rx_live: Cell<usize>,
+  pub rx_done: Notify,
   pub view: Rc<ConnView>,
 }
 
@@ -374,8 +314,12 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
     if self.disconnected_deadline.get().is_some() {
       return;
     }
+    let rx_borrow = self.cmd_rx.borrow();
+    let Some(cmd_rx) = rx_borrow.as_ref() else {
+      return;
+    };
     loop {
-      match self.cmd_rx.try_recv() {
+      match cmd_rx.try_recv() {
         Ok(ShardCmd::Send { stream, data, fin }) => {
           if let Err((Error::WindowFull, returned)) = self.enqueue_send(stream, data, fin) {
             self
@@ -402,8 +346,7 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
           let id = self.session.borrow_mut().open_stream(class, ordered);
           let _ = reply.send(id);
         }
-        Ok(ShardCmd::Close { reply }) => {
-          self.close_waiter_li.borrow_mut().push(reply);
+        Ok(ShardCmd::Close) => {
           self.session.borrow_mut().close(CloseReason::Normal, now);
         }
         Err(TryRecvErr::Empty) => return,
@@ -493,163 +436,6 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
     }
   }
 
-  /// Attempts one Linux `UDP_SEGMENT` coalesced send from the front of `queue`.
-  fn try_flush_gso(&self, link: &L, remote: LinkAddr, queue: &mut VecDeque<SlabPage>) -> bool {
-    let seg_cap = GSO_SEG_MAX.min(usize::from(link.meta().gso_max_seg));
-    if !link.gso_enabled() || seg_cap < 2 || queue.len() < 2 {
-      return false;
-    }
-    let seg_len = queue.front().map_or(0, SlabPage::len);
-    if !(GSO_SEG_MIN..=usize::from(u16::MAX)).contains(&seg_len) {
-      return false;
-    }
-    let mut run = 1usize;
-    let mut total_bytes = seg_len;
-    for page in queue.iter().skip(1).take(seg_cap - 1) {
-      let next_len = page.len();
-      if next_len == 0 || total_bytes + next_len > GSO_BYTE_MAX || next_len > seg_len {
-        break;
-      }
-      total_bytes += next_len;
-      run += 1;
-      if next_len < seg_len {
-        // Only the final segment of a GSO batch may be shorter than `seg_len`.
-        break;
-      }
-    }
-    if run < 2 {
-      return false;
-    }
-    let seg_li: [&[u8]; GSO_SEG_MAX] = {
-      let mut arr: [&[u8]; GSO_SEG_MAX] = [&[]; GSO_SEG_MAX];
-      for (slot, page) in arr.iter_mut().zip(queue.iter()).take(run) {
-        *slot = page.as_slice();
-      }
-      arr
-    };
-    let ok = matches!(
-      link.try_send_gso_vectored(
-        &remote,
-        &seg_li[..run],
-        u16::try_from(seg_len).unwrap_or(u16::MAX),
-      ),
-      Some(Ok(_))
-    );
-    if ok {
-      for _ in 0..run {
-        if let Some(page) = queue.pop_front() {
-          self.pool.put(page);
-        }
-      }
-    }
-    ok
-  }
-
-  /// Attempts one batched non-blocking `sendmmsg` flush across queued pages.
-  fn try_flush_mmsg(&self, link: &L, remote: LinkAddr, queue: &mut VecDeque<SlabPage>) -> bool {
-    let batch_cnt = queue.len().min(TX_MMSG_BATCH);
-    if batch_cnt < 2 {
-      return false;
-    }
-    let mut pkt_arr: [&[u8]; TX_MMSG_BATCH] = [&[]; TX_MMSG_BATCH];
-    for (slot, page) in pkt_arr.iter_mut().zip(queue.iter()).take(batch_cnt) {
-      *slot = page.as_slice();
-    }
-    match link.try_send_mmsg(&remote, &pkt_arr[..batch_cnt]) {
-      Some(Ok(sent)) if sent > 0 => {
-        let take = sent.min(batch_cnt);
-        for _ in 0..take {
-          if let Some(page) = queue.pop_front() {
-            self.pool.put(page);
-          }
-        }
-        true
-      }
-      _ => false,
-    }
-  }
-
-  /// Handles one TX outcome: feeds `EMSGSIZE` back into PMTUD in 0 RTT and
-  /// returns `true` when the error is permanently fatal for this link.
-  fn handle_tx_outcome(&self, path_id: usize, pkt_len: usize, res: &LinkResult<usize>) -> bool {
-    let Err(err) = res else {
-      return false;
-    };
-    if is_emsgsize_err(err) {
-      self
-        .session
-        .borrow_mut()
-        .on_path_emsgsize(path_id, pkt_len, Instant::now());
-      self.local_notify.notify_one();
-      return false;
-    }
-    is_fatal_tx_err(err)
-  }
-
-  /// Drains whatever `(link, remote)` accepts without awaiting, using GSO
-  /// batches, `sendmmsg`, and synchronous non-blocking `sendto` in that order.
-  fn flush_path_queue_now(
-    &self,
-    path_id: usize,
-    link: &L,
-    remote: LinkAddr,
-    queue: &mut VecDeque<SlabPage>,
-  ) -> TxProgress {
-    loop {
-      if queue.is_empty() {
-        return TxProgress::Drained;
-      }
-      if self.try_flush_gso(link, remote, queue) || self.try_flush_mmsg(link, remote, queue) {
-        continue;
-      }
-      let Some(page) = queue.front() else {
-        return TxProgress::Drained;
-      };
-      let pkt_len = page.len();
-      let Some(res) = link.try_send_to(&remote, page.as_slice()) else {
-        return TxProgress::Blocked;
-      };
-      if let Some(page) = queue.pop_front() {
-        self.pool.put(page);
-      }
-      if self.handle_tx_outcome(path_id, pkt_len, &res) {
-        return TxProgress::Fatal;
-      }
-    }
-  }
-
-  /// Drains `queue` over `(link, remote)` without blocking while possible and
-  /// only awaits `send_to` for the head page that the kernel could not take,
-  /// recycling every page.
-  async fn flush_path_queue(
-    &self,
-    path_id: usize,
-    link: &L,
-    remote: LinkAddr,
-    queue: &mut VecDeque<SlabPage>,
-  ) {
-    loop {
-      match self.flush_path_queue_now(path_id, link, remote, queue) {
-        TxProgress::Drained => return,
-        TxProgress::Fatal => {
-          queue.clear();
-          return;
-        }
-        TxProgress::Blocked => {}
-      }
-      let Some(page) = queue.pop_front() else {
-        return;
-      };
-      let pkt_len = page.len();
-      let (res, returned) = link.send_to(&remote, page).await;
-      self.pool.put(returned);
-      if self.handle_tx_outcome(path_id, pkt_len, &res) {
-        queue.clear();
-        return;
-      }
-    }
-  }
-
   /// Starts one detached flush task per blocked path so a slow TCP stream or a
   /// full UDP queue never freezes the shared driver round.
   fn dispatch_tx(&self, core: &Rc<Self>) {
@@ -685,7 +471,9 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
               .map(|link| (link, remote))
           });
         let Some((link, remote)) = target else {
-          self.tx_bucket_li.borrow_mut()[path_id].clear();
+          for page in self.tx_bucket_li.borrow_mut()[path_id].drain(..) {
+            self.pool.put(page);
+          }
           continue;
         };
         let is_reliable = link.meta().caps.contains(LinkCaps::RELIABLE_STREAM);
@@ -694,11 +482,27 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
         }
         let progress = {
           let mut bucket_li = self.tx_bucket_li.borrow_mut();
-          self.flush_path_queue_now(path_id, link.as_ref(), remote, &mut bucket_li[path_id])
+          flush_queue_sync(
+            link.as_ref(),
+            remote,
+            &self.pool,
+            &mut bucket_li[path_id],
+            |payload_len| {
+              self
+                .session
+                .borrow_mut()
+                .on_path_emsgsize(path_id, payload_len, Instant::now());
+              self.local_notify.notify_one();
+            },
+          )
         };
         match progress {
           TxProgress::Drained => {}
-          TxProgress::Fatal => self.tx_bucket_li.borrow_mut()[path_id].clear(),
+          TxProgress::Fatal => {
+            for page in self.tx_bucket_li.borrow_mut()[path_id].drain(..) {
+              self.pool.put(page);
+            }
+          }
           TxProgress::Blocked => Self::spawn_tx_flush(core, path_id, link, remote),
         }
       }
@@ -731,22 +535,28 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
         if queue.is_empty() {
           break;
         }
-        let stopped = matches!(
-          select(
-            core.stop.aborted(),
-            core.flush_path_queue(path_id, link.as_ref(), remote, &mut queue)
-          )
-          .await,
-          Either::Left(())
+        let flush_fut = flush_queue_async(
+          link.as_ref(),
+          remote,
+          &core.pool,
+          &mut queue,
+          |payload_len| {
+            core
+              .session
+              .borrow_mut()
+              .on_path_emsgsize(path_id, payload_len, Instant::now());
+            core.local_notify.notify_one();
+          },
         );
-        if stopped {
-          for page in queue.drain(..) {
-            core.pool.put(page);
+        match select(core.stop.aborted(), flush_fut).await {
+          Either::Left(()) => {
+            for page in queue.drain(..) {
+              core.pool.put(page);
+            }
+            break;
           }
-          break;
-        }
-        if !queue.is_empty() {
-          queue.clear();
+          Either::Right(true) => break,
+          Either::Right(false) => {}
         }
       }
       core.tx_busy.borrow_mut()[path_id] = false;
@@ -788,6 +598,8 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
       let mut sink = SlabTxSink {
         pool: &self.pool,
         bucket_li: self.tx_bucket_li.borrow_mut(),
+        link_li: self.link_li.borrow(),
+        bind_li: self.bind_li.borrow(),
         staged: None,
         did_tx: false,
       };
@@ -804,12 +616,15 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
         SessionState::Active => 1u8,
         SessionState::Closed(_) => 2u8,
       };
+      let pending_empty = self.pending_send.borrow().is_empty();
+      let drained_to_idle = self.last_pub_busy.get() && pending_empty && !session.has_tx_backlog();
       if state_tag != self.last_pub_state.get()
+        || drained_to_idle
         || now.saturating_duration_since(self.last_pub.get()) >= PUB_INTERVAL
       {
         self.last_pub_state.set(state_tag);
         self.last_pub.set(now);
-        self.view.publish(&session);
+        self.last_pub_busy.set(self.view.publish(&session));
       }
     }
     // Wait up to `DISCONNECT_DRAIN_MAX` for detached TX tasks, then abort any dead links
@@ -836,13 +651,7 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
         now >= limit
       }
     };
-    let alive = !closed_ready;
-    if closed_ready {
-      for reply in self.close_waiter_li.borrow_mut().drain(..) {
-        let _ = reply.send(());
-      }
-    }
-    (alive, did_tx)
+    (!closed_ready, did_tx)
   }
 }
 
@@ -887,44 +696,30 @@ pub(crate) fn add_punched_path<L: AsyncLink<SlabPage> + 'static>(
   Ok(path_id)
 }
 
+struct RxTaskGuard<L: AsyncLink<SlabPage>>(Rc<Core<L>>);
+
+impl<L: AsyncLink<SlabPage>> Drop for RxTaskGuard<L> {
+  fn drop(&mut self) {
+    let left = self.0.rx_live.get().saturating_sub(1);
+    self.0.rx_live.set(left);
+    if left == 0 {
+      self.0.rx_done.notify_waiter_li();
+    }
+  }
+}
+
 /// Spawns one RX loop task for `core.link_li[link_idx]` on the current `qio` runtime.
 pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>, link_idx: usize) {
+  core.rx_live.set(core.rx_live.get() + 1);
   spawn_local(async move {
+    let _rx_guard = RxTaskGuard(Rc::clone(&core));
     let Some(link) = core.link_li.borrow().get(link_idx).cloned() else {
       return;
     };
-    let use_gro = link.meta().caps.contains(LinkCaps::GRO);
-    let mmsg_batch = if use_gro {
-      GRO_MMSG_BATCH
-    } else {
-      RX_MMSG_BATCH
-    };
-    let rx_mtu_cap = usize::from(link.meta().mtu).saturating_add(64);
-    let alloc_rx_page = || {
-      if use_gro {
-        core
-          .pool
-          .take_for(GRO_RX_CAP)
-          .unwrap_or_else(|| core.pool.take())
-      } else if rx_mtu_cap > super::slab::SLAB_CAP {
-        core
-          .pool
-          .take_for(rx_mtu_cap)
-          .unwrap_or_else(|| core.pool.take())
-      } else {
-        core.pool.take()
-      }
-    };
-    let mut use_mmsg = true;
-    let mut rx_batch_page: Vec<SlabPage> = Vec::with_capacity(mmsg_batch);
-    let mut out_arr = [RxMeta {
-      len: 0,
-      src: LinkAddr::unspec(LinkKind::UdpV4),
-      gso_seg: 0,
-      ecn: 0,
-    }; RX_MMSG_BATCH];
+    let mut rx_buf = RxDrainBuf::new(link.meta(), 0);
+    let is_reliable = link.meta().caps.contains(LinkCaps::RELIABLE_STREAM);
     loop {
-      let page = alloc_rx_page();
+      let page = rx_buf.alloc_page(&core.pool);
       let Either::Right((res, mut page)) =
         select(core.stop.aborted(), link.recv_meta_from(page)).await
       else {
@@ -939,7 +734,6 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         Ok(meta) => meta,
         Err(err) => {
           core.pool.put(page);
-          let is_reliable = link.meta().caps.contains(LinkCaps::RELIABLE_STREAM);
           if core.stop.is_aborted() || is_fatal_rx_err(&err, is_reliable) {
             break;
           }
@@ -967,77 +761,17 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         });
         was_empty
       };
-      let mut drained = 0usize;
-      if use_mmsg {
-        while drained < RX_DRAIN_MAX {
-          let need = (RX_DRAIN_MAX - drained).min(mmsg_batch);
-          while rx_batch_page.len() < need {
-            let mut batch_page = alloc_rx_page();
-            batch_page.prepare_for_rx();
-            rx_batch_page.push(batch_page);
-          }
-          let mmsg_res = {
-            let mut it = rx_batch_page.iter_mut();
-            let mut slice_arr: [&mut [u8]; RX_MMSG_BATCH] =
-              array::from_fn(|_| it.next().map_or(&mut [][..], SlabPage::as_mut_slice));
-            link.try_recv_mmsg(&mut slice_arr[..need], &mut out_arr[..need])
-          };
-          match mmsg_res {
-            Some(Ok(n)) => {
-              let take = n.min(need);
-              drained += take;
-              let mut inbox = core.inbox.borrow_mut();
-              should_notify |= inbox.is_empty();
-              for (mut extra_page, meta) in rx_batch_page.drain(..take).zip(&out_arr[..take]) {
-                extra_page.truncate(meta.len);
-                inbox.push(InPkt {
-                  link_idx,
-                  src: meta.src,
-                  gso_seg: meta.gso_seg,
-                  ecn: meta.ecn,
-                  page: extra_page,
-                });
-              }
-              drop(inbox);
-              // Leave unused pre-prepared pages in `rx_batch_page` across
-              // wakeups so we avoid resetting and re-zeroing slab bytes
-              // for slots the kernel did not touch.
-              if take < need {
-                break;
-              }
-            }
-            None => {
-              use_mmsg = false;
-              rx_batch_page.clear();
-              break;
-            }
-            Some(Err(_)) => {
-              break;
-            }
-          }
-        }
-      }
-      if !use_mmsg {
-        while drained < RX_DRAIN_MAX {
-          let mut extra_page = alloc_rx_page();
-          extra_page.prepare_for_rx();
-          let Some(Ok((n, extra_src))) = link.try_recv_from(extra_page.as_mut_slice()) else {
-            core.pool.put(extra_page);
-            break;
-          };
-          extra_page.truncate(n);
-          let mut inbox = core.inbox.borrow_mut();
-          should_notify |= inbox.is_empty();
-          inbox.push(InPkt {
-            link_idx,
-            src: extra_src,
-            gso_seg: 0,
-            ecn: 0,
-            page: extra_page,
-          });
-          drained += 1;
-        }
-      }
+      rx_buf.drain_after_first(link.as_ref(), &core.pool, |extra_page, extra_meta| {
+        let mut inbox = core.inbox.borrow_mut();
+        should_notify |= inbox.is_empty();
+        inbox.push(InPkt {
+          link_idx,
+          src: extra_meta.src,
+          gso_seg: extra_meta.gso_seg,
+          ecn: extra_meta.ecn,
+          page: extra_page,
+        });
+      });
       if should_notify {
         core.local_notify.notify_one();
       }
@@ -1046,7 +780,7 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
   .detach();
 }
 
-/// Spawns N RX tasks plus the pacing driver on the current `qio` runtime.
+/// Spawns N RX tasks plus the exact-deadline pacing driver on the current `qio` runtime.
 pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>, sig_rx: SigRx) {
   let link_cnt = core.link_li.borrow().len();
   for link_idx in 0..link_cnt {
@@ -1054,17 +788,36 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
   }
   spawn_local(async move {
     let mut burst_round = 0u16;
+    let mut sig_closed = false;
     let mut now = Instant::now();
     loop {
-      // Drain pre-drive cross-core wakeups before inbox/command handling so wakeups
-      // arriving during async `send_to` stay armed for the next wait.
-      while sig_rx.try_recv().is_ok() {}
+      if !sig_closed {
+        loop {
+          match sig_rx.try_recv() {
+            Ok(_) => {}
+            Err(TryRecvErr::Empty) => break,
+            Err(TryRecvErr::Closed) => {
+              sig_closed = true;
+              break;
+            }
+          }
+        }
+      }
       let (alive, did_tx) = core.drive(&core, now);
       if !alive {
         core.stop.abort();
-        for reply in core.close_waiter_li.borrow_mut().drain(..) {
-          let _ = reply.send(());
+        core.link_li.borrow_mut().clear();
+        if let Some(rx) = core.cmd_rx.borrow_mut().take() {
+          while rx.try_recv().is_ok() {}
+          drop(rx);
         }
+        while core.rx_live.get() > 0 {
+          core.rx_done.notified().await;
+        }
+        // Flush queued async-cancel CQEs so the reactor closes orphaned socket
+        // descriptors before callers rebind the same local addresses.
+        sleep(Duration::from_micros(200)).await;
+        let _ = core.close_tx.borrow_mut().take();
         break;
       }
       if !core.inbox.borrow().is_empty() {
@@ -1082,35 +835,50 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       if core.pending_chunk.borrow().is_some() && !core.chunk_tx.is_full() {
         core.deliver_chunk_li();
       }
-      // Retry immediately if the shard channel opened a slot after `drive()`; when
-      // full, `MpShardHandle::{recv, try_recv}` wakes `sig_tx` on consumer drain.
-      let horizon = if core.pending_chunk.borrow().is_some() && !core.chunk_tx.is_full() {
-        now + SPIN_FLOOR
-      } else {
-        now + TICK_MAX
-      };
-      let deadline = core
-        .session
-        .borrow()
-        .next_timer(now)
-        .map_or(horizon, |at| at.min(horizon));
-      let effective = if deadline <= now {
-        if did_tx {
-          burst_round = 0;
-          yield_now().await;
-          now = Instant::now();
-          continue;
+      let deadline = {
+        let session = core.session.borrow();
+        let mut dl = session.next_timer(now);
+        if !session.is_closed()
+          && let Some(dis) = core.disconnected_deadline.get()
+        {
+          dl = Some(dl.map_or(dis, |cur| cur.min(dis)));
         }
-        now + SPIN_FLOOR
-      } else {
-        deadline
+        if let Some(close_dl) = core.tx_close_deadline.get() {
+          dl = Some(dl.map_or(close_dl, |cur| cur.min(close_dl)));
+        }
+        if core.pending_chunk.borrow().is_some() && !core.chunk_tx.is_full() {
+          let retry = now + SPIN_FLOOR;
+          dl = Some(dl.map_or(retry, |cur| cur.min(retry)));
+        }
+        dl
       };
+      if deadline.is_some_and(|dl| dl <= now) && did_tx {
+        burst_round = 0;
+        yield_now().await;
+        now = Instant::now();
+        continue;
+      }
       let before = now;
-      let _ = timeout_at(
-        effective,
-        select(core.local_notify.notified(), sig_rx.recv()),
-      )
-      .await;
+      if let Some(dl) = deadline {
+        let effective = dl.max(now + SPIN_FLOOR);
+        if sig_closed {
+          let _ = timeout_at(effective, core.local_notify.notified()).await;
+        } else if let Ok(Either::Right(Err(_))) = timeout_at(
+          effective,
+          select(core.local_notify.notified(), sig_rx.recv()),
+        )
+        .await
+        {
+          sig_closed = true;
+        }
+      } else if sig_closed {
+        core.local_notify.notified().await;
+      } else if matches!(
+        select(core.local_notify.notified(), sig_rx.recv()).await,
+        Either::Right(Err(_))
+      ) {
+        sig_closed = true;
+      }
       let after = Instant::now();
       if after.saturating_duration_since(before) < Duration::from_micros(50) {
         burst_round += 1;

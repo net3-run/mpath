@@ -6,7 +6,7 @@ use crate::{
   config::{CongestionConfig, HighspeedTuning, MSS_BYTE},
   decision::SendDecision,
   mode::CongestionMode,
-  num::mul_div,
+  num::{mul_div, mul_div_ns},
   snapshot::CongestionSnapshot,
   state::CongestionState,
   time::micro,
@@ -15,8 +15,13 @@ use crate::{
 /// Anything larger than an hour is not a usable path RTT and would overflow
 /// deadline arithmetic after decoding from the wire.
 const MAX_RTT: Duration = Duration::from_secs(3_600);
-const MIN_PTO: Duration = Duration::from_millis(2);
+const DEFAULT_MAX_ACK_DELAY_US: u64 = 25_000;
+const CAP_MAX_ACK_DELAY_US: u64 = 50_000;
+const MIN_VAR_US: u64 = 1_000;
 const NANO_PER_SEC: u64 = 1_000_000_000;
+
+/// Sentinel timestamp placing initial EDT well before `base` so the bucket starts full.
+const EDT_UNTOUCHED: i64 = i64::MIN / 2;
 
 /// Whole nanoseconds of `value`, saturating beyond the `u64` range.
 #[inline]
@@ -41,17 +46,17 @@ pub struct CoreState {
   pub ack_delay: Duration,
   /// Highspeed tuning knobs; other modes only carry them across a switch.
   pub tuning: HighspeedTuning,
+  base: Instant,
   sample_cnt: u32,
-  loss_win_start: Instant,
+  loss_win_start_ns: u64,
   win_acked: u64,
   win_lost: u64,
   prev_win_acked: u64,
   last_win_loss_ppm: u32,
   last_win_total: u64,
   ewma_loss_ppm: u32,
-  /// Token bucket level in bytes, refilled lazily at `pacing_rate`.
-  token_byte: u64,
-  token_stamp: Instant,
+  /// Earliest Departure Time (nanoseconds relative to `base`) for truncation-free pacing.
+  next_send_ns: i64,
   /// Mode-specific ceiling on top of `cfg.burst_byte_max`.
   burst_cap: u32,
 }
@@ -74,29 +79,42 @@ impl CoreState {
       loss_ppm: 0,
       ack_delay: Duration::ZERO,
       tuning: cfg.tuning,
+      base: now,
       sample_cnt: 0,
-      loss_win_start: now,
+      loss_win_start_ns: 0,
       win_acked: 0,
       win_lost: 0,
       prev_win_acked: 0,
       last_win_loss_ppm: 0,
       last_win_total: 0,
       ewma_loss_ppm: 0,
-      token_byte: u64::from(burst_cap),
-      token_stamp: now,
+      next_send_ns: EDT_UNTOUCHED,
       burst_cap,
     }
   }
 
-  /// Tighten the burst ceiling for the current mode without exceeding the
-  /// configured cap.
+  #[inline]
+  pub(crate) fn rel_ns(&self, now: Instant) -> u64 {
+    nano(now.saturating_duration_since(self.base))
+  }
+
+  #[inline]
+  pub(crate) fn rel_us(&self, now: Instant) -> u64 {
+    micro(now.saturating_duration_since(self.base))
+  }
+
+  #[inline]
+  fn rel_ns_i64(&self, now: Instant) -> i64 {
+    i64::try_from(self.rel_ns(now)).unwrap_or(i64::MAX)
+  }
+
+  /// Tightens the burst ceiling for the current mode without exceeding `cfg.burst_byte_max`.
   #[inline]
   pub fn set_burst_cap(&mut self, cap: u32) {
     self.burst_cap = cap.min(self.cfg.burst_byte_max);
-    self.token_byte = self.token_byte.min(u64::from(self.burst_cap));
   }
 
-  /// Storage capacity of the pacing token bucket, scaled smoothly to 2 ms at
+  /// Storage capacity of the pacing window, scaled smoothly to 2 ms at
   /// `pacing_rate` (floored at 4 MSS for GSO efficiency) so shallow ISP buckets
   /// are never slammed by full `DEFAULT_BURST_BYTE_MAX` cold bursts.
   #[must_use]
@@ -115,28 +133,57 @@ impl CoreState {
     hard.min(paced_2ms)
   }
 
-  /// Refill the bucket for a send stamped at `now`, then consume `byte`.
+  #[inline]
+  fn burst_ns(&self, cap: u64) -> u64 {
+    if self.pacing_rate == 0 {
+      0
+    } else {
+      mul_div(cap, NANO_PER_SEC, self.pacing_rate)
+    }
+  }
+
+  /// Advances EDT for a send stamped at `now` and accounts `byte` in flight.
   #[inline]
   pub fn on_sent_at(&mut self, byte: u64, now: Instant) {
-    let cap = self.bucket_cap();
-    self.token_byte = self.token_available(now, cap).saturating_sub(byte);
-    self.token_stamp = now;
+    if self.pacing_rate > 0 {
+      let cap = self.bucket_cap();
+      let now_ns = self.rel_ns_i64(now);
+      let burst_ns = i64::try_from(self.burst_ns(cap)).unwrap_or(i64::MAX);
+      let floor_ns = now_ns.saturating_sub(burst_ns);
+      let send_ns =
+        i64::try_from(mul_div(byte, NANO_PER_SEC, self.pacing_rate)).unwrap_or(i64::MAX);
+      // Cap debt at `now_ns` so oversized GSO/control bursts empty the window
+      // without inflating subsequent pacing waits beyond `bucket_cap / rate`.
+      self.next_send_ns = self
+        .next_send_ns
+        .max(floor_ns)
+        .saturating_add(send_ns)
+        .min(now_ns);
+    }
     self.inflight = self.inflight.saturating_add(byte);
   }
 
-  /// Consume flight without a timestamp; the bucket refills lazily in
-  /// [`Self::decision`] against the previous stamp.
+  /// Advances EDT without a timestamp; excess idle credit decays lazily at the next read.
   #[inline]
   pub fn on_sent(&mut self, byte: u64) {
-    self.token_byte = self.token_byte.saturating_sub(byte);
+    if self.pacing_rate > 0 {
+      let send_ns =
+        i64::try_from(mul_div(byte, NANO_PER_SEC, self.pacing_rate)).unwrap_or(i64::MAX);
+      self.next_send_ns = self.next_send_ns.saturating_add(send_ns);
+    }
     self.inflight = self.inflight.saturating_add(byte);
   }
 
-  /// Fresh bucket after an idle restart or timeout.
+  /// Resets pacing credit to a fresh burst after an idle restart or timeout.
   #[inline]
   pub fn restart_pacing(&mut self, now: Instant) {
-    self.token_byte = self.bucket_cap();
-    self.token_stamp = now;
+    if self.pacing_rate == 0 {
+      self.next_send_ns = EDT_UNTOUCHED;
+      return;
+    }
+    let cap = self.bucket_cap();
+    let burst_ns = i64::try_from(self.burst_ns(cap)).unwrap_or(i64::MAX);
+    self.next_send_ns = self.rel_ns_i64(now).saturating_sub(burst_ns);
   }
 
   #[must_use]
@@ -174,7 +221,7 @@ impl CoreState {
     improved
   }
 
-  /// Retransmission timeout estimate from the smoothed RTT and its variance.
+  /// RFC 9002 Probe Timeout (`srtt + max(4 * rttvar, 1ms) + max_ack_delay`).
   #[must_use]
   #[inline]
   pub fn pto(&self) -> Duration {
@@ -182,10 +229,9 @@ impl CoreState {
       return Duration::from_secs(1);
     }
     let srtt = micro(self.srtt);
-    let span = srtt
-      .saturating_add(micro(self.rttvar).saturating_mul(4))
-      .saturating_add(srtt.saturating_mul(2).max(micro(MIN_PTO)));
-    Duration::from_micros(span)
+    let var = micro(self.rttvar).saturating_mul(4).max(MIN_VAR_US);
+    let ack_delay = micro(self.ack_delay).clamp(DEFAULT_MAX_ACK_DELAY_US, CAP_MAX_ACK_DELAY_US);
+    Duration::from_micros(srtt.saturating_add(var).saturating_add(ack_delay))
   }
 
   #[inline]
@@ -195,8 +241,7 @@ impl CoreState {
     self.cwnd = self.cwnd.clamp(min, max);
   }
 
-  /// Bytes sendable right now: bucket level capped by flight room and the
-  /// configured burst ceiling.
+  /// Bytes sendable right now: EDT burst budget capped by flight room and `bucket_cap`.
   #[must_use]
   #[inline]
   pub fn burst_byte_max(&self, now: Instant) -> u64 {
@@ -206,9 +251,8 @@ impl CoreState {
     available.min(room).min(cap)
   }
 
-  /// Time until the pacing token bucket holds at least `byte` bytes (capped at
-  /// `bucket_cap()`), independent of cwnd room; `Duration::ZERO` when ready or
-  /// before pacing has a rate sample.
+  /// Time until the EDT pacer releases at least `byte` bytes (capped at
+  /// `bucket_cap()`), independent of cwnd room; `Duration::ZERO` when ready.
   #[must_use]
   #[inline]
   pub fn pacing_wait_for(&self, byte: u64, now: Instant) -> Duration {
@@ -217,24 +261,35 @@ impl CoreState {
     }
     let cap = self.bucket_cap();
     let want = byte.min(cap);
-    let avail = self.token_available(now, cap);
-    if avail >= want {
-      return Duration::ZERO;
+    let now_ns = self.rel_ns_i64(now);
+    let want_ns = i64::try_from(mul_div(want, NANO_PER_SEC, self.pacing_rate)).unwrap_or(i64::MAX);
+    let target_ns = self.next_send_ns.saturating_add(want_ns);
+    if now_ns >= target_ns {
+      Duration::ZERO
+    } else {
+      Duration::from_nanos(u64::try_from(target_ns - now_ns).unwrap_or(u64::MAX).max(1))
     }
-    Duration::from_nanos(mul_div(want - avail, NANO_PER_SEC, self.pacing_rate).max(1))
   }
 
-  /// Bucket level at `now`, refilled at `pacing_rate` since the last stamp.
+  /// Available burst bytes at `now` derived from EDT departure debt/credit.
   #[must_use]
   #[inline]
   fn token_available(&self, now: Instant, cap: u64) -> u64 {
     if self.pacing_rate == 0 {
-      // No pacing model yet: the batch cap alone bounds a burst.
       return cap;
     }
-    let elapsed = nano(now.saturating_duration_since(self.token_stamp));
-    let refill = mul_div(self.pacing_rate, elapsed, NANO_PER_SEC);
-    self.token_byte.saturating_add(refill).min(cap)
+    let now_ns = self.rel_ns_i64(now);
+    let diff = i128::from(now_ns) - i128::from(self.next_send_ns);
+    if diff <= 0 {
+      return 0;
+    }
+    let burst_ns = self.burst_ns(cap);
+    let credit_ns = u64::try_from(diff).unwrap_or(u64::MAX);
+    if credit_ns >= burst_ns {
+      cap
+    } else {
+      mul_div_ns(self.pacing_rate, credit_ns).min(cap)
+    }
   }
 
   /// Bytes that fit in flight at `rate` for one minimum RTT.
@@ -246,7 +301,7 @@ impl CoreState {
       .map_or(0, |rtt| mul_div(rate, micro(rtt), 1_000_000))
   }
 
-  /// Recompute pacing from the congestion window and the smoothed RTT.
+  /// Recomputes pacing from the congestion window and the smoothed RTT.
   #[inline]
   pub fn pace_from_cwnd(&mut self, gain_ppm: u32) {
     let srtt_us = micro(self.srtt);
@@ -274,20 +329,13 @@ impl CoreState {
     let can_send = self.inflight < self.cwnd;
     let burst = self.burst_byte_max(now);
     let burst_byte_max = u32::try_from(burst).unwrap_or(u32::MAX);
-    // With tokens drained, report the wait for one refill quantum so the
-    // scheduler sleeps instead of spinning; otherwise send immediately.
     let pacing_delay = if burst > 0 || self.pacing_rate == 0 {
       Duration::ZERO
     } else {
       let cap = self.bucket_cap();
       let room = self.cwnd.saturating_sub(self.inflight);
       let need = room.min(cap.min(MSS_BYTE)).max(1);
-      let available = self.token_available(now, cap);
-      Duration::from_nanos(mul_div(
-        need.saturating_sub(available),
-        NANO_PER_SEC,
-        self.pacing_rate,
-      ))
+      self.pacing_wait_for(need, now)
     };
     SendDecision {
       can_send,

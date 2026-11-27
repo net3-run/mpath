@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
   AckSample, CongestionConfig, CongestionMode, CongestionSnapshot, CongestionState, CoreState,
-  HighspeedTuning, LossSample, SendDecision,
+  HighspeedTuning, LossSample, RateSample, SendDecision,
 };
 
 mod balanced;
@@ -17,6 +17,7 @@ use highspeed::HighspeedState;
 use smooth::SmoothState;
 
 pub(super) const ECN_BETA_PPM: u64 = 850_000;
+pub(super) const UNSET_US: u64 = u64::MAX;
 
 #[derive(Clone, Debug)]
 enum AlgoState {
@@ -140,7 +141,7 @@ impl Congestion {
     self.on_ack_with(sample, None, false);
   }
 
-  /// ACK path with the optional peer OWD and the application limitation flag.
+  /// ACK path with optional peer OWD and the application limitation flag.
   #[inline]
   pub fn on_ack_with(
     &mut self,
@@ -148,9 +149,23 @@ impl Congestion {
     owd: Option<Duration>,
     app_limited: bool,
   ) {
+    self.on_ack_rate(sample, None, owd, app_limited);
+  }
+
+  /// ACK path with an exact [`RateSample`] from [`crate::DeliveryRateEstimator`].
+  #[inline]
+  pub fn on_ack_rate(
+    &mut self,
+    sample: impl Borrow<AckSample>,
+    rate: Option<RateSample>,
+    owd: Option<Duration>,
+    app_limited: bool,
+  ) {
     let sample = sample.borrow();
     match &mut self.algo {
-      AlgoState::Highspeed(algo) => algo.on_ack_with(&mut self.core, sample, owd, app_limited),
+      AlgoState::Highspeed(algo) => {
+        algo.on_ack_rate(&mut self.core, sample, rate, owd, app_limited)
+      }
       AlgoState::Smooth(algo) => algo.on_ack_with(&mut self.core, sample, owd, app_limited),
       AlgoState::Balanced(algo) => algo.on_ack_with(&mut self.core, sample, owd, app_limited),
       AlgoState::Fixed => {

@@ -6,7 +6,7 @@ use crate::{
   sample::{AckSample, LossSample},
 };
 
-const LOSS_WIN_FLOOR: Duration = Duration::from_millis(20);
+const LOSS_WIN_FLOOR_NS: u64 = 20_000_000;
 const QUIET_DECAY_CAP: u64 = 16;
 const QUIET_RESET_THRESHOLD: u64 = 8;
 
@@ -21,17 +21,22 @@ const fn ewma_step(prev: u32, sample: u32) -> u32 {
   (prev.saturating_mul(7).saturating_add(sample)) / 8
 }
 
+#[inline]
+fn span_ns(srtt: Duration) -> u64 {
+  u64::try_from(srtt.as_nanos())
+    .unwrap_or(u64::MAX)
+    .max(LOSS_WIN_FLOOR_NS)
+}
+
 impl CoreState {
   fn maybe_roll_loss_window(&mut self, now: Instant) {
-    let span = self.srtt.max(LOSS_WIN_FLOOR);
-    let elapsed = now.saturating_duration_since(self.loss_win_start);
+    let span = span_ns(self.srtt);
+    let now_ns = self.rel_ns(now);
+    let elapsed = now_ns.saturating_sub(self.loss_win_start_ns);
     if elapsed < span {
       return;
     }
-    let span_ns = span.as_nanos().max(1);
-    let win_cnt = u64::try_from(elapsed.as_nanos() / span_ns)
-      .unwrap_or(u64::MAX)
-      .max(1);
+    let win_cnt = (elapsed / span.max(1)).max(1);
     if self.win_acked > 0 || self.win_lost > 0 {
       let denom_acked = if self.win_acked > 0 {
         self.win_acked
@@ -61,7 +66,7 @@ impl CoreState {
         self.prev_win_acked = 0;
       }
     }
-    self.loss_win_start = now;
+    self.loss_win_start_ns = now_ns;
     self.loss_ppm = self.ewma_loss_ppm;
   }
 

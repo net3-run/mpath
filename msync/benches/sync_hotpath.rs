@@ -74,7 +74,7 @@ fn bench_mux(c: &mut Criterion) {
   let payload = vec![0xA5u8; MUX_PAYLOAD_BYTE];
   let frame = SyncFrame::DataFrame {
     req_id: 7,
-    path: Path::parse("burst.bin").expect("valid path"),
+    file_id: 1,
     chunk_index: 0,
     offset: 0,
     raw_len: u32::try_from(MUX_PAYLOAD_BYTE).expect("fits u32"),

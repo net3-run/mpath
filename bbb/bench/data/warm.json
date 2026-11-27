@@ -4,9 +4,18 @@
     "arch": "aarch64",
     "cpu": "ARMv8 (64-bit) Family 8 Model 805 Revision D0E, Qualcomm Technologies Inc"
   },
-  "parity": { "obfs_hex": "8149652f7cd0a744", "term_hex": "40b048265b95bb14" },
+  "parity": {
+    "obfs_hex": "8149652f7cd0a744",
+    "term_hex": "40b048265b95bb14"
+  },
   "obfs": [
-    { "size": 64, "obfs_ns": 48.02, "obfs_mib_s": 1271.04, "aead_ns": 2522.33, "aead_mib_s": 24.2 },
+    {
+      "size": 64,
+      "obfs_ns": 48.02,
+      "obfs_mib_s": 1271.04,
+      "aead_ns": 2522.33,
+      "aead_mib_s": 24.2
+    },
     {
       "size": 512,
       "obfs_ns": 154.58,

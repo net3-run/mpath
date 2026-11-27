@@ -4,7 +4,6 @@ use std::{
   net::{Ipv4Addr, SocketAddr},
 };
 
-use ihash::{HashSet, HashSetExt};
 use mpath_core::{Error, Result};
 use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta,
@@ -104,14 +103,21 @@ impl QioUdpLink {
     Self::from_sock(sock, id)
   }
 
+  /// Binds one `SO_REUSEADDR`/`SO_REUSEPORT` UDP socket so multi-core workers
+  /// can share the same local port via kernel flow steering.
+  pub fn bind_reuse_port(addr: SocketAddr, id: LinkId) -> Result<Self> {
+    let core = current_net_core();
+    let sock = bind_one_opt(&core, addr, true)?;
+    Self::from_sock(sock, id)
+  }
+
   /// Binds one tuned socket (must run inside a `qio` runtime).
   pub fn bind(addr: SocketAddr) -> Result<Self> {
     Self::bind_with_id(addr, LinkId(0))
   }
 
   /// Binds `cnt` sockets on `addr` with sequential ports starting at
-  /// `addr.port()`; port 0 binds independent OS-assigned random sockets
-  /// deduplicating ports across the pool.
+  /// `addr.port()`; port 0 binds independent OS-assigned ephemeral sockets.
   pub fn bind_pool(addr: SocketAddr, cnt: usize) -> Result<Vec<Self>> {
     let mut li = Vec::with_capacity(cnt);
     if cnt == 0 {
@@ -119,20 +125,9 @@ impl QioUdpLink {
     }
     let core = current_net_core();
     if addr.port() == 0 {
-      let mut seen = HashSet::with_capacity(cnt);
-      let mut dup_li = Vec::new();
-      while li.len() < cnt {
+      for offset in 0..cnt {
         let sock = bind_one(&core, addr)?;
-        let port = sock.local_addr().map_err(io::Error::from)?.port();
-        if !seen.insert(port) {
-          dup_li.push(sock);
-          // Guard against pathological kernel port wrap on tiny ephemeral ranges.
-          if dup_li.len() >= 16 {
-            return Err(Error::Link(LinkError::Addr));
-          }
-          continue;
-        }
-        let id = LinkId(u32::try_from(li.len()).unwrap_or(u32::MAX));
+        let id = LinkId(u32::try_from(offset).unwrap_or(u32::MAX));
         li.push(Self::from_sock(sock, id)?);
       }
       return Ok(li);
@@ -207,39 +202,52 @@ fn is_opt_reject(err: &qio::IoError) -> bool {
   false
 }
 
+fn sock_opt(reuse_port: bool) -> SockOpt {
+  if reuse_port {
+    SockOpt::new().with_reuse_addr_port().with_dont_frag(true)
+  } else {
+    // UDP has no TIME_WAIT; setting SO_REUSEADDR lets Linux assign colliding ephemeral ports.
+    SockOpt::new().with_dont_frag(true)
+  }
+}
+
 /// Builds the fully tuned options applied to every bound socket.
-fn tuned_opt() -> SockOpt {
-  SockOpt::new()
-    .with_reuse_addr(true)
-    .with_dont_frag(true)
+fn tuned_opt(reuse_port: bool) -> SockOpt {
+  sock_opt(reuse_port)
     .with_snd_buf(SNDBUF_TARGET)
     .with_rcv_buf(RCVBUF_TARGET)
 }
 
 /// Builds the OS-default fallback used when large buffers exhaust kernel memory.
-fn plain_opt() -> SockOpt {
-  SockOpt::new().with_reuse_addr(true).with_dont_frag(true)
+fn plain_opt(reuse_port: bool) -> SockOpt {
+  sock_opt(reuse_port)
 }
 
 /// Binds one socket, retreating to OS-default buffers when tuning is rejected.
-fn bind_one(core: &NetCore, addr: SocketAddr) -> Result<UdpSock> {
-  match UdpSock::bind_with_cfg(core.clone(), addr, &tuned_opt()) {
+fn bind_one_opt(core: &NetCore, addr: SocketAddr, reuse_port: bool) -> Result<UdpSock> {
+  match UdpSock::bind_with_cfg(core.clone(), addr, &tuned_opt(reuse_port)) {
     Ok(sock) => Ok(sock),
     // macOS can report `ENOBUFS`/`EINVAL` for an oversized `SO_SNDBUF`, so a
     // second attempt with operating-system defaults keeps the link usable.
-    Err(ref err) if is_opt_reject(err) => UdpSock::bind_with_cfg(core.clone(), addr, &plain_opt())
-      .map_err(io::Error::from)
-      .map_err(Error::from),
+    Err(ref err) if is_opt_reject(err) => {
+      UdpSock::bind_with_cfg(core.clone(), addr, &plain_opt(reuse_port))
+        .map_err(io::Error::from)
+        .map_err(Error::from)
+    }
     Err(err) => Err(Error::from(io::Error::from(err))),
   }
 }
 
+fn bind_one(core: &NetCore, addr: SocketAddr) -> Result<UdpSock> {
+  bind_one_opt(core, addr, false)
+}
+
 /// Binds a contiguous port run, retreating to OS-default buffers as a whole.
 fn bind_pool_at(core: &NetCore, addr: SocketAddr, cnt: usize) -> Result<Vec<UdpSock>> {
-  match UdpSock::bind_pool_with_cfg(core.clone(), addr, cnt, &tuned_opt()) {
+  match UdpSock::bind_pool_with_cfg(core.clone(), addr, cnt, &tuned_opt(false)) {
     Ok(sock_li) => Ok(sock_li),
     Err(ref err) if is_opt_reject(err) => {
-      UdpSock::bind_pool_with_cfg(core.clone(), addr, cnt, &plain_opt())
+      UdpSock::bind_pool_with_cfg(core.clone(), addr, cnt, &plain_opt(false))
         .map_err(io::Error::from)
         .map_err(Error::from)
     }

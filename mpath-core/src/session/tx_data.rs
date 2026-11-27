@@ -1,7 +1,11 @@
-use std::time::{Duration, Instant};
+use std::{
+  mem,
+  time::{Duration, Instant},
+};
 
 use bytes::Bytes;
 use mpath_cc::MSS_BYTE;
+use mpath_codec::Writer;
 
 use super::{
   rx_seq::{RTX_CAP, build_ack_into},
@@ -11,33 +15,26 @@ use super::{
 use crate::{
   class::StreamClass,
   config::MTU_MIN,
+  fec::{FEC_MAX_PARITY, FecParityFrame},
   path::{INLINE_SKIP_LEN, PathState, SentBody, SentPacket},
   session::{MpSession, RtxJob},
-  wire::{AckFrame, DATA_HEAD_LEN, FLAG_FIN, HEADER_LEN, Header, PacketKind, SkipSeq},
+  wire::{DATA_HEAD_LEN, FLAG_FIN, HEADER_LEN, Header, PacketKind, SkipSeq},
 };
 
-/// Datagrams one `poll_transmit` may pump, bounding CPU per call.
 const TX_PKT_MAX: usize = 256;
-/// Window-bypassing control reinjections allowed per transmit call.
 pub(crate) const RTX_CTL_ESCAPE_MAX: usize = 2;
-/// Window-bypassing data reinjections allowed per transmit call when close to `cwnd`.
 pub(crate) const RTX_DATA_ESCAPE_MAX: usize = 1;
-/// Max PTO-expired victims moved into `rtx_li` per path and transmit call.
 const PTO_COLLECT_PER_PATH: usize = 32;
-/// Max non-destructive deadline clones enqueued per transmit call.
 const DEADLINE_CLONE_MAX: usize = 2;
-/// Max front jobs inspected in `flush_rtx` to avoid single-job MTU/path HoL blocking.
 const RTX_PEEK_MAX: usize = 8;
-/// Budget headroom reserved in the datagram for a piggybacked ack.
-const ACK_RESERVE: usize = 72;
+const ACK_RESERVE: usize = 48;
 
-/// Moves PTO-expired packets into the reinject queue in O(1) when none expired.
-pub(crate) fn collect_pto(session: &mut MpSession, now: Instant) {
+pub(crate) fn collect_pto(session: &mut MpSession, now: Instant, now_ns: u64) {
   for path_id in 0..session.path_li.len() {
     if session.rtx_li.len() >= RTX_CAP {
       return;
     }
-    let (pto_high, pto_smooth) = {
+    let (pto_high_ns, pto_smooth_ns) = {
       let Some(path) = session.path_li.get(path_id) else {
         continue;
       };
@@ -45,15 +42,15 @@ pub(crate) fn collect_pto(session: &mut MpSession, now: Instant) {
         continue;
       }
       (
-        path.effective_pto(StreamClass::Highspeed),
-        path.effective_pto(StreamClass::Smooth),
+        u64::try_from(path.effective_pto(StreamClass::Highspeed).as_nanos()).unwrap_or(u64::MAX),
+        u64::try_from(path.effective_pto(StreamClass::Smooth).as_nanos()).unwrap_or(u64::MAX),
       )
     };
     let mut victim_li = [0u32; PTO_COLLECT_PER_PATH];
     let (cnt, persistent) = session.path_li[path_id].flight.collect_pto_victims(
-      now,
-      pto_high,
-      pto_smooth,
+      now_ns,
+      pto_high_ns,
+      pto_smooth_ns,
       &mut victim_li,
     );
     let mut data_lost = false;
@@ -64,19 +61,19 @@ pub(crate) fn collect_pto(session: &mut MpSession, now: Instant) {
       let Some(sent) = session
         .path_li
         .get_mut(path_id)
-        .and_then(|p| p.loss_take(victim, persistent, now))
+        .and_then(|p| p.loss_take(victim, persistent, now, now_ns))
       else {
         continue;
       };
       if sent.is_unreliable() {
         let slot = session.path_li.get(path_id).map_or(0, |p| p.slot);
-        session.queue_skip(SkipSeq { slot, seq: victim }, now);
+        session.queue_skip(SkipSeq { slot, seq: victim }, now_ns);
         continue;
       }
       if sent.kind == PacketKind::Data {
         session.credit_wnd(u64::from(sent.size));
         if let Some(path) = session.path_li.get_mut(path_id) {
-          path.record_data_loss(sent.size, sent.at, now);
+          path.record_data_loss(sent.size, sent.sent_ns, now_ns);
           data_lost = true;
         }
       }
@@ -92,7 +89,7 @@ pub(crate) fn collect_pto(session: &mut MpSession, now: Instant) {
       });
     }
     if data_lost && let Some(path) = session.path_li.get_mut(path_id) {
-      path.poll_blackhole(now);
+      path.poll_blackhole(now_ns);
     }
     if cnt > 0 {
       let other_live = session.has_other_live_path(path_id);
@@ -106,19 +103,17 @@ pub(crate) fn collect_pto(session: &mut MpSession, now: Instant) {
         (false, false)
       };
       if demote_probe {
-        session.demote_path_to_probe(path_id, now);
+        session.demote_path_to_probe(path_id, now_ns);
       } else if backoff_timeout && let Some(path) = session.path_li.get_mut(path_id) {
         path.lane[0].on_timeout(now);
         path.lane[1].on_timeout(now);
+        path.rate_est.on_timeout(now_ns);
       }
     }
   }
 }
 
-/// Enqueues up to two non-destructive cross-path clones for aged in-flight Data
-/// packets on genuinely slower active UDP paths when a healthy fast path has
-/// spare congestion window, without penalizing congestion windows.
-pub(crate) fn collect_deadline_reinject(session: &mut MpSession, now: Instant) {
+pub(crate) fn collect_deadline_reinject(session: &mut MpSession, now: Instant, now_ns: u64) {
   if session.active_path_cnt() < 2 || session.rtx_li.len() >= RTX_CAP {
     return;
   }
@@ -154,12 +149,16 @@ pub(crate) fn collect_deadline_reinject(session: &mut MpSession, now: Instant) {
     if path_srtt.is_zero() || path_srtt <= fast_srtt.saturating_mul(2) {
       continue;
     }
-    let threshold = fast_srtt
-      .saturating_mul(3)
-      .max(path_srtt.saturating_mul(3) / 2)
-      .clamp(Duration::from_millis(40), Duration::from_millis(500));
+    let threshold_ns = u64::try_from(
+      fast_srtt
+        .saturating_mul(3)
+        .max(path_srtt.saturating_mul(3) / 2)
+        .clamp(Duration::from_millis(40), Duration::from_millis(500))
+        .as_nanos(),
+    )
+    .unwrap_or(500_000_000);
     if let Some((orig_seq, kind, class, body, _size)) =
-      path.flight.take_deadline_victim(now, threshold)
+      path.flight.take_deadline_victim(now_ns, threshold_ns)
     {
       session.rtx_li.push_back(RtxJob {
         kind,
@@ -176,7 +175,6 @@ pub(crate) fn collect_deadline_reinject(session: &mut MpSession, now: Instant) {
   }
 }
 
-/// Splits an oversized retained data body into two fragments that fit `max_wire`.
 fn split_job(job: &RtxJob, max_wire: usize) -> Option<(RtxJob, RtxJob)> {
   let SentBody::Data {
     stream_id,
@@ -192,8 +190,6 @@ fn split_job(job: &RtxJob, max_wire: usize) -> Option<(RtxJob, RtxJob)> {
   else {
     return None;
   };
-  // Worst-case overhead keeps both halves inside the budget even when the
-  // first one still carries an inline `SkipSeq`.
   let overhead = HEADER_LEN + 1 + DATA_HEAD_LEN + if *has_skip { INLINE_SKIP_LEN } else { 0 };
   let max_payload = max_wire.checked_sub(overhead)?;
   if max_payload == 0 || payload.len() <= max_payload {
@@ -220,8 +216,6 @@ fn split_job(job: &RtxJob, max_wire: usize) -> Option<(RtxJob, RtxJob)> {
     home: job.home,
     orig_seq: job.orig_seq,
     fresh_seq: true,
-    // Keep any pending original retirement even when this packet also carries
-    // an older inline SkipSeq for a previous home seq.
     retire_orig: job.retire_orig,
   };
   let tail = RtxJob {
@@ -247,14 +241,11 @@ fn split_job(job: &RtxJob, max_wire: usize) -> Option<(RtxJob, RtxJob)> {
   Some((head, tail))
 }
 
-/// Reinjection: newest job first onto the healthiest active path. A bounded
-/// escape quota may bypass the congestion window: reinjected bytes replace
-/// losses whose loss events already deflated the window, so the excursion is
-/// net-zero and breaks the blocked-window gridlock.
 pub(crate) fn flush_rtx<S: TxSink>(
   session: &mut MpSession,
   txo: &mut TxOut<S>,
   now: Instant,
+  now_ns: u64,
   budget: &mut LaneBudget,
 ) {
   let mut ctl_escape = 0usize;
@@ -283,6 +274,7 @@ pub(crate) fn flush_rtx<S: TxSink>(
           escape: esc,
         },
         now,
+        now_ns,
         budget,
       ) {
         found = Some((pos, path_id));
@@ -301,7 +293,7 @@ pub(crate) fn flush_rtx<S: TxSink>(
           let wire_mtu = usize::from(p.mtu).min(peer_mtu);
           if wire_mtu >= need {
             fits_any = true;
-            if !p.is_stale(job.class, now) {
+            if !p.is_stale(job.class, now_ns) {
               has_fitting_fresh = true;
             }
           } else if wire_mtu > HEADER_LEN + 1 + DATA_HEAD_LEN
@@ -372,10 +364,8 @@ pub(crate) fn flush_rtx<S: TxSink>(
       session.rtx_li.push_front(job);
       return;
     }
-    let ts = session.ts_us(now);
     let conv = session.conv();
     let home_slot = session.path_li.get(job.home).map_or(0, |p| p.slot);
-    // A split fragment reuses the home path's seq only when explicitly allowed.
     let reuse_seq = !job.fresh_seq && path_id == job.home;
     let (seq, slot, path_mtu) = {
       let path = &session.path_li[path_id];
@@ -402,7 +392,7 @@ pub(crate) fn flush_rtx<S: TxSink>(
     };
     let body_wire_len = retained_body.wire_len();
     let wire_cap = HEADER_LEN + body_wire_len;
-    let header = Header::new(job.kind, conv, seq, ts).with_slot(slot);
+    let header = Header::new(job.kind, conv, seq).with_slot(slot);
     let size = wire_cap.min(u16::MAX as usize) as u16;
     let emitted = session
       .emit_encoded(path_id, wire_cap, false, now, txo, |w| {
@@ -422,10 +412,12 @@ pub(crate) fn flush_rtx<S: TxSink>(
       }
     }
     if let Some(skip) = immediate_skip {
-      session.queue_skip(skip, now);
+      session.queue_skip(skip, now_ns);
     }
-    if reuse_seq && let Some(hp) = session.path_li.get_mut(job.home) {
-      hp.mark_lost_retired(job.orig_seq, now);
+    if (reuse_seq || can_inline_skip)
+      && let Some(hp) = session.path_li.get_mut(job.home)
+    {
+      hp.mark_lost_retired(job.orig_seq, now_ns);
     }
     budget.spend(path_id, job.class, u64::from(size));
     session.retransmit_pkt_cnt = session.retransmit_pkt_cnt.saturating_add(1);
@@ -453,10 +445,11 @@ pub(crate) fn flush_rtx<S: TxSink>(
       let _ = path.next_seq();
     }
     path.lane_of_mut(job.class).on_sent_at(u64::from(size), now);
-    path.track_sent(
+    path.track_sent_at(
       seq,
-      SentPacket::new(job.kind, job.class, size, retained_body, now, ts)
+      SentPacket::new(job.kind, job.class, size, retained_body, now_ns)
         .with_reinject(job.try_cnt, reuse_seq),
+      false,
     );
     if let Some(tail_body) = tail_clone {
       emit_tail_clone(
@@ -465,25 +458,23 @@ pub(crate) fn flush_rtx<S: TxSink>(
         job.class,
         (path_id, SkipSeq { slot, seq }),
         tail_body,
-        now,
+        (now, now_ns),
         budget,
       );
     }
   }
 }
 
-/// Unreliable low-latency application datagrams: preempts stream traffic and
-/// never retransmits on loss.
 pub(crate) fn flush_dgram<S: TxSink>(
   session: &mut MpSession,
   txo: &mut TxOut<S>,
   now: Instant,
+  now_ns: u64,
   budget: &mut LaneBudget,
 ) {
-  if !session.is_active() {
+  if !session.is_active() || session.pending_dgram.is_empty() {
     return;
   }
-  let mut ack = AckFrame::new(0, 0, 0);
   let max_live_mtu = session
     .path_li
     .iter()
@@ -504,7 +495,15 @@ pub(crate) fn flush_dgram<S: TxSink>(
       session.pending_dgram.pop_front();
       continue;
     }
-    let Some(path_id) = best_path(session, StreamClass::Control, need, now, budget, false) else {
+    let Some(path_id) = best_path(
+      session,
+      StreamClass::Control,
+      need,
+      now,
+      now_ns,
+      budget,
+      false,
+    ) else {
       return;
     };
     let path_mtu = usize::from(session.path_li[path_id].mtu).min(usize::from(session.peer_mtu()));
@@ -519,23 +518,27 @@ pub(crate) fn flush_dgram<S: TxSink>(
       continue;
     };
     let has_ack = session.path_li[path_id].rcv.ack_due && path_mtu >= need + ACK_RESERVE;
-    if has_ack {
+    let ack_has_holes = if has_ack {
+      let mut ack = session.sc.ack1;
       build_ack_into(session, path_id, now, &mut ack);
-    }
+      session.sc.ack1 = ack;
+      ack.gap_bitmap != 0 || ack.nack_cnt > 0
+    } else {
+      false
+    };
+    let ack_ref = session.sc.ack1;
     let wire_cap = if has_ack {
       (need + ACK_RESERVE).min(path_mtu)
     } else {
       need
     };
-    let ts = session.ts_us(now);
     let conv = session.conv();
     let (seq, slot) = {
       let path = &session.path_li[path_id];
       (path.seq, path.slot)
     };
-    let header = Header::new(PacketKind::Datagram, conv, seq, ts).with_slot(slot);
+    let header = Header::new(PacketKind::Datagram, conv, seq).with_slot(slot);
     let mut encoded_ack = false;
-    let ack_has_holes = has_ack && (ack.gap_bitmap != 0 || ack.nack_cnt > 0);
     let emitted = session
       .emit_encoded(path_id, wire_cap, false, now, txo, |w| {
         header.encode(w)?;
@@ -544,7 +547,7 @@ pub(crate) fn flush_dgram<S: TxSink>(
         w.buf(&data)?;
         if has_ack {
           let saved = w.position();
-          if w.u8(PacketKind::Ack.to_u8()).is_ok() && ack.encode(w).is_ok() {
+          if w.u8(PacketKind::Ack.to_u8()).is_ok() && ack_ref.encode(w).is_ok() {
             encoded_ack = true;
           } else {
             w.rewind(saved);
@@ -559,7 +562,7 @@ pub(crate) fn flush_dgram<S: TxSink>(
     }
     let _ = session.path_li[path_id].next_seq();
     if encoded_ack {
-      session.note_ack_sent(path_id, ack_has_holes, now);
+      session.note_ack_sent(path_id, ack_has_holes, now_ns);
     }
     let size = need.min(u16::MAX as usize) as u16;
     if let Some(path) = session.path_li.get_mut(path_id) {
@@ -567,28 +570,27 @@ pub(crate) fn flush_dgram<S: TxSink>(
       path
         .lane_of_mut(StreamClass::Control)
         .on_sent_at(u64::from(size), now);
-      path.track_sent(
+      path.track_sent_at(
         seq,
         SentPacket::new(
           PacketKind::Datagram,
           StreamClass::Control,
           size,
           SentBody::Raw(Bytes::new()),
-          now,
-          ts,
+          now_ns,
         )
         .with_unreliable(),
+        false,
       );
     }
   }
 }
 
-/// Fresh data, strict `Control > Highspeed > Smooth` priority with the
-/// anti-starvation floor for `Smooth`.
 pub(crate) fn flush_data<S: TxSink>(
   session: &mut MpSession,
   txo: &mut TxOut<S>,
   now: Instant,
+  now_ns: u64,
   budget: &mut LaneBudget,
 ) {
   if !session.is_active() {
@@ -598,34 +600,34 @@ pub(crate) fn flush_data<S: TxSink>(
     if txo.blocked() {
       return;
     }
-    // The smooth floor preempts one slot when starved past its budget.
     let floor = session.smooth_starved(now);
-    let sent = (floor && send_lane(session, txo, StreamClass::Smooth, now, budget))
-      || send_lane(session, txo, StreamClass::Control, now, budget)
-      || send_lane(session, txo, StreamClass::Highspeed, now, budget)
-      || (!floor && send_lane(session, txo, StreamClass::Smooth, now, budget));
+    let sent = (floor && send_lane(session, txo, StreamClass::Smooth, now, now_ns, budget))
+      || send_lane(session, txo, StreamClass::Control, now, now_ns, budget)
+      || send_lane(session, txo, StreamClass::Highspeed, now, now_ns, budget)
+      || (!floor && send_lane(session, txo, StreamClass::Smooth, now, now_ns, budget));
     if !sent {
       return;
     }
   }
 }
 
-/// Sends one datagram from any stream of `class` with single-pass zero-copy encoding.
 fn send_lane<S: TxSink>(
   session: &mut MpSession,
   txo: &mut TxOut<S>,
   class: StreamClass,
   now: Instant,
+  now_ns: u64,
   budget: &mut LaneBudget,
 ) -> bool {
   if session.peer_wnd_used >= session.peer_wnd || !session.has_pending(class) {
     return false;
   }
   let need = HEADER_LEN + DATA_HEAD_LEN + ACK_RESERVE;
-  let (path_id, unordered_only) = match best_path(session, class, need, now, budget, false) {
+  let (path_id, unordered_only) = match best_path(session, class, need, now, now_ns, budget, false)
+  {
     Some(id) => (id, false),
     None if class != StreamClass::Control && session.has_unordered_pending(class) => {
-      let Some(id) = best_path(session, class, need, now, budget, true) else {
+      let Some(id) = best_path(session, class, need, now, now_ns, budget, true) else {
         return false;
       };
       (id, true)
@@ -651,7 +653,6 @@ fn send_lane<S: TxSink>(
   let Some((stream_id, msg_seq, offset, msg_len, payload, flag)) = frag else {
     return false;
   };
-  let ts = session.ts_us(now);
   let conv = session.conv();
   let payload_len = payload.len();
   let sent_body = SentBody::Data {
@@ -671,27 +672,29 @@ fn send_lane<S: TxSink>(
     .saturating_sub(HEADER_LEN)
     .max(data_body_len);
   let wire_cap = HEADER_LEN + (data_body_len + ACK_RESERVE).min(mtu_body_cap);
-  let mut ack = AckFrame::new(0, 0, 0);
-  // Keep full-MTU packets uniform while more queued data remains so GSO trains stay coalesced.
   let has_ack = session.path_li[path_id].rcv.ack_due
     && (payload_len < payload_budget || !session.has_pending(class));
+  let mut ack_has_holes = false;
   if has_ack {
+    let mut ack = session.sc.ack1;
     build_ack_into(session, path_id, now, &mut ack);
+    ack_has_holes = ack.gap_bitmap != 0 || ack.nack_cnt > 0;
+    session.sc.ack1 = ack;
   }
+  let ack_ref = session.sc.ack1;
   let (seq, slot) = {
     let path = &session.path_li[path_id];
     (path.seq, path.slot)
   };
-  let header = Header::new(PacketKind::Data, conv, seq, ts).with_slot(slot);
+  let header = Header::new(PacketKind::Data, conv, seq).with_slot(slot);
   let mut encoded_ack = false;
-  let ack_has_holes = has_ack && (ack.gap_bitmap != 0 || ack.nack_cnt > 0);
   let emitted = session
     .emit_encoded(path_id, wire_cap, false, now, txo, |w| {
       header.encode(w)?;
       sent_body.encode_into(w)?;
       if has_ack {
         let saved = w.position();
-        if w.u8(PacketKind::Ack.to_u8()).is_ok() && ack.encode(w).is_ok() {
+        if w.u8(PacketKind::Ack.to_u8()).is_ok() && ack_ref.encode(w).is_ok() {
           encoded_ack = true;
         } else {
           w.rewind(saved);
@@ -702,7 +705,6 @@ fn send_lane<S: TxSink>(
     .is_some();
 
   if !emitted {
-    // Packet never left the wire; re-enqueue with fresh sequence semantics so no SkipSeq hole is emitted.
     session.rtx_li.push_back(RtxJob {
       kind: PacketKind::Data,
       class,
@@ -717,14 +719,15 @@ fn send_lane<S: TxSink>(
   }
   let _ = session.path_li[path_id].next_seq();
   if encoded_ack {
-    session.note_ack_sent(path_id, ack_has_holes, now);
+    session.note_ack_sent(path_id, ack_has_holes, now_ns);
   }
   let is_fin = (flag & FLAG_FIN) != 0;
+  let stream_empty = session.stream_queue_empty(stream_id);
   let path_lossy = session.path_li[path_id].lane_of(class).loss_ppm() > 0;
   let is_tail = is_fin
-    || (class == StreamClass::Control && session.stream_queue_empty(stream_id))
+    || (class == StreamClass::Control && stream_empty)
     || (path_lossy
-      && session.stream_queue_empty(stream_id)
+      && stream_empty
       && session.peer_wnd_used <= 4 * u64::from(session.path_li[path_id].mtu));
   let tail_clone = if is_tail && session.active_path_cnt() >= 2 {
     Some(sent_body.clone())
@@ -741,19 +744,72 @@ fn send_lane<S: TxSink>(
     session.note_smooth_tx(now);
   }
   session.charge_wnd(u64::from(size));
+
+  let app_limited = {
+    let path = &session.path_li[path_id];
+    let lane = path.lane_of(class);
+    let pending = session.total_tx_queued_byte;
+    session.rtx_li.is_empty()
+      && pending <= 4 * u64::from(size)
+      && u64::from(size)
+        .saturating_add(lane.inflight())
+        .saturating_add(pending)
+        < lane.cwnd()
+  };
+  let mut fec_parity: [Option<FecParityFrame>; FEC_MAX_PARITY] = [None, None];
+  let mut fec_emitted_cnt = 0usize;
+  if session.path_li[path_id].fec_enc.is_some() {
+    let mut fec_buf = mem::take(&mut session.sc.fec_scratch);
+    if fec_buf.len() < data_body_len {
+      fec_buf.resize(data_body_len, 0);
+    }
+    let wrote_ok = {
+      let mut w = Writer::new(&mut fec_buf[..data_body_len]);
+      sent_body.encode_into(&mut w).is_ok()
+    };
+    if wrote_ok && let Some(enc) = session.path_li[path_id].fec_enc.as_mut() {
+      let full = enc.push_data(seq, &fec_buf[..data_body_len]);
+      let tail_flush = !full && (is_fin || app_limited) && enc.pending_cnt() >= 2;
+      if full || tail_flush {
+        fec_emitted_cnt = enc.flush(&mut fec_parity);
+      }
+    }
+    session.sc.fec_scratch = fec_buf;
+  }
+
   let ctl_spend = u64::try_from(DATA_HEAD_LEN + payload_len).unwrap_or(0);
   if let Some(path) = session.path_li.get_mut(path_id) {
     if class == StreamClass::Control {
       path.spend_ctl(ctl_spend);
     }
     path.lane_of_mut(class).on_sent_at(u64::from(size), now);
-    path.track_sent(
+    path.track_sent_at(
       seq,
-      SentPacket::new(PacketKind::Data, class, size, sent_body, now, ts),
+      SentPacket::new(PacketKind::Data, class, size, sent_body, now_ns),
+      app_limited,
     );
   }
+  if fec_emitted_cnt > 0 {
+    for parity in fec_parity.iter().take(fec_emitted_cnt).flatten() {
+      if txo.blocked() {
+        break;
+      }
+      let p_seq = session.path_li[path_id].seq;
+      let p_hdr = Header::new(PacketKind::FecParity, conv, p_seq).with_slot(slot);
+      let p_cap = HEADER_LEN + 1 + parity.encoded_len();
+      if session
+        .emit_encoded(path_id, p_cap, false, now, txo, |w| {
+          p_hdr.encode(w)?;
+          w.u8(PacketKind::FecParity.to_u8())?;
+          parity.encode(w)
+        })
+        .is_some()
+      {
+        let _ = session.path_li[path_id].next_seq();
+      }
+    }
+  }
   session.try_reclaim_stream(stream_id);
-  // Opportunistic zero-FEC tail clone over a second active path eliminates tail PTO stalls.
   if let Some(tail_body) = tail_clone
     && !txo.blocked()
     && session.peer_wnd_used < session.peer_wnd
@@ -764,23 +820,23 @@ fn send_lane<S: TxSink>(
       class,
       (path_id, SkipSeq { slot, seq }),
       tail_body,
-      now,
+      (now, now_ns),
       budget,
     );
   }
   true
 }
 
-/// Emits one best-effort tail clone onto a second active path to cut tail PTO latency.
 fn emit_tail_clone<S: TxSink>(
   session: &mut MpSession,
   txo: &mut TxOut<S>,
   class: StreamClass,
   orig: (usize, SkipSeq),
   tail_body: SentBody,
-  now: Instant,
+  clock: (Instant, u64),
   budget: &mut LaneBudget,
 ) {
+  let (now, now_ns) = clock;
   let (path_id, skip) = orig;
   let alt_wire_cap = HEADER_LEN + tail_body.wire_len();
   let Some(alt_id) = reinject_path(
@@ -793,6 +849,7 @@ fn emit_tail_clone<S: TxSink>(
       escape: RTX_DATA_ESCAPE_MAX,
     },
     now,
+    now_ns,
     budget,
   ) else {
     return;
@@ -815,13 +872,12 @@ fn emit_tail_clone<S: TxSink>(
   if !alt_fits {
     return;
   }
-  let ts = session.ts_us(now);
   let conv = session.conv();
   let (alt_seq, alt_slot) = {
     let alt = &session.path_li[alt_id];
     (alt.seq, alt.slot)
   };
-  let alt_hdr = Header::new(PacketKind::Data, conv, alt_seq, ts).with_slot(alt_slot);
+  let alt_hdr = Header::new(PacketKind::Data, conv, alt_seq).with_slot(alt_slot);
   if session
     .emit_encoded(alt_id, alt_wire_cap, false, now, txo, |w| {
       alt_hdr.encode(w)?;
@@ -836,10 +892,10 @@ fn emit_tail_clone<S: TxSink>(
       alt_path
         .lane_of_mut(class)
         .on_sent_at(u64::from(alt_size), now);
-      alt_path.track_sent(
+      alt_path.track_sent_at(
         alt_seq,
-        SentPacket::new(PacketKind::Data, class, alt_size, tail_body, now, ts)
-          .with_tail_clone(skip),
+        SentPacket::new(PacketKind::Data, class, alt_size, tail_body, now_ns).with_tail_clone(skip),
+        false,
       );
     }
   }

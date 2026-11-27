@@ -7,7 +7,7 @@ use mpath_codec::{Reader, Writer};
 use mpath_core::wire::{
   AckFrame, CloseReason, DataFrame, Frame, HEADER_LEN, Header, Hello, HelloAck, PacketKind,
   PathProbe, SACK_MAX, SLOT_SELF, SkipSeq, VER_MASK, VER_VALUE, decode_frames, decode_one,
-  encode_packet, seq_ahead,
+  encode_packet, seq_ahead, varint::VARINT_MAX,
 };
 use mpath_link::{LinkAddr, LinkKind};
 
@@ -16,10 +16,8 @@ fn round_header() -> Void {
     flags: 0x1,
     kind: PacketKind::Data,
     path_slot: 3,
-    reserved: 0,
     conv_id: 0x1234_5678,
     pkt_seq: 0xdead_beef,
-    ts_us: 0x0102_0304,
   };
   let mut buf = [0u8; HEADER_LEN];
   let mut w = Writer::new(&mut buf);
@@ -61,7 +59,7 @@ fn round_frames() -> Void {
       payload: Bytes::from_static(b"payload-bytes-0123456789"),
     }),
     Frame::Ack(Box::new({
-      let mut ack = AckFrame::new(100, 0x5566_7788, 900);
+      let mut ack = AckFrame::new(100, 900);
       ack.target_slot = 2;
       ack.mark_gap(100);
       ack.mark_gap(104);
@@ -69,7 +67,6 @@ fn round_frames() -> Void {
       ack.push_sack(105, 2);
       ack.push_nack(103);
       ack.push_nack(107);
-      ack.recv_rate_bps = 987_654_321;
       ack.wnd_bytes = 12_345_678;
       ack
     })),
@@ -120,8 +117,8 @@ fn decode_matches_kind() -> Void {
 
 fn frames_coalesce_in_one_datagram() -> Void {
   // One datagram leads with its header kind and may piggyback acks and skips after.
-  let header = Header::new(PacketKind::Data, 7, 1, 2);
-  let mut ack = AckFrame::new(9, 1, 2);
+  let header = Header::new(PacketKind::Data, 7, 1);
+  let mut ack = AckFrame::new(9, 2);
   ack.push_sack(10, 2);
   let frame_li = vec![
     Frame::Data(DataFrame {
@@ -150,9 +147,9 @@ fn malformed_bounds() -> Void {
   let mut buf = [0u8; 128];
   let full = {
     let mut w = Writer::new(&mut buf);
-    let header = Header::new(PacketKind::Ack, 9, 2, 3);
+    let header = Header::new(PacketKind::Ack, 9, 2);
     header.encode(&mut w)?;
-    let mut ack = AckFrame::new(10, 1, 2);
+    let mut ack = AckFrame::new(10, 2);
     ack.push_sack(11, 1);
     ack.push_nack(5);
     ack.encode(&mut w)?;
@@ -251,7 +248,7 @@ fn data_flags_layout() -> Void {
 }
 
 fn ack_roundtrip_extremes() -> Void {
-  let mut ack = AckFrame::new(u32::MAX, u32::MAX, u32::MAX);
+  let mut ack = AckFrame::new(u32::MAX, u32::MAX);
   for i in 0..SACK_MAX {
     ack.push_sack(u32::MAX - i as u32, u16::MAX);
   }
@@ -260,9 +257,8 @@ fn ack_roundtrip_extremes() -> Void {
   }
   ack.target_slot = 7;
   ack.gap_bitmap = u64::MAX;
-  ack.recv_rate_bps = u64::MAX;
-  ack.wnd_bytes = u64::MAX;
-  let mut buf = [0u8; 1024];
+  ack.wnd_bytes = VARINT_MAX;
+  let mut buf = [0u8; 4096];
   let len = {
     let mut w = Writer::new(&mut buf);
     ack.encode(&mut w)?;
@@ -275,7 +271,7 @@ fn ack_roundtrip_extremes() -> Void {
   assert_eq!(gaps, vec![u32::MAX, 0, 1, 2]);
   assert_eq!(back.iter_gap().count(), 64);
   // Overflow pushes are silently dropped.
-  let mut full = AckFrame::new(0, 0, 0);
+  let mut full = AckFrame::new(0, 0);
   assert_eq!(full.target_slot, SLOT_SELF);
   assert!(!full.mark_gap(64));
   assert!(full.mark_gap(63));
@@ -350,10 +346,8 @@ fn wire_header_decode_slice_works() -> Void {
     flags: 0x1,
     kind: PacketKind::ObservedAddr,
     path_slot: 5,
-    reserved: 0,
     conv_id: 0x4242_4242,
     pkt_seq: 9,
-    ts_us: 123,
   };
   let mut buf = [0u8; HEADER_LEN + 4];
   let mut w = Writer::new(&mut buf);
@@ -361,5 +355,68 @@ fn wire_header_decode_slice_works() -> Void {
   assert_eq!(Header::decode_slice(&buf)?, header);
   buf[0] = 0x10;
   assert!(Header::decode_slice(&buf).is_err());
+  OK
+}
+
+#[test]
+fn seq_wraparound_u32_boundary_ack_and_fec() -> Void {
+  use mpath_core::fec::{FecDecoder, FecEncoder, FecParityFrame};
+
+  assert!(seq_ahead(0, u32::MAX));
+  assert!(seq_ahead(3, u32::MAX - 2));
+  assert!(!seq_ahead(u32::MAX - 2, 3));
+
+  let mut hdr_buf = [0u8; HEADER_LEN + 8];
+  for seq in [u32::MAX - 1, u32::MAX, 0, 1] {
+    let hdr = Header::new(PacketKind::Data, 0xCAFE_BABE, seq).with_slot(2);
+    let n = {
+      let mut w = Writer::new(&mut hdr_buf);
+      hdr.encode(&mut w)?;
+      w.position()
+    };
+    let back = Header::decode_slice(&hdr_buf[..n])?;
+    assert_eq!(back.pkt_seq, seq);
+  }
+
+  let mut ack = AckFrame::new(u32::MAX - 2, 500);
+  assert!(ack.mark_gap(u32::MAX - 1));
+  assert!(ack.mark_gap(0));
+  assert!(ack.mark_gap(2));
+  let mut ack_buf = [0u8; 128];
+  let ack_len = {
+    let mut w = Writer::new(&mut ack_buf);
+    ack.encode(&mut w)?;
+    w.position()
+  };
+  let mut r = Reader::new(&ack_buf[..ack_len]);
+  let decoded = AckFrame::decode(&mut r)?;
+  let gap_li: Vec<u32> = decoded.iter_gap().collect();
+  assert_eq!(gap_li, vec![u32::MAX - 1, 0, 2]);
+
+  // FEC group straddling u32::MAX -> 0 recovers missing packets across wraparound.
+  let mut enc = FecEncoder::new(4, 2);
+  let mut dec = FecDecoder::new();
+  let mut rec = Vec::new();
+  let src_li: Vec<(u32, Vec<u8>)> = (0..4u32)
+    .map(|off| {
+      let seq = (u32::MAX - 1).wrapping_add(off);
+      let body = vec![(off as u8).wrapping_mul(37).wrapping_add(11); 256];
+      enc.push_data(seq, &body);
+      (seq, body)
+    })
+    .collect();
+  let mut parity_li: [Option<FecParityFrame>; 2] = [None, None];
+  assert_eq!(enc.flush(&mut parity_li), 2);
+  // Deliver seq u32::MAX - 1 and 2; drop u32::MAX and 0 across the wraparound boundary.
+  dec.on_data_pkt(src_li[0].0, &src_li[0].1, &mut rec);
+  dec.on_data_pkt(src_li[3].0, &src_li[3].1, &mut rec);
+  for parity in parity_li.into_iter().flatten() {
+    dec.on_parity(&parity, &mut rec);
+  }
+  assert_eq!(rec.len(), 2);
+  assert_eq!(rec[0].0, u32::MAX);
+  assert_eq!(rec[0].1.as_ref(), src_li[1].1.as_slice());
+  assert_eq!(rec[1].0, 0);
+  assert_eq!(rec[1].1.as_ref(), src_li[2].1.as_slice());
   OK
 }

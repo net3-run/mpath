@@ -219,33 +219,20 @@ pub fn resolve_entry(
       loc.lengthy.entry.subspace,
     )
   };
-  let rel = willow_to_rel_path(&loc.lengthy.entry.path);
-  let conflict_rel_path = make_conflict_rel_path(&rel, loser_ts, loser_sub);
+  let rel = loc.lengthy.entry.path.as_rel();
+  let conflict_rel_path = make_conflict_rel_path(rel, loser_ts, loser_sub);
   ConflictOutcome::ConflictKeepBoth {
     conflict_rel_path,
     local_wins,
   }
 }
 
-/// Formats `<name>.sync-conflict-<ts>-<node>` safely within `PathComponent` bounds.
+/// Formats `<name>.sync-conflict-<ts>-<node>` safely within component bounds.
 #[must_use]
 pub fn make_conflict_rel_path(rel_path: &str, ts_ns: u64, subspace: SubspaceId) -> String {
   let b = subspace.as_bytes();
   let node_hex = format!("{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3]);
   format!("{rel_path}.sync-conflict-{ts_ns}-{node_hex}")
-}
-
-/// Converts a Willow [`Path`] (`/a/b/c`) into a relative path string (`a/b/c`).
-#[must_use]
-pub fn willow_to_rel_path(path: &Path) -> String {
-  let mut out = String::with_capacity(path.text_len());
-  for comp in path.component_li() {
-    if !out.is_empty() {
-      out.push('/');
-    }
-    out.push_str(comp.as_str());
-  }
-  out
 }
 
 /// Safely resolves a relative path inside `root`, rejecting traversal or symlink escapes.

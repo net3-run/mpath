@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
   collections::VecDeque,
   fs,
@@ -7,6 +9,7 @@ use std::{
   time::{Duration, UNIX_EPOCH},
 };
 
+use ihash::{HashSet, HashSetExt};
 use mpath_link::LinkAddr;
 use qio::{
   Either, current_driver, select, spawn_local,
@@ -24,7 +27,7 @@ use crate::{
   json::format_stat_json,
   model::Path as WillowPath,
   pipeline::build_io_runtime,
-  space::{rel_to_fs_path, willow_to_rel_path},
+  space::rel_to_fs_path,
 };
 
 const WATCH_DEBOUNCE_MIN_MS: u64 = 100;
@@ -201,27 +204,23 @@ fn spawn_dir_watches(
   }
 }
 
-fn collect_watch_dir_li(
+/// Collects non-ignored real subdirectories up to `WATCH_DIR_MAX`, skipping
+/// symlinks and deduplicating `(dev, ino)` pairs to prevent symlink loops.
+#[must_use]
+pub fn collect_watch_dir_li_for_root(
   root: &FsPath,
   subdir: Option<&WillowPath>,
-  single_file: Option<&FsPath>,
-  common: &CommonOpt,
+  respect_gitignore: bool,
+  ignore_file: Option<&FsPath>,
+  ignore_rule_li: &[String],
 ) -> (Vec<PathBuf>, bool) {
-  if let Some(file_path) = single_file {
-    let dir = file_path
-      .parent()
-      .filter(|p| !p.as_os_str().is_empty())
-      .unwrap_or(root)
-      .to_path_buf();
-    return (vec![dir], true);
-  }
   let base = match subdir {
     Some(sub) => {
-      let rel = willow_to_rel_path(sub);
+      let rel = sub.as_rel();
       if rel.is_empty() {
         root.to_path_buf()
       } else {
-        rel_to_fs_path(root, &rel).unwrap_or_else(|_| root.to_path_buf())
+        rel_to_fs_path(root, rel).unwrap_or_else(|_| root.to_path_buf())
       }
     }
     None => root.to_path_buf(),
@@ -229,16 +228,23 @@ fn collect_watch_dir_li(
   let Ok(filter) = IgnoreFilter::new(
     root,
     IgnoreConfig {
-      respect_gitignore: common.respect_gitignore,
-      ignore_file: common.ignore_file.clone(),
-      ignore_rule_li: common.exclude_li.clone(),
+      respect_gitignore,
+      ignore_file: ignore_file.map(FsPath::to_path_buf),
+      ignore_rule_li: ignore_rule_li.to_vec(),
     },
   ) else {
     return (vec![base], false);
   };
   let mut out = Vec::new();
   let mut queue = VecDeque::new();
-  if base.is_dir() {
+  #[cfg(unix)]
+  let mut visited_set: HashSet<(u64, u64)> = HashSet::new();
+  if let Ok(base_meta) = fs::symlink_metadata(&base)
+    && !base_meta.file_type().is_symlink()
+    && base_meta.file_type().is_dir()
+  {
+    #[cfg(unix)]
+    visited_set.insert((base_meta.dev(), base_meta.ino()));
     queue.push_back(base);
   }
   let mut all_covered = true;
@@ -253,7 +259,17 @@ fn collect_watch_dir_li(
     };
     for entry in rd.flatten() {
       let path = entry.path();
-      if !path.is_dir() || is_reserved_os(&entry.file_name()) {
+      let Ok(meta) = fs::symlink_metadata(&path) else {
+        continue;
+      };
+      if meta.file_type().is_symlink()
+        || !meta.file_type().is_dir()
+        || is_reserved_os(&entry.file_name())
+      {
+        continue;
+      }
+      #[cfg(unix)]
+      if !visited_set.insert((meta.dev(), meta.ino())) {
         continue;
       }
       if let Ok(rel) = path.strip_prefix(root)
@@ -266,6 +282,29 @@ fn collect_watch_dir_li(
     }
   }
   (out, all_covered)
+}
+
+fn collect_watch_dir_li(
+  root: &FsPath,
+  subdir: Option<&WillowPath>,
+  single_file: Option<&FsPath>,
+  common: &CommonOpt,
+) -> (Vec<PathBuf>, bool) {
+  if let Some(file_path) = single_file {
+    let dir = file_path
+      .parent()
+      .filter(|p| !p.as_os_str().is_empty())
+      .unwrap_or(root)
+      .to_path_buf();
+    return (vec![dir], true);
+  }
+  collect_watch_dir_li_for_root(
+    root,
+    subdir,
+    common.respect_gitignore,
+    common.ignore_file.as_deref(),
+    &common.exclude_li,
+  )
 }
 
 fn emit_watch_stat(stat: &SyncStats, json: bool) {

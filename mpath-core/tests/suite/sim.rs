@@ -618,17 +618,18 @@ fn wire_pkt_kind(buf: &[u8]) -> u8 {
 
 /// Decodes `(target_slot, gap_bitmap)` from a standalone `PacketKind::Ack` datagram.
 fn decode_standalone_ack_snack(buf: &[u8]) -> Option<(u8, u64)> {
-  if wire_pkt_kind(buf) != 4 || buf.get(16).copied() != Some(4) {
+  if wire_pkt_kind(buf) != PacketKind::Ack.to_u8() {
     return None;
   }
-  let mut off = 17 + 4;
-  let sack_cnt = usize::from(*buf.get(off)?);
-  off = off.checked_add(1 + sack_cnt * 6)?;
-  let nack_cnt = usize::from(*buf.get(off)?);
-  off = off.checked_add(1 + nack_cnt * 4 + 24)?;
-  let target_slot = *buf.get(off)?;
-  let bitmap: [u8; 8] = buf.get(off + 1..off + 9)?.try_into().ok()?;
-  Some((target_slot, u64::from_be_bytes(bitmap)))
+  let mut r = Reader::new(buf);
+  let hdr = Header::decode(&mut r).ok()?;
+  if hdr.kind != PacketKind::Ack {
+    return None;
+  }
+  let Ok(Frame::Ack(ack)) = Frame::decode(PacketKind::Ack, &mut r) else {
+    return None;
+  };
+  Some((ack.target_slot, ack.gap_bitmap))
 }
 
 struct WireMsg {
@@ -1815,6 +1816,113 @@ fn server_anti_amplification_and_observed_addr() -> Void {
   assert!(
     after_tx > 8_192,
     "server stayed throttled after path validation: after_tx={after_tx}"
+  );
+  OK
+}
+
+fn run_single_path_deterministic_loss(fec_parity_cnt: u8) -> aok::Result<(Duration, u64)> {
+  let t0 = Instant::now();
+  let cfg = MpConfig {
+    mtu_base: 1300,
+    mtu_max: 1400,
+    path_max: 1,
+    fec_group_len: 8,
+    fec_parity_cnt,
+    keepalive: Duration::from_secs(60),
+    idle_timeout: Duration::from_secs(60),
+    ..Default::default()
+  };
+  let mut cli = MpSession::new(Role::Client, cfg.clone(), vec![41000], t0)?;
+  let mut srv = MpSession::new(Role::Server, cfg, vec![42000], t0)?;
+  cli.add_path(0, fake_addr(42000), t0)?;
+  srv.add_path(0, fake_addr(41000), t0)?;
+
+  let owd = Duration::from_millis(50);
+  let payload = fill_block(0x5A, 128 * 1024);
+  let mut wire: Vec<WireEvent> = Vec::new();
+  let mut sid: Option<u32> = None;
+  let mut sink = Sink::default();
+  let mut data_pkt_idx = 0u64;
+
+  for step in 0..8_000u64 {
+    let now = t0 + Duration::from_millis(step * 2);
+    let mut keep = Vec::with_capacity(wire.len());
+    for ev in wire {
+      if ev.deliver_at <= now {
+        let sess = match ev.to {
+          Side::Client => &mut cli,
+          Side::Server => &mut srv,
+        };
+        let _ = sess.on_datagram(0, &ev.data, now);
+      } else {
+        keep.push(ev);
+      }
+    }
+    wire = keep;
+
+    while let Some(chunk) = srv.poll_chunk() {
+      sink.push(chunk);
+    }
+    while cli.poll_chunk().is_some() {}
+
+    if sid.is_none() && cli.is_active() && srv.is_active() {
+      let id = cli.open_stream(StreamClass::Highspeed, true);
+      cli.queue_send(id, payload.clone())?;
+      cli.finish_stream(id)?;
+      sid = Some(id);
+    }
+    if let Some(id) = sid
+      && sink.fin(id)
+    {
+      let got = sink.data_of.get(&id).expect("delivered payload");
+      assert_eq!(got, payload.as_ref());
+      return Ok((now.duration_since(t0), cli.stats().retransmit_pkt_cnt));
+    }
+
+    cli.poll_transmit(now, &mut |_, buf| {
+      let kind = wire_pkt_kind(buf);
+      let drop_pkt = if kind == PacketKind::Data.to_u8() {
+        data_pkt_idx += 1;
+        data_pkt_idx.is_multiple_of(8)
+      } else {
+        false
+      };
+      if !drop_pkt {
+        wire.push(WireEvent {
+          deliver_at: now + owd,
+          to: Side::Server,
+          to_path: 0,
+          src_port: 41000,
+          data: buf.to_vec(),
+        });
+      }
+      buf.len()
+    });
+    srv.poll_transmit(now, &mut |_, buf| {
+      wire.push(WireEvent {
+        deliver_at: now + owd,
+        to: Side::Client,
+        to_path: 0,
+        src_port: 42000,
+        data: buf.to_vec(),
+      });
+      buf.len()
+    });
+  }
+  panic!("single-path transfer timed out (fec_parity_cnt={fec_parity_cnt})");
+}
+
+#[test]
+fn fec_simd_single_path_loss_0rtt_recovery() -> Void {
+  let (dur_no_fec, rtx_no_fec) = run_single_path_deterministic_loss(0)?;
+  let (dur_fec, rtx_fec) = run_single_path_deterministic_loss(2)?;
+  assert!(
+    rtx_fec < rtx_no_fec,
+    "expected FEC to avoid ARQ retransmits on 1-in-8 loss: rtx_fec={rtx_fec} rtx_no_fec={rtx_no_fec}"
+  );
+  assert!(
+    dur_fec <= dur_no_fec,
+    "expected 0-RTT FEC recovery to complete no slower than ARQ: dur_fec={dur_fec:?} dur_no_fec={dur_no_fec:?}"
   );
   OK
 }

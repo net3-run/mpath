@@ -57,7 +57,7 @@ fn establish_pair(now: Instant) -> aok::Result<(MpSession, MpSession)> {
 
 fn encode_data_pkt(conv: u32, path_slot: u8, pkt_seq: u32, df: DataFrame) -> aok::Result<Vec<u8>> {
   let mut buf = vec![0u8; 1500];
-  let header = Header::new(PacketKind::Data, conv, pkt_seq, 100).with_slot(path_slot);
+  let header = Header::new(PacketKind::Data, conv, pkt_seq).with_slot(path_slot);
   let len = encode_packet(&mut buf, &header, &[Frame::Data(df)])?;
   buf.truncate(len);
   Ok(buf)
@@ -308,7 +308,7 @@ fn ping_echo_terminates_without_loop_and_hello_rtx_wakes_promptly() -> Void {
   let (mut cli, mut srv) = establish_pair(t0)?;
   let conv = cli.conv();
   let mut buf = [0u8; 256];
-  let hdr = Header::new(PacketKind::Ping, conv, 500, 100).with_slot(0);
+  let hdr = Header::new(PacketKind::Ping, conv, 500).with_slot(0);
   let n = encode_packet(&mut buf, &hdr, &[Frame::Ping(1234)])?;
   let _ = srv.on_datagram(0, &buf[..n], t0)?;
   let mut echoed_ping = Vec::new();
@@ -465,13 +465,13 @@ fn high_rate_acks_sample_delivery_rate_and_clamped_sack_handles_max_len() -> Voi
   for path_id in 0..2usize {
     for step in 1..=7u32 {
       let ts = t0 + Duration::from_millis(u64::from(step) * 2);
-      let mut ack = AckFrame::new(step, 0, 1_000_000);
+      let mut ack = AckFrame::new(step, 1_000_000);
       if step == 7 {
         ack.push_sack(100, u16::MAX);
       }
       let mut buf = [0u8; 512];
-      let hdr = Header::new(PacketKind::Ack, conv, step, step * 2000)
-        .with_slot(u8::try_from(path_id).unwrap_or(0));
+      let hdr =
+        Header::new(PacketKind::Ack, conv, step).with_slot(u8::try_from(path_id).unwrap_or(0));
       let n = encode_packet(&mut buf, &hdr, &[Frame::Ack(Box::new(ack))])?;
       let _ = cli.on_datagram(path_id, &buf[..n], ts)?;
     }
@@ -479,6 +479,115 @@ fn high_rate_acks_sample_delivery_rate_and_clamped_sack_handles_max_len() -> Voi
   assert!(
     cli.delivery_rate_bps() > 0,
     "sub-10ms ACKs must still accumulate delivery rate once >=10ms passes"
+  );
+  OK
+}
+
+#[test]
+fn ordered_large_message_16mib_streaming_prefix_under_4mib_wnd() -> Void {
+  let t0 = Instant::now();
+  let cfg = MpConfig {
+    recv_wnd_max: 4 * 1024 * 1024,
+    max_wnd: 4 * 1024 * 1024,
+    init_wnd: 4 * 1024 * 1024,
+    ..Default::default()
+  };
+  let mut cli = MpSession::new(Role::Client, cfg.clone(), vec![41100], t0)?;
+  let mut srv = MpSession::new(Role::Server, cfg, vec![42100], t0)?;
+  cli.add_path(0, test_addr(42100), t0)?;
+  srv.add_path(0, test_addr(41100), t0)?;
+
+  let mut to_srv = Vec::new();
+  cli.poll_transmit(t0, &mut |_, buf| {
+    to_srv.push(buf.to_vec());
+    buf.len()
+  });
+  for pkt in to_srv {
+    let _ = srv.on_datagram(0, &pkt, t0)?;
+  }
+  let mut to_cli = Vec::new();
+  srv.poll_transmit(t0, &mut |_, buf| {
+    to_cli.push(buf.to_vec());
+    buf.len()
+  });
+  for pkt in to_cli {
+    let _ = cli.on_datagram(0, &pkt, t0)?;
+  }
+  let conv = srv.conv();
+
+  let total = 17 * 1024 * 1024usize;
+  let total_u32 = u32::try_from(total)?;
+  let seg_sz = 1400usize;
+  let seg_cnt = total.div_ceil(seg_sz);
+  let mut expect_hash: u64 = 0x9E37_79B9_7F4A_7C15;
+  let mut got_hash: u64 = 0x9E37_79B9_7F4A_7C15;
+  let mut got_len = 0usize;
+  let mut got_fin = false;
+  let mut max_buffered = 0u64;
+  let mut pkt_seq = 1u32;
+
+  let mut idx_order = Vec::with_capacity(seg_cnt);
+  let mut base = 0usize;
+  while base < seg_cnt {
+    if base + 3 < seg_cnt {
+      idx_order.extend_from_slice(&[base, base + 2, base + 1, base + 3]);
+      base += 4;
+    } else {
+      idx_order.push(base);
+      base += 1;
+    }
+  }
+
+  for &idx in &idx_order {
+    let off = idx * seg_sz;
+    let end = (off + seg_sz).min(total);
+    let len = end - off;
+    let mut payload = vec![0u8; len];
+    for (j, byte) in payload.iter_mut().enumerate() {
+      let b = (((off + j).wrapping_mul(131)) ^ (off + j) >> 7) as u8;
+      *byte = b;
+    }
+    let fin = end == total;
+    let pkt = encode_data_pkt(
+      conv,
+      0,
+      pkt_seq,
+      DataFrame {
+        stream_id: 1,
+        msg_seq: 0,
+        frag_offset: u32::try_from(off)?,
+        msg_len: total_u32,
+        flags: if fin { FLAG_FIN } else { 0 },
+        payload: Bytes::from(payload),
+      },
+    )?;
+    pkt_seq = pkt_seq.wrapping_add(1);
+    let _ = srv.on_datagram(0, &pkt, t0)?;
+    max_buffered = max_buffered.max(srv.stats().buffered);
+    while let Some(chunk) = srv.poll_chunk() {
+      got_len += chunk.data.len();
+      for &b in chunk.data.as_ref() {
+        got_hash = got_hash.wrapping_mul(1_099_511_628_211) ^ u64::from(b);
+      }
+      if chunk.fin {
+        got_fin = true;
+      }
+    }
+  }
+  for pos in 0..total {
+    let b = ((pos.wrapping_mul(131)) ^ (pos >> 7)) as u8;
+    expect_hash = expect_hash.wrapping_mul(1_099_511_628_211) ^ u64::from(b);
+  }
+  assert_eq!(got_len, total);
+  assert!(got_fin);
+  assert_eq!(got_hash, expect_hash);
+  assert!(
+    max_buffered <= 4 * 1024 * 1024,
+    "streaming prefix buffer exceeded 4 MiB ceiling: {max_buffered}"
+  );
+  assert!(
+    max_buffered <= 16 * 1024,
+    "expected bounded OOO streaming prefix under local swap: {max_buffered}"
   );
   OK
 }

@@ -30,7 +30,11 @@ pub use bootstrap::{
   SyncSetupReq, bootstrap_client_over_ctl, bootstrap_server_over_ctl, resolve_server_root,
 };
 pub use catalog::{CatalogEntry, SyncCatalog};
-pub use chunk::{chunk_bytes, chunk_digest, chunk_file_streaming, empty_chunk_li};
+pub use chunk::{
+  ChunkMeta, adaptive_chunk_spec, chunk_bytes, chunk_bytes_with_avg, chunk_digest,
+  chunk_file_streaming, chunk_file_with_avg, chunk_offset_li, empty_chunk_li, hash_file_blake3,
+  verify_file_blake3,
+};
 pub use engine::{
   SubscriptionSession, SyncConfig, SyncStats, bind_listener, bind_listener_addr_li, run_bidi_sync,
   run_bidi_sync_blocking, run_pull, run_pull_blocking, run_push, run_push_blocking, serve_conn,
@@ -45,7 +49,8 @@ pub use model::{
 pub use pipeline::{ComputeOutput, ComputePool, ComputeTask, build_io_runtime};
 pub use proto::{
   ChunkSelection, ConflictPolicy, PROTO_VERSION, StreamFrameMux, SyncEntryMeta, SyncFrame,
-  SyncMode, SyncPathRule, SyncRuleKind, encode_manifest_list, encode_wire_frame,
+  SyncMode, SyncPathRule, SyncRuleKind, decode_chunk_list, encode_chunk_list, encode_manifest_list,
+  encode_wire_frame,
 };
 pub use slab::{Compressor, PACK_BATCH_MAX, PackBatch};
 pub use space::rel_to_fs_path;

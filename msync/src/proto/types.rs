@@ -1,13 +1,8 @@
-use std::rc::Rc;
-
 use bytes::Bytes;
 use mpath_codec::{Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer};
 
-use crate::{
-  chunk::{ChunkMeta, rc_chunk_li},
-  model::{
-    LengthyEntry, Path, SubspaceId, Timestamp, decode_bytes, decode_vec, encode_bytes, encode_vec,
-  },
+use crate::model::{
+  LengthyEntry, Path, SubspaceId, Timestamp, decode_bytes, decode_vec, encode_bytes, encode_vec,
 };
 
 /// Replication direction requested by a sync peer.
@@ -155,31 +150,31 @@ impl<'de> Decode<'de> for SyncPathRule {
   }
 }
 
-/// Full catalog entry metadata exchanged inside `ManifestBatch` and `NotifyDelta`.
+/// Compact catalog entry metadata exchanged inside `ManifestBatch` and `NotifyDelta`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncEntryMeta {
+  pub file_id: u32,
+  pub chunk_avg_len: u32,
   pub lengthy: LengthyEntry,
   pub tombstone: bool,
-  pub chunk_li: Rc<[ChunkMeta]>,
 }
 
 impl Encode for SyncEntryMeta {
   fn encode(&self, w: &mut Writer<'_>) -> CodecResult<()> {
+    w.u32_be(self.file_id)?;
+    w.u32_be(self.chunk_avg_len)?;
     self.lengthy.encode(w)?;
-    w.bool(self.tombstone)?;
-    encode_vec(&self.chunk_li, w)
+    w.bool(self.tombstone)
   }
 }
 
 impl<'de> Decode<'de> for SyncEntryMeta {
   fn decode(r: &mut Reader<'de>) -> CodecResult<Self> {
-    let lengthy = LengthyEntry::decode(r)?;
-    let tombstone = r.bool()?;
-    let chunk_vec: Vec<ChunkMeta> = decode_vec(r)?;
     Ok(Self {
-      lengthy,
-      tombstone,
-      chunk_li: rc_chunk_li(chunk_vec),
+      file_id: r.u32_be()?,
+      chunk_avg_len: r.u32_be()?,
+      lengthy: LengthyEntry::decode(r)?,
+      tombstone: r.bool()?,
     })
   }
 }
@@ -215,11 +210,18 @@ impl<'de> Decode<'de> for TombstoneMeta {
 pub enum ChunkSelection {
   Bitmask { total_chunk_cnt: u32, mask: Bytes },
   IndexList(Vec<u32>),
+  FullFile,
 }
 
 const MAX_BITMASK_CHUNK_CNT: u32 = 16_777_216;
 
 impl ChunkSelection {
+  /// Returns `true` when requesting the full file without a signature exchange.
+  #[must_use]
+  pub const fn is_full_file(&self) -> bool {
+    matches!(self, Self::FullFile)
+  }
+
   /// Picks the smaller encoding (bitmask vs sparse index list) for `missing_li`.
   #[must_use]
   pub fn from_missing(missing_li: &[u32], total_chunk_cnt: u32) -> Self {
@@ -259,6 +261,7 @@ impl ChunkSelection {
         out
       }
       Self::IndexList(li) => li.clone(),
+      Self::FullFile => Vec::new(),
     }
   }
 }
@@ -278,6 +281,7 @@ impl Encode for ChunkSelection {
         w.u8(1)?;
         encode_vec(li, w)
       }
+      Self::FullFile => w.u8(2),
     }
   }
 }
@@ -301,6 +305,7 @@ impl<'de> Decode<'de> for ChunkSelection {
         })
       }
       1 => Ok(Self::IndexList(decode_vec(r)?)),
+      2 => Ok(Self::FullFile),
       _ => Err(CodecError::Enum),
     }
   }

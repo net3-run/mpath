@@ -29,40 +29,40 @@
 
 ### 已完成 (`done/`)
 
-| 编号  | 标题                                                                    | 状态             | 文档                                                                    |
-| ----- | ----------------------------------------------------------------------- | ---------------- | ----------------------------------------------------------------------- |
-| `001` | `compio`/`crossfire` 全量迁移至 `qio` 与零拷贝运行时                    | Done (`3e1868a`) | [001](./done/001_qio_migration_and_zero_copy_runtime.md)                |
-| `002` | 操作系统随机固定端口池与 UDP/TCP 解耦并发                               | Done (`12a7a93`) | [002](./done/002_random_fixed_port_and_udp_tcp_concurrency.md)          |
-| `003` | 全工作区 `clippy.toml` 零原子/零锁门禁与奥卡姆剃刀 Crate 合并           | Done             | [003](./done/003_clippy_zero_atomic_and_occam_crate_consolidation.md)   |
-| `004` | `mpath-core`/`mpath-qio` 热路径 $O(1)$ 数据结构与零拷贝 `qio_buf` 重构  | Done             | [004](./done/004_mpath_core_hotpath_o1_structures_and_zero_copy_qio.md) |
-| `005` | `qio` 亚毫秒 Pacing 与 `UDP_GRO` 分段元数据补齐（`005` 闭环）           | Done             | [005](./done/005_qio_subms_pacing_gro_and_tx_nonblocking.md)            |
-| `006` | `msync` SOTA 分块/`ihash128` 引擎、`mtime`/RBSR 修复与单遍遍历          | Done             | [006](./done/006_msync_sota_cdc_ihash_and_delta_protocol.md)            |
-| `007` | Aspera/Raysync 自适应拥塞控制（无喷泉码）、PMTUD 降档与 ECF/BLEST 调度  | Done             | [007](./done/007_aspera_raysync_adaptive_cc_and_mp_scheduler.md)        |
-| `009` | 广域网高保真仿真对齐（`BinaryHeap`、trTCM/CoDel/PMTUD/有损 TCP）        | Done             | [009](./done/009_wan_sim_calibration_and_cpu_alloc_profiling.md)        |
-| `011` | 双栈公网 IP 发现、多源 DoH、BT IPv6 DHT 冷启动与并发热加打洞            | Done             | [011](./done/011_pubip_doh_dualstack_punch.md)                          |
-| `012` | 参考 `tquic`/`xquic`/`picoquic`/`noq`/`gm-quic` 的 MPQUIC 优化          | Done             | [012](./done/012_mpquic_reference_optimizations.md)                     |
-| `013` | 深度 Profile、热路径反汇编打磨、VectorCDC 实测与竞品基准对比            | Done             | [013](./done/013_profiling_disasm_and_vectorcdc.md)                     |
-| `014` | 修复 `mpath-qio` RX 50 ms 假死、NAT 重绑定劫持与单入口 7 路径膨胀       | Done             | [014](./done/014_qio_rx_stall_multipath_rebind_and_loopback_perf.md)    |
-| `008` | 补齐 EasyTier 84/25 socket / TCP 打洞闭环与全服务器两两实测矩阵         | Done             | [008](./done/008_easytier_nat_punch_and_all_pairs_server_matrix.md)     |
-| `010` | 广域网实机 `msync` vs `rsync` 多场景基准采集与每机 `work_root` 适配     | Done             | [010](./done/010_wan_bench_vs_rsync_and_ssh_cleanup_hardening.md)       |
-| `015` | SOTA DPLPMTUD 状态机与 `qio` IPv6 DF / `dont_frag_ok` 联动优化          | Done             | [015](./done/015_dplpmtud_and_qio_dont_frag.md)                         |
-| `019` | `mpath-obfs` 零加密 `ihash` 混淆层与 `mpath-core` 低延迟 Datagram/漫游  | Done             | [019](./done/019_mpath_obfs_and_core_datagram.md)                       |
-| `020` | `bbb-term` Sans-I/O 终端状态机、SSP 状态同步与自适应输入预测            | Done             | [020](./done/020_bbb_term_emulator_ssp_and_predict.md)                  |
-| `021` | `mpath-boot` 通用打洞提取、`mpath-qio` `QioMpMux` 与 `mpath-ssh` 跨平台 | Done             | [021](./done/021_mpath_boot_and_qio_mux.md)                             |
-| `022` | `bbb` 跨平台 PTY（Unix / Windows ConPTY）、本地 TTY 与守护 IPC          | Done             | [022](./done/022_bbb_pty_tty_and_ipc.md)                                |
-| `023` | `bbb` 完整守护进程、客户端、SSH 启动、断网漫游与精确空闲退出            | Done             | [023](./done/023_bbb_daemon_client_and_roaming.md)                      |
-| `016` | 修复 `Smooth` 拥塞模式失效、`Highspeed` Policer 解锁死代码与 GSO 合包   | Done             | [016](./done/016_cc_smooth_policer_fix_and_gso_run.md)                  |
-| `017` | 深度复用 `qio`、零拷贝热路径重构与死代码清理                            | Done             | [017](./done/017_qio_reuse_zero_copy_hotpath_and_dead_code_cleanup.md)  |
-| `018` | `~/.config/action` 多主机交叉编译调度与 `msync/bench` `bench.md` 改造   | Done             | [018](./done/018_action_config_cross_compile_and_bench_md_pipeline.md)  |
-| `024` | `~/.config/action` 全平台实机测试与 `skill/bench.md` 性能基准评测       | Done             | [024](./done/024_cross_host_test_and_bbb_bench.md)                      |
-| `025` | 子代理代码规范审查重构与全仓库文档修订                                  | Done             | [025](./done/025_code_review_and_docs.md)                               |
+| 编号  | 标题                                                                            | 状态             | 文档                                                                         |
+| ----- | ------------------------------------------------------------------------------- | ---------------- | ---------------------------------------------------------------------------- |
+| `001` | `compio`/`crossfire` 全量迁移至 `qio` 与零拷贝运行时                            | Done (`3e1868a`) | [001](./done/001_qio_migration_and_zero_copy_runtime.md)                     |
+| `002` | 操作系统随机固定端口池与 UDP/TCP 解耦并发                                       | Done (`12a7a93`) | [002](./done/002_random_fixed_port_and_udp_tcp_concurrency.md)               |
+| `003` | 全工作区 `clippy.toml` 零原子/零锁门禁与奥卡姆剃刀 Crate 合并                   | Done             | [003](./done/003_clippy_zero_atomic_and_occam_crate_consolidation.md)        |
+| `004` | `mpath-core`/`mpath-qio` 热路径 $O(1)$ 数据结构与零拷贝 `qio_buf` 重构          | Done             | [004](./done/004_mpath_core_hotpath_o1_structures_and_zero_copy_qio.md)      |
+| `005` | `qio` 亚毫秒 Pacing 与 `UDP_GRO` 分段元数据补齐（`005` 闭环）                   | Done             | [005](./done/005_qio_subms_pacing_gro_and_tx_nonblocking.md)                 |
+| `006` | `msync` SOTA 分块/`ihash128` 引擎、`mtime`/RBSR 修复与单遍遍历                  | Done             | [006](./done/006_msync_sota_cdc_ihash_and_delta_protocol.md)                 |
+| `007` | Aspera/Raysync 自适应拥塞控制（无喷泉码）、PMTUD 降档与 ECF/BLEST 调度          | Done             | [007](./done/007_aspera_raysync_adaptive_cc_and_mp_scheduler.md)             |
+| `009` | 广域网高保真仿真对齐（`BinaryHeap`、trTCM/CoDel/PMTUD/有损 TCP）                | Done             | [009](./done/009_wan_sim_calibration_and_cpu_alloc_profiling.md)             |
+| `011` | 双栈公网 IP 发现、多源 DoH、BT IPv6 DHT 冷启动与并发热加打洞                    | Done             | [011](./done/011_pubip_doh_dualstack_punch.md)                               |
+| `012` | 参考 `tquic`/`xquic`/`picoquic`/`noq`/`gm-quic` 的 MPQUIC 优化                  | Done             | [012](./done/012_mpquic_reference_optimizations.md)                          |
+| `013` | 深度 Profile、热路径反汇编打磨、VectorCDC 实测与竞品基准对比                    | Done             | [013](./done/013_profiling_disasm_and_vectorcdc.md)                          |
+| `014` | 修复 `mpath-qio` RX 50 ms 假死、NAT 重绑定劫持与单入口 7 路径膨胀               | Done             | [014](./done/014_qio_rx_stall_multipath_rebind_and_loopback_perf.md)         |
+| `008` | 补齐 EasyTier 84/25 socket / TCP 打洞闭环与全服务器两两实测矩阵                 | Done             | [008](./done/008_easytier_nat_punch_and_all_pairs_server_matrix.md)          |
+| `010` | 广域网实机 `msync` vs `rsync` 多场景基准采集与每机 `work_root` 适配             | Done             | [010](./done/010_wan_bench_vs_rsync_and_ssh_cleanup_hardening.md)            |
+| `015` | SOTA DPLPMTUD 状态机与 `qio` IPv6 DF / `dont_frag_ok` 联动优化                  | Done             | [015](./done/015_dplpmtud_and_qio_dont_frag.md)                              |
+| `019` | `mpath-obfs` 零加密 `ihash` 混淆层与 `mpath-core` 低延迟 Datagram/漫游          | Done             | [019](./done/019_mpath_obfs_and_core_datagram.md)                            |
+| `020` | `bbb-term` Sans-I/O 终端状态机、SSP 状态同步与自适应输入预测                    | Done             | [020](./done/020_bbb_term_emulator_ssp_and_predict.md)                       |
+| `021` | `mpath-boot` 通用打洞提取、`mpath-qio` `QioMpMux` 与 `mpath-ssh` 跨平台         | Done             | [021](./done/021_mpath_boot_and_qio_mux.md)                                  |
+| `022` | `bbb` 跨平台 PTY（Unix / Windows ConPTY）、本地 TTY 与守护 IPC                  | Done             | [022](./done/022_bbb_pty_tty_and_ipc.md)                                     |
+| `023` | `bbb` 完整守护进程、客户端、SSH 启动、断网漫游与精确空闲退出                    | Done             | [023](./done/023_bbb_daemon_client_and_roaming.md)                           |
+| `016` | 修复 `Smooth` 拥塞模式失效、`Highspeed` Policer 解锁死代码与 GSO 合包           | Done             | [016](./done/016_cc_smooth_policer_fix_and_gso_run.md)                       |
+| `017` | 深度复用 `qio`、零拷贝热路径重构与死代码清理                                    | Done             | [017](./done/017_qio_reuse_zero_copy_hotpath_and_dead_code_cleanup.md)       |
+| `018` | `~/.config/action` 多主机交叉编译调度与 `msync/bench` `bench.md` 改造           | Done             | [018](./done/018_action_config_cross_compile_and_bench_md_pipeline.md)       |
+| `024` | `~/.config/action` 全平台实机测试与 `skill/bench.md` 性能基准评测               | Done             | [024](./done/024_cross_host_test_and_bbb_bench.md)                           |
+| `025` | 子代理代码规范审查重构与全仓库文档修订                                          | Done             | [025](./done/025_code_review_and_docs.md)                                    |
+| `026` | 热路径剖面优化、`bbb-term` 滚动渲染与并发 SSH/STUN 启动                         | Done             | [026](./done/026_hotpath_profile_opt_and_concurrent_boot.md)                 |
+| `027` | 核心传输栈与拥塞控制 SOTA 重构（时间轮 / 零拷贝混淆 / BBRv3 交付率 / L1d 瘦身） | Done             | [027](./done/027_core_cc_sota_delivery_rate_zero_copy_obfs_and_mux_wheel.md) |
 
 ### 待办 (`todo/`)
 
-| 编号  | 标题                                                                            | 状态 | 文档                                                                          |
-| ----- | ------------------------------------------------------------------------------- | ---- | ----------------------------------------------------------------------------- |
-| `026` | 热路径剖面优化、`bbb-term` 滚动渲染与并发 SSH/STUN 启动                         | Todo | [026](./todo/026_hotpath_profile_opt_and_concurrent_boot.md)                  |
-| `027` | 核心传输栈与拥塞控制 SOTA 重构（时间轮 / 零拷贝混淆 / BBRv3 交付率 / L1d 瘦身） | Todo | [027](./todo/027_core_cc_sota_delivery_rate_zero_copy_obfs_and_mux_wheel.md)  |
-| `028` | `msync` 数据面 AEAD、自适应块长 FastCDC、扁平路径索引与零拷贝流水线             | Todo | [028](./todo/028_msync_aead_adaptive_cdc_flat_path_and_zero_copy_pipeline.md) |
-| `029` | `bbb-term` COW 行共享、$O(R)$ 滚屏区间渲染、SSP 乐观流水线与 `qio` 异步 PTY     | Todo | [029](./todo/029_bbb_cow_grid_o_r_scroll_ssp_and_qio_async_pty.md)            |
-| `030` | 控制面安全加固、`qio` 深度复用与跨 Crate 死代码清理                             | Todo | [030](./todo/030_control_plane_hardening_qio_reuse_and_dead_code_pruning.md)  |
+| 编号  | 标题                                                                        | 状态 | 文档                                                                          |
+| ----- | --------------------------------------------------------------------------- | ---- | ----------------------------------------------------------------------------- |
+| `028` | `msync` 数据面 AEAD、自适应块长 FastCDC、扁平路径索引与零拷贝流水线         | Todo | [028](./todo/028_msync_aead_adaptive_cdc_flat_path_and_zero_copy_pipeline.md) |
+| `029` | `bbb-term` COW 行共享、$O(R)$ 滚屏区间渲染、SSP 乐观流水线与 `qio` 异步 PTY | Todo | [029](./todo/029_bbb_cow_grid_o_r_scroll_ssp_and_qio_async_pty.md)            |
+| `030` | 控制面安全加固、`qio` 深度复用与跨 Crate 死代码清理                         | Todo | [030](./todo/030_control_plane_hardening_qio_reuse_and_dead_code_pruning.md)  |

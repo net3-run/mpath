@@ -63,6 +63,10 @@ pub struct MpConfig {
   pub ack_delay: Duration,
   /// Steady-state ACK decimation interval in ack-eliciting packets received.
   pub ack_every_pkt: u16,
+  /// Systematic FEC data block length (`1..=16`, default `8`).
+  pub fec_group_len: u8,
+  /// Parity packets emitted per FEC block (`0..=2`, default `0` = disabled).
+  pub fec_parity_cnt: u8,
   /// Congestion controllers inherit `max_cwnd = min(cc.max_cwnd, max_wnd)`.
   pub cc: CongestionConfig,
 }
@@ -86,6 +90,8 @@ impl Default for MpConfig {
       path_max: PATH_MAX,
       ack_delay: ACK_DELAY,
       ack_every_pkt: ACK_EVERY_PKT,
+      fec_group_len: 8,
+      fec_parity_cnt: 0,
       cc,
     }
   }

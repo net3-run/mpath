@@ -35,7 +35,7 @@ const SERVER_PORT: u16 = 40002;
 fn bench_wire(c: &mut Criterion) {
   let mut group = c.benchmark_group("wire");
 
-  let mut ack = AckFrame::new(1000, 123_456, 250);
+  let mut ack = AckFrame::new(1000, 250);
   for idx in 0..8u32 {
     ack.push_sack(1_001 + idx * 4, 3);
   }
@@ -55,7 +55,7 @@ fn bench_wire(c: &mut Criterion) {
     });
   });
 
-  let head = Header::new(PacketKind::Data, 0x1234_5678, 42, 999_000);
+  let head = Header::new(PacketKind::Data, 0x1234_5678, 42);
   let frame = DataFrame {
     stream_id: 1,
     msg_seq: 1,
@@ -298,7 +298,7 @@ fn bench_session(c: &mut Criterion) {
           let off = frag_idx * FRAG_SZ;
           let end = (off + FRAG_SZ).min(ONE_MIB);
           let is_last = frag_idx + 1 == frag_cnt;
-          let hdr = Header::new(PacketKind::Data, conv, (wire_seq + 10) as u32, 1000).with_slot(0);
+          let hdr = Header::new(PacketKind::Data, conv, (wire_seq + 10) as u32).with_slot(0);
           let df = DataFrame {
             stream_id: 1,
             msg_seq: 0,

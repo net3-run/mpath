@@ -1,4 +1,11 @@
-use std::{cmp::Ordering, fmt, str::FromStr};
+use std::{
+  cmp::Ordering,
+  fmt,
+  hash::{Hash, Hasher as StdHasher},
+  iter::from_fn,
+  ptr::eq as ptr_eq,
+  str::{FromStr, from_utf8_unchecked},
+};
 
 use blake3::Hasher;
 use bytes::Bytes;
@@ -232,31 +239,6 @@ impl<'de> Decode<'de> for PayloadDigest {
   }
 }
 
-/// Single validated path component (non-empty, `<= 255` UTF-8 bytes, no `/`, `.`, `..`, `\0`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct PathComponent(String);
-
-impl PathComponent {
-  pub fn new(value: &str) -> Result<Self> {
-    if !is_valid_component(value) {
-      return Err(Error::PathComponent);
-    }
-    Ok(Self(value.to_owned()))
-  }
-
-  #[must_use]
-  #[inline]
-  pub fn as_str(&self) -> &str {
-    &self.0
-  }
-
-  #[must_use]
-  #[inline]
-  pub fn encoded_len(&self) -> usize {
-    varint::encoded_len(self.0.len() as u64) + self.0.len()
-  }
-}
-
 #[inline]
 fn is_valid_component(value: &str) -> bool {
   !value.is_empty()
@@ -267,53 +249,21 @@ fn is_valid_component(value: &str) -> bool {
     && !value.contains('\0')
 }
 
-impl fmt::Display for PathComponent {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(&self.0)
-  }
-}
-
-impl Encode for PathComponent {
-  fn encode(&self, w: &mut Writer<'_>) -> CodecResult<()> {
-    self.0.encode(w)
-  }
-}
-
-impl<'de> Decode<'de> for PathComponent {
-  fn decode(r: &mut Reader<'_>) -> CodecResult<Self> {
-    let raw = String::decode(r)?;
-    if is_valid_component(&raw) {
-      Ok(Self(raw))
-    } else {
-      Err(CodecError::Utf8)
-    }
-  }
-}
-
-/// Canonical root-anchored path. Empty component list denotes `/`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Canonical root-anchored flat UTF-8 path stored in a single `Bytes` buffer
+/// without leading/trailing `/` (`""` denotes `/`).
+///
+/// Ordering is component-wise (`"a" < "a/z" < "a-b"`) rather than byte-wise so
+/// directory prefix ranges remain contiguous inside [`crate::SyncCatalog`].
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Path {
-  component_li: Vec<PathComponent>,
+  raw: Bytes,
 }
 
 impl Path {
-  /// Builds a canonical path enforcing `MAX_DEPTH` and `MAX_LEN`.
-  pub fn new(component_li: Vec<PathComponent>) -> Result<Self> {
-    if component_li.len() > MAX_DEPTH {
-      return Err(Error::PathDepth(MAX_DEPTH));
-    }
-    let path = Self { component_li };
-    if path.text_len() > MAX_LEN {
-      return Err(Error::PathLen(MAX_LEN));
-    }
-    Ok(path)
-  }
-
+  /// Builds the root path `/`.
   #[must_use]
   pub const fn root() -> Self {
-    Self {
-      component_li: Vec::new(),
-    }
+    Self { raw: Bytes::new() }
   }
 
   /// Parses CLI/relative path syntax (`/` and `""` normalize to root).
@@ -325,79 +275,122 @@ impl Path {
     if rest.is_empty() || rest.ends_with('/') {
       return Err(Error::PathComponent);
     }
-    let component_li = rest
-      .split('/')
-      .map(PathComponent::new)
-      .collect::<Result<Vec<_>>>()?;
-    Self::new(component_li)
+    if 1usize.saturating_add(rest.len()) > MAX_LEN {
+      return Err(Error::PathLen(MAX_LEN));
+    }
+    let mut depth = 0usize;
+    for comp in rest.split('/') {
+      if !is_valid_component(comp) {
+        return Err(Error::PathComponent);
+      }
+      depth += 1;
+      if depth > MAX_DEPTH {
+        return Err(Error::PathDepth(MAX_DEPTH));
+      }
+    }
+    Ok(Self {
+      raw: Bytes::copy_from_slice(rest.as_bytes()),
+    })
+  }
+
+  /// Relative UTF-8 path without leading slash (`""` for root `/`).
+  #[must_use]
+  #[inline]
+  pub fn as_rel(&self) -> &str {
+    // SAFETY: `Path::parse` and `Path::root` only store valid UTF-8.
+    unsafe { from_utf8_unchecked(&self.raw) }
+  }
+
+  /// Iterates over path components without allocation.
+  #[inline]
+  pub fn component_iter(&self) -> impl Iterator<Item = &str> {
+    let rel = self.as_rel();
+    let mut split = if rel.is_empty() {
+      None
+    } else {
+      Some(rel.split('/'))
+    };
+    from_fn(move || split.as_mut()?.next())
   }
 
   #[must_use]
   #[inline]
-  pub fn component_li(&self) -> &[PathComponent] {
-    &self.component_li
-  }
-
-  #[must_use]
-  #[inline]
-  pub const fn depth(&self) -> usize {
-    self.component_li.len()
+  pub fn depth(&self) -> usize {
+    if self.raw.is_empty() {
+      0
+    } else {
+      1 + self.raw.iter().filter(|&&b| b == b'/').count()
+    }
   }
 
   #[must_use]
   #[inline]
   pub const fn is_empty(&self) -> bool {
-    self.component_li.is_empty()
+    self.raw.is_empty()
   }
 
   /// True when `self` is a prefix of `other` (including equality).
   #[must_use]
   #[inline]
   pub fn is_prefix_of(&self, other: &Self) -> bool {
-    self.component_li.len() <= other.component_li.len()
-      && self
-        .component_li
-        .iter()
-        .zip(&other.component_li)
-        .all(|(left, right)| left == right)
+    let a = self.raw.as_ref();
+    let b = other.raw.as_ref();
+    a.is_empty() || (b.starts_with(a) && (b.len() == a.len() || b[a.len()] == b'/'))
   }
 
   #[must_use]
   #[inline]
   pub fn text_len(&self) -> usize {
-    if self.component_li.is_empty() {
-      return 1;
+    if self.raw.is_empty() {
+      1
+    } else {
+      1 + self.raw.len()
     }
-    let component_len: usize = self
-      .component_li
-      .iter()
-      .map(|component| component.as_str().len())
-      .sum();
-    1 + component_len + self.component_li.len() - 1
   }
 
   #[must_use]
   #[inline]
   pub fn encoded_len(&self) -> usize {
-    varint::encoded_len(self.component_li.len() as u64)
-      + self
-        .component_li
-        .iter()
-        .map(PathComponent::encoded_len)
-        .sum::<usize>()
+    varint::encoded_len(self.raw.len() as u64) + self.raw.len()
+  }
+}
+
+impl Hash for Path {
+  #[inline]
+  fn hash<H: StdHasher>(&self, state: &mut H) {
+    self.raw.hash(state);
+  }
+}
+
+impl PartialOrd for Path {
+  #[inline]
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for Path {
+  #[inline]
+  fn cmp(&self, other: &Self) -> Ordering {
+    if self.raw.len() == other.raw.len() && ptr_eq(self.raw.as_ptr(), other.raw.as_ptr()) {
+      return Ordering::Equal;
+    }
+    self.component_iter().cmp(other.component_iter())
+  }
+}
+
+impl fmt::Debug for Path {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "Path({self})")
   }
 }
 
 impl fmt::Display for Path {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    if self.component_li.is_empty() {
+    if self.raw.is_empty() {
       return f.write_str("/");
     }
-    for component in &self.component_li {
-      f.write_str("/")?;
-      f.write_str(component.as_str())?;
-    }
-    Ok(())
+    write!(f, "/{}", self.as_rel())
   }
 }
 
@@ -411,24 +404,17 @@ impl FromStr for Path {
 
 impl Encode for Path {
   fn encode(&self, w: &mut Writer<'_>) -> CodecResult<()> {
-    w.varint(self.component_li.len() as u64)?;
-    for component in &self.component_li {
-      component.encode(w)?;
-    }
-    Ok(())
+    self.as_rel().encode(w)
   }
 }
 
 impl<'de> Decode<'de> for Path {
   fn decode(r: &mut Reader<'de>) -> CodecResult<Self> {
-    let len = usize::try_from(r.varint()?).map_err(|_| CodecError::Truncated)?;
-    if len > MAX_DEPTH || len > r.remaining() {
-      return Err(CodecError::Truncated);
+    let raw = <&str>::decode(r)?;
+    if raw.starts_with('/') {
+      return Err(CodecError::Utf8);
     }
-    let component_li = (0..len)
-      .map(|_| PathComponent::decode(r))
-      .collect::<CodecResult<Vec<_>>>()?;
-    Self::new(component_li).map_err(|_| CodecError::Utf8)
+    Self::parse(raw).map_err(|_| CodecError::Utf8)
   }
 }
 
@@ -510,14 +496,10 @@ impl EntryFingerprint {
   pub fn of_catalog(entry: &Entry, tombstone: bool) -> Self {
     let mut scratch = [0u8; varint::MAX_LEN];
     let mut deriver = KeyDeriver::new(DOMAIN_ENTRY_FP);
-    let depth_n = varint::encode(entry.path.depth() as u64, &mut scratch).unwrap_or(0);
-    deriver.update(&scratch[..depth_n]);
-    for comp in entry.path.component_li() {
-      let text = comp.as_str();
-      let len_n = varint::encode(text.len() as u64, &mut scratch).unwrap_or(0);
-      deriver.update(&scratch[..len_n]);
-      deriver.update(text.as_bytes());
-    }
+    let rel = entry.path.as_rel();
+    let len_n = varint::encode(rel.len() as u64, &mut scratch).unwrap_or(0);
+    deriver.update(&scratch[..len_n]);
+    deriver.update(rel.as_bytes());
     deriver.update(&[u8::from(tombstone)]);
     deriver.update(&entry.payload_len.to_be_bytes());
     deriver.update(entry.payload_digest.as_bytes());

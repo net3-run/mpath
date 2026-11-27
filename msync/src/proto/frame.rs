@@ -56,16 +56,34 @@ pub enum SyncFrame {
     comp_type: u8,
     payload: Bytes,
   },
+  GetSig {
+    req_id: u32,
+    file_id: u32,
+    expected_root: PayloadDigest,
+  },
+  ChunkSig {
+    req_id: u32,
+    file_id: u32,
+    chunk_avg_len: u32,
+    comp_type: u8,
+    payload: Bytes,
+  },
   ChunkNeed {
     req_id: u32,
-    path: Path,
+    file_id: u32,
     expected_root: PayloadDigest,
     stream_class: StreamClass,
+    retry: bool,
     selection: ChunkSelection,
+  },
+  PackNeed {
+    req_id: u32,
+    stream_class: StreamClass,
+    item_li: Vec<(u32, PayloadDigest)>,
   },
   DataFrame {
     req_id: u32,
-    path: Path,
+    file_id: u32,
     chunk_index: u32,
     offset: u64,
     raw_len: u32,
@@ -207,23 +225,64 @@ impl Encode for SyncFrame {
         w.u8(*comp_type)?;
         encode_bytes(payload, w)
       }
+      Self::GetSig {
+        req_id,
+        file_id,
+        expected_root,
+      } => {
+        w.u8(8)?;
+        w.u32_be(*req_id)?;
+        w.u32_be(*file_id)?;
+        expected_root.encode(w)
+      }
+      Self::ChunkSig {
+        req_id,
+        file_id,
+        chunk_avg_len,
+        comp_type,
+        payload,
+      } => {
+        w.u8(9)?;
+        w.u32_be(*req_id)?;
+        w.u32_be(*file_id)?;
+        w.u32_be(*chunk_avg_len)?;
+        w.u8(*comp_type)?;
+        encode_bytes(payload, w)
+      }
       Self::ChunkNeed {
         req_id,
-        path,
+        file_id,
         expected_root,
         stream_class,
+        retry,
         selection,
       } => {
         w.u8(10)?;
         w.u32_be(*req_id)?;
-        path.encode(w)?;
+        w.u32_be(*file_id)?;
         expected_root.encode(w)?;
         stream_class.encode(w)?;
+        w.bool(*retry)?;
         selection.encode(w)
+      }
+      Self::PackNeed {
+        req_id,
+        stream_class,
+        item_li,
+      } => {
+        w.u8(14)?;
+        w.u32_be(*req_id)?;
+        stream_class.encode(w)?;
+        w.varint(item_li.len() as u64)?;
+        for (file_id, expected_root) in item_li {
+          w.u32_be(*file_id)?;
+          expected_root.encode(w)?;
+        }
+        Ok(())
       }
       Self::DataFrame {
         req_id,
-        path,
+        file_id,
         chunk_index,
         offset,
         raw_len,
@@ -233,7 +292,7 @@ impl Encode for SyncFrame {
       } => {
         w.u8(11)?;
         w.u32_be(*req_id)?;
-        path.encode(w)?;
+        w.u32_be(*file_id)?;
         w.u32_be(*chunk_index)?;
         w.u64_be(*offset)?;
         w.u32_be(*raw_len)?;

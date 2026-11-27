@@ -8,6 +8,7 @@
 mod conn;
 mod driver;
 mod mux;
+mod pump;
 mod punch;
 mod shard;
 mod slab;

@@ -1,7 +1,9 @@
+use bytes::Bytes;
 use mpath_codec::{Decode, Error as CodecError, Reader, Result as CodecResult};
 use mpath_core::StreamClass;
 
 use crate::{
+  Error, Result,
   auth::SeedPolicy,
   model::{
     Area, AreaSlice, Path, PayloadDigest, SubspaceId, Summary, Timestamp, decode_bytes, decode_vec,
@@ -11,6 +13,27 @@ use crate::{
     types::{ChunkSelection, ConflictPolicy, SyncMode, TombstoneMeta},
   },
 };
+
+fn decode_bytes_owned(r: &mut Reader<'_>, owner: &Bytes) -> CodecResult<Bytes> {
+  let len = usize::try_from(r.varint()?).map_err(|_| CodecError::Truncated)?;
+  let start = r.position();
+  r.skip(len)?;
+  Ok(owner.slice(start..start + len))
+}
+
+fn decode_pack_need_li(r: &mut Reader<'_>) -> CodecResult<Vec<(u32, PayloadDigest)>> {
+  let n = usize::try_from(r.varint()?).map_err(|_| CodecError::Truncated)?;
+  if n > r.remaining() / 36 {
+    return Err(CodecError::Truncated);
+  }
+  let mut out = Vec::with_capacity(n);
+  for _ in 0..n {
+    let file_id = r.u32_be()?;
+    let expected_root = PayloadDigest::decode(r)?;
+    out.push((file_id, expected_root));
+  }
+  Ok(out)
+}
 
 fn decode_area(r: &mut Reader<'_>) -> CodecResult<Area> {
   let subspace_start = SubspaceId::decode(r)?;
@@ -74,16 +97,34 @@ impl<'de> Decode<'de> for SyncFrame {
         comp_type: r.u8()?,
         payload: decode_bytes(r)?,
       }),
+      8 => Ok(Self::GetSig {
+        req_id: r.u32_be()?,
+        file_id: r.u32_be()?,
+        expected_root: PayloadDigest::decode(r)?,
+      }),
+      9 => Ok(Self::ChunkSig {
+        req_id: r.u32_be()?,
+        file_id: r.u32_be()?,
+        chunk_avg_len: r.u32_be()?,
+        comp_type: r.u8()?,
+        payload: decode_bytes(r)?,
+      }),
       10 => Ok(Self::ChunkNeed {
         req_id: r.u32_be()?,
-        path: Path::decode(r)?,
+        file_id: r.u32_be()?,
         expected_root: PayloadDigest::decode(r)?,
         stream_class: StreamClass::decode(r)?,
+        retry: r.bool()?,
         selection: ChunkSelection::decode(r)?,
+      }),
+      14 => Ok(Self::PackNeed {
+        req_id: r.u32_be()?,
+        stream_class: StreamClass::decode(r)?,
+        item_li: decode_pack_need_li(r)?,
       }),
       11 => Ok(Self::DataFrame {
         req_id: r.u32_be()?,
-        path: Path::decode(r)?,
+        file_id: r.u32_be()?,
         chunk_index: r.u32_be()?,
         offset: r.u64_be()?,
         raw_len: r.u32_be()?,
@@ -119,5 +160,62 @@ impl<'de> Decode<'de> for SyncFrame {
       }),
       _ => Err(CodecError::Enum),
     }
+  }
+}
+
+impl SyncFrame {
+  /// Decodes a complete [`SyncFrame`] from an owned body buffer, slicing bulk
+  /// payloads zero-copy directly out of `body`.
+  pub fn decode_owned(body: Bytes) -> Result<Self> {
+    let mut r = Reader::new(&body);
+    let tag = *body.first().ok_or(CodecError::Truncated)?;
+    let frame = match tag {
+      7 => {
+        r.skip(1)?;
+        Self::ManifestBatch {
+          batch_id: r.u32_be()?,
+          is_last: r.bool()?,
+          comp_type: r.u8()?,
+          payload: decode_bytes_owned(&mut r, &body)?,
+        }
+      }
+      9 => {
+        r.skip(1)?;
+        Self::ChunkSig {
+          req_id: r.u32_be()?,
+          file_id: r.u32_be()?,
+          chunk_avg_len: r.u32_be()?,
+          comp_type: r.u8()?,
+          payload: decode_bytes_owned(&mut r, &body)?,
+        }
+      }
+      11 => {
+        r.skip(1)?;
+        Self::DataFrame {
+          req_id: r.u32_be()?,
+          file_id: r.u32_be()?,
+          chunk_index: r.u32_be()?,
+          offset: r.u64_be()?,
+          raw_len: r.u32_be()?,
+          chunk_digest: r.array()?,
+          comp_type: r.u8()?,
+          payload: decode_bytes_owned(&mut r, &body)?,
+        }
+      }
+      12 => {
+        r.skip(1)?;
+        Self::PackBatchFrame {
+          batch_id: r.u32_be()?,
+          comp_type: r.u8()?,
+          raw_len: r.u32_be()?,
+          payload: decode_bytes_owned(&mut r, &body)?,
+        }
+      }
+      _ => Self::decode(&mut r)?,
+    };
+    if !r.is_empty() {
+      return Err(Error::TrailingBytes);
+    }
+    Ok(frame)
   }
 }

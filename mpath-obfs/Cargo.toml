@@ -10,6 +10,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+aes-gcm = "0.11.1"
 ihash.workspace = true
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
 thiserror = "2.0.21"

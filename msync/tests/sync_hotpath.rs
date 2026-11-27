@@ -19,7 +19,8 @@ use msync::{
   AreaSlice, CatalogEntry, Compressor, Entry, Error, PackBatch, Path as WillowPath, PayloadDigest,
   ReconciliationIndex, ReconciliationRange, StandaloneSecretAuth, StreamFrameMux, SubspaceId,
   Summary, SyncCatalog, SyncConfig, SyncFrame, SyncStats, Timestamp, bind_listener, chunk_bytes,
-  chunk_digest, chunk_file_streaming, empty_chunk_li, encode_wire_frame, run_push, serve_conn,
+  chunk_digest, chunk_file_streaming, chunk_offset_li, empty_chunk_li, encode_wire_frame, run_push,
+  serve_conn,
 };
 use qio::{Runtime, spawn_local};
 
@@ -91,7 +92,7 @@ fn done_frame(epoch: u64) -> SyncFrame {
 fn data_frame(req_id: u32, chunk_index: u32, payload: &[u8]) -> SyncFrame {
   SyncFrame::DataFrame {
     req_id,
-    path: WillowPath::parse("burst.bin").expect("valid path"),
+    file_id: 1,
     chunk_index,
     offset: u64::from(chunk_index) * u64::try_from(payload.len()).expect("payload fits u64"),
     raw_len: u32::try_from(payload.len()).expect("payload fits u32"),
@@ -452,12 +453,13 @@ fn streaming_chunker_matches_in_memory_across_sliding_window() -> Void {
   assert_eq!(mem_root, disk_root);
   assert_eq!(mem_li, disk_li);
   assert!(disk_li.len() > 8, "expected many CDC chunks");
+  let offset_li = chunk_offset_li(&disk_li);
   for (idx, chunk) in disk_li.iter().enumerate() {
-    let start = usize::try_from(chunk.offset).expect("fits usize");
+    let start = usize::try_from(offset_li[idx]).expect("fits usize");
     let end = start + chunk.len as usize;
     assert_eq!(chunk.digest, chunk_digest(&data[start..end]));
     if idx > 0 {
-      assert!(chunk.offset > disk_li[idx - 1].offset);
+      assert!(offset_li[idx] > offset_li[idx - 1]);
     }
   }
   OK

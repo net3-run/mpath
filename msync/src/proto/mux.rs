@@ -1,5 +1,5 @@
+use bytes::{Buf, Bytes, BytesMut};
 use ihash::{HashMap, HashMapExt};
-use mpath_codec::{Decode, Reader};
 
 use crate::{
   Error, Result,
@@ -9,23 +9,17 @@ use crate::{
 const MAX_STREAM_BUF_BYTES: usize = MAX_FRAME_LEN * 2;
 const MAX_MUX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const STREAM_BUF_RETAIN_CAP: usize = 64 * 1024;
-const COMPACT_MIN_HEAD: usize = 64 * 1024;
 const MAX_RETAINED_STREAM_CNT: usize = 16;
 
-/// Pending bytes of one stream, with the unread window starting at `head`.
+/// Pending bytes of one stream waiting for its terminating frame boundary.
 #[derive(Default)]
 struct StreamBuf {
-  buf: Vec<u8>,
-  head: usize,
+  buf: BytesMut,
 }
 
 impl StreamBuf {
-  fn unread(&self) -> &[u8] {
-    &self.buf[self.head..]
-  }
-
-  fn is_drained(&self) -> bool {
-    self.head == self.buf.len()
+  fn is_empty(&self) -> bool {
+    self.buf.is_empty()
   }
 }
 
@@ -46,29 +40,40 @@ impl StreamFrameMux {
     }
   }
 
-  /// Appends `data` received on `stream_id` and returns any complete decoded frames.
-  pub fn push(&mut self, stream_id: u32, data: &[u8]) -> Result<Vec<SyncFrame>> {
+  /// Appends an owned `Bytes` chunk received on `stream_id` and returns any
+  /// complete decoded frames with zero payload copies.
+  pub fn push_bytes(&mut self, stream_id: u32, data: Bytes) -> Result<Vec<SyncFrame>> {
     let mut out = Vec::new();
     let has_unread = self
       .buf_map
       .get(&stream_id)
-      .is_some_and(|sb| !sb.is_drained());
+      .is_some_and(|sb| !sb.is_empty());
     if has_unread {
-      self.push_buffered(stream_id, data, &mut out)?;
+      self.push_buffered(stream_id, &data, &mut out)?;
     } else {
-      self.push_direct(stream_id, data, &mut out)?;
+      self.push_direct_owned(stream_id, data, &mut out)?;
     }
     Ok(out)
   }
 
+  /// Appends `data` received on `stream_id` and returns any complete decoded frames.
+  pub fn push(&mut self, stream_id: u32, data: &[u8]) -> Result<Vec<SyncFrame>> {
+    self.push_bytes(stream_id, Bytes::copy_from_slice(data))
+  }
+
   /// Decodes `data` in place when the stream has no pending bytes.
-  fn push_direct(&mut self, stream_id: u32, data: &[u8], out: &mut Vec<SyncFrame>) -> Result<()> {
+  fn push_direct_owned(
+    &mut self,
+    stream_id: u32,
+    data: Bytes,
+    out: &mut Vec<SyncFrame>,
+  ) -> Result<()> {
     if data.len() > MAX_STREAM_BUF_BYTES
       || self.total_buf_bytes.saturating_add(data.len()) > MAX_MUX_TOTAL_BYTES
     {
       return Err(Error::Protocol);
     }
-    let cursor = decode_frames_from_slice(data, out)?;
+    let cursor = decode_frames_from_bytes(&data, out)?;
     if cursor == data.len() {
       self.release_drained(stream_id);
       return Ok(());
@@ -77,18 +82,17 @@ impl StreamFrameMux {
     let reserve_len = self.direct_reserve_len(rem);
     let sb = self.buf_map.entry(stream_id).or_default();
     sb.buf.clear();
-    sb.head = 0;
     sb.buf.reserve(reserve_len);
     sb.buf.extend_from_slice(rem);
     self.total_buf_bytes += rem.len();
     Ok(())
   }
 
-  /// Appends `data` to pending bytes and decodes as many frames as possible.
+  /// Appends `data` to pending bytes and splits completed frames via `BytesMut::split_to`.
   fn push_buffered(&mut self, stream_id: u32, data: &[u8], out: &mut Vec<SyncFrame>) -> Result<()> {
     let map_len = self.buf_map.len();
     let sb = self.buf_map.get(&stream_id).ok_or(Error::Protocol)?;
-    let cur_len = sb.unread().len();
+    let cur_len = sb.buf.len();
     if cur_len.saturating_add(data.len()) > MAX_STREAM_BUF_BYTES
       || self.total_buf_bytes.saturating_add(data.len()) > MAX_MUX_TOTAL_BYTES
     {
@@ -98,33 +102,28 @@ impl StreamFrameMux {
       .saturating_sub(self.total_buf_bytes)
       .saturating_add(cur_len)
       .min(MAX_STREAM_BUF_BYTES);
-    let target = reserve_target(sb.unread(), data, budget)?;
+    let target = reserve_target(&sb.buf, data, budget)?;
 
     let sb = self.buf_map.get_mut(&stream_id).ok_or(Error::Protocol)?;
-    // `target` counts unread bytes, so compare it against the tail after `head`
-    // and compact dead bytes only when they would force a reallocation.
-    let unread_now = sb.buf.len() - sb.head;
-    let need_after_head = target.max(unread_now + data.len());
-    if sb.head > 0 && sb.head + need_after_head > sb.buf.capacity() {
-      sb.buf.drain(..sb.head);
-      sb.head = 0;
-    }
-    let unread_after = sb.buf.len() - sb.head;
-    sb.buf.reserve(need_after_head.saturating_sub(unread_after));
+    sb.buf.reserve(target.saturating_sub(sb.buf.len()));
     sb.buf.extend_from_slice(data);
     self.total_buf_bytes += data.len();
 
-    let consumed = decode_frames_from_slice(&sb.buf[sb.head..], out)?;
-    sb.head += consumed;
-    self.total_buf_bytes -= consumed;
-    if sb.is_drained() {
-      sb.buf.clear();
-      sb.head = 0;
-    } else if sb.head >= COMPACT_MIN_HEAD && sb.head * 2 >= sb.buf.len() {
-      sb.buf.drain(..sb.head);
-      sb.head = 0;
+    while sb.buf.len() >= 4 {
+      let body_len = peek_body_len(&sb.buf).ok_or(Error::Protocol)?;
+      if body_len > MAX_FRAME_LEN {
+        return Err(Error::Protocol);
+      }
+      let frame_len = 4 + body_len;
+      if sb.buf.len() < frame_len {
+        break;
+      }
+      let mut frame_bytes = sb.buf.split_to(frame_len);
+      frame_bytes.advance(4);
+      self.total_buf_bytes -= frame_len;
+      out.push(SyncFrame::decode_owned(frame_bytes.freeze())?);
     }
-    let release = sb.is_drained()
+    let release = sb.is_empty()
       && (sb.buf.capacity() > STREAM_BUF_RETAIN_CAP || map_len > MAX_RETAINED_STREAM_CNT);
     if release {
       self.buf_map.remove(&stream_id);
@@ -155,7 +154,6 @@ impl StreamFrameMux {
       return;
     };
     sb.buf.clear();
-    sb.head = 0;
     if sb.buf.capacity() > STREAM_BUF_RETAIN_CAP || map_len > MAX_RETAINED_STREAM_CNT {
       self.buf_map.remove(&stream_id);
     }
@@ -175,8 +173,8 @@ fn reserve_target(head: &[u8], data: &[u8], budget: usize) -> Result<usize> {
   Ok(total_len.max(body_len.saturating_add(4)).min(budget))
 }
 
-/// Decodes every complete frame in `src` and returns the consumed byte count.
-fn decode_frames_from_slice(src: &[u8], out: &mut Vec<SyncFrame>) -> Result<usize> {
+/// Decodes every complete frame in `src` zero-copy and returns the consumed byte count.
+fn decode_frames_from_bytes(src: &Bytes, out: &mut Vec<SyncFrame>) -> Result<usize> {
   let mut cursor = 0usize;
   while src.len().saturating_sub(cursor) >= 4 {
     let body_len = peek_body_len(&src[cursor..]).ok_or(Error::Protocol)?;
@@ -187,13 +185,8 @@ fn decode_frames_from_slice(src: &[u8], out: &mut Vec<SyncFrame>) -> Result<usiz
     if frame_end > src.len() {
       break;
     }
-    let body = &src[cursor + 4..frame_end];
-    let mut r = Reader::new(body);
-    let frame = SyncFrame::decode(&mut r)?;
-    if !r.is_empty() {
-      return Err(Error::TrailingBytes);
-    }
-    out.push(frame);
+    let body = src.slice(cursor + 4..frame_end);
+    out.push(SyncFrame::decode_owned(body)?);
     cursor = frame_end;
   }
   Ok(cursor)

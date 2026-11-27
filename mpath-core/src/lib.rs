@@ -4,7 +4,7 @@
 //! congestion control.
 //!
 //! Layering:
-//! - [`wire`]: compact big-endian codecs for the 16-byte packet header and the
+//! - [`wire`]: compact big-endian codecs for the 11-byte packet header and the
 //!   combinable frame set (`Hello`/`Data`/`Ack`/...).
 //! - [`MpSession`]: the whole protocol as a sans-I/O state machine driven by
 //!   caller-supplied `Instant` values. No sockets, no clocks, no threads.
@@ -17,6 +17,7 @@ mod class;
 mod config;
 mod delay;
 mod error;
+pub mod fec;
 mod path;
 mod stats;
 mod stream;

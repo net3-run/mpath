@@ -1,9 +1,12 @@
-use std::time::{Duration, Instant};
+use std::{
+  mem,
+  time::{Duration, Instant},
+};
 
 use super::rx::feed_rate;
 use crate::{
   class::StreamClass,
-  path::{AckMeta, LinkPath, REORDER_PKT},
+  path::{AckMeta, LinkPath, REORDER_PKT, UNSET_NS},
   session::{MpSession, RtxJob},
   wire::{AckFrame, PacketKind, SACK_MAX, SLOT_SELF, SackRange, SkipSeq},
 };
@@ -16,32 +19,21 @@ const HOLE_MAX: usize = 8;
 
 /// Per-datagram receive bookkeeping: advances the cumulative `una`, tracks
 /// the bitmap scoreboard and the out-of-order run that arms early NACKs.
-/// Returns `false` for duplicate sequence numbers (already at or below `una` / covered).
-pub(crate) fn record_seq(
-  path: &mut LinkPath,
-  seq: u32,
-  ts_us: u32,
-  path_slot: u8,
-  now: Instant,
-) -> bool {
+pub(crate) fn record_seq(path: &mut LinkPath, seq: u32, path_slot: u8, now_ns: u64) -> bool {
   let rcv = &mut path.rcv;
   rcv.recv_pkt += 1;
   if rcv.peer_slot.is_none() {
     rcv.peer_slot = Some(path_slot);
   }
-  rcv.last_recv = Some(now);
+  rcv.last_recv_ns = now_ns.min(UNSET_NS - 1);
   if seq == rcv.bm.una() {
     let _ = rcv.bm.record(seq);
-    rcv.echo_ts = ts_us;
     rcv.ooo_run = 0;
     return true;
   }
   let novel = rcv.bm.record(seq);
   if rcv.bm.una() != seq && novel {
-    rcv.echo_ts = ts_us;
     rcv.ooo_run = rcv.ooo_run.saturating_add(1);
-  } else if novel {
-    rcv.echo_ts = ts_us;
   }
   novel
 }
@@ -66,9 +58,9 @@ pub(crate) fn on_skip_seq(session: &mut MpSession, fallback_path: usize, skip: S
   let _ = path.rcv.bm.record(skip.seq);
 }
 
-/// Applies an ack frame (same-path or cross-path SNACK): lane CC feed with
-/// strict RTT isolation, sensor feed, NACK/bitmap-driven loss marking and
-/// cross-path reinjection.
+/// Applies an ack frame (same-path or cross-path SNACK): lane CC + BBRv3 rate
+/// sample feed with strict RTT isolation, NACK/bitmap-driven loss marking,
+/// and cross-path reinjection using the session scratch buffer.
 pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame, now: Instant) {
   let acked_path_id = if ack.target_slot == SLOT_SELF {
     rx_path_id
@@ -83,37 +75,46 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
     id
   };
   let same_path = rx_path_id == acked_path_id;
+  let now_ns = session.rel_ns(now).min(UNSET_NS - 1);
   let ack_delay = Duration::from_micros(u64::from(ack.ack_delay_us));
   let sack_cnt = usize::from(ack.sack_cnt).min(SACK_MAX);
   let range_li: &[SackRange] = &ack.sack_li[..sack_cnt];
   let rtx_avail = RTX_CAP.saturating_sub(session.rtx_li.len());
-  let applied = session.path_li.get_mut(acked_path_id).map(|path| {
-    let applied = path.apply_ack(ack.una, range_li, rtx_avail, same_path, now);
-    if applied.is_some() {
-      feed_rate(path, now);
+
+  let mut batch = mem::take(&mut session.sc.batch);
+  let applied = session.path_li.get_mut(acked_path_id).is_some_and(|path| {
+    let hit = path.apply_ack_into(
+      ack.una,
+      range_li,
+      rtx_avail,
+      same_path,
+      (now, now_ns),
+      &mut batch,
+    );
+    if hit {
+      let rs = batch.rate_sample.valid.then_some(&batch.rate_sample);
+      feed_rate(path, now_ns, rs);
     }
-    applied
+    hit
   });
-  if let Some(Some(mut batch)) = applied {
+  if applied {
     session.credit_wnd(batch.wnd_credit);
     let app_limited_high = session.app_limited(StreamClass::Highspeed);
     let app_limited_smooth = session.app_limited(StreamClass::Smooth);
-    {
-      let Some(path) = session.path_li.get_mut(acked_path_id) else {
-        return;
-      };
-      for (class, byte, highest, clean_at) in [
+    let rate_sample = batch.rate_sample.valid.then_some(batch.rate_sample);
+    if let Some(path) = session.path_li.get_mut(acked_path_id) {
+      for (class, byte, highest, sent_ns) in [
         (
           StreamClass::Highspeed,
           batch.high_byte,
           batch.high_seq,
-          batch.high_at,
+          batch.high_sent_ns,
         ),
         (
           StreamClass::Smooth,
           batch.smooth_byte,
           batch.smooth_seq,
-          batch.smooth_at,
+          batch.smooth_sent_ns,
         ),
       ] {
         let Some(highest) = highest else {
@@ -130,11 +131,13 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
           highest,
           ack_delay,
           app_limited,
+          rate: rate_sample,
           now,
+          now_ns,
         };
         // Cross-path SNACKs never feed clean RTT samples onto the origin path.
-        let rtt_sample = if same_path {
-          clean_at.map(|at| now.saturating_duration_since(at).saturating_sub(ack_delay))
+        let rtt_sample = if same_path && sent_ns != UNSET_NS {
+          Some(Duration::from_nanos(now_ns.saturating_sub(sent_ns)).saturating_sub(ack_delay))
         } else {
           None
         };
@@ -144,12 +147,9 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
         }
       }
     }
-    // Cross-path repairs that got acked retire their original seq on the
-    // home slot so the receiver's cumulative `una` closes over the hole.
-    for skip in batch.retired {
-      session.queue_skip(skip, now);
+    for skip in batch.retired.drain(..) {
+      session.queue_skip(skip, now_ns);
     }
-    // Locally proven holes go straight into the reinject queue (unreliable datagrams skip RTX).
     let mut data_lost = false;
     let acked_slot = session.path_li.get(acked_path_id).map_or(0, |p| p.slot);
     for (seq, sent) in batch.lost.drain(..) {
@@ -159,14 +159,14 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
             slot: acked_slot,
             seq,
           },
-          now,
+          now_ns,
         );
         continue;
       }
       if sent.kind == PacketKind::Data
         && let Some(path) = session.path_li.get_mut(acked_path_id)
       {
-        path.record_data_loss(sent.size, sent.at, now);
+        path.record_data_loss(sent.size, sent.sent_ns, now_ns);
         data_lost = true;
       }
       session.rtx_li.push_back(RtxJob {
@@ -181,9 +181,12 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
       });
     }
     if data_lost && let Some(path) = session.path_li.get_mut(acked_path_id) {
-      path.poll_blackhole(now);
+      path.poll_blackhole(now_ns);
     }
   }
+  batch.reset();
+  session.sc.batch = batch;
+
   if ack.wnd_bytes > 0 {
     session.set_peer_wnd(ack.wnd_bytes);
   }
@@ -192,7 +195,6 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
     .get(acked_path_id)
     .is_some_and(|p| p.reliable);
   if !reliable {
-    // Explicit 64-bit SNACK gap bitmap + trailing NACK list: fastest loss signal.
     let mut nack_data_lost = false;
     let acked_slot = session.path_li.get(acked_path_id).map_or(0, |p| p.slot);
     for seq in ack
@@ -205,7 +207,7 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
       let Some(sent) = session
         .path_li
         .get_mut(acked_path_id)
-        .and_then(|p| p.loss_take_if_eligible(seq, false, now))
+        .and_then(|p| p.loss_take_if_eligible(seq, false, now, now_ns))
       else {
         continue;
       };
@@ -215,14 +217,14 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
             slot: acked_slot,
             seq,
           },
-          now,
+          now_ns,
         );
         continue;
       }
       if sent.kind == PacketKind::Data {
         session.credit_wnd(u64::from(sent.size));
         if let Some(path) = session.path_li.get_mut(acked_path_id) {
-          path.record_data_loss(sent.size, sent.at, now);
+          path.record_data_loss(sent.size, sent.sent_ns, now_ns);
           nack_data_lost = true;
         }
       }
@@ -238,7 +240,7 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
       });
     }
     if nack_data_lost && let Some(path) = session.path_li.get_mut(acked_path_id) {
-      path.poll_blackhole(now);
+      path.poll_blackhole(now_ns);
     }
   }
 }
@@ -250,14 +252,15 @@ pub(crate) fn build_ack_into(
   now: Instant,
   ack: &mut AckFrame,
 ) {
+  let now_ns = session.rel_ns(now);
   let path = &session.path_li[path_id];
-  let delay_us = path
-    .rcv
-    .ack_from
-    .map_or(0, |at| now.saturating_duration_since(at).as_micros() as u32);
-  ack.reset(path.rcv.bm.una(), path.rcv.echo_ts, delay_us);
+  let delay_us = if path.rcv.ack_from_ns == UNSET_NS {
+    0
+  } else {
+    u32::try_from(now_ns.saturating_sub(path.rcv.ack_from_ns) / 1_000).unwrap_or(u32::MAX)
+  };
+  ack.reset(path.rcv.bm.una(), delay_us);
   ack.target_slot = path.rcv.peer_slot.unwrap_or(SLOT_SELF);
   path.rcv.bm.fill_ack(ack, REORDER_PKT, HOLE_MAX);
-  ack.recv_rate_bps = session.recv_rate_bps();
   ack.wnd_bytes = session.advertised_wnd();
 }

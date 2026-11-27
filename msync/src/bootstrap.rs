@@ -7,7 +7,7 @@ use std::{
 
 use autozstd::Level;
 use mpath_boot::{
-  BootCfg, CLIENT_GLARE_NONCE, PeerBootSpec, PlainCarrier, bind_multi_lane_udp_pool,
+  AeadCarrier, BootCfg, CLIENT_GLARE_NONCE, PeerBootSpec, bind_multi_lane_udp_pool,
   boot_client_p2p, boot_server_p2p, local_port_li, prepare_dual_stack_punch, recv_ctl_kind,
 };
 use mpath_cc::CongestionMode;
@@ -36,6 +36,22 @@ pub const MSG_SYNC_SETUP_ACK: u16 = 0x8101;
 const MAX_EXCLUDE_RULE_CNT: usize = 1024;
 const DOMAIN_PUNCH_TOKEN: &str = "mpath/sync-punch-token/v1";
 const DOMAIN_TCP_AUTH: &str = "mpath/sync-tcp-auth/v1";
+const DOMAIN_DATA_SID: &str = "mpath/msync-data-sid/v1";
+const DOMAIN_DATA_C2S: &str = "mpath/msync-data-c2s/v1";
+const DOMAIN_DATA_S2C: &str = "mpath/msync-data-s2c/v1";
+
+fn data_aead_carrier(secret: &[u8; 32], is_client: bool) -> AeadCarrier {
+  let sid_hash = derive_key(DOMAIN_DATA_SID, secret);
+  let mut sid_uuid = [0u8; 16];
+  sid_uuid.copy_from_slice(&sid_hash[..16]);
+  let c2s_key = derive_key(DOMAIN_DATA_C2S, secret);
+  let s2c_key = derive_key(DOMAIN_DATA_S2C, secret);
+  if is_client {
+    AeadCarrier::client(sid_uuid, c2s_key, s2c_key)
+  } else {
+    AeadCarrier::server(sid_uuid, c2s_key, s2c_key)
+  }
+}
 
 /// Converts [`autozstd::Level`] into its wire-serializable tag.
 #[cfg(feature = "cli")]
@@ -409,7 +425,14 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
     session_token: tok,
     tcp_auth_tok: expected_tok,
   };
-  let boot = boot_client_p2p(ctl, PlainCarrier, prep_opt, &peer, &boot_cfg).await?;
+  let boot = boot_client_p2p(
+    ctl,
+    data_aead_carrier(&req.secret, true),
+    prep_opt,
+    &peer,
+    &boot_cfg,
+  )
+  .await?;
   let auth = StandaloneSecretAuth::from_raw_secret(req.secret, b"msync-client");
   let (conn, _race_guard, _) = boot.into_parts();
   run_client_conn(conn, cfg, auth).await
@@ -529,7 +552,7 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
   };
   let boot = boot_server_p2p(
     ctl,
-    PlainCarrier,
+    data_aead_carrier(&req.secret, false),
     (!req.tcp_only).then_some(pool),
     tcp_listener,
     &peer,

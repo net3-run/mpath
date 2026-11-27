@@ -1,13 +1,24 @@
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::{
-  io::ErrorKind,
+  io::{Error as IoError, ErrorKind},
   path::{Path as FsPath, PathBuf},
+  result,
 };
 
 use bytes::Bytes;
 use ihash::HashSet;
+#[cfg(target_os = "linux")]
+use libc::{
+  EACCES, EINVAL, ENOSYS, EOPNOTSUPP, EXDEV, c_int, c_long, c_ulong, copy_file_range, ioctl, loff_t,
+};
+#[cfg(unix)]
+use libc::{UTIME_OMIT, futimens, timespec};
+#[cfg(target_os = "linux")]
+use qio::yield_now;
 use qio::{
   buf::{ByteBuf, IoBufMutExt},
-  fs::{File, OpenOpt, create_dir_all, read as fs_read, remove_file, rename, set_time},
+  fs::{File, OpenOpt, create_dir_all, read as fs_read, remove_file, rename},
   spawn_local,
 };
 
@@ -20,6 +31,21 @@ use crate::{
 
 const IO_BATCH_WAVE: usize = 64;
 const COPY_SPAN_MAX: usize = 2 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const REFLINK_ALIGN: u64 = 4096;
+#[cfg(target_os = "linux")]
+const KERNEL_COPY_STEP: usize = 16 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const FICLONERANGE_IOCTL: c_ulong = 0x4020_940d;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct FileCloneRange {
+  src_fd: i64,
+  src_offset: u64,
+  src_length: u64,
+  dest_offset: u64,
+}
 
 /// Reads an optional file asynchronously; returns `Ok(None)` when missing.
 pub async fn async_read_optional(path: &FsPath) -> Result<Option<Vec<u8>>> {
@@ -80,7 +106,12 @@ pub async fn async_read_file_batch(path_li: Vec<PathBuf>) -> Result<Vec<Vec<u8>>
   Ok(out)
 }
 
-async fn write_part_and_rename(part: &FsPath, target: &FsPath, data: Bytes) -> Result<()> {
+async fn write_part_and_rename(
+  part: &FsPath,
+  target: &FsPath,
+  data: Bytes,
+  mtime_ns: u64,
+) -> Result<()> {
   let mut file = OpenOpt::new()
     .create(true)
     .write(true)
@@ -92,8 +123,12 @@ async fn write_part_and_rename(part: &FsPath, target: &FsPath, data: Bytes) -> R
       let (wres, _) = file.write_all_at(ByteBuf::from(data), 0).await;
       wres?;
     }
+    #[cfg(unix)]
+    set_open_file_mtime(&file, mtime_ns)?;
     file.close().await?;
     rename(part, target).await?;
+    #[cfg(not(unix))]
+    set_file_mtime(target, mtime_ns).await?;
     Ok(())
   }
   .await;
@@ -103,21 +138,28 @@ async fn write_part_and_rename(part: &FsPath, target: &FsPath, data: Bytes) -> R
   res
 }
 
-/// Writes an entire small file atomically via `.msync.part.<nonce>` + `rename`.
-pub async fn async_write_atomic(root: &FsPath, rel: &str, data: Bytes, nonce: u64) -> Result<()> {
+/// Writes an entire small file atomically via `.msync.part.<nonce>` + `rename`,
+/// stamping `mtime_ns` on the open descriptor before closing.
+pub async fn async_write_atomic(
+  root: &FsPath,
+  rel: &str,
+  data: Bytes,
+  nonce: u64,
+  mtime_ns: u64,
+) -> Result<()> {
   let target = rel_to_fs_path(root, rel)?;
   if let Some(parent) = target.parent() {
     create_dir_all(parent).await?;
   }
   let part = make_part_path(root, rel, nonce)?;
-  write_part_and_rename(&part, &target, data).await
+  write_part_and_rename(&part, &target, data, mtime_ns).await
 }
 
 /// Pre-creates missing parent directories once and writes small files atomically
-/// in concurrent waves of 64 via `.msync.part.<nonce>` + `rename`.
+/// in concurrent waves of 64 via `.msync.part.<nonce>` + `futimens(fd)` + `rename`.
 pub async fn async_write_atomic_batch(
   root: &FsPath,
-  item_li: Vec<(String, Bytes, u64)>,
+  item_li: Vec<(String, Bytes, u64, u64)>,
   created_dir_set: &mut HashSet<PathBuf>,
   verified_dir_set: &mut HashSet<PathBuf>,
 ) -> Result<()> {
@@ -125,7 +167,7 @@ pub async fn async_write_atomic_batch(
     return Ok(());
   }
   let mut task_li = Vec::with_capacity(item_li.len());
-  for (rel, data, nonce) in item_li {
+  for (rel, data, nonce, mtime_ns) in item_li {
     let target = rel_to_fs_path_cached(root, &rel, verified_dir_set)?;
     if let Some(parent) = target.parent()
       && !created_dir_set.contains(parent)
@@ -140,15 +182,15 @@ pub async fn async_write_atomic_batch(
       .ok_or(Error::PathEscape)?;
     let part_parent = target.parent().unwrap_or(root);
     let part = part_parent.join(format!("{PART_PREFIX}{nonce:016x}.{file_name}"));
-    task_li.push((part, target, data));
+    task_li.push((part, target, data, mtime_ns));
   }
 
   let mut iter = task_li.into_iter();
   loop {
     let mut handle_li = Vec::with_capacity(IO_BATCH_WAVE);
-    for (part, target, data) in iter.by_ref().take(IO_BATCH_WAVE) {
+    for (part, target, data, mtime_ns) in iter.by_ref().take(IO_BATCH_WAVE) {
       handle_li.push(spawn_local(async move {
-        write_part_and_rename(&part, &target, data).await
+        write_part_and_rename(&part, &target, data, mtime_ns).await
       }));
     }
     if handle_li.is_empty() {
@@ -205,12 +247,107 @@ pub async fn async_save_state_file(path: &FsPath, data: Vec<u8>, nonce: u64) -> 
   res
 }
 
+#[cfg(target_os = "linux")]
+fn try_reflink_span(src_fd: c_int, dst_fd: c_int, dst_off: u64, src_off: u64, len: u64) -> bool {
+  if src_fd < 0
+    || dst_fd < 0
+    || len == 0
+    || !src_off.is_multiple_of(REFLINK_ALIGN)
+    || !dst_off.is_multiple_of(REFLINK_ALIGN)
+    || !len.is_multiple_of(REFLINK_ALIGN)
+  {
+    return false;
+  }
+  let range = FileCloneRange {
+    src_fd: i64::from(src_fd),
+    src_offset: src_off,
+    src_length: len,
+    dest_offset: dst_off,
+  };
+  // SAFETY: `FICLONERANGE` borrows `FileCloneRange` synchronously for the ioctl duration.
+  unsafe { ioctl(dst_fd, FICLONERANGE_IOCTL as _, &raw const range) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn try_copy_file_range_step(
+  src_fd: c_int,
+  dst_fd: c_int,
+  src_off: &mut loff_t,
+  dst_off: &mut loff_t,
+  len: usize,
+) -> result::Result<usize, c_int> {
+  loop {
+    // SAFETY: valid open file descriptors and mutable offset pointers for the syscall.
+    let rc = unsafe { copy_file_range(src_fd, src_off, dst_fd, dst_off, len, 0) };
+    if rc >= 0 {
+      return Ok(rc as usize);
+    }
+    let err = IoError::last_os_error();
+    if err.kind() == ErrorKind::Interrupted {
+      continue;
+    }
+    return Err(err.raw_os_error().unwrap_or(EINVAL));
+  }
+}
+
+#[cfg(target_os = "linux")]
+async fn try_kernel_copy_spans(
+  src_file: &File,
+  dst_file: &File,
+  span_li: &[(u64, u64, u64)],
+) -> Result<(usize, u64)> {
+  let src_fd = src_file.as_raw_fd();
+  let dst_fd = dst_file.as_raw_fd();
+  if src_fd < 0 || dst_fd < 0 {
+    return Ok((0, 0));
+  }
+  for (span_idx, &(dst_off, src_off, total_span)) in span_li.iter().enumerate() {
+    if total_span == 0 {
+      continue;
+    }
+    if try_reflink_span(src_fd, dst_fd, dst_off, src_off, total_span) {
+      continue;
+    }
+    let mut copied = 0u64;
+    let mut cur_src = loff_t::try_from(src_off).map_err(|_| Error::Protocol)?;
+    let mut cur_dst = loff_t::try_from(dst_off).map_err(|_| Error::Protocol)?;
+    while copied < total_span {
+      let take = usize::try_from(total_span - copied)
+        .unwrap_or(KERNEL_COPY_STEP)
+        .min(KERNEL_COPY_STEP);
+      match try_copy_file_range_step(src_fd, dst_fd, &mut cur_src, &mut cur_dst, take) {
+        Ok(0) => return Ok((span_idx, copied)),
+        Ok(n) => {
+          copied += n as u64;
+          if copied < total_span {
+            yield_now().await;
+          }
+        }
+        Err(ENOSYS | EXDEV | EOPNOTSUPP | EINVAL | EACCES) => {
+          return Ok((span_idx, copied));
+        }
+        Err(errno) => return Err(IoError::from_raw_os_error(errno).into()),
+      }
+    }
+  }
+  Ok((span_li.len(), 0))
+}
+
 async fn copy_file_spans(
   src_file: &File,
   dst_file: &mut File,
   span_li: &[(u64, u64, u64)],
 ) -> Result<()> {
-  let max_span = span_li.iter().map(|&(_, _, len)| len).max().unwrap_or(0);
+  #[cfg(target_os = "linux")]
+  let (start_idx, first_done) = try_kernel_copy_spans(src_file, dst_file, span_li).await?;
+  #[cfg(not(target_os = "linux"))]
+  let (start_idx, first_done) = (0usize, 0u64);
+
+  if start_idx >= span_li.len() {
+    return Ok(());
+  }
+  let rem_spans = &span_li[start_idx..];
+  let max_span = rem_spans.iter().map(|&(_, _, len)| len).max().unwrap_or(0);
   if max_span == 0 {
     return Ok(());
   }
@@ -218,8 +355,8 @@ async fn copy_file_spans(
     .unwrap_or(COPY_SPAN_MAX)
     .min(COPY_SPAN_MAX);
   let mut stage_buf = Vec::with_capacity(cap);
-  for &(dst_off, src_off, total_span) in span_li {
-    let mut copied = 0u64;
+  for (idx, &(dst_off, src_off, total_span)) in rem_spans.iter().enumerate() {
+    let mut copied = if idx == 0 { first_done } else { 0 };
     while copied < total_span {
       let take = usize::try_from(total_span - copied)
         .unwrap_or(COPY_SPAN_MAX)
@@ -357,14 +494,50 @@ pub async fn async_remove_optional(path: &FsPath) -> Result<()> {
   }
 }
 
+/// Stamps `mtime_ns` directly on an open staging descriptor via `futimens(fd)`
+/// without waiting for a separate path lookup.
+pub fn set_open_file_mtime(file: &File, mtime_ns: u64) -> Result<()> {
+  if mtime_ns == 0 {
+    return Ok(());
+  }
+  #[cfg(unix)]
+  {
+    const NS_PER_SEC: u64 = 1_000_000_000;
+    let fd = file.as_raw_fd();
+    if fd >= 0 {
+      let secs = c_long::try_from(mtime_ns / NS_PER_SEC).unwrap_or(c_long::MAX);
+      let nsecs = c_long::try_from(mtime_ns % NS_PER_SEC).unwrap_or(0);
+      let times = [
+        timespec {
+          tv_sec: 0,
+          tv_nsec: UTIME_OMIT,
+        },
+        timespec {
+          tv_sec: secs,
+          tv_nsec: nsecs,
+        },
+      ];
+      // SAFETY: `fd` is an open descriptor owned by `file` and `times` is a valid 2-element array.
+      let rc = unsafe { futimens(fd, times.as_ptr()) };
+      if rc != 0 {
+        return Err(IoError::last_os_error().into());
+      }
+    }
+  }
+  #[cfg(not(unix))]
+  let _ = file;
+  Ok(())
+}
+
 /// Writes the peer's modification time asynchronously via `qio::fs::set_time`
-/// so the next scan hits `(mtime_ns, size)` in `ChunkCache`.
+/// so the next scan hits `(mtime_ns, size)` in `ChunkCache` on non-Unix targets.
+#[cfg(not(unix))]
 pub async fn set_file_mtime(path: &FsPath, mtime_ns: u64) -> Result<()> {
   if mtime_ns == 0 {
     return Ok(());
   }
   let ns = i64::try_from(mtime_ns).unwrap_or(i64::MAX);
-  set_time(path, None, Some(ns)).await?;
+  qio::fs::set_time(path, None, Some(ns)).await?;
   Ok(())
 }
 

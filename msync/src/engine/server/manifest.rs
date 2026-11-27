@@ -1,7 +1,5 @@
-use std::rc::Rc;
-
 use bytes::Bytes;
-use ihash::HashSet;
+use ihash::{HashMap, HashSet};
 use mpath_core::StreamClass;
 use mpath_link::AsyncLink;
 use mpath_qio::SlabPage;
@@ -11,12 +9,12 @@ use crate::{
   Error, Result,
   auth::SyncAuth,
   catalog::CatalogEntry,
-  chunk::{FileChunkIndex, SMALL_FILE_MAX, build_delta_plan, empty_chunk_li},
-  engine::common::{TransferCtx, random_nonce},
+  chunk::{FileChunkIndex, SMALL_FILE_MAX, empty_chunk_li},
+  engine::common::{PendingSig, TransferCtx, random_nonce},
   model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
-  pipeline::{async_remove_optional, async_write_atomic, is_valid_sync_rel, set_file_mtime},
+  pipeline::{async_remove_optional, async_write_atomic, is_valid_sync_rel},
   proto::{ChunkSelection, SyncEntryMeta, SyncFrame},
-  space::{rel_to_fs_path, willow_to_rel_path},
+  space::rel_to_fs_path,
 };
 
 pub(crate) async fn apply_tombstone(
@@ -25,15 +23,15 @@ pub(crate) async fn apply_tombstone(
   path: WillowPath,
   timestamp: Timestamp,
 ) -> Result<()> {
-  let rel = willow_to_rel_path(&path);
-  if ctx.is_ignored_rel(&rel) {
+  let rel = path.as_rel();
+  if ctx.is_ignored_rel(rel) {
     return Ok(());
   }
-  if is_valid_sync_rel(&rel) {
-    let fs_path = rel_to_fs_path(&ctx.root, &rel)?;
+  if is_valid_sync_rel(rel) {
+    let fs_path = rel_to_fs_path(&ctx.root, rel)?;
     async_remove_optional(&fs_path).await?;
-    ctx.baseline.remove(&rel);
-    ctx.cache.remove(&rel);
+    ctx.baseline.remove(rel);
+    ctx.cache.remove(rel);
   }
   let entry = Entry::new(subspace, path, timestamp, 0, PayloadDigest::ZERO);
   ctx.catalog.put(CatalogEntry::tombstone_entry(entry));
@@ -45,6 +43,7 @@ pub(crate) async fn apply_manifest_entry_li<L: AsyncLink<SlabPage> + 'static, A:
   peer: &ServerPeer<'_, L, A>,
   meta_li: Vec<SyncEntryMeta>,
   pending_small_push_set: &mut HashSet<WillowPath>,
+  pending_sig_map: &mut HashMap<u32, PendingSig>,
   decompress_inflight: &mut HashSet<u64>,
 ) -> Result<()> {
   let &ServerPeer {
@@ -55,23 +54,24 @@ pub(crate) async fn apply_manifest_entry_li<L: AsyncLink<SlabPage> + 'static, A:
   } = peer;
   let handle = conn.handle();
   for meta in meta_li {
+    let file_id = meta.file_id;
     let path = meta.lengthy.entry.path.clone();
     if !auth.can_write(session, &path) {
       return Err(Error::Permission(path.to_string()));
     }
-    let rel = willow_to_rel_path(&path);
-    if !is_valid_sync_rel(&rel) {
+    let rel = path.as_rel();
+    if !is_valid_sync_rel(rel) {
       return Err(Error::PathEscape);
     }
-    if ctx.is_ignored_rel(&rel) {
-      ctx.discard_early_data_for_path(&path);
+    if ctx.is_ignored_rel(rel) {
+      ctx.discard_early_data(file_id);
       continue;
     }
+    ctx.register_remote_file_id(file_id, path.clone());
     let remote = CatalogEntry::from_remote_meta(meta);
-    ctx.remote_meta_map.insert(path.clone(), remote.clone());
 
     if remote.tombstone {
-      ctx.discard_early_data_for_path(&path);
+      ctx.discard_early_data(file_id);
       apply_tombstone(
         ctx,
         remote.lengthy.entry.subspace,
@@ -83,25 +83,33 @@ pub(crate) async fn apply_manifest_entry_li<L: AsyncLink<SlabPage> + 'static, A:
     }
 
     if remote.lengthy.entry.payload_len == 0 {
-      ctx.discard_early_data_for_path(&path);
-      async_write_atomic(&ctx.root, &rel, Bytes::new(), random_nonce()?).await?;
-      let fs_path = rel_to_fs_path(&ctx.root, &rel)?;
-      set_file_mtime(&fs_path, remote.lengthy.entry.timestamp.as_u64()).await?;
-      let mut complete = remote.clone();
+      ctx.discard_early_data(file_id);
+      let rel_owned = rel.to_owned();
+      let mtime_ns = remote.lengthy.entry.timestamp.as_u64();
+      async_write_atomic(
+        &ctx.root,
+        &rel_owned,
+        Bytes::new(),
+        random_nonce()?,
+        mtime_ns,
+      )
+      .await?;
+      let mut complete = remote;
       complete.lengthy.set_available(0);
-      ctx.catalog.put(complete);
       ctx
         .baseline
-        .set(rel.clone(), remote.lengthy.entry.payload_digest);
+        .set(rel_owned.clone(), complete.lengthy.entry.payload_digest);
       ctx.cache.upsert(
-        rel,
+        rel_owned,
         FileChunkIndex {
-          mtime_ns: remote.lengthy.entry.timestamp.as_u64(),
+          mtime_ns,
           size: 0,
-          root_digest: remote.lengthy.entry.payload_digest,
+          chunk_avg_len: 0,
+          root_digest: complete.lengthy.entry.payload_digest,
           chunk_li: empty_chunk_li(),
         },
       );
+      ctx.catalog.put(complete);
       continue;
     }
 
@@ -110,61 +118,60 @@ pub(crate) async fn apply_manifest_entry_li<L: AsyncLink<SlabPage> + 'static, A:
       && cur.lengthy.is_complete()
       && cur.lengthy.entry.payload_digest == remote.lengthy.entry.payload_digest
     {
-      ctx.discard_early_data_for_path(&path);
+      ctx.discard_early_data(file_id);
       continue;
     }
 
     if remote.lengthy.entry.payload_len as usize <= SMALL_FILE_MAX {
-      ctx.discard_early_data_for_path(&path);
+      ctx.discard_early_data(file_id);
+      ctx.remote_meta_map.insert(path.clone(), remote);
       pending_small_push_set.insert(path);
       continue;
     }
 
-    let local_chunk_li = ctx
-      .catalog
-      .get(&path)
-      .map(|e| Rc::clone(&e.chunk_li))
-      .unwrap_or_else(empty_chunk_li);
-    let plan = build_delta_plan(&remote.chunk_li, &local_chunk_li);
+    let has_local_baseline = ctx.catalog.get(&path).is_some_and(|e| {
+      !e.tombstone
+        && e.lengthy.is_complete()
+        && e.lengthy.entry.payload_len as usize > SMALL_FILE_MAX
+    });
     let req_id = ctx.alloc_req_id();
-    if let Some(active) = ctx.begin_delta_download(&remote, &plan).await? {
-      let selection = ChunkSelection::from_missing(&plan.missing_index_li, plan.total_chunk_cnt);
-      ctx.active_dl_map.insert(path.clone(), active);
+    let expected_root = remote.lengthy.entry.payload_digest;
+    if has_local_baseline {
+      pending_sig_map.insert(
+        file_id,
+        PendingSig {
+          remote,
+          stream_class: StreamClass::Highspeed,
+        },
+      );
       ctx
-        .drain_early_data_for_path(&path, decompress_inflight)
+        .send_frame(
+          handle,
+          ctrl_tx,
+          &SyncFrame::GetSig {
+            req_id,
+            file_id,
+            expected_root,
+          },
+        )
         .await?;
+    } else {
+      let active = ctx.begin_full_download(file_id, &remote).await?;
+      ctx.active_dl_map.insert(file_id, active);
+      ctx.drain_early_data(file_id, decompress_inflight).await?;
       ctx
         .send_frame(
           handle,
           ctrl_tx,
           &SyncFrame::ChunkNeed {
             req_id,
-            path,
-            expected_root: remote.lengthy.entry.payload_digest,
+            file_id,
+            expected_root,
             stream_class: StreamClass::Highspeed,
-            selection,
+            selection: ChunkSelection::FullFile,
           },
         )
         .await?;
-    } else {
-      ctx.discard_early_data_for_path(&path);
-      let mut complete = remote.clone();
-      complete
-        .lengthy
-        .set_available(complete.lengthy.entry.payload_len);
-      ctx.catalog.put(complete);
-      ctx
-        .baseline
-        .set(rel.clone(), remote.lengthy.entry.payload_digest);
-      ctx.cache.upsert(
-        rel,
-        FileChunkIndex {
-          mtime_ns: remote.lengthy.entry.timestamp.as_u64(),
-          size: remote.lengthy.entry.payload_len,
-          root_digest: remote.lengthy.entry.payload_digest,
-          chunk_li: remote.chunk_li,
-        },
-      );
     }
   }
   Ok(())

@@ -840,7 +840,7 @@ fn stall_watchdog_aborts_frozen_transfer() -> Void {
               65_536,
               digest,
             );
-            let meta = CatalogEntry::live(entry, 65_536, chunk_li).to_sync_meta();
+            let meta = CatalogEntry::live(entry, 65_536, chunk_li).to_sync_meta(1);
             let manifest = encode_manifest_list(&[meta])?;
             let batch = encode_wire_frame(&SyncFrame::ManifestBatch {
               batch_id: 1,

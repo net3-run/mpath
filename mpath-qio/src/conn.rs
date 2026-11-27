@@ -19,11 +19,9 @@ use qio::{
 };
 
 use super::{
-  driver::{
-    ConnView, Core, RX_ARENA_CAP, SLAB_PREALLOC, add_punched_path as driver_add_punched_path,
-    spawn_task_li,
-  },
-  shard::{MpShardHandle, shard_pair_full},
+  driver::{ConnView, Core, add_punched_path as driver_add_punched_path, spawn_task_li},
+  pump::{RX_ARENA_CAP, SLAB_PREALLOC},
+  shard::{MpShardHandle, close_chan, shard_data_chan_li, sig_chan},
   slab::{LocalSlabPool, SlabPage},
   udp::QioUdpLink,
 };
@@ -361,7 +359,9 @@ fn spawn_built<L: AsyncLink<SlabPage> + 'static>(
   link_li: Vec<L>,
   bind_li: Vec<(usize, LinkAddr)>,
 ) -> (Rc<Core<L>>, QioMpConn<L>) {
-  let (cmd_tx, cmd_rx, chunk_tx, chunk_rx, dgram_tx, dgram_rx, sig_tx, sig_rx) = shard_pair_full();
+  let (cmd_tx, cmd_rx, chunk_tx, chunk_rx, dgram_tx, dgram_rx) = shard_data_chan_li();
+  let (sig_tx, sig_rx) = sig_chan(1);
+  let (close_tx, close_rx) = close_chan();
   let view = Rc::new(ConnView::new());
   let now = Instant::now();
   let mut path_map = HashMap::with_capacity(bind_li.len());
@@ -381,19 +381,22 @@ fn spawn_built<L: AsyncLink<SlabPage> + 'static>(
     tx_close_deadline: Cell::new(None),
     last_pub: Cell::new(now),
     last_pub_state: Cell::new(0),
-    close_waiter_li: RefCell::new(Vec::new()),
+    last_pub_busy: Cell::new(false),
+    close_tx: RefCell::new(Some(close_tx)),
     link_li: RefCell::new(link_li.into_iter().map(Rc::new).collect()),
     bind_li: RefCell::new(bind_li),
     path_map: RefCell::new(path_map),
     pending_chunk: RefCell::new(None),
     chunk_tx,
     dgram_tx,
-    cmd_rx,
+    cmd_rx: RefCell::new(Some(cmd_rx)),
     local_notify: Notify::new(),
+    rx_live: Cell::new(0),
+    rx_done: Notify::new(),
     view: Rc::clone(&view),
   });
   spawn_task_li(core.clone(), sig_rx);
-  let handle = MpShardHandle::from_parts(cmd_tx, chunk_rx, dgram_rx, sig_tx);
+  let handle = MpShardHandle::from_parts(cmd_tx, chunk_rx, dgram_rx, sig_tx, 0, close_rx);
   let conn = QioMpConn {
     handle,
     view,
