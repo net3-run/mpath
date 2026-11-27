@@ -535,13 +535,51 @@ pub(crate) fn next_timer(session: &MpSession, now: Instant) -> Option<Instant> {
       }
     }
   }
-  if session.is_active() && !session.pending_dgram.is_empty() {
-    push!(now);
+  if session.is_active()
+    && let Some(at) = dgram_wake(session, now)
+  {
+    push!(at);
   }
   if session.is_active() && !session.cfg.idle_timeout.is_zero() {
     let idle_at = session.last_recv + session.cfg.idle_timeout;
     if idle_at > now {
       push!(idle_at);
+    }
+  }
+  best
+}
+
+/// Earliest wake that can release a queued datagram.
+///
+/// Returning `Some(now)` unconditionally made `next_timer` spin while every path
+/// was pacing-, cwnd- or anti-amplification-blocked. Instead, only an eligible
+/// path wakes immediately; a pacing debt schedules its release time, and a cwnd
+/// or anti-amplification block waits for inbound packets (ACKs) to wake the loop.
+fn dgram_wake(session: &MpSession, now: Instant) -> Option<Instant> {
+  let data = session.pending_dgram.front()?;
+  let need = HEADER_LEN + 3 + data.len();
+  let need_u64 = u64::try_from(need).unwrap_or(u64::MAX);
+  let mut best: Option<Instant> = None;
+  for (idx, path) in session.path_li.iter().enumerate() {
+    if !path.state.is_live() {
+      continue;
+    }
+    let budget = session.path_payload_budget(idx);
+    let max_need = u64::try_from(DATA_HEAD_LEN + budget).unwrap_or(u64::MAX);
+    if !path.ctl_afford(max_need) || !anti_amp_ok(session, path, need_u64) {
+      continue;
+    }
+    let lane = path.lane_of(StreamClass::Control);
+    let decision = lane.decision(now);
+    if decision.can_send && decision.cwnd.saturating_sub(decision.inflight) >= need_u64 {
+      return Some(now);
+    }
+    let wait = lane.pacing_wait_for(need_u64, now);
+    if wait > Duration::ZERO {
+      let at = now + wait.max(PACING_WAKE_FLOOR);
+      if best.is_none_or(|cur| at < cur) {
+        best = Some(at);
+      }
     }
   }
   best

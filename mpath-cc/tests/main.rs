@@ -1230,6 +1230,46 @@ fn highspeed_ladr_repeat_loss_trims_gently() -> Void {
 }
 
 #[test]
+fn edt_accumulates_burst_debt_instead_of_truncating_it() -> Void {
+  let t0 = Instant::now();
+  let cfg = CongestionConfig {
+    initial_cwnd: 1 << 20,
+    min_cwnd: 2_400,
+    burst_byte_max: 4_000,
+    ..Default::default()
+  };
+  let mut cc = Congestion::new(CongestionMode::Highspeed, cfg, t0);
+  cc.on_sent_at(1_200, t0);
+  let t1 = t0 + Duration::from_millis(10);
+  // 10 KiB / 10 ms sets a pacing rate; Startup doubles it.
+  cc.on_ack_with(
+    ack_of(
+      t1,
+      1,
+      Duration::from_millis(10),
+      Duration::ZERO,
+      10_000,
+      10_000,
+    ),
+    None,
+    false,
+  );
+  let one_byte = cc.pacing_wait_for(1, t1);
+  assert!(one_byte > Duration::ZERO, "pacing rate must be active");
+  // A same-instant burst must leave behind real departure debt: the next byte
+  // waits for the whole burst, not only for its own transmission time.
+  for _ in 0..3_000 {
+    cc.on_sent_at(1, t1);
+  }
+  let after_burst = cc.pacing_wait_for(1, t1);
+  assert!(
+    after_burst > one_byte * 2,
+    "EDT truncated the burst debt: before={one_byte:?}, after={after_burst:?}"
+  );
+  OK
+}
+
+#[test]
 fn pacing_wait_for_tracks_tokens_even_when_cwnd_full() -> Void {
   let t0 = Instant::now();
   let cfg = CongestionConfig {

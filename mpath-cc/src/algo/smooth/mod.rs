@@ -105,7 +105,11 @@ impl SmoothState {
       let excess = q_u64 - target_us;
       let span = target_us.max(1);
       let cwnd = core.cwnd.max(1);
-      let dec = mul_div(cwnd, excess, span).min(cwnd / 2).max(1);
+      // LEDBAT++ scales the window by `acked / cwnd`: one RTT normally carries
+      // many ACKs, and applying the full `cwnd * excess / target` on each of
+      // them collapses the window exponentially.
+      let acked = u64::from(sample.acked_byte);
+      let dec = mul_div(acked, excess, span).min(cwnd / 2).max(1);
       core.cwnd = core.cwnd.saturating_sub(dec);
     } else {
       let acked = u64::from(sample.acked_byte);
