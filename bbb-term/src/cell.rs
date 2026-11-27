@@ -498,9 +498,14 @@ impl Row {
         ^ (u64::from(self.wrapped) << 63)
         ^ u64::from(self.occ).wrapping_mul(0x9E37_79B9_7F4A_7C15);
       if let Some(extra) = &self.extra {
+        // Fold in an order-independent way: `gr_map` iteration order depends
+        // on the hash table's insertion history, not on row content.
+        let mut extra_fp = 0u64;
         for (&col, text) in &extra.gr_map {
-          fp = hash64(text.as_bytes()) ^ fp.rotate_left(17) ^ u64::from(col);
+          extra_fp ^= hash64(text.as_bytes())
+            .wrapping_add(u64::from(col).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         }
+        fp ^= extra_fp;
       }
       // A zero fingerprint would alias the "not cached" sentinel.
       if fp == 0 { 1 } else { fp }

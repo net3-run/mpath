@@ -763,7 +763,10 @@ fn mock_ssh_kex_both_ciphers_ctl_and_exit_127() -> Void {
         assert_eq!(reply.req_id, 9);
         assert_eq!(reply.payload, b"ssh-ctl-pong");
       }
-      let _ = timeout(Duration::from_millis(500), srv_task).await;
+      timeout(Duration::from_millis(500), srv_task)
+        .await
+        .expect("rekey mock must finish")
+        .expect("rekey mock task");
     }
 
     // Also verify StdioControlChannel over TCP pipes.
@@ -1410,7 +1413,12 @@ fn proxy_jump_direct_tcpip_zero_loopback() -> Void {
     // The mock proxy only observes EOF after the client's transport
     // dispatcher is fully dropped, so bound the wait instead of blocking the
     // whole test on mock teardown.
-    let _ = timeout(Duration::from_millis(500), target_task).await;
+    timeout(Duration::from_millis(500), target_task)
+      .await
+      .expect("target mock must finish")
+      .expect("target mock task");
+    // The jump mock only observes EOF once the client's detached transport
+    // task is aborted at drop, so bound the wait instead of blocking forever.
     let _ = timeout(Duration::from_millis(500), jump_task).await;
     OK
   })
@@ -1554,7 +1562,10 @@ fn ssh_rekey_server_initiated_and_client_byte_threshold() -> Void {
       let _ = ctl.close().await;
       drop(ctl);
       drop(client);
-      let _ = timeout(Duration::from_millis(500), srv_task).await;
+      timeout(Duration::from_millis(500), srv_task)
+        .await
+        .expect("rekey mock must finish")
+        .expect("rekey mock task");
     }
 
     // 2. Client-initiated rekey triggered by byte threshold across both AEAD ciphers.
@@ -1603,7 +1614,10 @@ fn ssh_rekey_server_initiated_and_client_byte_threshold() -> Void {
       let _ = ctl.close().await;
       drop(ctl);
       drop(client);
-      let _ = timeout(Duration::from_millis(500), srv_task).await;
+      timeout(Duration::from_millis(500), srv_task)
+        .await
+        .expect("rekey mock must finish")
+        .expect("rekey mock task");
     }
     OK
   })

@@ -2,14 +2,13 @@ use std::{cmp::Ordering, rc::Rc};
 
 use ihash::{HashMap, HashMapExt};
 use mpath_codec::{Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer};
-use unicode_width::UnicodeWidthChar;
 
 use crate::{
   bufencode::{ENCODE_BUF_MIN, encode_buf_with},
   cell::{Cell, Color, Row, attr, shared_blank_row},
   error::{Error, Result},
   grapheme::{RowExtra, is_cluster_extend_parts, upgrades_width},
-  grid::{MAX_OSC_QUEUE, RowBuf, Screen, term_mode},
+  grid::{MAX_OSC_QUEUE, RowBuf, Screen, term_mode, width_bucket},
   style::{Style, StyleTable},
 };
 
@@ -573,7 +572,7 @@ fn apply_span_runs(
         if col >= cols {
           break;
         }
-        let w = UnicodeWidthChar::width(ch).unwrap_or(1);
+        let w = usize::from(width_bucket(ch));
         if w >= 2 && col + 1 < cols {
           row.set_wide_pair(
             col,

@@ -6,7 +6,7 @@ use std::{
 use aok::{OK, Void};
 use mpath_cc::{
   AckSample, Congestion, CongestionConfig, CongestionMode, CongestionSnapshot, CongestionState,
-  HighspeedTuning, LossSample, SendDecision,
+  HighspeedTuning, LossSample, SendDecision, mul_div, mul_div_ppm,
 };
 use mpath_codec::{Decode, Encode, Reader, Writer};
 
@@ -1700,5 +1700,30 @@ fn highspeed_shallow_policer_exits_startup_and_guards_loss_spike_boost() -> Void
     "post-unlock rate failed to recover toward pre-lock baseline: {}",
     cc2.pacing_rate()
   );
+  OK
+}
+
+#[test]
+fn mul_div_matches_u128_reference_across_the_overflow_boundary() -> Void {
+  // Exercises the shift/subtract wide-division fallback: the fast `u64`
+  // product path never sees these inputs.
+  let mut seed = 0x1234_5678_9ABC_DEF0_u64;
+  let mut next = || {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    seed
+  };
+  for _ in 0..2_000 {
+    let a = next();
+    let b = next();
+    let den = next() | 1;
+    let want = u64::try_from((u128::from(a) * u128::from(b)) / u128::from(den)).unwrap_or(u64::MAX);
+    assert_eq!(mul_div(a, b, den), want, "a={a} b={b} den={den}");
+  }
+  assert_eq!(mul_div(u64::MAX, u64::MAX, u64::MAX), u64::MAX);
+  assert_eq!(mul_div(1 << 32, 1 << 32, 1 << 32), 1 << 32);
+  assert_eq!(mul_div(1 << 32, 1 << 32, 1), u64::MAX);
+  assert_eq!(mul_div_ppm(u64::MAX, 1_000_000), u64::MAX);
   OK
 }

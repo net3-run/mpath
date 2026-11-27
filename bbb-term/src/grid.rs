@@ -34,7 +34,7 @@ fn is_wide_ideograph(ch: char) -> bool {
 
 /// Width bucket (`0` = ignore, `1` = narrow, `2` = wide) used by the write paths.
 #[inline]
-fn width_bucket(ch: char) -> u8 {
+pub(crate) fn width_bucket(ch: char) -> u8 {
   if is_wide_ideograph(ch) {
     return 2;
   }
@@ -402,6 +402,8 @@ pub struct Screen {
   pub gl: u8,
   /// Sorted horizontal tab stops (columns); empty means no stops left of the margin.
   pub tab_stop_li: Vec<u16>,
+  /// True once `TBC 3` cleared every tab stop, so `resize` must not recreate defaults.
+  tabs_cleared: bool,
 }
 
 impl Screen {
@@ -437,6 +439,7 @@ impl Screen {
       charset_li: [1, 1],
       gl: 0,
       tab_stop_li: default_tab_stop_li(cols),
+      tabs_cleared: false,
     }
   }
 
@@ -624,6 +627,7 @@ impl Screen {
   /// `TBC (CSI 3 g)`: clear every tab stop.
   pub fn clear_all_tab_stop(&mut self) {
     self.tab_stop_li.clear();
+    self.tabs_cleared = true;
   }
 
   /// Opens a `width`-cell gap at the cursor for `IRM` insert mode.
@@ -643,6 +647,7 @@ impl Screen {
     row.cell_li[col..col + width].fill(Cell::BLANK);
     row.clear_gr_range(col, col + width);
     row.occ = cols as u16;
+    row.repair_wide_pair(Cell::BLANK);
     row.trim_occ();
     row.mark_dirty(rev);
   }
@@ -1006,6 +1011,9 @@ impl Screen {
         row.clear_gr((head + 1) as u16);
         row.cell_li[head + 1] = Cell::wide_cont(sid, cont_attr);
         row.occ = row.occ.max((head + 2) as u16);
+        // `head + 1` may have been a wide head whose continuation now has no
+        // lead; repair it before the row is reused.
+        row.repair_wide_pair(Cell::BLANK);
         cursor_after = Some(if head + 2 >= cols {
           ((cols - 1) as u16, wrapped)
         } else {
@@ -1051,8 +1059,9 @@ impl Screen {
     self.cols = cols;
     self.rows = rows;
     self.tab_stop_li.retain(|&c| c < cols);
-    if self.tab_stop_li.is_empty() {
+    if self.tab_stop_li.is_empty() && !self.tabs_cleared {
       self.tab_stop_li = default_tab_stop_li(cols);
+      self.tabs_cleared = false;
     }
     self.scroll_top = 0;
     self.scroll_bottom = rows - 1;
@@ -1105,6 +1114,7 @@ impl Screen {
     self.charset_li = [1, 1];
     self.gl = 0;
     self.tab_stop_li = default_tab_stop_li(cols);
+    self.tabs_cleared = false;
     self.kbd_primary_li.clear();
     self.kbd_alt_li.clear();
     self.modify_other_keys = 0;

@@ -46,9 +46,10 @@ pub(crate) struct DirectPipeWrite {
 
 impl Drop for DirectPipeWrite {
   fn drop(&mut self) {
-    // The channel writer owns the last reference to the jump transport, so
-    // abort it on drop; otherwise a nested session leaves the proxy channel
-    // (and its mock/real peer) waiting forever for EOF.
+    // The writer task owns the last reference to the jump transport. Abort it
+    // when the nested session is dropped: waiting for the graceful channel
+    // close keeps a detached task (and the proxy connection) alive, because
+    // the task's sender is only released during unwinding.
     if let Some(task) = self.task.take() {
       task.abort();
     }

@@ -1,5 +1,6 @@
 use std::{
   net::{IpAddr, Ipv4Addr, SocketAddr},
+  pin::pin,
   time::Duration,
 };
 
@@ -109,6 +110,31 @@ pub struct PeerBootSpec {
 /// the first UDP attempt instead of waiting for the whole punch window.
 const HAPPY_EYEBALLS_TCP_DELAY: Duration = Duration::from_millis(200);
 
+/// TCP simultaneous open without a second direct dial, used once a racing
+/// direct dial has already failed.
+async fn client_tcp_punch_only<Ctl: ControlChannel, C: BootCarrier>(
+  ctl: &Ctl,
+  carrier: C,
+  peer: &PeerBootSpec,
+  cfg: &BootCfg,
+) -> Result<Vec<mpath_punch::PunchedPath<C::Link>>> {
+  let Some(rip) = peer.peer_ip else {
+    return Err(Error::Protocol);
+  };
+  if peer.peer_tcp_port == 0 {
+    return Err(Error::Timeout);
+  }
+  client_tcp_punch(
+    ctl,
+    carrier,
+    rip,
+    peer.peer_tcp_port,
+    peer.session_token,
+    cfg.io_timeout,
+  )
+  .await
+}
+
 /// Serial direct-TCP -> simultaneous-open fallback shared by `tcp_only` and
 /// the case where UDP negotiation produced no path.
 async fn client_tcp_fallback<Ctl: ControlChannel, C: BootCarrier>(
@@ -200,27 +226,53 @@ pub async fn boot_client_p2p<Ctl: ControlChannel, C: BootCarrier>(
       cfg.io_timeout,
       cfg.udp_punch_timeout,
     );
-    match select(udp, &mut tcp_join).await {
-      Either::Left(Ok((Some(found), race, prof))) => {
-        tcp_join.cancel();
-        punch_race = race;
-        (found, prof)
-      }
-      Either::Left(_) => {
-        // No UDP path (or UDP failed early): the TCP dial is already racing.
-        match tcp_join.await {
-          Ok(Ok(found)) => (found, DualStackProfile::default()),
-          _ => (
-            client_tcp_fallback(ctl, carrier, peer, cfg).await?,
-            DualStackProfile::default(),
-          ),
+    let mut udp = pin!(udp);
+    let mut tcp_done = false;
+    loop {
+      if tcp_done {
+        // The racing TCP dial failed; keep waiting for UDP rather than
+        // cancelling a punch that may still succeed.
+        match udp.as_mut().await {
+          Ok((Some(found), race, prof)) => {
+            punch_race = race;
+            break (found, prof);
+          }
+          Ok((None, ..)) => {
+            break (
+              client_tcp_punch_only(ctl, carrier, peer, cfg).await?,
+              DualStackProfile::default(),
+            );
+          }
+          Err(err) => return Err(err),
         }
       }
-      Either::Right(Ok(Ok(found))) => (found, DualStackProfile::default()),
-      Either::Right(_) => (
-        client_tcp_fallback(ctl, carrier, peer, cfg).await?,
-        DualStackProfile::default(),
-      ),
+      match select(udp.as_mut(), &mut tcp_join).await {
+        Either::Left(Ok((Some(found), race, prof))) => {
+          tcp_join.cancel();
+          punch_race = race;
+          break (found, prof);
+        }
+        Either::Left(Ok((None, ..))) => match tcp_join.await {
+          Ok(Ok(found)) => break (found, DualStackProfile::default()),
+          _ => {
+            break (
+              client_tcp_punch_only(ctl, carrier, peer, cfg).await?,
+              DualStackProfile::default(),
+            );
+          }
+        },
+        Either::Left(Err(err)) => match tcp_join.await {
+          Ok(Ok(found)) => break (found, DualStackProfile::default()),
+          _ => {
+            // Preserve the negotiation error instead of masking it behind a
+            // second, redundant direct dial.
+            client_tcp_punch_only(ctl, carrier, peer, cfg).await?;
+            return Err(err);
+          }
+        },
+        Either::Right(Ok(Ok(found))) => break (found, DualStackProfile::default()),
+        Either::Right(_) => tcp_done = true,
+      }
     }
   } else {
     (

@@ -94,6 +94,21 @@ impl<L: AsyncLink<SlabPage> + 'static> DualPunchRace<L> {
   }
 }
 
+/// Aborts the remaining punch lanes when UDP negotiation is abandoned before a
+/// [`DualPunchRace`] is returned (Happy Eyeballs cancels the losing future).
+struct StopGuard {
+  stop: Rc<AbortSource>,
+  armed: bool,
+}
+
+impl Drop for StopGuard {
+  fn drop(&mut self) {
+    if self.armed {
+      self.stop.abort();
+    }
+  }
+}
+
 struct RaceCoord<L: AsyncLink<SlabPage>> {
   state: Rc<RefCell<DualPunchState<L>>>,
   notify: Rc<Notify>,
@@ -223,6 +238,10 @@ pub async fn race_dual_stack_udp<C: BootCarrier>(
   }));
   let notify = Rc::new(Notify::new());
   let stop = Rc::new(AbortSource::new());
+  let mut guard = StopGuard {
+    stop: Rc::clone(&stop),
+    armed: true,
+  };
 
   let lane_li = [
     (prep.pub_v4_li, prep.local_prof.v4, remote_prof.v4),
@@ -272,6 +291,7 @@ pub async fn race_dual_stack_udp<C: BootCarrier>(
     notify.notified().await;
   }
 
+  guard.armed = false;
   let initial = {
     let mut st = state.borrow_mut();
     if st.ready_li.is_empty() {
