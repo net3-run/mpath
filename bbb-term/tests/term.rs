@@ -1139,3 +1139,59 @@ fn wrapped_row_frame_ends_with_exact_cursor() -> Result<()> {
   assert_eq!((replayed.cursor.row, replayed.cursor.col), (1, 1));
   OK
 }
+
+#[test]
+fn scroll_recycles_rows_instead_of_cloning_blank_template() -> Result<()> {
+  // Streaming output scrolls once per line. Installing another `Rc` handle on the shared blank
+  // template makes the next write clone a full row (~3 KiB at 200 columns), which dominated parse
+  // throughput, so the scroll paths take ownership of the rows they push out and reuse them.
+  const ROWS: u16 = 4;
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(8, ROWS);
+  let mut reply = Vec::new();
+  // Wrapped lines so the rows that later get recycled carry a wrap flag.
+  parser.feed(b"0123456789abcdef\r\n0123456789abcdef\r\n", &mut screen, &mut reply);
+  assert!(screen.row(1).wrapped, "precondition: the wrapped flag is set");
+  for idx in 0..64u32 {
+    parser.feed(format!("r{idx:02}\r\n").as_bytes(), &mut screen, &mut reply);
+  }
+  for row in 0..usize::from(ROWS) {
+    assert_eq!(
+      Rc::strong_count(screen.row_rc(row)),
+      1,
+      "row {row} must be owned by the buffer, not shared with the blank template"
+    );
+    assert!(
+      !screen.row(row).wrapped,
+      "recycled row {row} must not keep the previous wrap flag"
+    );
+  }
+  // The trailing linefeed scrolled the last line up, leaving the cursor row blank.
+  let visible = [row_text(&screen, 0), row_text(&screen, 1), row_text(&screen, 2), row_text(&screen, 3)];
+  assert_eq!(
+    visible,
+    ["r61", "r62", "r63", ""],
+    "scrolled rows keep their content in order"
+  );
+
+  // Reverse index / insert-line scrolls the other way and must recycle as well.
+  parser.feed(b"\x1b[H\x1b[L", &mut screen, &mut reply);
+  for row in 0..usize::from(ROWS) {
+    assert_eq!(
+      Rc::strong_count(screen.row_rc(row)),
+      1,
+      "scroll-down row {row} must be owned by the buffer"
+    );
+  }
+  assert_eq!(
+    [
+      row_text(&screen, 0),
+      row_text(&screen, 1),
+      row_text(&screen, 2),
+      row_text(&screen, 3)
+    ],
+    ["", "r61", "r62", "r63"],
+    "insert-line pushes the visible rows down"
+  );
+  OK
+}

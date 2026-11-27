@@ -1,4 +1,8 @@
-use std::{collections::VecDeque, rc::Rc};
+use std::{
+  collections::VecDeque,
+  mem,
+  rc::Rc,
+};
 
 use unicode_width::UnicodeWidthChar;
 
@@ -6,6 +10,32 @@ use crate::cell::{Cell, Row, attr, shared_blank_row};
 
 const MAX_KBD_STACK: usize = 16;
 pub(crate) const MAX_OSC_QUEUE: usize = 16;
+
+/// Display width of a non-ASCII `char` without the full `unicode-width` range search.
+///
+/// CJK ideographs (the overwhelming majority of wide characters in practice) are all width 2, and
+/// the range test is a couple of compares instead of a binary search over the width tables.
+#[inline]
+fn wide_width_fast(ch: char) -> Option<u8> {
+  match ch {
+    '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{20000}'..='\u{2FFFD}'
+    | '\u{30000}'..='\u{3FFFD}' => Some(2),
+    _ => None,
+  }
+}
+
+/// Width bucket (`0` = ignore, `1` = narrow, `2` = wide) used by the write paths.
+#[inline]
+fn width_bucket(ch: char) -> u8 {
+  if let Some(w) = wide_width_fast(ch) {
+    return w;
+  }
+  match ch.width() {
+    None | Some(0) => 0,
+    Some(1) => 1,
+    Some(_) => 2,
+  }
+}
 
 /// Terminal mode bitflags synchronized across host and client.
 pub mod term_mode {
@@ -112,6 +142,29 @@ impl RowBuf {
     Rc::make_mut(&mut self.row_li[p])
   }
 
+  /// Takes the rows at logical `0..cnt`, which the caller is about to overwrite, as owned blank
+  /// rows that a later write can mutate in place.
+  ///
+  /// Only rows this buffer alone references can be taken (`Rc::strong_count == 1`); anything shared
+  /// is left alone and the caller falls back to the shared blank template.
+  fn take_owned_li(&mut self, cnt: usize, cols: u16, rev: u64, fallback: &Rc<Row>) -> Vec<Rc<Row>> {
+    let mut owned_li = Vec::new();
+    for logical in 0..cnt {
+      let p = self.phys(logical);
+      if Rc::strong_count(&self.row_li[p]) != 1 {
+        continue;
+      }
+      let taken = mem::replace(&mut self.row_li[p], Rc::clone(fallback));
+      if let Ok(mut owned) = Rc::try_unwrap(taken)
+        && owned.cell_li.len() == usize::from(cols)
+      {
+        owned.reset(Cell::BLANK, rev);
+        owned_li.push(Rc::new(owned));
+      }
+    }
+    owned_li
+  }
+
   #[inline]
   pub fn set_rc(&mut self, logical: usize, row: Rc<Row>) {
     let p = self.phys(logical);
@@ -158,9 +211,19 @@ impl RowBuf {
       Rc::new(Row::filled(cols, fill, rev))
     };
     if top == 0 && bottom + 1 == n {
+      // The rows leaving the region are ours whenever nothing else holds them, so clearing one is
+      // far cheaper than cloning the shared blank template on the first write into a new blank row
+      // (a 200-column template clone is ~3 KiB per scrolled line).
+      let mut recycled_li = if fill.is_blank() {
+        self.take_owned_li(shift, cols, rev, &replacement)
+      } else {
+        Vec::new()
+      };
       for logical in 0..shift {
         let p = self.phys(logical);
-        self.row_li[p] = Rc::clone(&replacement);
+        self.row_li[p] = recycled_li
+          .pop()
+          .unwrap_or_else(|| Rc::clone(&replacement));
       }
       self.head = self.phys(shift);
       return;
@@ -192,10 +255,19 @@ impl RowBuf {
       Rc::new(Row::filled(cols, fill, rev))
     };
     if top == 0 && bottom + 1 == n {
+      // Mirror of `scroll_up`: the rows pushed off the bottom are recycled into the rows blanked at
+      // the top so a later write does not have to clone the shared blank template.
       self.head = (self.head + n - shift) % n;
+      let mut recycled_li = if fill.is_blank() {
+        self.take_owned_li(shift, cols, rev, &replacement)
+      } else {
+        Vec::new()
+      };
       for logical in 0..shift {
         let p = self.phys(logical);
-        self.row_li[p] = Rc::clone(&replacement);
+        self.row_li[p] = recycled_li
+          .pop()
+          .unwrap_or_else(|| Rc::clone(&replacement));
       }
       return;
     }
@@ -568,14 +640,7 @@ impl Screen {
       let w = if ch.is_ascii() {
         u8::from(ch >= ' ' && ch != '\x7F')
       } else {
-        let cw = ch.width().unwrap_or(0);
-        if cw == 0 {
-          0
-        } else if cw >= 2 {
-          2
-        } else {
-          1
-        }
+        width_bucket(ch)
       };
       if w == 0 {
         continue;
@@ -637,9 +702,9 @@ impl Screen {
         if row.cell_li[col + 1].width == 2 && col + 2 < cols {
           row.set_cell(col + 2, Cell::BLANK);
         }
-        row.set_cell(col, Cell::new(ch, fg, bg, cur_attr, 2));
-        row.set_cell(
-          col + 1,
+        row.set_wide_pair(
+          col,
+          Cell::new(ch, fg, bg, cur_attr, 2),
           Cell::new(' ', fg, bg, cur_attr | attr::WIDE_CONT, 0),
         );
         row.mark_dirty(rev);
@@ -854,12 +919,11 @@ impl Screen {
 
   /// Writes one printable Unicode scalar at the cursor, handling autowrap and CJK wide glyphs.
   pub fn put_char(&mut self, ch: char) {
-    let w = ch.width().unwrap_or(0);
-    if w == 0 {
+    let width = width_bucket(ch);
+    if width == 0 {
       return;
     }
     self.last_ch = ch;
-    let width = if w >= 2 { 2u8 } else { 1u8 };
     if self.cursor.wrap_pending {
       if self.has_mode(term_mode::AUTOWRAP) {
         let rev = self.next_gen();
@@ -908,9 +972,9 @@ impl Screen {
       if row.cell_li[col + 1].width == 2 && col + 2 < cols {
         row.set_cell(col + 2, Cell::BLANK);
       }
-      row.set_cell(col, Cell::new(ch, fg, bg, cur_attr, 2));
-      row.set_cell(
-        col + 1,
+      row.set_wide_pair(
+        col,
+        Cell::new(ch, fg, bg, cur_attr, 2),
         Cell::new(' ', fg, bg, cur_attr | attr::WIDE_CONT, 0),
       );
       row.mark_dirty(rev);

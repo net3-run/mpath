@@ -88,6 +88,36 @@
 - 测试加强：光标继承测试改为整屏回放比对；resize 测试补 `queue_key → queue_resize → queue_key` 与
   host 侧 `on_user_msg` 往返，验证两次按键各一次且只保留一个绝对尺寸。
 
+### 已完成（§2 滚屏零分配 + §3 解析热路径第一批）
+
+先用一次性探针把 `vt_parse` 拆成可控 workload（每类 4000 行、60 行屏）定位真实热点，
+结论与直觉相反：**不是 SGR 解析，也不是滚屏平移本身**。
+
+| workload | 内容 | 修复前 | 修复后 |
+| --- | --- | --- | --- |
+| 单字符行 | `a\r\n` ×4000 | 484 µs (121 ns/行) | 236 µs (59 ns/行) |
+| 16 字符行 | `abcdefghijklmnop\r\n` ×4000 | 549 µs (137 ns/行) | 318 µs (80 ns/行) |
+| 纯 `\r\n` | `\r\n` ×4000 | 40 µs (10 ns/行) | 40 µs |
+| 仅 SGR(0) | `\x1b[0m` ×4000 | 43 µs (11 ns/序列) | 43 µs |
+| 纯 CJK | `中文日志`×3 ×4000 | 788 µs (16.4 ns/汉字) | 697 µs (14.5 ns/汉字) |
+
+1. **滚屏每行克隆 3.2 KiB 空行模板（真实主因）**：全屏 `scroll_up`/`scroll_down` 给新滚入行
+   挂的是 `shared_blank_row` 的又一份 `Rc`，因此第一次写这一行时 `Rc::make_mut` 必须克隆整行
+   （200 列 × 16 B）。现在两条全屏滚屏路径在覆盖前先 `Rc::try_unwrap` 回收“自己独占”的滚出行
+   （`reset(Cell::BLANK, rev)` 清空、`occ = 0`、`wrapped = false`），直接把它当作新的空行；
+   行尺寸不符或仍被他人共享时才回退到共享模板。稳态下滚屏不再有堆分配，也不再 memcpy 整行。
+   测试 `scroll_recycles_rows_instead_of_cloning_blank_template`（检查每个可见行 `Rc::strong_count == 1`、
+   回收行不带 `wrapped`、`\x1b[L` 反向滚屏同样回收；修复前失败）。
+2. **宽字符一次写双格**：`Row::set_wide_pair` 取代两次 `set_cell`，`occ` 与 `invalidate_fp` 各只做一次
+   （CJK 纯文本 −11%）。
+3. **CJK 宽度快路径**：`wide_width_fast` 对 CJK 统一表意文字各区块直接返回宽度 2，绕开
+   `unicode-width` 的范围二分（混合 workload −3~5%，其余字符仍走原表）。
+
+**基准（criterion, release）**：`vt_parse/mixed_ansi_utf8_200x60` **860 → 667 µs（−24.3%，424 MiB/s）**；
+`diff_encode` 20.9 µs、`diff_decode` 24.4 µs、`render_ansi` 21.3 µs 不变。
+距 §2/§3 的 2 GiB/s 目标仍差 5 倍，剩下的大头是每字节成本本身（`put_ascii_run` 逐格 `Cell::new`、
+每字符一次 `row_mut`、SGR 数字解析），需要 8 B `Cell` + 模板化批量填充 + LUT DFA 才能跨过。
+
 ### 已完成（§4 的清理与 ANSI/SSP 极简部分，已完成项）
 
 - **删除死代码约 500 行**：`CellRun`/`RowPatch`/`FrameDiff`/`diff_screen`/`apply_diff` 及其专属辅助已移除

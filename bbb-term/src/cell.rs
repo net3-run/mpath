@@ -265,6 +265,18 @@ impl Row {
     self.invalidate_fp();
   }
 
+  /// Writes a wide head cell at `col` plus its continuation cell at `col + 1`.
+  ///
+  /// One occupancy update and one fingerprint invalidation instead of two, which is the hot path
+  /// for CJK text.
+  #[inline]
+  pub fn set_wide_pair(&mut self, col: usize, head: Cell, cont: Cell) {
+    self.cell_li[col] = head;
+    self.cell_li[col + 1] = cont;
+    self.occ = self.occ.max((col + 2) as u16);
+    self.invalidate_fp();
+  }
+
   #[inline]
   pub fn set_cell(&mut self, col: usize, cell: Cell) {
     self.cell_li[col] = cell;
