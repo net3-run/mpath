@@ -9,7 +9,7 @@ use std::{
 
 use ihash::{HashMap, HashMapExt};
 use log::debug;
-use mpath_doh::DohResolver;
+use mpath_doh::{DohResolver, install_webpki_root_li};
 use qio::{
   buf::{AsyncReadRent, LocalBuf, LocalBufMut, WriteRentExt},
   dns::{AddrList, DnsCfg, Resolver},
@@ -21,7 +21,6 @@ use qio::{
   time::timeout,
   try_current_driver,
 };
-use mpath_doh::install_webpki_root_li;
 
 use crate::{
   addr::{is_cn_ipv6, is_public_ipv6},

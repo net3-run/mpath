@@ -23,6 +23,7 @@ use qio::{
   time::timeout,
   try_current_driver,
 };
+
 use crate::{
   bootstrap::{DEFAULT_PROVIDER_LI, DohProviderSpec, DohScheme},
   error::{DohError, Result},

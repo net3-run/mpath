@@ -349,7 +349,11 @@ pub fn mux_daemon_spray(
   let mut seq = 0u32;
   for (udp_idx, &local_addr) in local_udp_li.iter().enumerate() {
     let mut sent_for_sock = 0usize;
-    for &dst in &dst_li {
+    // Every socket used to start at index 0 and stop after 32, so ports past
+    // the first 32 were never sprayed. Rotate the window per socket instead.
+    let start = (udp_idx * 32) % dst_li.len();
+    for offset in 0..dst_li.len() {
+      let dst = dst_li[(start + offset) % dst_li.len()];
       if !same_ip_family(local_addr, dst) {
         continue;
       }

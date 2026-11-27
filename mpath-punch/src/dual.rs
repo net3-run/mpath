@@ -5,7 +5,8 @@ use mpath_link::LinkAddr;
 use crate::{
   PunchMethod, PunchProfile, PunchSignal,
   error::{Error, Result},
-  port::PortSet, push_unique_addr, select_punch_method,
+  port::PortSet,
+  push_unique_addr, select_punch_method,
   sym::{PortSpray, predict_easy_sym_port},
 };
 

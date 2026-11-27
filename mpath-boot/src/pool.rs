@@ -1,5 +1,6 @@
 use std::{
   cell::RefCell,
+  mem,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket},
   rc::Rc,
   time::{Duration, Instant},
@@ -794,7 +795,7 @@ fn build_dual_profile_from_ports(spec: &DualPortSpec<'_>) -> DualStackProfile {
 
 /// Discovers public/private UDP candidates across all four lanes concurrently.
 pub async fn prepare_dual_stack_punch(
-  pool: BoundUdpPool,
+  mut pool: BoundUdpPool,
   nonce: u64,
   peer_ip_hint: Option<IpAddr>,
 ) -> PreparedDualPunch {
@@ -817,10 +818,20 @@ pub async fn prepare_dual_stack_punch(
   let snap_slot = Rc::new(RefCell::new(None));
   let v4_slot = Rc::new(RefCell::new(None));
   let v6_slot = Rc::new(RefCell::new(None));
-  let remaining = Rc::new(RefCell::new(3u8));
+  // Scan interfaces first: the v6 STUN lane only helps a host that actually has
+  // a public/ULA address, and a private peer hint means no reflection is needed.
+  let local_net = scan_local_iface_li();
+  let has_v6 = !local_net.public_v6_li.is_empty() || !local_net.overlay_v6_li.is_empty();
+  let lan_peer = peer_ip_hint.is_some_and(|ip| !ip.is_loopback() && !is_public_ip(ip));
+  let want_pub = !lan_peer;
+  let remaining = Rc::new(RefCell::new(if want_pub {
+    if has_v6 { 3u8 } else { 2u8 }
+  } else {
+    0
+  }));
   let notify = Rc::new(Notify::new());
 
-  {
+  if want_pub {
     let slot = Rc::clone(&snap_slot);
     let rem = Rc::clone(&remaining);
     let wake = Rc::clone(&notify);
@@ -832,11 +843,11 @@ pub async fn prepare_dual_stack_punch(
     })
     .detach();
   }
-  {
+  if want_pub {
     let slot = Rc::clone(&v4_slot);
     let rem = Rc::clone(&remaining);
     let wake = Rc::clone(&notify);
-    let pub_v4_li = pool.pub_v4_li;
+    let pub_v4_li = mem::take(&mut pool.pub_v4_li);
     let stun4: Vec<SocketAddr> = BUILTIN_STUN_V4_LI.iter().map(|s| s.addr).take(4).collect();
     spawn_local(async move {
       let res = reflect_pool_stun(pub_v4_li, stun4, Duration::from_millis(450)).await;
@@ -846,11 +857,11 @@ pub async fn prepare_dual_stack_punch(
     })
     .detach();
   }
-  {
+  if want_pub && has_v6 {
     let slot = Rc::clone(&v6_slot);
     let rem = Rc::clone(&remaining);
     let wake = Rc::clone(&notify);
-    let pub_v6_li = pool.pub_v6_li;
+    let pub_v6_li = mem::take(&mut pool.pub_v6_li);
     let stun6: Vec<SocketAddr> = BUILTIN_STUN_V6_LI.iter().map(|s| s.addr).take(4).collect();
     spawn_local(async move {
       let res = reflect_pool_stun(pub_v6_li, stun6, Duration::from_millis(450)).await;
@@ -866,9 +877,14 @@ pub async fn prepare_dual_stack_punch(
   }
 
   let snap = snap_slot.borrow_mut().take().unwrap_or_default();
-  let (pub_v4_li, stun_v4_mapped) = v4_slot.borrow_mut().take().unwrap_or_default();
-  let (pub_v6_li, stun_v6_mapped) = v6_slot.borrow_mut().take().unwrap_or_default();
-  let local_net = scan_local_iface_li();
+  let (pub_v4_li, stun_v4_mapped) = v4_slot
+    .borrow_mut()
+    .take()
+    .unwrap_or_else(|| (mem::take(&mut pool.pub_v4_li), Vec::new()));
+  let (pub_v6_li, stun_v6_mapped) = v6_slot
+    .borrow_mut()
+    .take()
+    .unwrap_or_else(|| (mem::take(&mut pool.pub_v6_li), Vec::new()));
   let hint_ip = peer_ip_hint.and_then(discover_local_ip);
 
   let local_prof = build_dual_profile_from_ports(&DualPortSpec {
@@ -888,7 +904,7 @@ pub async fn prepare_dual_stack_punch(
     local_prof,
     pub_v4_li,
     pub_v6_li,
-    priv_v4_li: pool.priv_v4_li,
-    priv_v6_li: pool.priv_v6_li,
+    priv_v4_li: mem::take(&mut pool.priv_v4_li),
+    priv_v6_li: mem::take(&mut pool.priv_v6_li),
   }
 }

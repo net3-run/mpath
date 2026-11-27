@@ -314,7 +314,11 @@ pub async fn classify_nat(
   let mut pending_li: Vec<([u8; 12], SocketAddr, Instant, u8)> = Vec::new();
   let mut raw = [0u8; STUN_MAX_PKT];
   for &srv in &cand_li {
-    for (bit, cip, cport) in [(0b001, false, false), (0b010, false, true), (0b100, true, true)] {
+    for (bit, cip, cport) in [
+      (0b001, false, false),
+      (0b010, false, true),
+      (0b100, true, true),
+    ] {
       let tx_id = new_tx_id();
       let req = StunReq {
         tx_id,

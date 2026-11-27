@@ -12,8 +12,7 @@ use mpath_link::{AsyncLink, LinkAddr};
 
 use crate::{
   PunchContext, PunchHost, PunchMethod, PunchSignal, PunchStrategy, PunchedPath, Result,
-  UdpProbeCfg, port::PortSet, probe_udp_links, push_unique_addr, recv_ctl_decode,
-  send_ctl_encode,
+  UdpProbeCfg, port::PortSet, probe_udp_links, push_unique_addr, recv_ctl_decode, send_ctl_encode,
 };
 
 /// Initiator symmetric punch sync frame (`0x0300`).

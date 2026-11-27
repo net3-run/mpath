@@ -188,18 +188,19 @@ async fn drive_tx<H, S>(
   H: PunchHost,
   S: PunchSignal,
 {
-  let fam_li: Vec<Vec<LinkAddr>> = link_li
+  // Only two address families exist, so keep one shared slice per family
+  // instead of cloning the full destination list for every socket.
+  let v4_li: Vec<LinkAddr> = dst_li
     .iter()
-    .map(|l| {
-      let local = l.meta().local;
-      dst_li
-        .iter()
-        .copied()
-        .filter(|&d| same_ip_family(local, d))
-        .collect()
-    })
+    .copied()
+    .filter(|d| matches!(d.kind, LinkKind::UdpV4 | LinkKind::TcpV4) || d.is_v4_mapped())
     .collect();
-  if fam_li.iter().all(Vec::is_empty) {
+  let v6_li: Vec<LinkAddr> = dst_li
+    .iter()
+    .copied()
+    .filter(|d| matches!(d.kind, LinkKind::UdpV6 | LinkKind::TcpV6) && !d.is_v4_mapped())
+    .collect();
+  if v4_li.is_empty() && v6_li.is_empty() {
     return;
   }
 
@@ -226,11 +227,15 @@ async fn drive_tx<H, S>(
       if done_mask.borrow()[idx] {
         continue;
       }
-      let link_dst_li = &fam_li[idx];
+      let local = link.meta().local;
+      let use_v4 = matches!(local.kind, LinkKind::UdpV4 | LinkKind::TcpV4) || local.is_v4_mapped();
+      let link_dst_li: &[LinkAddr] = if use_v4 { &v4_li } else { &v6_li };
       if link_dst_li.is_empty() {
         continue;
       }
-      let step_cnt = cfg.ping_per_tick.max(1).min(link_dst_li.len());
+      // Always emit a full tick: with one destination this becomes a deliberate
+      // multi-packet burst, and with many destinations it rotates through them.
+      let step_cnt = cfg.ping_per_tick.max(1);
       for off in 0..step_cnt {
         let dst = link_dst_li[(cursor + idx + off) % link_dst_li.len()];
         seq = seq.wrapping_add(1);
@@ -238,9 +243,13 @@ async fn drive_tx<H, S>(
         if ctx.fill_probe_buf(&mut tx_buf, &pkt).is_ok() {
           // Non-blocking fast path: a burst must not serialize one await per
           // candidate port. Fall back to the async send only on backpressure.
-          if link.try_send_to(&dst, tx_buf.as_slice()).is_none() {
-            let (_, returned) = link.send_to(&dst, tx_buf).await;
-            tx_buf = returned;
+          match link.try_send_to(&dst, tx_buf.as_slice()) {
+            Some(Ok(_)) => {}
+            Some(Err(err)) if !err.is_would_block() => {}
+            Some(Err(_)) | None => {
+              let (_, returned) = link.send_to(&dst, tx_buf).await;
+              tx_buf = returned;
+            }
           }
         }
       }
