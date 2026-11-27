@@ -6,6 +6,8 @@
 
 数据面采用 FastCDC 内容分块、范围摘要比对、零 RTT 增量直推与零拷贝 `Bytes` 帧流组装，并按真实传输线速自适应 `zstd` 透传，在跨地域链路下保持较低 CPU 占用并减少重传停顿。
 
+目录索引使用扁平排序表与前缀摘要，RBSR 摘要与切分不再依赖指针树；大文件分块、BLAKE3 根哈希与分块摘要在同一遍读盘内完成。
+
 ## 性能对比
 
 ${ ./bench/overview.md }
@@ -121,6 +123,21 @@ fn main() -> aok::Result<()> {
 }
 ```
 
+## 安全
+
+直连 UDP/TCP 模式必须提供共享密钥（`--secret` 或 `--secret-file`），缺失时直接报错退出，不再静默使用内置默认值。
+
+数据面按会话密钥派生方向性 AES-256-GCM 链路上加密，逐包校验与重放防护，篡改或伪造的控制帧在解密阶段即被拒绝。
+
+密钥在 `Debug` 输出中脱敏，并在释放时清零。
+
+落盘路径解析以同步根目录的文件描述符为锚点，Linux 优先使用 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`，其余 Unix 回退逐级 `O_NOFOLLOW` 校验，阻止符号链接逃逸。
+
+校验与后续按路径打开之间仍有并发替换窗口；要彻底消除 TOCTOU，需要把落盘读写改为全量 fd 相对操作（后续改造项）。
+
+仅本地测试可用 `--insecure-dev-secret` 启用内置开发密钥。
+库调用若未设置 `SyncConfig::session_key`，会告警并使用公开开发密钥，生产环境必须显式传入。
+
 ## 参数
 
 - `-a`, `--archive`：归档同步预设（兼容模式标记，启用目录递归）。
@@ -149,6 +166,7 @@ fn main() -> aok::Result<()> {
 - `--conflict <POLICY>`：冲突裁决策略，可选 `newest` 或 `keep-both`，默认 `newest`。
 - `--watch`：持续监听文件系统变更并增量同步。
 - `--secret <TEXT>` / `--secret-ro` / `--secret-file <PATH>`：直连 UDP 模式共享密钥、只读权限或密钥文件路径。
+- `--insecure-dev-secret`：允许内置开发密钥，仅供本地测试。
 - `--json`：以 JSON 格式输出传输遥测结果。
 - `-V`, `--version`：显示版本信息。
 

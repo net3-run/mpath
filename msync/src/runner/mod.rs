@@ -32,9 +32,9 @@ use crate::{
   json::format_stat_json,
   model::Path as WillowPath,
   pipeline::build_io_runtime,
+  security::{DEV_SECRET, SessionKey, wipe},
 };
 
-const DEFAULT_SECRET: &[u8] = b"msync-default-secret";
 const MIN_SERVE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Resolves an `IP:PORT` or `HOST:PORT` string into a [`SocketAddr`].
@@ -211,7 +211,6 @@ pub fn run_serve_notify(
   // Once OS assigns ports (including when `--listen` uses port 0), keep those
   // exact sockets fixed across idle accept timeouts and subsequent sessions.
   let mut fixed_addr_li: Option<Vec<SocketAddr>> = None;
-
   loop {
     let mut cfg = build_sync_config(&opt.dir, subdir.clone(), &opt.common);
     // Keep server stderr quiet for readiness parsing unless `-P/--progress` is explicit.
@@ -219,7 +218,8 @@ pub fn run_serve_notify(
     if cfg.mp.handshake_timeout < MIN_SERVE_HANDSHAKE_TIMEOUT {
       cfg.mp.handshake_timeout = MIN_SERVE_HANDSHAKE_TIMEOUT;
     }
-    let auth = build_auth("serve", &opt.dir, &opt.common)?;
+    let (auth, session_key) = build_secure("serve", &opt.dir, &opt.common)?;
+    cfg.session_key = Some(session_key);
     let listen = opt.listen;
     let saved_addr_li = fixed_addr_li.clone();
     let rt = build_io_runtime(cfg.pin_cpu)?;
@@ -292,8 +292,9 @@ pub fn run_serve_notify(
 pub fn run_push_cmd(opt: PushOpt) -> Result<SyncStats> {
   let (root, subdir, single_file) = resolve_push_target(&opt.src, opt.common.subdir.as_deref())?;
   let peer_addr_li = resolve_peer_addr_li(&opt.peer)?;
-  let cfg = build_sync_config(&root, subdir.clone(), &opt.common);
-  let auth = build_auth("push", &root, &opt.common)?;
+  let mut cfg = build_sync_config(&root, subdir.clone(), &opt.common);
+  let (auth, session_key) = build_secure("push", &root, &opt.common)?;
+  cfg.session_key = Some(session_key);
   let stat = run_push_blocking(peer_addr_li.clone(), cfg.clone(), auth)?;
 
   if opt.common.watch && !opt.common.dry_run {
@@ -309,8 +310,9 @@ pub fn run_pull_cmd(opt: PullOpt) -> Result<SyncStats> {
   }
   let subdir = parse_optional_subdir(opt.common.subdir.as_deref())?;
   let peer_addr_li = resolve_peer_addr_li(&opt.peer)?;
-  let cfg = build_sync_config(&opt.dst, subdir, &opt.common);
-  let auth = build_auth("pull", &opt.dst, &opt.common)?;
+  let mut cfg = build_sync_config(&opt.dst, subdir, &opt.common);
+  let (auth, session_key) = build_secure("pull", &opt.dst, &opt.common)?;
+  cfg.session_key = Some(session_key);
   run_pull_blocking(peer_addr_li, cfg, auth)
 }
 
@@ -321,8 +323,9 @@ pub fn run_bidi_cmd(opt: SyncOpt) -> Result<SyncStats> {
   }
   let subdir = parse_optional_subdir(opt.common.subdir.as_deref())?;
   let peer_addr_li = resolve_peer_addr_li(&opt.peer)?;
-  let cfg = build_sync_config(&opt.local_dir, subdir.clone(), &opt.common);
-  let auth = build_auth("sync", &opt.local_dir, &opt.common)?;
+  let mut cfg = build_sync_config(&opt.local_dir, subdir.clone(), &opt.common);
+  let (auth, session_key) = build_secure("sync", &opt.local_dir, &opt.common)?;
+  cfg.session_key = Some(session_key);
   let stat = run_bidi_sync_blocking(peer_addr_li.clone(), cfg.clone(), auth)?;
 
   if opt.common.watch && !opt.common.dry_run {
@@ -432,16 +435,29 @@ pub(super) fn build_auth(
   root: &FsPath,
   common: &CommonOpt,
 ) -> Result<StandaloneSecretAuth> {
-  let secret_raw = load_secret_raw(role, common)?;
+  Ok(build_secure(role, root, common)?.0)
+}
+
+/// Builds the shared-secret authenticator plus the AEAD session keys used by
+/// the direct UDP/TCP data plane.
+pub(super) fn build_secure(
+  role: &str,
+  root: &FsPath,
+  common: &CommonOpt,
+) -> Result<(StandaloneSecretAuth, SessionKey)> {
+  let mut secret_raw = load_secret_raw(role, common)?;
+  let session_key = SessionKey::derive(&secret_raw);
   let node_seed = format!("msync:{role}:{}", root.display());
   let subspace = StandaloneSecretAuth::subspace_from_seed(node_seed.as_bytes());
-  if common.secret_ro {
+  let auth = if common.secret_ro {
     let rw_key = StandaloneSecretAuth::derive_rw_key(&secret_raw);
     let ro_key = StandaloneSecretAuth::derive_ro_key(&rw_key);
-    Ok(StandaloneSecretAuth::read_only(ro_key, subspace))
+    StandaloneSecretAuth::read_only(ro_key, subspace)
   } else {
-    Ok(StandaloneSecretAuth::read_write(&secret_raw, subspace))
-  }
+    StandaloneSecretAuth::read_write(&secret_raw, subspace)
+  };
+  wipe(&mut secret_raw);
+  Ok((auth, session_key))
 }
 
 fn load_secret_raw(role: &str, common: &CommonOpt) -> Result<Vec<u8>> {
@@ -459,12 +475,11 @@ fn load_secret_raw(role: &str, common: &CommonOpt) -> Result<Vec<u8>> {
     }
     return Ok(text.as_bytes().to_vec());
   }
-  if role == "serve" {
-    warn!(
-      "using built-in default secret; pass --secret or --secret-file for production deployments"
-    );
+  if common.insecure_dev_secret {
+    warn!("using built-in development secret for role '{role}'; never use this in production");
+    return Ok(DEV_SECRET.to_vec());
   }
-  Ok(DEFAULT_SECRET.to_vec())
+  Err(Error::MissingSecret)
 }
 
 fn trim_trailing_eol(mut raw: &[u8]) -> &[u8] {

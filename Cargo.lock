@@ -1501,6 +1501,7 @@ dependencies = [
  "mpath-core",
  "mpath-ctl",
  "mpath-link",
+ "mpath-obfs",
  "mpath-pubip",
  "mpath-qio",
  "mpath-ssh",

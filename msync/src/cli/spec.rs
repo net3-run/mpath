@@ -389,6 +389,13 @@ fn add_shared_arg(cmd: Command) -> Command {
         .help("Read shared secret from file"),
     )
     .arg(
+      Arg::new("insecure-dev-secret")
+        .long("insecure-dev-secret")
+        .global(true)
+        .action(ArgAction::SetTrue)
+        .help("Allow the built-in development secret (never use in production)"),
+    )
+    .arg(
       Arg::new("json")
         .long("json")
         .global(true)

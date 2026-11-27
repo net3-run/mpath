@@ -121,6 +121,11 @@ pub enum Error {
   EmptySecret(PathBuf),
 
   #[error(
+    "no shared secret configured; pass --secret, --secret-file, or --insecure-dev-secret for local testing"
+  )]
+  MissingSecret,
+
+  #[error(
     "remote host '{host}' does not have `{bin}` installed ({stderr}); install `{bin}` on '{host}' or pass --remote-bin <PATH>"
   )]
   RemoteBinMissing {
@@ -141,7 +146,8 @@ impl Error {
       | Self::PathComponent
       | Self::PathDepth(_)
       | Self::PathLen(_)
-      | Self::EmptySecret(_) => 2,
+      | Self::EmptySecret(_)
+      | Self::MissingSecret => 2,
       Self::Auth | Self::Permission(_) | Self::SeedDenied => 3,
       #[cfg(feature = "cli")]
       Self::Ssh(SshError::AuthFailed | SshError::HostKeyMismatch { .. }) => 3,

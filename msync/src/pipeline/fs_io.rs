@@ -1,11 +1,11 @@
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::result;
 use std::{
   io::{Error as IoError, ErrorKind},
   path::{Path as FsPath, PathBuf},
 };
-#[cfg(target_os = "linux")]
-use std::result;
 
 use bytes::Bytes;
 use ihash::HashSet;

@@ -1,5 +1,7 @@
 use std::{
-  env, fs,
+  env,
+  fmt::{Debug, Formatter, Result as FmtResult},
+  fs,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
   path::{Component, Path as FsPath, PathBuf},
   time::Duration,
@@ -7,8 +9,8 @@ use std::{
 
 use autozstd::Level;
 use mpath_boot::{
-  AeadCarrier, BootCfg, CLIENT_GLARE_NONCE, PeerBootSpec, bind_multi_lane_udp_pool,
-  boot_client_p2p, boot_server_p2p, local_port_li, prepare_dual_stack_punch, recv_ctl_kind,
+  BootCfg, CLIENT_GLARE_NONCE, PeerBootSpec, bind_multi_lane_udp_pool, boot_client_p2p,
+  boot_server_p2p, local_port_li, prepare_dual_stack_punch, recv_ctl_kind,
 };
 use mpath_cc::CongestionMode;
 use mpath_codec::{
@@ -26,6 +28,7 @@ use crate::{
   },
   model::{Path as WillowPath, derive_key},
   proto::{ConflictPolicy, SyncMode},
+  security::{SessionKey, wipe},
 };
 
 /// Control message announcing sync session parameters over `mpath_ctl`.
@@ -36,23 +39,6 @@ pub const MSG_SYNC_SETUP_ACK: u16 = 0x8101;
 const MAX_EXCLUDE_RULE_CNT: usize = 1024;
 const DOMAIN_PUNCH_TOKEN: &str = "mpath/sync-punch-token/v1";
 const DOMAIN_TCP_AUTH: &str = "mpath/sync-tcp-auth/v1";
-const DOMAIN_DATA_SID: &str = "mpath/msync-data-sid/v1";
-const DOMAIN_DATA_C2S: &str = "mpath/msync-data-c2s/v1";
-const DOMAIN_DATA_S2C: &str = "mpath/msync-data-s2c/v1";
-
-fn data_aead_carrier(secret: &[u8; 32], is_client: bool) -> AeadCarrier {
-  let sid_hash = derive_key(DOMAIN_DATA_SID, secret);
-  let mut sid_uuid = [0u8; 16];
-  sid_uuid.copy_from_slice(&sid_hash[..16]);
-  let c2s_key = derive_key(DOMAIN_DATA_C2S, secret);
-  let s2c_key = derive_key(DOMAIN_DATA_S2C, secret);
-  if is_client {
-    AeadCarrier::client(sid_uuid, c2s_key, s2c_key)
-  } else {
-    AeadCarrier::server(sid_uuid, c2s_key, s2c_key)
-  }
-}
-
 /// Converts [`autozstd::Level`] into its wire-serializable tag.
 #[cfg(feature = "cli")]
 #[must_use]
@@ -87,7 +73,7 @@ pub fn u8_to_level(val: Option<u8>) -> Result<Option<Level>> {
 }
 
 /// Client setup payload dispatched over any [`ControlChannel`] (e.g. `mpath-ssh`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SyncSetupReq {
   pub mode: SyncMode,
   pub remote_path: String,
@@ -105,6 +91,35 @@ pub struct SyncSetupReq {
   pub subdir: Option<String>,
   pub secret: [u8; 32],
   pub peer_visible_ip: Option<IpAddr>,
+}
+
+impl Debug for SyncSetupReq {
+  fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+    f.debug_struct("SyncSetupReq")
+      .field("mode", &self.mode)
+      .field("remote_path", &self.remote_path)
+      .field("port_cnt", &self.port_cnt)
+      .field("tcp_conn_cnt", &self.tcp_conn_cnt)
+      .field("cc_mode", &self.cc_mode)
+      .field("delete", &self.delete)
+      .field("dry_run", &self.dry_run)
+      .field("conflict_policy", &self.conflict_policy)
+      .field("tcp_only", &self.tcp_only)
+      .field("compress_disabled", &self.compress_disabled)
+      .field("compression_level_u8", &self.compression_level_u8)
+      .field("respect_gitignore", &self.respect_gitignore)
+      .field("exclude_li", &self.exclude_li)
+      .field("subdir", &self.subdir)
+      .field("secret", &"[REDACTED]")
+      .field("peer_visible_ip", &self.peer_visible_ip)
+      .finish()
+  }
+}
+
+impl Drop for SyncSetupReq {
+  fn drop(&mut self) {
+    wipe(&mut self.secret);
+  }
 }
 
 impl Encode for SyncSetupReq {
@@ -425,9 +440,10 @@ pub async fn bootstrap_client_over_ctl<C: ControlChannel>(
     session_token: tok,
     tcp_auth_tok: expected_tok,
   };
+  let session_key = SessionKey::derive(&req.secret);
   let boot = boot_client_p2p(
     ctl,
-    data_aead_carrier(&req.secret, true),
+    session_key.aead_carrier(true),
     prep_opt,
     &peer,
     &boot_cfg,
@@ -550,9 +566,10 @@ pub async fn bootstrap_server_over_ctl<C: ControlChannel>(
     session_token: tok,
     tcp_auth_tok: expected_tok,
   };
+  let session_key = SessionKey::derive(&req.secret);
   let boot = boot_server_p2p(
     ctl,
-    data_aead_carrier(&req.secret, false),
+    session_key.aead_carrier(false),
     (!req.tcp_only).then_some(pool),
     tcp_listener,
     &peer,

@@ -26,7 +26,7 @@ use qio::{Either, select, time::timeout};
 use crate::{
   Error, Result,
   auth::SyncAuth,
-  catalog::CatalogEntry,
+  catalog::{CatalogEntry, SyncCatalog},
   engine::{
     SyncConfig, SyncStats,
     client::{decompress_manifest, transfer_io_timeout},
@@ -297,12 +297,14 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
   } else {
     HashSet::new()
   };
+  let mut entry_li = Vec::with_capacity(indexed_li.len());
   for item in indexed_li {
     if collect_seen {
       seen_rel.insert(item.rel_path);
     }
-    ctx.catalog.put(item.entry);
+    entry_li.push(item.entry);
   }
+  ctx.catalog = SyncCatalog::from_entry_li(entry_li);
   if collect_seen {
     ctx.run_baseline_delete(
       &ignore_filter,
@@ -807,6 +809,9 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     prog.finish().await;
   }
 
+  let (total_files, logical_bytes) = ctx.catalog.logical_total(&scope.area.path_prefix);
+  let root_digest = ctx.catalog.directory_root_digest(&scope.area.path_prefix);
+
   if !eof_closed && state.is_complete(&ctx, &tx_sched) {
     for entry in ctx.catalog.iter_prefix(&scope.area.path_prefix) {
       if entry.tombstone {
@@ -817,8 +822,6 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     if !cfg.dry_run && state.dirty {
       ctx.save_local_state().await?;
     }
-    let (file_cnt, logical_byte_cnt) = ctx.catalog.logical_total(&scope.area.path_prefix);
-    let root_digest = ctx.catalog.directory_root_digest(&scope.area.path_prefix);
     ctx
       .send_frame(
         handle,
@@ -826,8 +829,8 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
         &SyncFrame::Done {
           epoch: 1,
           root_digest,
-          logical_byte_cnt,
-          file_cnt,
+          logical_byte_cnt: logical_bytes,
+          file_cnt: total_files,
         },
       )
       .await?;
@@ -844,8 +847,6 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
   }
 
   let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-  let (total_files, logical_bytes) = ctx.catalog.logical_total(&scope.area.path_prefix);
-  let root_digest = ctx.catalog.directory_root_digest(&scope.area.path_prefix);
   let mp_stat = conn.stats();
   ports_used = ports_used.max(super::active_port_cnt(&conn));
   let secs = (elapsed_ms as f64 / 1000.0).max(0.001);
