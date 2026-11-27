@@ -12,8 +12,8 @@ mod ssp;
 
 pub use cell::{Cell, Color, Row, attr, shared_blank_row};
 pub use diff::{
-  FrameDiff, RowPatch, ScrollHint, apply_diff, decode_apply_diff, diff_is_full_screen, diff_screen,
-  encode_diff_into, render_ansi,
+  ScrollHint, decode_apply_diff, diff_is_full_screen, encode_diff_into, encode_diff_to_vec,
+  render_ansi,
 };
 pub use error::{Error, Result};
 pub use grid::{Cursor, RowBuf, Screen, term_mode};

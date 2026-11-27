@@ -1,10 +1,7 @@
 use std::{cmp::Ordering, rc::Rc};
 
 use ihash::{HashMap, HashMapExt};
-use mpath_codec::{
-  Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, decode_vec_bounded,
-  encode_slice,
-};
+use mpath_codec::{Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer};
 use unicode_width::UnicodeWidthChar;
 
 use crate::{
@@ -14,6 +11,8 @@ use crate::{
 };
 
 const MAX_ROW_RUN: usize = 4096;
+/// Initial capacity for the reusable diff encode buffer.
+const DIFF_BUF_MIN: usize = 4096;
 const MAX_PATCH_ROW: usize = 2048;
 const MAX_OSC_BATCH: usize = 16;
 const MAX_OSC_ITEM_LEN: usize = 128 * 1024;
@@ -38,90 +37,6 @@ const RUN_TEXT: u8 = 1 << 7;
 const RUN_FG: u8 = 1 << 6;
 const RUN_BG: u8 = 1 << 5;
 const RUN_ATTR: u8 = 1 << 4;
-
-/// Run-length encoded contiguous segment of cells sharing `(fg, bg, attr)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CellRun {
-  RepeatBlank {
-    cnt: u16,
-    fg: u32,
-    bg: u32,
-    attr: u16,
-  },
-  Text {
-    fg: u32,
-    bg: u32,
-    attr: u16,
-    text: String,
-  },
-}
-
-impl Encode for CellRun {
-  fn encode(&self, w: &mut Writer<'_>) -> CodecResult<()> {
-    match self {
-      Self::RepeatBlank { cnt, fg, bg, attr } => {
-        w.u8(0)?;
-        w.u16_be(*cnt)?;
-        w.u32_be(*fg)?;
-        w.u32_be(*bg)?;
-        w.u16_be(*attr)
-      }
-      Self::Text { fg, bg, attr, text } => {
-        w.u8(1)?;
-        w.u32_be(*fg)?;
-        w.u32_be(*bg)?;
-        w.u16_be(*attr)?;
-        text.encode(w)
-      }
-    }
-  }
-}
-
-impl<'de> Decode<'de> for CellRun {
-  fn decode(r: &mut Reader<'de>) -> CodecResult<Self> {
-    match r.u8()? {
-      0 => Ok(Self::RepeatBlank {
-        cnt: r.u16_be()?,
-        fg: r.u32_be()?,
-        bg: r.u32_be()?,
-        attr: r.u16_be()?,
-      }),
-      1 => Ok(Self::Text {
-        fg: r.u32_be()?,
-        bg: r.u32_be()?,
-        attr: r.u16_be()?,
-        text: String::decode(r)?,
-      }),
-      _ => Err(CodecError::Enum),
-    }
-  }
-}
-
-/// Patched row carrying RLE runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RowPatch {
-  pub row_idx: u16,
-  pub wrapped: bool,
-  pub run_li: Vec<CellRun>,
-}
-
-impl Encode for RowPatch {
-  fn encode(&self, w: &mut Writer<'_>) -> CodecResult<()> {
-    w.u16_be(self.row_idx)?;
-    w.bool(self.wrapped)?;
-    encode_slice(w, &self.run_li, MAX_ROW_RUN)
-  }
-}
-
-impl<'de> Decode<'de> for RowPatch {
-  fn decode(r: &mut Reader<'de>) -> CodecResult<Self> {
-    Ok(Self {
-      row_idx: r.u16_be()?,
-      wrapped: r.bool()?,
-      run_li: decode_vec_bounded(r, MAX_ROW_RUN)?,
-    })
-  }
-}
 
 /// Optional scroll hint indicating vertical shift (`delta > 0` up, `delta < 0` down)
 /// inside inclusive row margins `[top..=bottom]`.
@@ -150,40 +65,6 @@ impl<'de> Decode<'de> for ScrollHint {
   }
 }
 
-/// Compact wire diff transforming a baseline [`Screen`] into a newer [`Screen`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FrameDiff {
-  pub cols: u16,
-  pub rows: u16,
-  pub cursor_col: u16,
-  pub cursor_row: u16,
-  pub cursor_fg: u32,
-  pub cursor_bg: u32,
-  pub cursor_attr: u16,
-  pub cursor_style: u8,
-  pub mode: u16,
-  pub mouse_mode: u16,
-  pub kbd_flags: u16,
-  pub modify_other_keys: u8,
-  pub bell_cnt: u32,
-  pub title_opt: Option<String>,
-  pub osc_li: Vec<(u64, Vec<u8>)>,
-  pub scroll_opt: Option<ScrollHint>,
-  pub patch_li: Vec<RowPatch>,
-}
-
-fn encode_osc_li(osc_li: &[(u64, Vec<u8>)], w: &mut Writer<'_>) -> CodecResult<()> {
-  let cnt = osc_li.len().min(MAX_OSC_BATCH);
-  w.u16_be(cnt as u16)?;
-  for (seq, raw) in osc_li.iter().take(cnt) {
-    w.u64_be(*seq)?;
-    let len = u32::try_from(raw.len()).map_err(|_| CodecError::BufferFull)?;
-    w.u32_be(len)?;
-    w.buf(raw)?;
-  }
-  Ok(())
-}
-
 fn decode_osc_li(r: &mut Reader<'_>) -> CodecResult<Vec<(u64, Vec<u8>)>> {
   let cnt = usize::from(r.u16_be()?);
   if cnt > MAX_OSC_BATCH {
@@ -202,53 +83,6 @@ fn decode_osc_li(r: &mut Reader<'_>) -> CodecResult<Vec<(u64, Vec<u8>)>> {
   Ok(out)
 }
 
-impl Encode for FrameDiff {
-  fn encode(&self, w: &mut Writer<'_>) -> CodecResult<()> {
-    w.u16_be(self.cols)?;
-    w.u16_be(self.rows)?;
-    w.u16_be(self.cursor_col)?;
-    w.u16_be(self.cursor_row)?;
-    w.u32_be(self.cursor_fg)?;
-    w.u32_be(self.cursor_bg)?;
-    w.u16_be(self.cursor_attr)?;
-    w.u8(self.cursor_style)?;
-    w.u16_be(self.mode)?;
-    w.u16_be(self.mouse_mode)?;
-    w.u16_be(self.kbd_flags)?;
-    w.u8(self.modify_other_keys)?;
-    w.u32_be(self.bell_cnt)?;
-    self.title_opt.encode(w)?;
-    encode_osc_li(&self.osc_li, w)?;
-    self.scroll_opt.encode(w)?;
-    encode_slice(w, &self.patch_li, MAX_PATCH_ROW)
-  }
-}
-
-impl<'de> Decode<'de> for FrameDiff {
-  fn decode(r: &mut Reader<'de>) -> CodecResult<Self> {
-    Ok(Self {
-      cols: r.u16_be()?,
-      rows: r.u16_be()?,
-      cursor_col: r.u16_be()?,
-      cursor_row: r.u16_be()?,
-      cursor_fg: r.u32_be()?,
-      cursor_bg: r.u32_be()?,
-      cursor_attr: r.u16_be()?,
-      cursor_style: r.u8()?,
-      mode: r.u16_be()?,
-      mouse_mode: r.u16_be()?,
-      kbd_flags: r.u16_be()?,
-      modify_other_keys: r.u8()?,
-      bell_cnt: r.u32_be()?,
-      title_opt: Option::<String>::decode(r)?,
-      osc_li: decode_osc_li(r)?,
-      scroll_opt: Option::<ScrollHint>::decode(r)?,
-      patch_li: decode_vec_bounded(r, MAX_PATCH_ROW)?,
-    })
-  }
-}
-
-#[inline]
 fn rows_equal_rc(a: &Rc<Row>, b: &Rc<Row>) -> bool {
   Rc::ptr_eq(a, b)
     || (a.occ == b.occ
@@ -433,122 +267,6 @@ pub(crate) fn detect_scroll(prev: &RowBuf, next: &RowBuf) -> Option<ScrollHint> 
   } else {
     None
   }
-}
-
-fn encode_row_runs(row: &Row) -> Vec<CellRun> {
-  let limit = usize::from(row.occ).min(row.cell_li.len());
-  let cells = &row.cell_li[..limit];
-  let mut out = Vec::new();
-  let mut idx = 0usize;
-  while idx < cells.len() {
-    let first = cells[idx];
-    if first.is_wide_cont() {
-      idx += 1;
-      continue;
-    }
-    if first.ch == ' ' && first.width == 1 {
-      let mut cnt = 1u16;
-      while idx + usize::from(cnt) < cells.len() {
-        let c = cells[idx + usize::from(cnt)];
-        if c.ch == ' '
-          && c.width == 1
-          && c.fg == first.fg
-          && c.bg == first.bg
-          && c.attr == first.attr
-        {
-          cnt += 1;
-        } else {
-          break;
-        }
-      }
-      out.push(CellRun::RepeatBlank {
-        cnt,
-        fg: first.fg,
-        bg: first.bg,
-        attr: first.attr,
-      });
-      idx += usize::from(cnt);
-    } else {
-      let fg = first.fg;
-      let bg = first.bg;
-      let run_attr = first.attr & !attr::WIDE_CONT;
-      let mut byte_len = 0usize;
-      let mut scan = idx;
-      while scan < cells.len() {
-        let c = cells[scan];
-        if c.is_wide_cont() {
-          scan += 1;
-          continue;
-        }
-        if c.ch == ' ' && c.width == 1 {
-          break;
-        }
-        if c.fg == fg && c.bg == bg && (c.attr & !attr::WIDE_CONT) == run_attr {
-          byte_len += c.ch.len_utf8();
-          scan += if c.width == 2 { 2 } else { 1 };
-        } else {
-          break;
-        }
-      }
-      let mut text = String::with_capacity(byte_len);
-      while idx < scan {
-        let c = cells[idx];
-        if c.is_wide_cont() {
-          idx += 1;
-          continue;
-        }
-        text.push(c.ch);
-        idx += if c.width == 2 { 2 } else { 1 };
-      }
-      out.push(CellRun::Text {
-        fg,
-        bg,
-        attr: run_attr,
-        text,
-      });
-    }
-  }
-  out
-}
-
-fn fill_row_from_runs(row: &mut Row, run_li: &[CellRun], cols: u16, wrapped: bool, rev: u64) {
-  let target = usize::from(cols);
-  row.cell_li.clear();
-  row.cell_li.reserve(target);
-  for run in run_li {
-    match run {
-      CellRun::RepeatBlank { cnt, fg, bg, attr } => {
-        let cell = Cell::blank_with(*fg, *bg, *attr);
-        let room = target.saturating_sub(row.cell_li.len());
-        let take = usize::from(*cnt).min(room);
-        row.cell_li.resize(row.cell_li.len() + take, cell);
-      }
-      CellRun::Text { fg, bg, attr, text } => {
-        for ch in text.chars() {
-          if row.cell_li.len() >= target {
-            break;
-          }
-          let w = UnicodeWidthChar::width(ch).unwrap_or(1);
-          if w >= 2 && row.cell_li.len() + 1 < target {
-            row.cell_li.push(Cell::new(ch, *fg, *bg, *attr, 2));
-            row
-              .cell_li
-              .push(Cell::new(' ', *fg, *bg, *attr | attr::WIDE_CONT, 0));
-          } else {
-            row.cell_li.push(Cell::new(ch, *fg, *bg, *attr, 1));
-          }
-        }
-      }
-    }
-  }
-  let occ = row.cell_li.len().min(target);
-  if occ < target {
-    row.cell_li.resize(target, Cell::BLANK);
-  }
-  row.occ = occ as u16;
-  row.trim_occ();
-  row.wrapped = wrapped;
-  row.mark_dirty(rev);
 }
 
 fn write_compact_color(w: &mut Writer<'_>, c: u32) -> CodecResult<()> {
@@ -1003,6 +721,37 @@ pub fn encode_diff_into(
   Ok(())
 }
 
+/// Encodes `next` relative to `base` into `buf`, which is reused across calls.
+///
+/// This is the pair the session actually runs (`encode_diff_into` / `decode_apply_diff`); benches
+/// and tests should measure this so they never drift onto a code path production does not use.
+pub fn encode_diff_to_vec(base: Option<&Screen>, next: &Screen, buf: &mut Vec<u8>) {
+  buf.clear();
+  if buf.capacity() < DIFF_BUF_MIN {
+    buf.reserve(DIFF_BUF_MIN);
+  }
+  loop {
+    let mut w = Writer::from_uninit(buf.spare_capacity_mut());
+    match encode_diff_into(base, next, &mut w) {
+      Ok(()) => {
+        let len = w.position();
+        // SAFETY: `Writer` initialized every byte in `0..len` of the spare capacity.
+        unsafe { buf.set_len(len) };
+        return;
+      }
+      Err(CodecError::BufferFull) => {
+        buf.clear();
+        let next_cap = buf.capacity().saturating_mul(2).max(DIFF_BUF_MIN);
+        buf.reserve(next_cap);
+      }
+      Err(_) => {
+        buf.clear();
+        return;
+      }
+    }
+  }
+}
+
 /// Decodes a streaming diff generated by [`encode_diff_into`] and applies it in place on `screen`.
 pub fn decode_apply_diff(screen: &mut Screen, r: &mut Reader<'_>) -> Result<()> {
   let hdr_flags = r.u16_be()?;
@@ -1129,167 +878,6 @@ pub fn decode_apply_diff(screen: &mut Screen, r: &mut Reader<'_>) -> Result<()> 
       }
     }
   }
-  screen.cursor.wrap_pending = false;
-  Ok(())
-}
-
-/// Computes a minimal [`FrameDiff`] from `base` (if synchronized) to `next`.
-#[must_use]
-pub fn diff_screen(base: Option<&Screen>, next: &Screen) -> FrameDiff {
-  let next_buf = next.active_buf();
-  let mut scroll_opt = None;
-  let mut patch_li = Vec::new();
-
-  match base {
-    Some(prev)
-      if prev.cols == next.cols
-        && prev.rows == next.rows
-        && prev.is_alt_screen() == next.is_alt_screen() =>
-    {
-      let prev_buf = prev.active_buf();
-      let changed_cnt = prev_buf
-        .iter()
-        .zip(next_buf.iter())
-        .filter(|(p, n)| p.rev != n.rev)
-        .count();
-      if changed_cnt >= 2
-        && let Some(hint) = detect_scroll(prev_buf, next_buf)
-      {
-        scroll_opt = Some(hint);
-        for (idx, next_rc) in next_buf.iter().enumerate() {
-          let (prev_opt, is_fresh_blank) = scrolled_prev_row(prev_buf, idx, hint);
-          let unchanged = match prev_opt {
-            Some(pr) => rows_equal_rc(pr, next_rc),
-            None => is_fresh_blank && next_rc.is_blank_cells(),
-          };
-          if !unchanged {
-            patch_li.push(RowPatch {
-              row_idx: idx as u16,
-              wrapped: next_rc.wrapped,
-              run_li: encode_row_runs(next_rc),
-            });
-          }
-        }
-      } else if changed_cnt > 0 {
-        for (idx, (prev_rc, next_rc)) in prev_buf.iter().zip(next_buf.iter()).enumerate() {
-          if prev_rc.rev != next_rc.rev && !rows_equal_rc(prev_rc, next_rc) {
-            patch_li.push(RowPatch {
-              row_idx: idx as u16,
-              wrapped: next_rc.wrapped,
-              run_li: encode_row_runs(next_rc),
-            });
-          }
-        }
-      }
-    }
-    _ => {
-      patch_li.reserve(next_buf.len());
-      for (idx, row) in next_buf.iter().enumerate() {
-        patch_li.push(RowPatch {
-          row_idx: idx as u16,
-          wrapped: row.wrapped,
-          run_li: encode_row_runs(row),
-        });
-      }
-    }
-  }
-
-  let title_opt = match base {
-    Some(prev) if prev.title_rev == next.title_rev && prev.title == next.title => None,
-    _ if !next.title.is_empty() => Some(next.title.clone()),
-    Some(_) => Some(String::new()),
-    None => None,
-  };
-
-  let base_osc_seq = base.map_or(0, |p| p.osc_seq);
-  let osc_li: Vec<(u64, Vec<u8>)> = next
-    .osc_li
-    .iter()
-    .filter(|(seq, _)| *seq > base_osc_seq)
-    .cloned()
-    .collect();
-
-  FrameDiff {
-    cols: next.cols,
-    rows: next.rows,
-    cursor_col: next.cursor.col,
-    cursor_row: next.cursor.row,
-    cursor_fg: next.cursor.fg,
-    cursor_bg: next.cursor.bg,
-    cursor_attr: next.cursor.attr,
-    cursor_style: next.cursor_style,
-    mode: next.mode,
-    mouse_mode: next.mouse_mode,
-    kbd_flags: next.kbd_flags(),
-    modify_other_keys: next.modify_other_keys,
-    bell_cnt: next.bell_cnt,
-    title_opt,
-    osc_li,
-    scroll_opt,
-    patch_li,
-  }
-}
-
-/// Applies `diff` in place onto `screen`.
-pub fn apply_diff(screen: &mut Screen, diff: &FrameDiff) -> Result<()> {
-  if diff.cols == 0 || diff.rows == 0 {
-    return Err(Error::InvalidScreen);
-  }
-  if screen.cols != diff.cols || screen.rows != diff.rows {
-    screen.resize(diff.cols, diff.rows);
-  }
-  screen.mode = diff.mode;
-  if screen.is_alt_screen() {
-    screen.ensure_alt_buf();
-  }
-  screen.mouse_mode = diff.mouse_mode;
-  screen.cursor_style = diff.cursor_style.min(6);
-  screen.set_kbd_flags(diff.kbd_flags);
-  screen.modify_other_keys = diff.modify_other_keys.min(2);
-  screen.bell_cnt = diff.bell_cnt;
-  if let Some(ref title) = diff.title_opt {
-    screen.title.clear();
-    screen.title.push_str(title);
-    screen.title_rev = screen.title_rev.wrapping_add(1);
-  }
-  for (seq, raw) in &diff.osc_li {
-    if *seq > screen.osc_seq {
-      screen.osc_seq = *seq;
-      screen.osc_li.push_back((*seq, raw.clone()));
-      while screen.osc_li.len() > MAX_OSC_QUEUE {
-        screen.osc_li.pop_front();
-      }
-    }
-  }
-  if let Some(hint) = diff.scroll_opt {
-    if hint.delta > 0 {
-      screen.scroll_up_range(hint.top, hint.bottom, hint.delta.unsigned_abs());
-    } else if hint.delta < 0 {
-      screen.scroll_down_range(hint.top, hint.bottom, hint.delta.unsigned_abs());
-    }
-  }
-  let rev = screen.next_gen();
-  let cols = diff.cols;
-  let rows_len = usize::from(diff.rows);
-  let blank_rc = shared_blank_row(cols);
-  let target_buf = screen.active_buf_mut();
-  for patch in &diff.patch_li {
-    let idx = usize::from(patch.row_idx);
-    if idx >= rows_len {
-      return Err(Error::InvalidFrame);
-    }
-    if patch.run_li.is_empty() && !patch.wrapped {
-      target_buf.set_rc(idx, Rc::clone(&blank_rc));
-    } else {
-      let row = target_buf.row_mut(idx);
-      fill_row_from_runs(row, &patch.run_li, cols, patch.wrapped, rev);
-    }
-  }
-  screen.cursor.col = diff.cursor_col.min(diff.cols - 1);
-  screen.cursor.row = diff.cursor_row.min(diff.rows - 1);
-  screen.cursor.fg = diff.cursor_fg;
-  screen.cursor.bg = diff.cursor_bg;
-  screen.cursor.attr = diff.cursor_attr;
   screen.cursor.wrap_pending = false;
   Ok(())
 }

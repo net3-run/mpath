@@ -3,8 +3,10 @@
 use std::time::{Duration, Instant};
 
 use bbb_term::{
-  PredictMode, PredictionEngine, Screen, SspClient, SspHost, apply_diff, diff_screen, render_ansi,
+  PredictMode, PredictionEngine, Screen, SspClient, SspHost, decode_apply_diff, encode_diff_to_vec,
+  render_ansi,
 };
+use mpath_codec::Reader;
 
 fn main() -> aok::Result<()> {
   let start = Instant::now();
@@ -36,9 +38,10 @@ fn main() -> aok::Result<()> {
     start + Duration::from_millis(30),
   );
 
-  let diff = diff_screen(Some(&prev), client.screen());
+  let mut wire = Vec::new();
+  encode_diff_to_vec(Some(&prev), client.screen(), &mut wire);
   let mut synced = prev.clone();
-  apply_diff(&mut synced, &diff)?;
+  decode_apply_diff(&mut synced, &mut Reader::new(&wire))?;
 
   let mut ansi = Vec::new();
   render_ansi(Some(&prev), &synced, &mut ansi);

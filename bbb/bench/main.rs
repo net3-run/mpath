@@ -16,9 +16,13 @@ use base::{
   run_codec_bench,
 };
 use bbb::client::{connect_direct_test_conn, roam_client_new_udp};
-use bbb_term::{PredictMode, PredictionEngine, Screen, VtParser, diff_screen, render_ansi};
+use bbb_term::{
+  PredictMode, PredictionEngine, Screen, VtParser, decode_apply_diff, encode_diff_to_vec,
+  render_ansi,
+};
 use bytes::Bytes;
 use log::{LevelFilter, set_max_level};
+use mpath_codec::Reader;
 use mpath_core::MpConfig;
 use mpath_obfs::ObfsKey;
 use mpath_qio::{QioMpMux, QioUdpLink};
@@ -116,6 +120,7 @@ struct TermMetrics {
   vt_parse_us: f64,
   vt_parse_mib_s: f64,
   diff_us: f64,
+  diff_apply_us: f64,
   render_ansi_us: f64,
   predict_ns: f64,
   parity: u64,
@@ -144,8 +149,20 @@ fn bench_term(quick: bool) -> TermMetrics {
   p_det.feed(&sample[..8192], &mut s2, &mut rep_det);
 
   let diff_iters = if quick { 500 } else { 2000 };
+  let mut wire_out = Vec::with_capacity(4096);
   let diff_ns = bench_median_ns(rounds, diff_iters, || {
-    black_box(diff_screen(Some(&s1), &s2));
+    encode_diff_to_vec(Some(&s1), &s2, &mut wire_out);
+    black_box(wire_out.len());
+  });
+
+  // The receive side of the same pair, so the bench never measures a dead code path.
+  let diff_apply_iters = if quick { 200 } else { 1000 };
+  let mut apply_target = Screen::new(200, 60);
+  let diff_apply_ns = bench_median_ns(rounds, diff_apply_iters, || {
+    apply_target = s1.clone();
+    if decode_apply_diff(&mut apply_target, &mut Reader::new(&wire_out)).is_ok() {
+      black_box(apply_target.cursor.col);
+    }
   });
 
   let render_iters = if quick { 500 } else { 2000 };
@@ -168,12 +185,14 @@ fn bench_term(quick: bool) -> TermMetrics {
     pred.on_user_bytes(b"a", &s2, seq, fixed_now);
   });
 
-  let diff_sample = diff_screen(Some(&s1), &s2);
+  let mut wire_sample = Vec::new();
+  encode_diff_to_vec(Some(&s1), &s2, &mut wire_sample);
   let mut render_sample = Vec::new();
   render_ansi(Some(&s1), &s2, &mut render_sample);
 
   let mut parity = hash_screen(0x5445_524D_u64, &s2);
-  parity = mix_hash(parity, &(diff_sample.patch_li.len() as u64).to_be_bytes());
+  parity = mix_hash(parity, &(wire_sample.len() as u64).to_be_bytes());
+  parity = mix_hash(parity, &wire_sample);
   parity = mix_hash(parity, &render_sample);
 
   let vt_parse_us = vt_parse_ns / 1_000.0;
@@ -188,6 +207,7 @@ fn bench_term(quick: bool) -> TermMetrics {
     vt_parse_us,
     vt_parse_mib_s,
     diff_us: diff_ns / 1_000.0,
+    diff_apply_us: diff_apply_ns / 1_000.0,
     render_ansi_us: render_ns / 1_000.0,
     predict_ns,
     parity,
@@ -336,11 +356,12 @@ fn format_json(
   }
   let _ = writeln!(
     out,
-    "],\"term\":{{\"sample_bytes\":{},\"vt_parse_us\":{:.2},\"vt_parse_mib_s\":{:.2},\"diff_us\":{:.2},\"render_ansi_us\":{:.2},\"predict_ns\":{:.2}}},\"mux\":{{\"mux_pkts\":{},\"mux_kpps\":{:.2},\"mux_us_per_pkt\":{:.2},\"rtt_p50_us\":{:.2},\"rtt_p95_us\":{:.2},\"roam_switch_us\":{:.2}}}}}",
+    "],\"term\":{{\"sample_bytes\":{},\"vt_parse_us\":{:.2},\"vt_parse_mib_s\":{:.2},\"diff_us\":{:.2},\"diff_apply_us\":{:.2},\"render_ansi_us\":{:.2},\"predict_ns\":{:.2}}},\"mux\":{{\"mux_pkts\":{},\"mux_kpps\":{:.2},\"mux_us_per_pkt\":{:.2},\"rtt_p50_us\":{:.2},\"rtt_p95_us\":{:.2},\"roam_switch_us\":{:.2}}}}}",
     term.sample_bytes,
     term.vt_parse_us,
     term.vt_parse_mib_s,
     term.diff_us,
+    term.diff_apply_us,
     term.render_ansi_us,
     term.predict_ns,
     mux.mux_pkts,
@@ -381,8 +402,13 @@ fn main() {
       );
     }
     println!(
-      "term: vt_parse={:.2} us ({:.1} MiB/s) diff={:.2} us render_ansi={:.2} us predict={:.1} ns",
-      term.vt_parse_us, term.vt_parse_mib_s, term.diff_us, term.render_ansi_us, term.predict_ns
+      "term: vt_parse={:.2} us ({:.1} MiB/s) diff={:.2} us diff_apply={:.2} us render_ansi={:.2} us predict={:.1} ns",
+      term.vt_parse_us,
+      term.vt_parse_mib_s,
+      term.diff_us,
+      term.diff_apply_us,
+      term.render_ansi_us,
+      term.predict_ns
     );
     println!(
       "mux: 4sess={:.2} Kpps ({:.2} us/pkt) rtt_p50={:.2} us rtt_p95={:.2} us roam={:.2} us",

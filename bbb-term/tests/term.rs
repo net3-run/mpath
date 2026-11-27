@@ -6,8 +6,8 @@ use std::{
 use aok::{OK, Result};
 use bbb_term::{
   Color, HostFrame, PredictMode, PredictionEngine, Screen, SspClient, SspHost, StatusBanner,
-  UserAction, UserMsg, VtParser, apply_diff, attr, decode_apply_diff, diff_screen,
-  encode_diff_into, render_ansi, term_mode,
+  UserAction, UserMsg, VtParser, attr, decode_apply_diff, encode_diff_into, encode_diff_to_vec,
+  render_ansi, term_mode,
 };
 use ctor::ctor;
 use mpath_codec::{Decode, Encode, Reader, Writer};
@@ -77,11 +77,11 @@ fn diff_apply_and_render_ansi_roundtrip() -> Result<()> {
   let mut s2 = s1.clone();
   parser.feed(b"new-bottom-line\r\nmore", &mut s2, &mut reply);
 
-  // apply_diff(s1, diff_screen(s1, s2)) == s2
-  let diff = diff_screen(Some(&s1), &s2);
-  assert!(diff.scroll_opt.is_some());
+  // decode_apply_diff(s1, encode_diff_into(s1, s2)) == s2
+  let mut wire = Vec::new();
+  encode_diff_to_vec(Some(&s1), &s2, &mut wire);
   let mut applied = s1.clone();
-  apply_diff(&mut applied, &diff)?;
+  decode_apply_diff(&mut applied, &mut Reader::new(&wire))?;
   assert_eq!(applied.active_buf().len(), s2.active_buf().len());
   for (a, b) in applied.active_row_iter().zip(s2.active_row_iter()) {
     assert_eq!(a.cell_li, b.cell_li);
@@ -675,11 +675,14 @@ fn scroll_histogram_up_down_decstbm_and_blank_screen_roundtrip() -> Result<()> {
     &mut s_up,
     &mut reply,
   );
-  let diff_up = diff_screen(Some(&s1), &s_up);
-  let hint_up = diff_up.scroll_opt.expect("expected DECSTBM scroll up hint");
-  assert_eq!(hint_up.top, 1);
-  assert_eq!(hint_up.bottom, 10);
-  assert_eq!(hint_up.delta, 2);
+  // The scroll hint travels as a wire op plus the matching DECSTBM in the renderer.
+  let mut wire_up = Vec::new();
+  encode_diff_to_vec(Some(&s1), &s_up, &mut wire_up);
+  assert!(
+    wire_up.len() < 200,
+    "scroll diff should stay tiny: {}",
+    wire_up.len()
+  );
 
   let mut ansi_up = Vec::new();
   render_ansi(Some(&s1), &s_up, &mut ansi_up);
@@ -721,12 +724,13 @@ fn scroll_histogram_up_down_decstbm_and_blank_screen_roundtrip() -> Result<()> {
   big1.put_utf8_run("beta");
   let mut big2 = big1.clone();
   big2.scroll_up_range(0, 199, 1);
-  let big_diff = diff_screen(Some(&big1), &big2);
-  let big_hint = big_diff
-    .scroll_opt
-    .expect("expected 1-line scroll on 200 rows");
-  assert_eq!(big_hint.delta, 1);
-  assert!(big_diff.patch_li.is_empty());
+  let mut big_wire = Vec::new();
+  encode_diff_to_vec(Some(&big1), &big2, &mut big_wire);
+  assert!(
+    big_wire.len() < 32,
+    "a one-line scroll on 200 rows must not resend rows: {} bytes",
+    big_wire.len()
+  );
   OK
 }
 

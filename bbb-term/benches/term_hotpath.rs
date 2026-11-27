@@ -1,7 +1,11 @@
 use std::{hint::black_box, time::Instant};
 
-use bbb_term::{PredictMode, PredictionEngine, Screen, VtParser, diff_screen, render_ansi};
+use bbb_term::{
+  PredictMode, PredictionEngine, Screen, VtParser, decode_apply_diff, encode_diff_to_vec,
+  render_ansi,
+};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use mpath_codec::Reader;
 
 fn build_mixed_ansi_sample() -> Vec<u8> {
   let mut out = Vec::with_capacity(256 * 1024);
@@ -39,8 +43,22 @@ fn bench_term(c: &mut Criterion) {
   parser.feed(&sample[..8192], &mut s2, &mut reply);
 
   let mut frame_grp = c.benchmark_group("diff_and_render");
-  frame_grp.bench_function("diff_200x60", |b| {
-    b.iter(|| black_box(diff_screen(Some(&s1), &s2)));
+  frame_grp.bench_function("diff_encode_200x60", |b| {
+    let mut wire = Vec::with_capacity(4096);
+    b.iter(|| {
+      encode_diff_to_vec(Some(&s1), &s2, &mut wire);
+      black_box(wire.len());
+    });
+  });
+  frame_grp.bench_function("diff_decode_200x60", |b| {
+    let mut wire = Vec::with_capacity(4096);
+    encode_diff_to_vec(Some(&s1), &s2, &mut wire);
+    let mut target = Screen::new(200, 60);
+    b.iter(|| {
+      target = s1.clone();
+      decode_apply_diff(&mut target, &mut Reader::new(&wire)).expect("decode");
+      black_box(target.cursor.col);
+    });
   });
   frame_grp.bench_function("render_ansi_200x60", |b| {
     let mut out = Vec::with_capacity(4096);
