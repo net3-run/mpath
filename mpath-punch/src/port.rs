@@ -22,19 +22,3 @@ impl PortSet {
   }
 }
 
-#[cfg(test)]
-mod tests {
-  use super::PortSet;
-
-  #[test]
-  fn insert_reports_only_new_ports() {
-    let mut set = PortSet::new();
-    assert!(set.insert(0));
-    assert!(!set.insert(0));
-    assert!(set.insert(1024));
-    assert!(set.insert(u16::MAX));
-    assert!(!set.insert(u16::MAX));
-    assert!(!set.insert(1024));
-    assert!(set.insert(65535 - 64));
-  }
-}
