@@ -1,14 +1,13 @@
 # 无运行时数据报链路特征
 
-定义同步非阻塞、可轮询的数据报链路抽象，隔离传输协议层与底层套接字或隧道后端，仅依赖 [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) 与 `thiserror`。
+定义无运行时耦合的链路地址与异步零拷贝抽象，隔离传输协议层与底层套接字或隧道后端，仅依赖 [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) 与 `thiserror`。
 
-多路径引擎通过特征调用收发与描述符注册，不绑定具体异步运行时。
+多路径引擎通过特征调用收发与元信息查询，不绑定具体异步运行时。
 
 ## 使用与接口
 
 ```rust
-//! Demonstrates constructing and round-tripping `LinkAddr`, `LinkMeta` and
-//! inspecting the `DatagramLink` trait boundary.
+//! 演示构造并编解码往返 `LinkAddr` 与 `LinkMeta`。
 
 use std::net::SocketAddr;
 
@@ -42,16 +41,12 @@ fn main() -> aok::Result<()> {
 }
 ```
 
-### `DatagramLink`
+### `AsyncLink<B: OwnedBuf>` 与 `OwnedBuf`
 
-同步非阻塞链路特征，所有方法不阻塞当前线程：
+基于所有权归还的异步零拷贝链路特征，不依赖特定异步运行时：
 
-- `meta`：返回链路标识、族类、MTU 与能力掩码。
-- `poll_fd`：返回供 `poll` / `epoll` / `kqueue` 监听的底层文件描述符。
-- `try_send` / `try_send_batch` / `try_send_gso`：队列满时返回 `WouldBlock` 语义。
-- `try_recv` / `try_recv_batch`：空队列返回 `Ok(None)`，支持返回对端地址与 ECN/时间戳元信息。
-- `set_tos_ecn` / `close`：设置 ECN 标记或关闭底层资源。
-
-### `LinkFactory`
-
-根据地址族、配置或运行时条件构造具体链路实例的工厂特征。
+- `OwnedBuf`：所有权归还式缓冲特征（如 `SlabPage` 或 `Vec<u8>`），提供连续可读切片与可变可写区间。
+- `meta`：返回链路标识、地址族类、MTU、GSO 最大分段数与本地地址 `LinkMeta`。
+- `send_to(dst, buf)`：发送数据报至目标 `LinkAddr`，完成后原路归还缓冲 `B` 的所有权与实发字节数。
+- `recv_from(buf)`：接收数据报写入缓冲 `B`，返回 `(RxMeta, B)` 与对端地址、本地接口索引和 ECN 标记。
+- `send_many` / `recv_many` / `close`：支持批量发包与底层连接关闭。

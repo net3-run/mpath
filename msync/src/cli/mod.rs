@@ -76,10 +76,13 @@ pub enum CompressMode {
   #[default]
   Auto,
   Off,
+  UltraFast,
+  SuperFast,
   Fastest,
   Fast,
   Balanced,
   Strong,
+  High,
 }
 
 impl CompressMode {
@@ -88,10 +91,13 @@ impl CompressMode {
     match value {
       "auto" => Ok(Self::Auto),
       "off" => Ok(Self::Off),
+      "ultrafast" => Ok(Self::UltraFast),
+      "superfast" => Ok(Self::SuperFast),
       "fastest" => Ok(Self::Fastest),
       "fast" => Ok(Self::Fast),
       "balanced" => Ok(Self::Balanced),
       "strong" => Ok(Self::Strong),
+      "high" => Ok(Self::High),
       other => Err(Error::InvalidArg(format!("unknown compress mode: {other}"))),
     }
   }
@@ -101,10 +107,13 @@ impl CompressMode {
   pub const fn to_level(self) -> Option<Level> {
     match self {
       Self::Auto | Self::Off => None,
+      Self::UltraFast => Some(Level::UltraFast),
+      Self::SuperFast => Some(Level::SuperFast),
       Self::Fastest => Some(Level::Fastest),
       Self::Fast => Some(Level::Fast),
       Self::Balanced => Some(Level::Balanced),
       Self::Strong => Some(Level::Strong),
+      Self::High => Some(Level::High),
     }
   }
 

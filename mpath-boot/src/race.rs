@@ -13,13 +13,13 @@ use mpath_nat::NatType;
 use mpath_obfs::{ObfsKey, ObfsLink};
 use mpath_pubip::is_public_ip;
 use mpath_punch::{
-  BOTH_EASY_SYM_SOCKET_CNT, CtlPunchSignal, DualStackProfile, Either, NoopSignal, PunchContext,
+  BOTH_EASY_SYM_SOCKET_CNT, CtlPunchSignal, DualStackProfile, NoopSignal, PunchContext,
   PunchMethod, PunchProfile, PunchedPath, SPRAY_PORT_CNT, SYM_SOCKET_CNT, UdpProbeCfg,
-  build_family_dst_li, exchange_dual_profile, probe_udp_links, select_punch_method, select2,
+  build_family_dst_li, exchange_dual_profile, probe_udp_links, select_punch_method,
 };
 use mpath_qio::{QioLink, QioMpConn, QioMpPathAdder, QioUdpLink, SlabPage};
 use qio::{
-  spawn_local,
+  Either, select, spawn_local,
   sync::{AbortSource, Notify},
   time::timeout,
 };
@@ -184,7 +184,7 @@ fn spawn_family_punch_lane<C: BootCarrier>(
         partial_grace: PARTIAL_GRACE,
         ping_per_tick,
       };
-      if let Either::Right(Ok(found)) = select2(
+      if let Either::Right(Ok(found)) = select(
         stop.aborted(),
         probe_udp_links(&pctx, &mut wrapped_li, &dst_li, cfg),
       )

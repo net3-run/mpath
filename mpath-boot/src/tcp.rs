@@ -17,14 +17,15 @@ use mpath_nat::NatType;
 use mpath_obfs::{OBFS_HDR_LEN, ObfsKey, ObfsLink};
 use mpath_pubip::{BUILTIN_STUN_V4_LI, BUILTIN_STUN_V6_LI, reflect_tcp_socket};
 use mpath_punch::{
-  CtlPunchSignal, Either, PUNCH_PKT_LEN, PunchContext, PunchPacket, PunchProbeKind, PunchProfile,
-  PunchStrategy, PunchedPath, TcpPuncher, select2,
+  CtlPunchSignal, PUNCH_PKT_LEN, PunchContext, PunchPacket, PunchProbeKind, PunchProfile,
+  PunchStrategy, PunchedPath, TcpPuncher,
 };
 use mpath_qio::{LocalSlabPool, QioLink, SlabPage, TcpLink, dial_mux_tcp};
 use qio::{
+  Either,
   buf::{ReadRentExt, WriteRentExt},
   net::current_net_core,
-  spawn_local,
+  select, spawn_local,
   sync::{AbortSource, Notify},
   tcp::{TcpListener, TcpStream},
   time::{sleep, timeout},
@@ -236,7 +237,7 @@ pub async fn dial_mux_tcp_any(
     spawn_local(async move {
       let started = Instant::now();
       let fut = dial_mux_tcp(sa, key, dur);
-      if let Either::Right(Ok(obfs)) = select2(stop_c.aborted(), fut).await {
+      if let Either::Right(Ok(obfs)) = select(stop_c.aborted(), fut).await {
         let mut w = win_c.borrow_mut();
         if w.is_none() {
           let wrapped = ObfsLink::new(QioLink::Tcp(obfs.into_inner()), key, true);
@@ -435,7 +436,7 @@ pub async fn dial_server_tcp<C: BootCarrier>(
         if rem.is_zero() {
           return Err(Error::Timeout);
         }
-        let mut stream = match select2(
+        let mut stream = match select(
           task_stop.aborted(),
           timeout(
             rem.min(connect_budget),
@@ -451,11 +452,11 @@ pub async fn dial_server_tcp<C: BootCarrier>(
         if rem.is_zero() {
           return Err(Error::Timeout);
         }
-        let write_res =
-          match select2(task_stop.aborted(), timeout(rem, stream.write_all(tok))).await {
-            Either::Left(()) => return Err(Error::ChannelClosed),
-            Either::Right(res) => res.map_err(|_| Error::Timeout)?,
-          };
+        let write_res = match select(task_stop.aborted(), timeout(rem, stream.write_all(tok))).await
+        {
+          Either::Left(()) => return Err(Error::ChannelClosed),
+          Either::Right(res) => res.map_err(|_| Error::Timeout)?,
+        };
         write_res.0?;
         let link = TcpLink::from_stream(stream, id)?;
         Ok(PunchedPath {
@@ -532,7 +533,7 @@ pub async fn accept_server_tcp<C: BootCarrier>(
   let accept_handle = spawn_local(async move {
     let mut spawned = 0usize;
     while spawned < MAX_TCP_ACCEPT_ATTEMPT_CNT {
-      let accepted = match select2(accept_stop.aborted(), tcp_listener.accept()).await {
+      let accepted = match select(accept_stop.aborted(), tcp_listener.accept()).await {
         Either::Left(()) | Either::Right(Err(_)) => break,
         Either::Right(Ok(pair)) => pair,
       };
@@ -547,7 +548,7 @@ pub async fn accept_server_tcp<C: BootCarrier>(
         let authed = if rem.is_zero() {
           None
         } else {
-          match select2(
+          match select(
             task_stop.aborted(),
             timeout(rem, stream.read_exact(Box::new([0u8; 32]))),
           )

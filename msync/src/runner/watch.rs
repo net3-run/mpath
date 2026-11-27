@@ -8,9 +8,8 @@ use std::{
 };
 
 use mpath_link::LinkAddr;
-use mpath_punch::{Either, select2};
 use qio::{
-  current_driver, spawn_local,
+  Either, current_driver, select, spawn_local,
   sync::{AbortSource, Notify},
   time::{sleep, timeout},
   watch::{DirEvent, WatchFilter, dir_watch_close, dir_watch_next, dir_watch_open},
@@ -176,7 +175,7 @@ fn spawn_dir_watches(
           loop {
             ev_li.clear();
             let stop_now =
-              match select2(dir_watch_next(&drv, &watch, &mut ev_li), &mut abort_fut).await {
+              match select(dir_watch_next(&drv, &watch, &mut ev_li), &mut abort_fut).await {
                 Either::Left(Ok(cnt)) => {
                   if cnt > 0 {
                     notify.notify_one();

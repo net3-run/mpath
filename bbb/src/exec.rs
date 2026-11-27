@@ -1,6 +1,8 @@
+#[cfg(unix)]
+use std::io::Error as IoError;
 use std::{
   env,
-  io::{Error as IoError, Read, Write},
+  io::{Read, Write},
   process::{Child, Command, Stdio},
   sync::mpsc::{Sender, channel},
   thread,

@@ -5,6 +5,7 @@ resolver = "3"
 members = ["mpath-*", "msync", "bbb", "bbb-term"]
 
 [workspace.dependencies]
+autozstd = { version = "0.2.0", path = "../../../i18n.site/rs/autozstd" }
 ihash = "0.2.3"
 qio = { version = "0.1.0", path = "../../io/qio/qio", default-features = false }
 

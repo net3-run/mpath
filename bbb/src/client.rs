@@ -18,13 +18,13 @@ use mpath_core::{MpConfig, Role, StreamClass};
 use mpath_ctl::{ControlChannel, ControlMsg, PeerEndpoint, decode_payload, encode_payload_vec};
 use mpath_link::{LinkAddr, LinkId};
 use mpath_obfs::{ObfsKey, ObfsLink};
-use mpath_punch::{DualStackProfile, Either, PunchedPath, select2};
+use mpath_punch::{DualStackProfile, PunchedPath};
 use mpath_qio::{QioLink, QioMpConn, QioUdpLink, SlabPage, dial_mux_tcp};
 use mpath_ssh::{RequestTty, SshAuthConfig, SshClient, SshControlChannel, SshTarget, shell_quote};
 use qio::{
-  Runtime,
+  Either, Runtime,
   chan::{AsyncRx, mpsc},
-  spawn_local,
+  select, spawn_local,
   time::timeout,
 };
 use uuid::Uuid;
@@ -671,8 +671,8 @@ async fn run_pty_client(
 
     // Wait up to 250ms so disconnect countdown banner updates every second.
     let net_fut = conn.recv_datagram();
-    let in_fut = select2(stdin_rx.recv(), win_rx.recv());
-    if let Ok(ev) = timeout(Duration::from_millis(250), select2(net_fut, in_fut)).await {
+    let in_fut = select(stdin_rx.recv(), win_rx.recv());
+    if let Ok(ev) = timeout(Duration::from_millis(250), select(net_fut, in_fut)).await {
       match ev {
         Either::Left(Some(frag)) => {
           roam.reset();
@@ -880,7 +880,7 @@ async fn run_exec_client(
     let recv_fut = conn.recv();
     let dgram_fut = conn.recv_datagram();
     if stdin_done {
-      if let Ok(ev) = timeout(Duration::from_millis(250), select2(recv_fut, dgram_fut)).await {
+      if let Ok(ev) = timeout(Duration::from_millis(250), select(recv_fut, dgram_fut)).await {
         match ev {
           Either::Left(Some(chunk)) => {
             roam.reset();
@@ -899,7 +899,7 @@ async fn run_exec_client(
       let in_fut = stdin_rx.recv();
       if let Ok(ev) = timeout(
         Duration::from_millis(250),
-        select2(recv_fut, select2(dgram_fut, in_fut)),
+        select(recv_fut, select(dgram_fut, in_fut)),
       )
       .await
       {

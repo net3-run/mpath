@@ -18,12 +18,13 @@ use mpath_boot::{
 use mpath_codec::{Decode, Encode, Reader, Writer};
 use mpath_core::{MpConfig, StreamClass};
 use mpath_obfs::ObfsKey;
-use mpath_punch::{DualStackProfile, Either, select2};
+use mpath_punch::DualStackProfile;
 use mpath_qio::{MuxSessionHandle, QioMpMux, TcpListener};
 use qio::{
+  Either,
   chan::OneshotTx,
   net::current_net_core,
-  spawn_local,
+  select, spawn_local,
   sync::{AbortSource, Notify},
   time::{sleep, timeout},
   uds::{UnixListener, UnixStream},
@@ -203,7 +204,7 @@ pub async fn run_daemon(
     let st = Rc::clone(&state);
     spawn_local(async move {
       loop {
-        if let Either::Left(()) = select2(st.stop.aborted(), sleep(STUN_REFRESH_AGE)).await {
+        if let Either::Left(()) = select(st.stop.aborted(), sleep(STUN_REFRESH_AGE)).await {
           break;
         }
         let fresh = SharedBootPool::new(BootPortSpec {
@@ -233,7 +234,7 @@ pub async fn run_daemon(
   let accept_state = Rc::clone(&state);
   let accept_task = spawn_local(async move {
     loop {
-      let stream = match select2(accept_state.stop.aborted(), uds_listener.accept()).await {
+      let stream = match select(accept_state.stop.aborted(), uds_listener.accept()).await {
         Either::Left(()) | Either::Right(Err(_)) => break,
         Either::Right(Ok(s)) => s,
       };
@@ -416,7 +417,7 @@ fn create_daemon_session(
     spawn_local(async move {
       // Repeat outbound punch bursts briefly so NAT pinholes stay open across ProxyJump SSH ack latency.
       for delay_ms in [60u64, 140, 260, 420, 680] {
-        if let Either::Left(()) = select2(
+        if let Either::Left(()) = select(
           spray_state.stop.aborted(),
           sleep(Duration::from_millis(delay_ms)),
         )
@@ -594,7 +595,7 @@ async fn run_pty_session(
     } else {
       let dgram_fut = handle.recv_datagram();
       let pty_fut = pty.recv();
-      let combined = select2(dgram_fut, pty_fut);
+      let combined = select(dgram_fut, pty_fut);
       if let Ok(evt) = timeout(wait_dur, combined).await {
         match evt {
           Either::Left(Some(raw)) => {
@@ -656,7 +657,14 @@ async fn run_pty_session(
     last_contact = last_contact.max(handle.last_recv_at());
     if now.saturating_duration_since(last_contact) <= SILENCE_DISCONNECT {
       let force = exit_at.is_some();
-      for frag in host.poll_frame_li(now, DEFAULT_DGRAM_MAX, force) {
+      let st = handle.stats();
+      let bw = if st.delivery_rate_bps > 0 {
+        st.delivery_rate_bps
+      } else {
+        st.pacing_rate_bps / 2
+      };
+      let rtt_us = u64::try_from(st.srtt.as_micros()).unwrap_or(u64::MAX);
+      for frag in host.poll_frame_li_with_net(now, DEFAULT_DGRAM_MAX, force, bw, rtt_us) {
         let _ = handle.try_send_datagram(frag);
       }
     }
@@ -728,7 +736,7 @@ async fn run_exec_session(
 
     let stream_fut = handle.recv();
     let dgram_fut = handle.recv_datagram();
-    let net_fut = select2(stream_fut, dgram_fut);
+    let net_fut = select(stream_fut, dgram_fut);
 
     let net_evt = if exec_done {
       if out_stream.is_none() {
@@ -744,7 +752,7 @@ async fn run_exec_session(
       }
       timeout(WATCH_TICK, net_fut).await.ok()
     } else {
-      match timeout(WATCH_TICK, select2(exec.recv(), net_fut)).await {
+      match timeout(WATCH_TICK, select(exec.recv(), net_fut)).await {
         Ok(Either::Left(Some(ExecEvent::Stdout(b)))) => {
           let payload = ExecStreamFrame::Stdout(b).encode_bytes();
           if let Some(sid) = out_stream {

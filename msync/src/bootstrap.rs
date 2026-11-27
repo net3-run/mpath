@@ -48,6 +48,9 @@ pub const fn level_to_u8(level: Option<Level>) -> Option<u8> {
     Some(Level::Balanced) => Some(3),
     Some(Level::Strong) => Some(4),
     Some(Level::Best) => Some(5),
+    Some(Level::UltraFast) => Some(6),
+    Some(Level::SuperFast) => Some(7),
+    Some(Level::High) => Some(8),
   }
 }
 
@@ -60,6 +63,9 @@ pub fn u8_to_level(val: Option<u8>) -> Result<Option<Level>> {
     Some(3) => Ok(Some(Level::Balanced)),
     Some(4) => Ok(Some(Level::Strong)),
     Some(5) => Ok(Some(Level::Best)),
+    Some(6) => Ok(Some(Level::UltraFast)),
+    Some(7) => Ok(Some(Level::SuperFast)),
+    Some(8) => Ok(Some(Level::High)),
     Some(_) => Err(Error::Protocol),
   }
 }

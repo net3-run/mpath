@@ -13,10 +13,11 @@ use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkMeta, OwnedBuf,
   Result as LinkResult,
 };
-use mpath_punch::{Either, select2};
 use qio::{
+  Either,
   buf::{AsyncReadRent, IoBuf, IoBufMut, IoPair, LocalBufMut, WriteRentExt},
   net::{Domain, SockOpt, current_net_core},
+  select,
   tcp::{OwnedReadHalf, OwnedWriteHalf, TcpListener as QioTcpListener, TcpSock, TcpStream},
   time::{sleep, timeout},
 };
@@ -153,7 +154,7 @@ impl TcpLink {
         }
       }
     };
-    match timeout(dur, select2(accept_fut, connect_fut)).await {
+    match timeout(dur, select(accept_fut, connect_fut)).await {
       Ok(Either::Left(res) | Either::Right(res)) => res,
       Err(_) => Err(TcpError::Timeout),
     }

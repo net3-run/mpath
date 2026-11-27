@@ -176,8 +176,6 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "autozstd"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23b0f787c892aa0a1a0cbb55cd77defab9ee7359f6e1efd1bed6fab408791fae"
 dependencies = [
  "mzstd",
  "thiserror",
@@ -1533,7 +1531,6 @@ dependencies = [
  "mpath-punch",
  "mpath-qio",
  "mpath-ssh",
- "mzstd",
  "qio",
  "rusty_alloc-api",
  "sha2",

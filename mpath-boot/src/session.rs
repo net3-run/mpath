@@ -10,12 +10,12 @@ use mpath_nat::NatType;
 use mpath_obfs::{ObfsKey, ObfsLink};
 use mpath_pubip::is_public_ip;
 use mpath_punch::{
-  BOTH_EASY_SYM_SOCKET_CNT, DualStackProfile, Either, NoopSignal, PunchContext, PunchMethod,
-  PunchPacket, PunchProfile, SPRAY_PORT_CNT, SYM_SOCKET_CNT, UdpProbeCfg, build_family_dst_li,
-  probe_udp_links, same_ip_family, select_punch_method, select2,
+  BOTH_EASY_SYM_SOCKET_CNT, DualStackProfile, NoopSignal, PunchContext, PunchMethod, PunchPacket,
+  PunchProfile, SPRAY_PORT_CNT, SYM_SOCKET_CNT, UdpProbeCfg, build_family_dst_li, probe_udp_links,
+  same_ip_family, select_punch_method,
 };
 use mpath_qio::{QioLink, QioMpConn, QioMpMux, QioUdpLink, SlabPage};
-use qio::tcp::TcpListener;
+use qio::{Either, select, tcp::TcpListener};
 
 use crate::{
   Error, Result,
@@ -242,7 +242,7 @@ pub async fn boot_server_p2p<Ctl: ControlChannel, C: BootCarrier>(
         peer.tcp_auth_tok,
       );
       let req_fut = recv_ctl_kind(ctl, MSG_TCP_PUNCH_REQ, cfg.io_timeout);
-      match select2(direct_fut, req_fut).await {
+      match select(direct_fut, req_fut).await {
         Either::Left(res) => res?,
         Either::Right(req_res) => {
           req_res?;

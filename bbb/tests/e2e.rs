@@ -40,15 +40,15 @@ use mpath_core::{MpConfig, Role};
 use mpath_ctl::{ControlChannel, ControlMsg, Error as CtlError, PeerEndpoint};
 use mpath_link::{AsyncLink, LinkAddr};
 use mpath_obfs::{ObfsKey, ObfsLink};
-use mpath_punch::{Either, PunchedPath, select2};
+use mpath_punch::PunchedPath;
 use mpath_qio::{LocalSlabPool, QioLink, QioMpConn, QioMpMux, QioUdpLink, SlabPage, dial_mux_tcp};
 use mpath_ssh::{HostKeyPolicy, RequestTty, SshAuthConfig, SshTarget};
 use qio::{
-  Runtime,
+  Either, Runtime,
   buf::{AsyncReadRent, WriteRentExt},
   chan::{AsyncRx, MAsyncTx, mpsc, oneshot},
   net::current_net_core,
-  spawn_local,
+  select, spawn_local,
   sync::AbortSource,
   tcp::{OwnedReadHalf, TcpListener},
   time::{sleep, timeout},
@@ -538,7 +538,7 @@ fn e2e_5_lossy_15pct_150ms_ssp_prediction_and_ctrl_c() -> Result<()> {
       loop {
         match timeout(
           Duration::from_millis(12),
-          select2(srv_handle.recv_datagram(), pty.recv()),
+          select(srv_handle.recv_datagram(), pty.recv()),
         )
         .await
         {
@@ -584,7 +584,7 @@ fn e2e_5_lossy_15pct_150ms_ssp_prediction_and_ctrl_c() -> Result<()> {
         let Some(page) = pool.take_for(2048) else {
           break;
         };
-        let res_pair = match select2(stop_c.aborted(), proxy_rc.recv_from(page)).await {
+        let res_pair = match select(stop_c.aborted(), proxy_rc.recv_from(page)).await {
           Either::Left(()) => break,
           Either::Right(p) => p,
         };

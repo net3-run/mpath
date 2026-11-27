@@ -10,7 +10,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-autozstd = "0.2.0"
+autozstd = { workspace = true, features = ["adaptive"] }
 bytes = "1.12.2"
 mpath-codec = { version = "0.1.0", path = "../mpath-codec", features = ["bytes"] }
 thiserror = "2.0.21"

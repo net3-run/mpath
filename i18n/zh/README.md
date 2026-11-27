@@ -6,23 +6,29 @@
 
 ```mermaid
 flowchart TD
-  App["上层应用或虚拟网络"] --> Qio["mpath-qio (qio 零拷贝运行时、UDP/TCP 载体与装配层)"]
-  Msync["msync (多路径增量同步引擎与命令行)"] --> Qio
-  Msync --> PubIp["mpath-pubip (双栈公网探测、BT IPv6 DHT 与网络监听)"]
-  Msync --> Ctl["mpath-ctl (控制引导与统一信令)"]
-  Msync --> Punch["mpath-punch (双栈打洞策略、DualStackProfile 与协调器)"]
-  Msync --> Ssh["mpath-ssh (原生 qio SSHv2 控制通道)"]
+  App["上层应用或虚拟网络"] --> Boot["mpath-boot (双栈 4 通道打洞、STUN、TCP 同时打开与复用引导)"]
+  Msync["msync (多路径增量同步引擎与命令行)"] --> Boot
+  Bbb["bbb (跨平台多路径弱网终端、本地预测与无感知重连)"] --> Boot
+  Bbb --> BbbTerm["bbb-term (纯状态机 VT 解析、差异同步与本地预测)"]
+  Boot --> Qio["mpath-qio (qio 零拷贝运行时、UDP/TCP 载体与装配层)"]
+  Boot --> Obfs["mpath-obfs (基于 ihash 的流混淆与 O(1) 会话解复用)"]
+  Boot --> Punch["mpath-punch (双栈打洞策略、DualStackProfile 与协调器)"]
+  Boot --> PubIp["mpath-pubip (双栈公网探测、BT IPv6 DHT 与网络监听)"]
+  Boot --> Ssh["mpath-ssh (原生 qio SSHv2 控制通道)"]
+  Msync --> Qio
+  Msync --> Ssh
+  Bbb --> Ssh
   PubIp --> Doh["mpath-doh (多源 DoH 解析与防投毒过滤)"]
   PubIp --> Nat["mpath-nat (NatType / STUN / UPnP / NAT-PMP)"]
   Qio --> Core["mpath-core (sans-I/O 多路径状态机)"]
-  Qio --> Ctl
+  Qio --> Ctl["mpath-ctl (控制引导与统一信令)"]
   Qio --> Punch
   Qio --> Link["mpath-link (链路地址与 AsyncLink)"]
 
   Ssh --> Ctl
   Ssh --> Codec["mpath-codec"]
   Punch --> Ctl
-  Punch --> Nat["mpath-nat (NatType / STUN / UPnP / NAT-PMP)"]
+  Punch --> Nat
   Punch --> Link
 
   Nat --> Link
@@ -97,7 +103,7 @@ Rust 常见网络仿真方案对比如下：
 
 ## 模块清单
 
-工作区收敛为 13 个高内聚包，全量启用零 `Arc` / `Mutex` / 原子变量与全 `ihash` 静态门禁：
+工作区包含 17 个高内聚包，全量启用零 `Arc` / `Mutex` / 原子变量与全 `ihash` 静态门禁：
 
 ### 基础接口与协议层
 
@@ -107,6 +113,7 @@ Rust 常见网络仿真方案对比如下：
 - [mpath-doh](./mpath-doh)：基于 `qio` 的多源 RFC 8484 DoH 解析器，内置国内外引导 IP 白名单、对冲竞速与投毒过滤。
 - [mpath-nat](./mpath-nat)：9 态 `NatType` 模型、RFC 5389 STUN 编解码、`NatClassifier` 与 UPnP IGD / NAT-PMP 租约状态机。
 - [mpath-pubip](./mpath-pubip)：双栈公网 IPv4 / IPv6 探测、覆盖网（Tailscale/WireGuard）地址分轨提取、BT IPv6 Mainline DHT（BEP 32 / BEP 42）与高校镜像冷启动、跨平台断线事件监听及跨核 SPSC 缓存。
+- [mpath-obfs](./mpath-obfs)：基于 `ihash` 密钥流的多路径数据面协议特征混淆与共享端口 `O(1)` 会话解复用层（20 字节混淆头 + 快速 32 位标签校验）。
 
 ### 拥塞控制、内核、打洞与运行时层
 
@@ -114,9 +121,12 @@ Rust 常见网络仿真方案对比如下：
 - [mpath-core](./mpath-core)：纯 sans-I/O 多路径 ARQ 状态机，提供独立包号空间、`FlightRing` 定长环形在途追踪、滑动位图 `RecvBitmap`、跨路径 64-bit `SNACK`、`ACK_FREQUENCY` 降频、`SkipSeq` 退休、`RELIABLE_STREAM` 旁路、微冗余尾包克隆与 `on_datagram_bytes` 零拷贝接收路径。
 - [mpath-punch](./mpath-punch)：双栈并发打洞协调与多策略实现，内置 `DualStackProfile`、`PunchCoordinator` 以及 Cone UDP（`0x0200`）、对称 NAT 预测扫频（`0x0300`）、TCP 同时打开（`0x0400`）策略。
 - [mpath-qio](./mpath-qio)：基于 `qio` 的单核零拷贝异步运行时与传输载体，提供 `SlabPage`、`LocalSlabPool`、批量收发与 `UDP_SEGMENT` 卸载、`rx_arena` 零拷贝切片、`QioUdpLink`、`TcpLink` / `TcpListener`、`QioPunchHost`、`QioMpPathAdder` 动态热加路径与 `MpShardHandle`。
+- [mpath-boot](./mpath-boot)：可复用的双栈 4 通道打洞、UDP 竞速、TCP 同时打开、热汇聚与漫游引导层，供 `msync` 与 `bbb` 等上层工具直接接入。
 - [mpath-ssh](./mpath-ssh)：基于 `qio` 原生实现的异步 SSHv2 控制面通道，无需派生外部 `ssh` 进程即可经标准流传输 `ControlMsg`。
 
-### 同步引擎与仿真包
+### 应用终端、同步引擎与仿真包
 
+- [bbb-term](./bbb-term)：无运行时依赖的终端状态机（VT 解析器、Screen 网格差异计算、ANSI 增量渲染与本地推测回显引擎）。
+- [bbb](./bbb)：跨平台多路径弱网交互终端与单行命令执行工具，结合 `mpath-boot` 全通道打洞、`bbb-term` 预测回显与无缝自动重连。
 - [msync](./msync)：基于 FastCDC 分块、范围摘要比对、零 RTT 增量直推、`Rc<[ChunkMeta]>` 与每核 SPSC `ComputePool`、自适应 `zstd` 透传、SSH 控制引导、操作系统随机固定多端口池与解耦 UDP/TCP 并发的多路径高速增量同步引擎。
 - [mpath-sim](./mpath-sim)：确定性离散事件网络仿真、ISP 令牌桶限速、`ChannelData` 复用中继 `RelayLink`、9 态虚拟 NAT 与端到端故障注入及 NAT 打洞测试包（`publish = false`）。

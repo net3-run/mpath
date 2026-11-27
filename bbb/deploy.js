@@ -21,19 +21,22 @@ const BBB_DIR = import.meta.dirname,
   TARGET_LINUX_X64_MUSL = 'x86_64-unknown-linux-musl',
   TARGET_LINUX_ARM64_MUSL = 'aarch64-unknown-linux-musl',
   shQuote = (val) => "'" + String(val).replaceAll("'", "'\"'\"'") + "'",
-  sshArgLi = (host_ssh) => [
-    'ssh',
-    '-n',
+  SSH_OPT_LI = [
     '-o',
     'BatchMode=yes',
+    '-o',
+    'ControlMaster=no',
+    '-o',
+    'ControlPath=none',
     '-o',
     'ConnectTimeout=' + SSH_CONNECT_SEC,
     '-o',
     'ServerAliveInterval=10',
     '-o',
-    'ServerAliveCountMax=3',
-    host_ssh
+    'ServerAliveCountMax=3'
   ],
+  SSH_OPT_STR = SSH_OPT_LI.join(' '),
+  sshArgLi = (host_ssh) => ['ssh', '-n', ...SSH_OPT_LI, host_ssh],
   spawnCmd = async (argv_li, env_map = process.env, cwd = REPO_ROOT, stdin_data = null) => {
     const proc = Bun.spawn(argv_li, {
         cwd,
@@ -156,18 +159,19 @@ const BBB_DIR = import.meta.dirname,
         'cd ' +
         shQuote(src_dir) +
         ' && tar --null -T - -cf - | zstd -q -T0 -c' +
-        ' | ssh -o BatchMode=yes -o ConnectTimeout=' +
-        SSH_CONNECT_SEC +
+        ' | ssh ' +
+        SSH_OPT_STR +
         ' ' +
         shQuote(host.ssh) +
         ' ' +
         shQuote(
           'sh -c ' +
             shQuote(
-              'export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" && rm -rf ' +
+              'export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" && mkdir -p ' +
                 shQuote(dst_dir) +
-                ' && mkdir -p ' +
+                ' && find ' +
                 shQuote(dst_dir) +
+                ' -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +' +
                 ' && zstd -d -q -c | tar -C ' +
                 shQuote(dst_dir) +
                 ' -xf -'
@@ -239,8 +243,8 @@ const BBB_DIR = import.meta.dirname,
     await mkdir(CACHE_DIR, { recursive: true })
     const remote_art = remote_mpath + '/' + rel_bin,
       pull_cmd =
-        'ssh -o BatchMode=yes -o ConnectTimeout=' +
-        SSH_CONNECT_SEC +
+        'ssh ' +
+        SSH_OPT_STR +
         ' ' +
         shQuote(builder.ssh) +
         ' ' +
@@ -259,15 +263,14 @@ const BBB_DIR = import.meta.dirname,
     }
     await chmod(cache_bin + '.tmp', MODE_EXEC)
     await rename(cache_bin + '.tmp', cache_bin)
-    await sshRun(builder, 'rm -rf ' + shQuote(src_base))
     return cache_bin
   },
   uploadFile = async (local_path, host, remote_path) => {
     const cmd =
       'zstd -q -c ' +
       shQuote(local_path) +
-      ' | ssh -o BatchMode=yes -o ConnectTimeout=' +
-      SSH_CONNECT_SEC +
+      ' | ssh ' +
+      SSH_OPT_STR +
       ' ' +
       shQuote(host.ssh) +
       ' ' +
@@ -410,28 +413,42 @@ const BBB_DIR = import.meta.dirname,
     }
 
     const art_map = new Map(),
-      build_err_map = new Map()
+      build_err_map = new Map(),
+      builder_queue_map = new Map()
 
     for (const [key, group] of build_group_map) {
-      const { builder, target } = group
-      try {
-        if (!do_build) {
-          const p = builder.is_local
-            ? localArtifactPath(target)
-            : join(CACHE_DIR, builder.name + '_' + (target || 'native') + '_' + hostBinName(target))
-          art_map.set(key, p)
-          continue
-        }
-        const bin_path = builder.is_local
-          ? await buildLocal(local_host ?? builder, target)
-          : await buildRemote(builder, target)
-        art_map.set(key, bin_path)
-      } catch (err) {
-        const msg = errMsg(err)
-        console.error('[build:err] ' + key + ': ' + msg)
-        build_err_map.set(key, msg)
-      }
+      const bname = group.builder.name
+      if (!builder_queue_map.has(bname)) builder_queue_map.set(bname, [])
+      builder_queue_map.get(bname).push([key, group])
     }
+
+    await Promise.allSettled(
+      [...builder_queue_map.values()].map(async (group_li) => {
+        for (const [key, group] of group_li) {
+          const { builder, target } = group
+          try {
+            if (!do_build) {
+              const p = builder.is_local
+                ? localArtifactPath(target)
+                : join(
+                    CACHE_DIR,
+                    builder.name + '_' + (target || 'native') + '_' + hostBinName(target)
+                  )
+              art_map.set(key, p)
+              continue
+            }
+            const bin_path = builder.is_local
+              ? await buildLocal(local_host ?? builder, target)
+              : await buildRemote(builder, target)
+            art_map.set(key, bin_path)
+          } catch (err) {
+            const msg = errMsg(err)
+            console.error('[build:err] ' + key + ': ' + msg)
+            build_err_map.set(key, msg)
+          }
+        }
+      })
+    )
 
     const settled_li = await Promise.allSettled(
         plan_li.map(async (plan) => {

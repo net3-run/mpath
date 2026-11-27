@@ -1,7 +1,10 @@
-use std::{mem::MaybeUninit, ptr};
+use std::{mem::MaybeUninit, ptr, rc::Rc};
 
 use mpath_link::OwnedBuf;
-use qio::buf::{BufPool, IoBuf, IoBufMut, PoolCfg, PooledBuf, SetLen, SizeClass};
+use qio::{
+  buf::{BufPool, IoBuf, IoBufMut, PoolCfg, PooledBuf, SetLen, SizeClass},
+  net::try_current_net_core,
+};
 
 /// Default preallocated capacity per slab page (covers 1500B MTU + headers + alignment).
 pub const SLAB_CAP: usize = SizeClass::K2.block_size();
@@ -219,17 +222,24 @@ impl OwnedBuf for SlabPage {
   }
 }
 
-/// Thread-local slab page pool backed by `qio::buf::BufPool` (`SizeClass::K2`).
+/// Thread-local slab page pool sharing `qio`'s 1 Hz-reclaimed core `BufPool` when active.
 pub struct LocalSlabPool {
-  pool: BufPool,
+  pool: Rc<BufPool>,
 }
 
 impl LocalSlabPool {
-  /// Builds an arena-backed pool pre-warming enough `K2` arenas for `prealloc` pages.
+  /// Connects to `current_net_core().shared_pool()` when inside a `qio` runtime,
+  /// otherwise builds an arena-backed fallback pool pre-warming `prealloc` pages.
   #[must_use]
   pub fn new(prealloc: usize) -> Self {
-    let pool = BufPool::with_cfg(PoolCfg::new().with_min_keep_arena(1).with_idle_tick_min(2));
-    if prealloc > 0 {
+    let pool = if let Some(core) = try_current_net_core() {
+      core.shared_pool()
+    } else {
+      Rc::new(BufPool::with_cfg(
+        PoolCfg::new().with_min_keep_arena(1).with_idle_tick_min(2),
+      ))
+    };
+    if prealloc > 0 && pool.live_block_cnt(SizeClass::K2) == 0 {
       let warm_cnt = prealloc.min(POOL_PREALLOC_MAX);
       let mut warm = Vec::with_capacity(warm_cnt);
       for _ in 0..warm_cnt {

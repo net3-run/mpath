@@ -23,10 +23,10 @@ use mpath_core::{
 use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkKind, Result as LinkResult, RxMeta,
 };
-use mpath_punch::{PunchedPath, select2};
+use mpath_punch::PunchedPath;
 use qio::{
   chan::{OneshotTx, TryRecvErr, TrySendErr},
-  spawn_local,
+  select, spawn_local,
   sync::{AbortFut, AbortSource, Notify},
   time::{sleep, timeout_at},
   yield_now,
@@ -1153,7 +1153,7 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       let before = now;
       let _ = timeout_at(
         effective,
-        select2(core.local_notify.notified(), sig_rx.recv()),
+        select(core.local_notify.notified(), sig_rx.recv()),
       )
       .await;
       let after = Instant::now();

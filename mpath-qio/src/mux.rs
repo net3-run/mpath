@@ -18,10 +18,11 @@ use mpath_core::{
 };
 use mpath_link::{AsyncLink, LinkAddr, LinkId};
 use mpath_obfs::{OBFS_HDR_LEN, ObfsKey, ObfsLink};
-use mpath_punch::{Either, PUNCH_PKT_LEN, PunchPacket, PunchProbeKind, select2};
+use mpath_punch::{PUNCH_PKT_LEN, PunchPacket, PunchProbeKind};
 use qio::{
+  Either,
   chan::{OneshotTx, TryRecvErr, TrySendErr},
-  spawn_local,
+  select, spawn_local,
   sync::{AbortSource, Notify},
   time::{timeout, timeout_at},
   yield_now,
@@ -1028,7 +1029,7 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
           break;
         };
         let rx_fut = link_c.recv_from(page);
-        let outcome = select2(stop_fut.as_mut(), rx_fut).await;
+        let outcome = select(stop_fut.as_mut(), rx_fut).await;
         let (res, returned) = match outcome {
           Either::Left(()) => break,
           Either::Right(pair) => pair,
@@ -1078,7 +1079,7 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
       let mut next_id = 1u32;
       loop {
         let accept_fut = listener_c.accept(LinkId(next_id));
-        let link = match select2(stop_fut.as_mut(), accept_fut).await {
+        let link = match select(stop_fut.as_mut(), accept_fut).await {
           Either::Left(()) => break,
           Either::Right(Ok(l)) => l,
           Either::Right(Err(_)) => break,
@@ -1112,7 +1113,7 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
       let effective = target.max(now + MUX_SPIN_FLOOR);
       let _ = timeout_at(
         effective,
-        select2(inner.local_notify.notified(), wake_rx.recv()),
+        select(inner.local_notify.notified(), wake_rx.recv()),
       )
       .await;
       now = Instant::now();
@@ -1199,7 +1200,7 @@ async fn spawn_mux_tcp_rx(inner: Rc<MuxInner>, sid: u64, path_id: usize, link_rc
       break;
     };
     let rx_fut = link_rc.recv_from(page);
-    let (res, mut page) = match select2(stop_fut.as_mut(), rx_fut).await {
+    let (res, mut page) = match select(stop_fut.as_mut(), rx_fut).await {
       Either::Left(()) => break,
       Either::Right(pair) => pair,
     };
@@ -1238,7 +1239,7 @@ async fn spawn_mux_session_udp_rx(
       break;
     };
     let rx_fut = link_rc.recv_from(page);
-    let (res, returned) = match select2(stop_fut.as_mut(), rx_fut).await {
+    let (res, returned) = match select(stop_fut.as_mut(), rx_fut).await {
       Either::Left(()) => break,
       Either::Right(pair) => pair,
     };

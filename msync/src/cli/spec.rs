@@ -308,7 +308,17 @@ fn add_shared_arg(cmd: Command) -> Command {
         .global(true)
         .value_name("LEVEL")
         .default_value("auto")
-        .value_parser(["auto", "off", "fastest", "fast", "balanced", "strong"])
+        .value_parser([
+          "auto",
+          "off",
+          "ultrafast",
+          "superfast",
+          "fastest",
+          "fast",
+          "balanced",
+          "strong",
+          "high",
+        ])
         .help("Zstd compression preset"),
     )
     .arg(

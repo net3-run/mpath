@@ -17,7 +17,7 @@ const EXACT_EDGE_MAX = 24,
         .map((item) => ({ item, weight: edgeScore(deg_map, item.edge.src, item.edge.dst) }))
         .sort((a, b) => b.weight - a.weight),
       used_set = new Set(),
-      suffix_li = new Array(scored_li.length + 1).fill(0)
+      suffix_li = Array.from({ length: scored_li.length + 1 }, () => 0)
     for (let i = scored_li.length - 1; i >= 0; --i) {
       suffix_li[i] = suffix_li[i + 1] + scored_li[i].weight
     }
@@ -88,7 +88,7 @@ const EXACT_EDGE_MAX = 24,
     const pending_li = pair_li.map((edge, idx) => ({ edge, idx })),
       busy_set = new Set(),
       active_map = new Map(),
-      out_li = new Array(pair_li.length)
+      out_li = Array.from({ length: pair_li.length })
     const tryFill = () => {
       const pick_li = orthogonalPick(pending_li, busy_set)
       if (pick_li.length === 0) {

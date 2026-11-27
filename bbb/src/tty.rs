@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+  io::{IsTerminal, stdin, stdout},
+  time::Duration,
+};
 
 use qio::{
   chan::{MAsyncTx, mpsc},
@@ -65,31 +68,13 @@ pub fn local_tty_info() -> TtyInfo {
 /// Non-runtime fallback check whether local standard input refers to an interactive TTY.
 #[must_use]
 pub fn stdin_is_tty() -> bool {
-  #[cfg(unix)]
-  {
-    // SAFETY: pure descriptor check against standard input.
-    unsafe { libc::isatty(libc::STDIN_FILENO) != 0 }
-  }
-  #[cfg(not(unix))]
-  {
-    use std::io::IsTerminal;
-    std::io::stdin().is_terminal()
-  }
+  stdin().is_terminal()
 }
 
 /// Non-runtime check whether local standard output refers to an interactive TTY.
 #[must_use]
 pub fn stdout_is_tty() -> bool {
-  #[cfg(unix)]
-  {
-    // SAFETY: pure descriptor check against standard output.
-    unsafe { libc::isatty(libc::STDOUT_FILENO) != 0 }
-  }
-  #[cfg(not(unix))]
-  {
-    use std::io::IsTerminal;
-    std::io::stdout().is_terminal()
-  }
+  stdout().is_terminal()
 }
 
 /// Enters raw mode on local stdin and prepares VT output handling.
@@ -141,9 +126,10 @@ pub async fn watch_window_resize(tx: MAsyncTx<mpsc::Ring<(u16, u16)>>) {
   }
   #[cfg(not(unix))]
   {
+    use qio::time::sleep;
     let mut last = local_tty_info();
     loop {
-      qio::time::sleep(Duration::from_millis(150)).await;
+      sleep(Duration::from_millis(150)).await;
       let cur = local_tty_info();
       if (cur.col, cur.row) != (last.col, last.row) && cur.col > 0 && cur.row > 0 {
         last = cur;

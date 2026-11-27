@@ -113,6 +113,21 @@ pub enum ComputeTask {
   },
 }
 
+impl ComputeTask {
+  /// Returns the uncompressed payload byte count requiring Zstd work for this task.
+  #[must_use]
+  pub fn compress_bytes(&self) -> u64 {
+    match self {
+      Self::CompressChunk { raw, .. } | Self::CompressBlob { raw, .. } => raw.len() as u64,
+      Self::PackSmallBatch { item_li, .. } => item_li
+        .iter()
+        .map(|(_, _, _, data)| data.len() as u64)
+        .sum(),
+      _ => 0,
+    }
+  }
+}
+
 /// Result returned from a compute worker back to the Core 0 reactor.
 pub enum ComputeOutput {
   WalkTree {

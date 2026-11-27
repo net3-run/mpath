@@ -132,7 +132,7 @@ const ratioFmt = (r, censored) => (r > 0 ? (censored ? '≥' : '') + r.toFixed(2
       '### 11 台异构主机测试矩阵（`rs.test`）',
       '',
       tableMd(
-        ['主机', '平台/架构', '构建节点', 'qio_dns + qio_udp', 'mpath 8 crates'],
+        ['主机', '平台/架构', '构建节点', 'qio_dns + qio_udp', 'mpath 15 crates'],
         row_li,
         [],
         ':---'
@@ -140,7 +140,7 @@ const ratioFmt = (r, censored) => (r > 0 ? (censored ? '≥' : '') + r.toFixed(2
       ''
     ]
   },
-  detailMdBuild = (result, scenario_zh, rs_test, criterion) => {
+  detailMdBuild = (result, scenario_zh, rs_test) => {
     const { pair_res_li, smooth_li, pull_res, generated_at } = result,
       line_li = ['评测时间：' + generated_at + '；每组测试均在传输前后校验全量 SHA256 一致性。', '']
     for (const { pair, rsync_mode, scenarios } of pair_res_li) {
@@ -216,7 +216,7 @@ const ratioFmt = (r, censored) => (r > 0 ? (censored ? '≥' : '') + r.toFixed(2
       }
       line_li.push('')
     }
-    line_li.push(...rsTestDetailBuild(rs_test), ...criterionOverviewBuild(criterion))
+    line_li.push(...rsTestDetailBuild(rs_test))
     return line_li.join('\n').trimEnd() + '\n'
   },
   mdGen = async (conf, result, img_url, by_scenario) => {
@@ -233,7 +233,7 @@ const ratioFmt = (r, censored) => (r > 0 ? (censored ? '≥' : '') + r.toFixed(2
         scenario_zh,
         criterion
       ),
-      detail_md = detailMdBuild(result, scenario_zh, rs_test, criterion)
+      detail_md = detailMdBuild(result, scenario_zh, rs_test)
     write(json_path, JSON.stringify(result, null, 2) + '\n')
     write(overview_path, overview_md)
     write(detail_path, detail_md)

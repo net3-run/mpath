@@ -150,8 +150,10 @@ fn ssp_fragment_loss_and_prediction_confirm_rollback() -> Result<()> {
   // Also emit enough unique styled content so frame #1 spans >= 2 fragments at MTU 280.
   let mut bulk = String::new();
   for idx in 0..16u32 {
+    let h1 = idx.wrapping_mul(0x9E37_79B9).rotate_left(7) ^ 0xA55A_1234;
+    let h2 = h1.wrapping_mul(0x85EB_CA6B).rotate_left(13) ^ 0x5A5A_4321;
     bulk.push_str(&format!(
-      "\r\n\x1b[38;2;{};{};{}mrow-{idx}-payload-alpha-beta-{idx:04x}\x1b[0m",
+      "\r\n\x1b[38;2;{};{};{}m{idx:02}:{h1:08x}:{h2:08x}:payload\x1b[0m",
       (idx * 17) % 250,
       (idx * 53) % 250,
       (idx * 97) % 250,

@@ -1,7 +1,8 @@
+#[cfg(unix)]
+use std::io::Error as IoError;
 use std::{
   env,
   fs::{self, File, OpenOptions},
-  io::Error as IoError,
   net::{IpAddr, Ipv4Addr, Ipv6Addr},
   path::{Path, PathBuf},
   process::{Command, Stdio},

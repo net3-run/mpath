@@ -3,7 +3,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use autozstd::{Level, decode_limit, encode};
+use autozstd::{Adaptive, NetSignal, Type, decode_limit};
 use bytes::Bytes;
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, decode_vec_bounded,
@@ -24,6 +24,8 @@ const MAX_USER_EVENT_CNT: usize = 256;
 const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const FRAG_HDR_LEN: usize = 12;
 const COMPRESS_MIN_BYTES: usize = 96;
+const DEFAULT_SSP_BW_BPS: u64 = 16 * 1024 * 1024;
+const DEFAULT_SSP_RTT_US: u64 = 20_000;
 
 /// Client-to-host user input event.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +167,7 @@ struct Snapshot {
 pub struct SspHost {
   parser: VtParser,
   current: Screen,
+  adaptive: Adaptive,
   cur_num: u64,
   sent_li: VecDeque<Snapshot>,
   acked_num: u64,
@@ -188,6 +191,7 @@ impl SspHost {
     Self {
       parser: VtParser::new(),
       current: initial,
+      adaptive: Adaptive::new(),
       cur_num: 0,
       sent_li,
       acked_num: 0,
@@ -296,6 +300,24 @@ impl SspHost {
     max_dgram_payload: usize,
     force_sync: bool,
   ) -> Vec<Bytes> {
+    self.poll_frame_li_with_net(
+      now,
+      max_dgram_payload,
+      force_sync,
+      DEFAULT_SSP_BW_BPS,
+      DEFAULT_SSP_RTT_US,
+    )
+  }
+
+  /// Emits fragmented state-sync datagrams with live link throughput (`bw_bps`) and RTT (`rtt_us`).
+  pub fn poll_frame_li_with_net(
+    &mut self,
+    now: Instant,
+    max_dgram_payload: usize,
+    force_sync: bool,
+    bw_bps: u64,
+    rtt_us: u64,
+  ) -> Vec<Bytes> {
     let dirty = self.cur_num != self.last_sent_num || self.exit_code.is_some();
     let resend_due = self.acked_num < self.cur_num
       && self
@@ -326,9 +348,15 @@ impl SspHost {
 
     let raw_diff = encode_to_vec(&diff);
     let (compressed, diff_payload) = if raw_diff.len() >= COMPRESS_MIN_BYTES {
-      let z = encode(&raw_diff, Level::Fastest);
-      if z.len() < raw_diff.len() {
-        (true, z)
+      let eff_bw = if bw_bps == 0 {
+        DEFAULT_SSP_BW_BPS
+      } else {
+        bw_bps
+      };
+      let sig = NetSignal::low_latency(eff_bw, rtt_us);
+      let env = self.adaptive.encode_signal(&raw_diff, &sig);
+      if env.first() == Some(&(Type::Zstd as u8)) && env.len() < raw_diff.len() {
+        (true, env)
       } else {
         (false, raw_diff)
       }

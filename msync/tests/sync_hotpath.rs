@@ -11,7 +11,7 @@ use std::{
 };
 
 use aok::{OK, Void, anyhow};
-use autozstd::{Choice, Error as AzError, Type, decode};
+use autozstd::{Choice, ContentBucket, Error as AzError, NetSignal, Type, decode};
 use bytes::Bytes;
 use getrandom::fill as rand_fill;
 use log_init::init as init_log;
@@ -464,46 +464,39 @@ fn streaming_chunker_matches_in_memory_across_sliding_window() -> Void {
 }
 
 #[test]
-fn adaptive_compressor_fast_only_learns_ratio_and_keeps_compressing() -> Void {
+fn adaptive_compressor_pipeline_learns_bucket_ratio_and_bypasses_noise() -> Void {
   let mut comp = Compressor::new(None);
-  // Cold prior at 150 MB/s: 150/250 + 0.60 = 1.20 > 1/1.05, so Zstd is off.
-  assert_eq!(comp.choice(150 * 1024 * 1024), Choice::Off);
+  // Cold prior at 1 GiB/s pipelined (exceeding UltraFast CPU speed) picks Off on Medium redundancy.
+  assert_eq!(comp.choice(1_000 * 1024 * 1024), Choice::Off);
+  assert_eq!(
+    comp.plan(
+      128 * 1024,
+      ContentBucket::Low,
+      &NetSignal::serial(200 * 1024 * 1024)
+    ),
+    Choice::Off
+  );
 
   let chunk = make_compressible_payload(64 * 1024);
-  // Unoptimized debug builds under parallel test CPU load encode slower than 16 MB/s.
-  let train_bps = if cfg!(debug_assertions) {
-    4 * 1024 * 1024
-  } else {
-    16 * 1024 * 1024
-  };
-  let check_bps = if cfg!(debug_assertions) {
-    2 * 1024 * 1024
-  } else {
-    8 * 1024 * 1024
-  };
-  for _ in 0..24 {
-    let (kind, out) = comp.encode_owned_bounded(chunk.clone(), train_bps, true);
+  let train_sig = NetSignal::pipeline(4 * 1024 * 1024, 4, 0);
+  for _ in 0..8 {
+    let (kind, out) = comp.encode_owned_signal(chunk.clone(), &train_sig);
     assert_eq!(kind, Type::Zstd);
     assert!(out.len() < chunk.len() / 2);
   }
-  // The learned high compression ratio keeps Zstd active at 8 MB/s.
-  assert!(matches!(comp.choice(check_bps), Choice::Level(_)));
-  // The ratio model learned by `fast_only` also beats the cold `Off` baseline
-  // at 150 MB/s; unoptimized debug builds encode too slowly to reach it.
-  #[cfg(not(debug_assertions))]
-  assert!(matches!(comp.choice(150 * 1024 * 1024), Choice::Level(_)));
+  assert!(matches!(
+    comp.plan(chunk.len(), ContentBucket::High, &train_sig),
+    Choice::Level(_)
+  ));
 
-  // Incompressible data is bypassed without corrupting the ratio estimates.
+  // Incompressible noise stays Raw without corrupting learned compressible buckets.
   for i in 0..4u64 {
-    let (kind, _) = comp.encode_owned_bounded(
-      make_random_payload(64 * 1024, 0xCAFE_0000 + i),
-      train_bps,
-      true,
-    );
+    let (kind, _) =
+      comp.encode_owned_signal(make_random_payload(64 * 1024, 0xCAFE_0000 + i), &train_sig);
     assert_eq!(kind, Type::Raw);
   }
 
-  let (kind, out) = comp.encode_owned_bounded(chunk.clone(), train_bps, true);
+  let (kind, out) = comp.encode_owned_signal(chunk.clone(), &train_sig);
   assert_eq!(kind, Type::Zstd);
   assert!(out.len() < chunk.len() / 2);
   OK

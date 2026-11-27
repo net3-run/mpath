@@ -1,11 +1,13 @@
-use std::{cell::RefCell, time::Instant};
+use std::time::Instant;
 
-use autozstd::{Adaptive, Choice, Error as AutozstdError, Level, Type, encode_owned};
+use autozstd::{
+  Adaptive, Choice, ContentBucket, DEFAULT_MAX_WINDOW_LOG, EncodeOpt, Error as AutozstdError,
+  Level, NetSignal, Type, classify, decode_payload_limit, encode_owned_opt,
+};
 use bytes::Bytes;
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, varint,
 };
-use mzstd::{DecodeError, DecodeLimits, DecoderConfig, Decompressor, FrameFormat, FrameMode};
 
 use crate::{
   Error, Result,
@@ -20,8 +22,7 @@ pub const DECODE_LIMIT_MAX: usize = 16 * 1024 * 1024;
 const PACK_BATCH_VERSION: u8 = 1;
 /// Fixed entry tail: `mtime_ns` (8) + digest (32) + offset (4) + len (4).
 const ENTRY_TAIL_LEN: usize = 8 + 32 + 4 + 4;
-/// Inputs shorter than this are not timed; clock noise would poison the estimates.
-const MIN_OBSERVE_LEN: usize = 8 * 1024;
+const MIN_TIMED_LEN: usize = 8 * 1024;
 
 /// Header metadata for one small file packed inside a [`PackBatch`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,30 +226,70 @@ impl<'de> Decode<'de> for PackBatch {
   }
 }
 
-/// Zstd decoder policy matching `autozstd`: magicless single frames.
-const BASE_ZSTD_CONFIG: DecoderConfig = DecoderConfig::DEFAULT
-  .with_format(FrameFormat::Magicless)
-  .with_frame_mode(FrameMode::Single);
-
-thread_local! {
-  static ZSTD_DEC: RefCell<Option<Decompressor>> = const { RefCell::new(None) };
+/// Per-chunk timing/size sample sent back from stateless workers to Core 0 `Adaptive`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CompressTelemetry {
+  pub level: Level,
+  pub bucket: ContentBucket,
+  pub raw_len: usize,
+  pub wire_len: usize,
+  pub elapsed_ns: u64,
 }
 
-/// Decompresses one magicless frame, bounding the output at `max_len` bytes.
-fn decompress_zstd_limit(payload: &[u8], max_len: usize) -> Result<Vec<u8>> {
-  let config =
-    BASE_ZSTD_CONFIG.with_limits(DecodeLimits::DEFAULT.with_max_output_bytes(Some(max_len as u64)));
-  let out = ZSTD_DEC.with_borrow_mut(|slot| {
-    let dec = slot.get_or_insert_with(|| Decompressor::new(config));
-    if *dec.config() != config {
-      dec.reconfigure(config);
+/// Core 0 precomputed compression policy dispatched with each worker task.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CompressPlan {
+  Disabled,
+  Fixed(Level),
+  Adaptive {
+    choice_li: [Choice; 3],
+    max_window_log: u32,
+  },
+}
+
+/// Stateless worker compression helper executing a Core 0 [`CompressPlan`].
+pub(crate) fn compress_owned_with_plan(
+  data: Vec<u8>,
+  plan: CompressPlan,
+) -> ((Type, Vec<u8>), Option<CompressTelemetry>) {
+  match plan {
+    CompressPlan::Disabled => ((Type::Raw, data), None),
+    CompressPlan::Fixed(level) => {
+      let opt = EncodeOpt::new(level).with_max_window_log(DEFAULT_MAX_WINDOW_LOG);
+      (encode_owned_opt(data, opt).into_parts(), None)
     }
-    dec.decompress(payload).map_err(|err| match err {
-      DecodeError::OutputLimitExceeded { .. } => Error::from(AutozstdError::OutputLimit(max_len)),
-      other => Error::from(AutozstdError::Decode(other)),
-    })
-  })?;
-  Ok(out)
+    CompressPlan::Adaptive {
+      choice_li,
+      max_window_log,
+    } => {
+      let raw_len = data.len();
+      let bucket = classify(&data);
+      let Some(bidx) = bucket.index() else {
+        return ((Type::Raw, data), None);
+      };
+      let Choice::Level(level) = choice_li[bidx] else {
+        return ((Type::Raw, data), None);
+      };
+      let start = (raw_len >= MIN_TIMED_LEN).then(Instant::now);
+      let opt = EncodeOpt::new(level).with_max_window_log(max_window_log);
+      let (kind, out) = encode_owned_opt(data, opt).into_parts();
+      let telemetry = if kind == Type::Zstd
+        && let Some(t0) = start
+      {
+        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        (ns > 0).then_some(CompressTelemetry {
+          level,
+          bucket,
+          raw_len,
+          wire_len: out.len() + 1,
+          elapsed_ns: ns,
+        })
+      } else {
+        None
+      };
+      ((kind, out), telemetry)
+    }
+  }
 }
 
 /// Network-aware adaptive Zstd compressor wrapping `autozstd::Adaptive`.
@@ -288,12 +329,22 @@ impl Compressor {
   /// Returns the current compression choice for `net_speed_bps`.
   #[must_use]
   pub fn choice(&self, net_speed_bps: u64) -> Choice {
+    self.plan(
+      128 * 1024,
+      ContentBucket::Medium,
+      &NetSignal::pipeline(net_speed_bps, 1, 0),
+    )
+  }
+
+  /// Plans compression choice for `data_len`, `bucket`, and explicit [`NetSignal`].
+  #[must_use]
+  pub fn plan(&self, data_len: usize, bucket: ContentBucket, sig: &NetSignal) -> Choice {
     if self.disabled {
       return Choice::Off;
     }
     match self.fixed_level {
       Some(lvl) => Choice::Level(lvl),
-      None => self.adaptive.choice(net_speed_bps),
+      None => self.adaptive.plan(data_len, bucket, sig),
     }
   }
 
@@ -301,54 +352,40 @@ impl Compressor {
   /// is chosen (disabled, incompressible `.tar.xz`, random bytes, or sub-threshold data).
   #[must_use]
   pub fn encode_owned(&mut self, data: Vec<u8>, net_speed_bps: u64) -> (Type, Vec<u8>) {
-    if self.disabled {
-      return (Type::Raw, data);
-    }
-    let encoded = match self.fixed_level {
-      Some(lvl) => encode_owned(data, lvl),
-      None => self.adaptive.encode_owned(data, net_speed_bps),
-    };
-    encoded.into_parts()
+    self.encode_owned_signal(data, &NetSignal::pipeline(net_speed_bps, 1, 0))
   }
 
-  /// Encodes an owned buffer, clamping adaptive selection to `Level::Fastest`
-  /// when `fast_only` is true (never turning compressible payloads into `Type::Raw`
-  /// unless `Adaptive` itself rejects compression).
+  /// Encodes an owned buffer with full [`NetSignal`] control, keeping `Type::Raw` zero-copy.
   #[must_use]
-  pub fn encode_owned_bounded(
-    &mut self,
-    data: Vec<u8>,
-    net_speed_bps: u64,
-    fast_only: bool,
-  ) -> (Type, Vec<u8>) {
+  pub fn encode_owned_signal(&mut self, data: Vec<u8>, sig: &NetSignal) -> (Type, Vec<u8>) {
     if self.disabled {
       return (Type::Raw, data);
     }
-    if let Some(lvl) = self.fixed_level {
-      return encode_owned(data, lvl).into_parts();
+    if let Some(level) = self.fixed_level {
+      return encode_owned_opt(
+        data,
+        EncodeOpt::new(level).with_max_window_log(sig.max_window_log),
+      )
+      .into_parts();
     }
-    if fast_only {
-      if matches!(self.adaptive.choice(net_speed_bps), Choice::Off) {
-        return (Type::Raw, data);
-      }
-      let raw_len = data.len();
-      let start = (raw_len >= MIN_OBSERVE_LEN).then(Instant::now);
-      let (kind, out) = encode_owned(data, Level::Fastest).into_parts();
-      if kind == Type::Zstd
-        && let Some(t0) = start
-      {
-        let sec = t0.elapsed().as_secs_f64();
-        if sec > 0.0 {
-          self.adaptive.observe(
-            Level::Fastest,
-            raw_len as f64 / sec,
-            (out.len() + 1) as f64 / (raw_len + 1) as f64,
-          );
-        }
-      }
-      return (kind, out);
+    let choice_li = self.adaptive.plan_buckets(data.len(), sig);
+    let (out, tel_opt) = compress_owned_with_plan(
+      data,
+      CompressPlan::Adaptive {
+        choice_li,
+        max_window_log: sig.max_window_log,
+      },
+    );
+    if let Some(tel) = tel_opt {
+      self.adaptive.observe_bucket(
+        tel.level,
+        tel.bucket,
+        tel.raw_len,
+        tel.wire_len,
+        tel.elapsed_ns,
+      );
     }
-    self.adaptive.encode_owned(data, net_speed_bps).into_parts()
+    out
   }
 
   /// Decodes a `(type_tag, payload)` pair with a strict output size ceiling,
@@ -362,7 +399,11 @@ impl Compressor {
         }
         Ok(payload)
       }
-      Type::Zstd => Ok(Bytes::from(decompress_zstd_limit(&payload, max_len)?)),
+      Type::Zstd => Ok(Bytes::from(decode_payload_limit(
+        Type::Zstd,
+        &payload,
+        max_len,
+      )?)),
     }
   }
 }

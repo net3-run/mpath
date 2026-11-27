@@ -6,11 +6,13 @@ use std::{
   mem::{size_of, zeroed},
   os::windows::ffi::OsStrExt,
   ptr::{null, null_mut},
-  thread,
+  sync::mpsc::{Receiver, Sender, channel},
+  thread::{self, JoinHandle},
+  time::Duration,
 };
 
 use bytes::Bytes;
-use qio::chan::{AsyncRx, mpsc};
+use qio::chan::{AsyncRx, MTx, mpsc, mpsc::Ring};
 use windows_sys::Win32::{
   Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
   Security::SECURITY_ATTRIBUTES,
@@ -19,10 +21,10 @@ use windows_sys::Win32::{
     Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole},
     Pipes::CreatePipe,
     Threading::{
-      CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+      CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
       GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-      PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTUPINFOEXW, TerminateProcess,
-      UpdateProcThreadAttribute, WaitForSingleObject,
+      PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTUPINFOEXW, SetEvent,
+      TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
     },
   },
 };
@@ -32,6 +34,13 @@ use crate::{Error, Result};
 
 const EVT_CAP: usize = 256;
 const READ_CHUNK: usize = 16 * 1024;
+const PIPE_DRAIN_WAIT: Duration = Duration::from_secs(2);
+const PROC_EXIT_WAIT_MS: u32 = 2000;
+
+enum WinCtl {
+  Resize(u16, u16),
+  Terminate,
+}
 
 pub(super) struct ImpReactor;
 
@@ -46,10 +55,10 @@ impl ImpReactor {
 }
 
 pub(super) struct ImpSession {
-  hpc: HPCON,
   in_wr: HANDLE,
-  h_process: HANDLE,
-  h_thread: HANDLE,
+  ctl_tx: Sender<WinCtl>,
+  ctl_ev: HANDLE,
+  wait_handle: Option<JoinHandle<()>>,
   rx: AsyncRx<mpsc::Ring<PtyEvent>>,
   closed: bool,
 }
@@ -86,16 +95,12 @@ impl ImpSession {
     if self.closed {
       return Err(Error::Closed);
     }
-    let size = COORD {
-      X: i16::try_from(col_cnt.max(1)).unwrap_or(i16::MAX),
-      Y: i16::try_from(row_cnt.max(1)).unwrap_or(i16::MAX),
-    };
-    // SAFETY: `self.hpc` stays open until `terminate()`.
-    let hr = unsafe { ResizePseudoConsole(self.hpc, size) };
-    if hr < 0 {
-      return Err(Error::Pty(format!(
-        "ResizePseudoConsole failed: 0x{hr:08x}"
-      )));
+    if self.ctl_tx.send(WinCtl::Resize(col_cnt, row_cnt)).is_err() {
+      return Err(Error::Closed);
+    }
+    // SAFETY: `ctl_ev` stays open until `terminate()` joins `wait_handle`.
+    if unsafe { SetEvent(self.ctl_ev) } == 0 {
+      return Err(Error::Io(IoError::last_os_error()));
     }
     Ok(())
   }
@@ -113,13 +118,18 @@ impl ImpSession {
       return;
     }
     self.closed = true;
-    // SAFETY: terminating child process and closing ConPTY + handles idempotently.
+    let _ = self.ctl_tx.send(WinCtl::Terminate);
+    // SAFETY: signal wait thread to terminate child and close ConPTY cleanly.
     unsafe {
-      let _ = TerminateProcess(self.h_process, 1);
-      ClosePseudoConsole(self.hpc);
+      let _ = SetEvent(self.ctl_ev);
       let _ = CloseHandle(self.in_wr);
-      let _ = CloseHandle(self.h_thread);
-      let _ = CloseHandle(self.h_process);
+    }
+    if let Some(handle) = self.wait_handle.take() {
+      let _ = handle.join();
+    }
+    // SAFETY: `wait_handle` has exited and no longer accesses `ctl_ev`.
+    unsafe {
+      let _ = CloseHandle(self.ctl_ev);
     }
   }
 }
@@ -158,6 +168,71 @@ fn find_on_path(bin: &str) -> bool {
     return false;
   };
   env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}
+
+fn wait_and_drain_conpty(
+  hpc: HPCON,
+  proc_h: HANDLE,
+  thread_h: HANDLE,
+  ctl_rx: Receiver<WinCtl>,
+  ctl_ev: HANDLE,
+  rx_done_rx: Receiver<()>,
+  tx: MTx<Ring<PtyEvent>>,
+) {
+  let wait_li = [proc_h, ctl_ev];
+  let mut forced_stop = false;
+
+  loop {
+    // SAFETY: `proc_h` and `ctl_ev` remain live throughout this wait loop.
+    let signaled = unsafe { WaitForMultipleObjects(2, wait_li.as_ptr(), 0, INFINITE) };
+    if signaled == WAIT_OBJECT_0 {
+      break;
+    }
+    if signaled != WAIT_OBJECT_0 + 1 {
+      // SAFETY: terminates child before closing ConPTY if wait fails unexpectedly.
+      unsafe {
+        let _ = TerminateProcess(proc_h, 1);
+      }
+      break;
+    }
+    while let Ok(cmd) = ctl_rx.try_recv() {
+      match cmd {
+        WinCtl::Resize(col_cnt, row_cnt) => {
+          let size = COORD {
+            X: i16::try_from(col_cnt.max(1)).unwrap_or(i16::MAX),
+            Y: i16::try_from(row_cnt.max(1)).unwrap_or(i16::MAX),
+          };
+          // SAFETY: this thread exclusively owns `hpc` until closing it below.
+          let _ = unsafe { ResizePseudoConsole(hpc, size) };
+        }
+        WinCtl::Terminate => {
+          forced_stop = true;
+        }
+      }
+    }
+    if forced_stop {
+      // SAFETY: terminates child before closing ConPTY.
+      unsafe {
+        let _ = TerminateProcess(proc_h, 1);
+      }
+      break;
+    }
+  }
+
+  let mut exit_code = 1u32;
+  // SAFETY: collects exit status, then closes ConPTY so `conhost.exe` releases stdout pipe EOF.
+  unsafe {
+    let _ = WaitForSingleObject(proc_h, PROC_EXIT_WAIT_MS);
+    let _ = GetExitCodeProcess(proc_h, &raw mut exit_code);
+    ClosePseudoConsole(hpc);
+  }
+  let _ = rx_done_rx.recv_timeout(PIPE_DRAIN_WAIT);
+  let _ = tx.send(PtyEvent::Exit(exit_code as i32));
+  // SAFETY: release process and main thread handles after exit collection.
+  unsafe {
+    let _ = CloseHandle(thread_h);
+    let _ = CloseHandle(proc_h);
+  }
 }
 
 fn spawn_conpty(spec: &PtySpec<'_>) -> Result<ImpSession> {
@@ -263,14 +338,31 @@ fn spawn_conpty(spec: &PtySpec<'_>) -> Result<ImpSession> {
     return Err(Error::Io(err));
   }
 
+  // SAFETY: creates an auto-reset unnamed event to wake `wait_and_drain_conpty` without atomics.
+  let ctl_ev = unsafe { CreateEventW(null(), 0, 0, null()) };
+  if ctl_ev.is_null() {
+    let err = IoError::last_os_error();
+    unsafe {
+      let _ = TerminateProcess(pi.hProcess, 1);
+      ClosePseudoConsole(hpc);
+      let _ = CloseHandle(in_wr);
+      let _ = CloseHandle(out_rd);
+      let _ = CloseHandle(pi.hThread);
+      let _ = CloseHandle(pi.hProcess);
+    }
+    return Err(Error::Io(err));
+  }
+
   let (tx, rx) = mpsc::bounded_block_async(EVT_CAP);
+  let (ctl_tx, ctl_rx) = channel();
+  let (rx_done_tx, rx_done_rx) = channel();
+
+  let tx_out = tx.clone();
   let out_rd_usize = out_rd as usize;
-  let proc_usize = pi.hProcess as usize;
   thread::Builder::new()
     .name("bbb-conpty-rx".into())
     .spawn(move || {
       let out_rd_h = out_rd_usize as HANDLE;
-      let proc_h = proc_usize as HANDLE;
       let mut buf = vec![0u8; READ_CHUNK];
       loop {
         let mut read_n = 0u32;
@@ -287,7 +379,7 @@ fn spawn_conpty(spec: &PtySpec<'_>) -> Result<ImpSession> {
         if ok == 0 || read_n == 0 {
           break;
         }
-        if tx
+        if tx_out
           .send(PtyEvent::Output(Bytes::copy_from_slice(
             &buf[..read_n as usize],
           )))
@@ -296,24 +388,37 @@ fn spawn_conpty(spec: &PtySpec<'_>) -> Result<ImpSession> {
           break;
         }
       }
-      // SAFETY: closing output read handle and awaiting exit status once pipe closes.
+      // SAFETY: closes ConPTY stdout read handle before signaling `wait_and_drain_conpty`.
       unsafe {
         let _ = CloseHandle(out_rd_h);
-        if WaitForSingleObject(proc_h, INFINITE) == WAIT_OBJECT_0 {
-          let mut code = 0u32;
-          if GetExitCodeProcess(proc_h, &raw mut code) != 0 {
-            let _ = tx.send(PtyEvent::Exit(code as i32));
-          }
-        }
       }
+      let _ = rx_done_tx.send(());
+    })
+    .map_err(Error::Io)?;
+
+  let proc_usize = pi.hProcess as usize;
+  let thread_usize = pi.hThread as usize;
+  let ctl_ev_usize = ctl_ev as usize;
+  let wait_handle = thread::Builder::new()
+    .name("bbb-conpty-wait".into())
+    .spawn(move || {
+      wait_and_drain_conpty(
+        hpc,
+        proc_usize as HANDLE,
+        thread_usize as HANDLE,
+        ctl_rx,
+        ctl_ev_usize as HANDLE,
+        rx_done_rx,
+        tx,
+      );
     })
     .map_err(Error::Io)?;
 
   Ok(ImpSession {
-    hpc,
     in_wr,
-    h_process: pi.hProcess,
-    h_thread: pi.hThread,
+    ctl_tx,
+    ctl_ev,
+    wait_handle: Some(wait_handle),
     rx,
     closed: false,
   })

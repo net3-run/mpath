@@ -13,64 +13,82 @@
 ## 使用与接口
 
 ```rust
-//! Demonstrates establishing a `MpConn` over `UdpLink` and exchanging data
-//! across distinct congestion lanes.
+//! 演示在内存回环队列上建立两个无运行时 `MpSession` 对端并经不同拥塞通道收发数据。
 
-use std::time::{Duration, Instant};
+use std::{
+  collections::VecDeque,
+  time::{Duration, Instant},
+};
 
 use bytes::Bytes;
-use mpath_core::{MpConfig, MpConn, SessionState, StreamClass, wire::CloseReason};
-use mpath_link::{DatagramLink, LinkId, LinkKind};
-use mpath_link_udp::{UdpConfig, UdpLink};
+use mpath_core::{MpConfig, MpSession, Role, SessionState, StreamClass, wire::CloseReason};
+use mpath_link::{LinkAddr, LinkCaps, LinkKind};
+
+fn loopback_addr(port: u16) -> LinkAddr {
+  let mut addr = LinkAddr::unspec(LinkKind::UdpV4);
+  addr.ip[12..16].copy_from_slice(&[127, 0, 0, 1]);
+  addr.port_hint = port;
+  addr
+}
+
+fn pump(src: &mut MpSession, dst: &mut MpSession, src_addr: LinkAddr, now: Instant) {
+  let mut q = VecDeque::new();
+  src.poll_transmit(now, &mut |_, buf| {
+    q.push_back(buf.to_vec());
+    buf.len()
+  });
+  while let Some(pkt) = q.pop_front() {
+    if dst.path_cnt() == 0 && (dst.role() == Role::Server || dst.is_known_peer(src_addr)) {
+      let _ = dst.add_path_with_caps(0, src_addr, LinkCaps::NONE, now);
+    }
+    let _ = dst.on_datagram(0, &pkt, now);
+  }
+}
 
 fn main() -> aok::Result<()> {
-  let srv_link = UdpLink::bind(
-    &UdpConfig {
-      port_cnt: 2,
-      ..UdpConfig::default()
-    },
-    LinkId(1),
-    LinkKind::UdpV4,
-  )?;
-  let srv_addr = srv_link.meta().local;
-  let cli_link = UdpLink::bind(
-    &UdpConfig {
-      port_cnt: 2,
-      ..UdpConfig::default()
-    },
-    LinkId(2),
-    LinkKind::UdpV4,
-  )?;
+  let mut now = Instant::now();
+  let cli_addr = loopback_addr(40001);
+  let srv_addr = loopback_addr(40002);
 
-  let now = Instant::now();
-  let mut server = MpConn::listen(vec![srv_link], MpConfig::default(), now)?;
-  let mut client = MpConn::connect(vec![cli_link], vec![srv_addr], MpConfig::default(), now)?;
+  let mut server = MpSession::new(Role::Server, MpConfig::default(), vec![40002], now)?;
+  let mut client = MpSession::new(Role::Client, MpConfig::default(), vec![40001], now)?;
+  client.add_path_with_caps(0, srv_addr, LinkCaps::NONE, now)?;
 
-  for _ in 0..20 {
-    let _ = client.drive_once(Duration::from_millis(5));
-    let _ = server.drive_once(Duration::from_millis(5));
-    if server.accepted() && client.state() == SessionState::Active {
+  for _ in 0..10 {
+    pump(&mut client, &mut server, cli_addr, now);
+    pump(&mut server, &mut client, srv_addr, now);
+    if client.state() == SessionState::Active && server.state() == SessionState::Active {
       break;
     }
+    now += Duration::from_millis(2);
   }
 
-  let stream_id = client.open_stream(StreamClass::Highspeed, true)?;
-  let _ = client.send_all(stream_id, Bytes::from_static(b"hello mp"));
-  client.close(CloseReason::Normal);
+  let stream_id = client.open_stream(StreamClass::Highspeed, true);
+  client.queue_send(stream_id, Bytes::from_static(b"hello mp"))?;
+  client.finish_stream(stream_id)?;
+
+  for _ in 0..10 {
+    pump(&mut client, &mut server, cli_addr, now);
+    pump(&mut server, &mut client, srv_addr, now);
+    if let Some(chunk) = server.poll_chunk() {
+      assert_eq!(chunk.data.as_ref(), b"hello mp");
+      break;
+    }
+    now += Duration::from_millis(2);
+  }
+
+  client.close(CloseReason::Normal, now);
+  pump(&mut client, &mut server, cli_addr, now);
   Ok(())
 }
 ```
 
 ### `MpSession`
 
-纯状态机协议核心：负责连接握手、独立路径包号空间、跨路径 `SNACK` 负确认重注入与双路延迟隔离、三阶段自适应确认频率、高损路径尾包克隆、双拥塞通道配额及无序号 MTU 探测。
+纯状态机协议核心：负责连接握手、独立路径包号空间、跨路径 `SNACK` 负确认重注入与双路延迟隔离、三阶段自适应确认频率、高损路径尾包克隆、双拥塞通道配额、按需原地热切单流优先级（`set_stream_class`）或全局拥塞模式（`set_congestion_mode`）及无序号 MTU 探测。
 
 `add_path_with_meta(link, remote, caps, mtu_hint, now)` 按地址族选择初始包预算与探测上限：IPv4 默认以 `1340` 字节起步、上限 `1472`，IPv6 以 `1200` 字节起步、上限 `1452`，配置巨帧提示时上限可达 `8972`，声明 `RELIABLE_STREAM` 的路径保持 `mtu_hint` 不降夹；当底层套接字不支持不分片（标记 `LinkCaps::MAY_FRAGMENT`）时跳过向上探测，支持时则通过 `on_path_emsgsize` 零 RTT 缩窄上界，并沿 `[1452, 1380, 1280]` 台地、16 字节早停步长与 RTT 自适应超时完成二分上探。混合流黑洞检测仅在小包（`<= 1200`）正常确认且大包连续丢失 3 次以上，或 2 秒内无数据交付时才判定黑洞并降回 `1200`，随后按 `3s / 8s / 15s / 30s` 阶梯退避重探，并在重注入时零拷贝拆包避免阻塞重传队列；`add_path_with_caps` 保持原有行为。
 
-### `MpConn`
+### `mpath-qio`
 
-基于 [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link) 与 POSIX `poll` 的单线程驱动封装，支持在途原地热切单流优先级或全局拥塞家族。
-
-### `QioMpConn`
-
-异步零拷贝驱动实现已拆分至 [mpath-qio](https://atomgit.com/net3/mpath/tree/main/mpath-qio)，通过 [qio](https://atomgit.com/net3/qio) 单核心异步运行时、`qio::chan` 有界通道、定长 `SlabPage` 对象池与批收发 / `UDP_SEGMENT` GSO 批量发包对接绑核工作线程。
+异步零拷贝驱动实现位于 [mpath-qio](https://atomgit.com/net3/mpath/tree/main/mpath-qio)，通过 [qio](https://atomgit.com/net3/qio) 单核心异步运行时、`qio::chan` 有界通道、定长 `SlabPage` 对象池与批收发 / `UDP_SEGMENT` GSO 批量发包对接绑核工作线程。
