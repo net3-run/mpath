@@ -1066,15 +1066,20 @@ fn push_move_cursor(
   *cur_x = tx;
 }
 
+#[derive(Clone, Copy, Default)]
+struct SgrClear {
+  attr: u16,
+  fg: bool,
+  bg: bool,
+  ul: bool,
+}
+
 fn append_sgr_params(
   out: &mut Vec<u8>,
   eff: (u32, u32, u32, u16),
   next: (u32, u32, u32, u16),
   reset_all: bool,
-  clear_selective: u16,
-  clear_fg: bool,
-  clear_bg: bool,
-  clear_ul: bool,
+  clear: SgrClear,
 ) {
   let (eff_fg, eff_bg, eff_ul_color, eff_attr) = eff;
   let (fg, bg, ul_color, new_attr) = next;
@@ -1091,7 +1096,7 @@ fn append_sgr_params(
     out.push(b'0');
   } else {
     let new_ul = attr::underline_style(new_attr);
-    if (clear_selective & (attr::BOLD | attr::DIM)) != 0
+    if (clear.attr & (attr::BOLD | attr::DIM)) != 0
       && (new_attr & (attr::BOLD | attr::DIM)) == 0
     {
       sep(out);
@@ -1104,7 +1109,7 @@ fn append_sgr_params(
       (attr::HIDDEN, b"28".as_slice()),
       (attr::STRIKE, b"29".as_slice()),
     ] {
-      if (clear_selective & flag) != 0 {
+      if (clear.attr & flag) != 0 {
         sep(out);
         out.extend_from_slice(code);
       }
@@ -1113,19 +1118,19 @@ fn append_sgr_params(
     // zeroes them), so decide from `clear_selective`; relying on `eff_ul` left the whole
     // sequence empty and turned it into a plain `\x1b[m`, which resets the colors that the
     // following cells still assume are active.
-    if (clear_selective & (attr::UNDERLINE | attr::UL_STYLE_MASK)) != 0 && new_ul == 0 {
+    if (clear.attr & (attr::UNDERLINE | attr::UL_STYLE_MASK)) != 0 && new_ul == 0 {
       sep(out);
       out.extend_from_slice(b"24");
     }
-    if clear_fg {
+    if clear.fg {
       sep(out);
       out.extend_from_slice(b"39");
     }
-    if clear_bg {
+    if clear.bg {
       sep(out);
       out.extend_from_slice(b"49");
     }
-    if clear_ul {
+    if clear.ul {
       sep(out);
       out.extend_from_slice(b"59");
     }
@@ -1251,13 +1256,19 @@ fn push_sgr(out: &mut Vec<u8>, cur: (u32, u32, u32, u16), next: (u32, u32, u32, 
     } else {
       (cur_fg, cur_bg, cur_ul_color, kept_attr)
     };
-    append_sgr_params(out, eff, next, must_reset, 0, false, false, false);
+    append_sgr_params(out, eff, next, must_reset, SgrClear::default());
     out.push(b'm');
     return;
   }
 
   let start = out.len();
-  append_sgr_params(out, (0, 0, 0, 0), next, true, 0, false, false, false);
+  append_sgr_params(
+    out,
+    (0, 0, 0, 0),
+    next,
+    true,
+    SgrClear::default(),
+  );
   let full_len = out.len() - start;
 
   let eff_sel = (
@@ -1272,10 +1283,12 @@ fn push_sgr(out: &mut Vec<u8>, cur: (u32, u32, u32, u16), next: (u32, u32, u32, 
     eff_sel,
     next,
     false,
-    clear_mask,
-    clear_fg,
-    clear_bg,
-    clear_ul,
+    SgrClear {
+      attr: clear_mask,
+      fg: clear_fg,
+      bg: clear_bg,
+      ul: clear_ul,
+    },
   );
   let sel_len = out.len() - sel_start;
 

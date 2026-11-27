@@ -1,10 +1,10 @@
-use std::{collections::VecDeque, mem, rc::Rc};
+use std::{collections::VecDeque, rc::Rc};
 
 use unicode_width::UnicodeWidthChar;
 
 use crate::{
   cell::{Cell, Row, attr, shared_blank_row},
-  grapheme::{is_extend_candidate, upgrades_width},
+  grapheme::{is_cluster_extend_parts, is_extend_candidate, upgrades_width},
   style::{STYLE_DEFAULT, Style, StyleTable},
 };
 
@@ -202,27 +202,19 @@ impl RowBuf {
     Rc::make_mut(&mut self.row_li[p])
   }
 
-  /// Takes the rows at logical `0..cnt`, which the caller is about to overwrite, as owned blank
-  /// rows that a later write can mutate in place.
-  ///
-  /// Only rows this buffer alone references can be taken (`Rc::strong_count == 1`); anything shared
-  /// is left alone and the caller falls back to the shared blank template.
-  fn take_owned_li(&mut self, cnt: usize, cols: u16, rev: u64, fallback: &Rc<Row>) -> Vec<Rc<Row>> {
-    let mut owned_li = Vec::with_capacity(cnt);
-    for logical in 0..cnt {
-      let p = self.phys(logical);
-      if Rc::strong_count(&self.row_li[p]) != 1 {
-        continue;
-      }
-      let taken = mem::replace(&mut self.row_li[p], Rc::clone(fallback));
-      if let Ok(mut owned) = Rc::try_unwrap(taken)
-        && owned.cell_li.len() == usize::from(cols)
-      {
-        owned.reset(Cell::BLANK, rev);
-        owned_li.push(Rc::new(owned));
-      }
+  /// Blanks the row now sitting at `logical`, mutating it in place when this buffer is its only
+  /// owner. A scrolled-out row is normally exclusive, so this avoids both the shared-template
+  /// clone (~3 KiB on first write) and the `Rc` allocation churn of unwrap/rewrap.
+  fn recycle_slot(&mut self, logical: usize, cols: u16, rev: u64, fallback: &Rc<Row>) {
+    let p = self.phys(logical);
+    if Rc::strong_count(&self.row_li[p]) == 1
+      && let Some(row) = Rc::get_mut(&mut self.row_li[p])
+      && row.cell_li.len() == usize::from(cols)
+    {
+      row.reset(Cell::BLANK, rev);
+      return;
     }
-    owned_li
+    self.row_li[p] = Rc::clone(fallback);
   }
 
   #[inline]
@@ -271,19 +263,16 @@ impl RowBuf {
       Rc::new(Row::filled(cols, fill, rev))
     };
     if top == 0 && bottom + 1 == n {
-      // The rows leaving the region are ours whenever nothing else holds them, so clearing one is
-      // far cheaper than cloning the shared blank template on the first write into a new blank row
-      // (a 200-column template clone is ~3 KiB per scrolled line).
-      let mut recycled_li = if fill.is_blank() {
-        self.take_owned_li(shift, cols, rev, &replacement)
-      } else {
-        Vec::new()
-      };
-      for logical in 0..shift {
-        let p = self.phys(logical);
-        self.row_li[p] = recycled_li.pop().unwrap_or_else(|| Rc::clone(&replacement));
-      }
       self.head = self.phys(shift);
+      // The rows that just scrolled out now occupy logical `n-shift..n`; reset them in place.
+      for logical in n - shift..n {
+        if fill.is_blank() {
+          self.recycle_slot(logical, cols, rev, &replacement);
+        } else {
+          let p = self.phys(logical);
+          self.row_li[p] = Rc::clone(&replacement);
+        }
+      }
       return;
     }
     for logical in top..=(bottom - shift) {
@@ -292,8 +281,12 @@ impl RowBuf {
       self.row_li[dst] = Rc::clone(&self.row_li[src]);
     }
     for logical in (bottom + 1 - shift)..=bottom {
-      let dst = self.phys(logical);
-      self.row_li[dst] = Rc::clone(&replacement);
+      if fill.is_blank() {
+        self.recycle_slot(logical, cols, rev, &replacement);
+      } else {
+        let dst = self.phys(logical);
+        self.row_li[dst] = Rc::clone(&replacement);
+      }
     }
   }
 
@@ -313,17 +306,14 @@ impl RowBuf {
       Rc::new(Row::filled(cols, fill, rev))
     };
     if top == 0 && bottom + 1 == n {
-      // Mirror of `scroll_up`: the rows pushed off the bottom are recycled into the rows blanked at
-      // the top so a later write does not have to clone the shared blank template.
       self.head = (self.head + n - shift) % n;
-      let mut recycled_li = if fill.is_blank() {
-        self.take_owned_li(shift, cols, rev, &replacement)
-      } else {
-        Vec::new()
-      };
       for logical in 0..shift {
-        let p = self.phys(logical);
-        self.row_li[p] = recycled_li.pop().unwrap_or_else(|| Rc::clone(&replacement));
+        if fill.is_blank() {
+          self.recycle_slot(logical, cols, rev, &replacement);
+        } else {
+          let p = self.phys(logical);
+          self.row_li[p] = Rc::clone(&replacement);
+        }
       }
       return;
     }
@@ -333,8 +323,12 @@ impl RowBuf {
       self.row_li[dst] = Rc::clone(&self.row_li[src]);
     }
     for logical in top..(top + shift) {
-      let dst = self.phys(logical);
-      self.row_li[dst] = Rc::clone(&replacement);
+      if fill.is_blank() {
+        self.recycle_slot(logical, cols, rev, &replacement);
+      } else {
+        let dst = self.phys(logical);
+        self.row_li[dst] = Rc::clone(&replacement);
+      }
     }
   }
 
@@ -995,7 +989,7 @@ impl Screen {
         return false;
       }
       let extra = row.gr_at(head as u16).unwrap_or("");
-      if !crate::grapheme::is_cluster_extend_parts(ch, cell.ch, extra) {
+      if !is_cluster_extend_parts(ch, cell.ch, extra) {
         return false;
       }
     }

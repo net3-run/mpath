@@ -1,6 +1,7 @@
 use std::{
   borrow::Cow,
   collections::VecDeque,
+  mem,
   time::{Duration, Instant},
 };
 
@@ -538,7 +539,7 @@ impl SspHost {
       && self.ack_diff_buf.len() <= self.diff_buf.len() + PROSPECTIVE_SLACK
     {
       old_num = self.acked_num;
-      std::mem::swap(&mut self.diff_buf, &mut self.ack_diff_buf);
+      mem::swap(&mut self.diff_buf, &mut self.ack_diff_buf);
     }
     let env_opt = if self.diff_buf.len() >= COMPRESS_MIN_BYTES {
       let eff_bw = if bw_bps == 0 {

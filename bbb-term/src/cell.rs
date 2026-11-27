@@ -393,17 +393,6 @@ impl Row {
     self.invalidate_fp();
   }
 
-  /// Rewrites one cell during a bulk text run without the per-cell grapheme bookkeeping.
-  ///
-  /// Callers clear the cluster slots for the written span in one pass (`clear_gr_range`).
-  #[inline]
-  pub fn set_cell_raw(&mut self, col: usize, cell: Cell) {
-    self.cell_li[col] = cell;
-    if !cell.is_blank() && col + 1 > usize::from(self.occ) {
-      self.occ = (col + 1) as u16;
-    }
-  }
-
   pub fn clear_gr_range(&mut self, start: usize, end: usize) {
     if self.extra.is_none() {
       return;

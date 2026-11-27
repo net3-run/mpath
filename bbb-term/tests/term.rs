@@ -1,11 +1,12 @@
 use std::{
+  mem::size_of,
   rc::Rc,
   time::{Duration, Instant},
 };
 
 use aok::{OK, Result};
 use bbb_term::{
-  Color, HostFrame, PredictMode, PredictionEngine, Screen, SspClient, SspHost, StatusBanner,
+  Cell, Color, HostFrame, PredictMode, PredictionEngine, Screen, SspClient, SspHost, StatusBanner,
   UserAction, UserEvent, UserMsg, VtParser, attr, decode_apply_diff, encode_diff_into,
   encode_diff_to_vec, render_ansi, shared_blank_row, term_mode,
 };
@@ -1219,7 +1220,7 @@ fn scroll_recycles_rows_instead_of_cloning_blank_template() -> Result<()> {
 
 #[test]
 fn cell_is_eight_bytes_and_styles_share_ids() -> Result<()> {
-  assert_eq!(std::mem::size_of::<bbb_term::Cell>(), 8);
+  assert_eq!(size_of::<Cell>(), 8);
   let mut parser = VtParser::new();
   let mut screen = Screen::new(12, 2);
   let mut reply = Vec::new();

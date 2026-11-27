@@ -1,6 +1,6 @@
 # Issue 035: `bbb-term` 8B `Cell`、2+ GiB/s SIMD 解析器、字素簇保真、无花屏极简 ANSI 与 SOTA SSP
 
-状态：进行中（§1 已完成，§2–§4 待做）
+状态：进行中（§1、§2 已完成；§3 部分完成；§4 部分完成）
 优先级：P0
 依赖：无
 正交修改范围：`bbb-term/`
@@ -144,6 +144,42 @@
   `bbb-term/src/bufencode.rs` 抽出共用的 grow-on-`BufferFull` 编码助手，SSP 与 diff 不再各写一份。
 - **帧间光标继承**：增量帧从上一帧停靠的 `prev.cursor` 起算，打字时不再先付一次 `CUP`/`CUB`。
 - **Resize 风暴合并**：拖拽窗口产生的连续 `SIGWINCH` 只保留最后一次绝对尺寸。
+
+### 已完成（本轮：§2 收尾、§3 兼容与热路径、§4 部分）
+
+- **8 字节 `Cell` + `StyleTable`**：`Cell { ch: char, attr: u16, style_id: u16 }`，编译期断言
+  `size_of::<Cell>() == 8`；前景/背景/下划线色按屏 intern，200×60 屏幕由 192 KiB 降到 96 KiB。
+  新增 `SGR 58/59` 下划线颜色，差分量与 ANSI 渲染都能往返；`Row::fp_cache` 改为 8 字节 `StdCell<u64>`。
+- **UAX #29 字素簇端到端**：`Row::extra` 为纯文本行保持 `None`；组合音标、VS16 升宽、肤色修饰、
+  `U+200D` ZWJ 家庭 Emoji、区域旗帜在解析、`encode_diff_into` / `decode_apply_diff`、`render_ansi`
+  全链路保真，单格上限 16 码点。DCH/ICH/擦除/resize 同步搬移或清理簇映射。
+- **VT500 补齐**：`ESC ( 0` / `ESC ) 0` / `SO` / `SI` DEC 制表符、`IRM` 插入模式、自定义制表位
+  (`HTS` / `TBC` / `CHT` / `CBT`)、`?5`、`?1007`、`?1048`、ANSI `DECRQM`、`OSC 10/11` 查询，
+  `XTVERSION` 改用 `CARGO_PKG_VERSION`。
+- **解析热路径**：`find_non_printable_ascii` 增加 `u8x16` 回退；`try_fast_csi` 对 `SGR 0/m`、`EL 0`、
+  `ED 2`、`CUP` 直接短路；带 SGR 的 ASCII 填充去掉逐字节空格判断。
+- **ANSI 更省字节**：相同字形长串使用 `REP (CSI n b)`。**SSP**：新增 Mosh 式 prospective resend，
+  当“已确认基线的差分”只比乐观差分大 256 B 以内时改用前者，单帧丢失不再等满 RTO。
+- **滚屏真零分配**：`RowBuf` 的 `take_owned_li`（临时 `Vec` + `Rc::try_unwrap` + `Rc::new`）换成
+  `recycle_slot`：滚出区域恰好就是滚屏后的空行槽位，直接在原槽位 `Rc::get_mut` + `reset`，
+  不再分配 `Vec`/`Rc`，也不再搬运行。整屏与局部滚动（`IL`/`DL`）都走这条路径。
+- 测试新增：8 B 断言与同风格共享 id、字素簇解析/差分/ANSI 往返、簇上限、DEC 制表符/SO-SI/IRM/
+  制表位/DECRQM/XTVERSION/OSC 查询、`REP` 重放、丢帧后的 prospective 恢复（共 29 项全绿）。
+
+**本轮实测（criterion `--quick`，主机 load average 33–43，并行编译 qio 使绝对值整体偏高，
+仅同机同轮比较有意义）**：`pure_ascii_200x60` 340 → 288 µs、`pure_cjk_200x60` 795 → 609 µs、
+`mixed_ansi_utf8_200x60` 973 → 843 µs（335 MiB/s）、持快照版本 972 → 716 µs、`diff_encode` 28.5 →
+24.8 µs、`diff_decode` 38.0 → 33.0 µs；滚屏零分配前后分别为一轮 −13%~−26%。这些数字距 2 GiB/s
+目标仍远，且受负载污染，不能作为验收依据。
+
+### 未完成（本轮未做）
+
+- §3 的编译期 4 KiB Paul Williams DFA 与 2 GiB/s 目标：本机 load average 长期 35–40（并行会话
+  编译 qio），criterion 计时被系统性抬高约 2 倍，无法给出可信的吞吐对比；当前仅完成上述
+  结构性优化，未做 DFA 表化重写。
+- §4 的 16 KiB 静态 Zstd 字典：`autozstd` / `mzstd` 均未暴露字典编解码 API，需要新增依赖并改帧格式。
+- §4 的预测器按行内插、`kill_epoch`、左侧样式继承与滞回关闭；以及全 crate 复数命名清理
+  （`cell_li` 等字段被 `bbb` 外部读取，需跨 crate 同步）。
 
 ### 附带修复
 
