@@ -56,7 +56,7 @@ fn next_sender_id() -> u32 {
 const fn mode_hdr_len(mode: ObfsMode) -> usize {
   match mode {
     ObfsMode::Ihash => OBFS_HDR_LEN,
-    ObfsMode::Aes128Gcm | ObfsMode::Aes256Gcm => OBFS_AEAD_HDR_LEN,
+    ObfsMode::Aes128Gcm | ObfsMode::Aes256Gcm | ObfsMode::Aegis128L => OBFS_AEAD_HDR_LEN,
   }
 }
 
@@ -70,6 +70,7 @@ fn bad_obfs_err() -> LinkError {
 enum AeadCipher {
   None,
   Aes128(Box<Aes128Gcm>),
+  Aegis128L,
   Aes256 {
     tx: Rc<Aes256Gcm>,
     rx: Rc<Aes256Gcm>,
@@ -174,6 +175,21 @@ where
       key,
       ObfsMode::Aes256Gcm,
       aead,
+      dir_client,
+      tx_ctr,
+      Some(ReplayTable::new()),
+    )
+  }
+
+  /// Wraps `inner` with single-pass AEGIS-128L (AES rounds only, no GHASH).
+  #[must_use]
+  pub fn new_aegis(inner: L, key: ObfsKey, dir_client: bool) -> Self {
+    let tx_ctr = u64::from(next_sender_id()) << SENDER_SEQ_BITS;
+    Self::build(
+      inner,
+      key,
+      ObfsMode::Aegis128L,
+      AeadCipher::Aegis128L,
       dir_client,
       tx_ctr,
       Some(ReplayTable::new()),
@@ -300,6 +316,10 @@ where
         .key
         .seal_aead256_in_place(tx, self.dir_client, ctr, buf, plain_len)
         .map_err(|_| bad_obfs_err()),
+      (ObfsMode::Aegis128L, AeadCipher::Aegis128L) => self
+        .key
+        .seal_aegis_in_place(self.dir_client, ctr, buf, plain_len)
+        .map_err(|_| bad_obfs_err()),
       _ => Err(bad_obfs_err()),
     }
   }
@@ -317,6 +337,7 @@ where
       (ObfsMode::Aes256Gcm, AeadCipher::Aes256 { rx, .. }) => {
         self.key.open_aead256_in_place(rx, pkt, guard).ok()
       }
+      (ObfsMode::Aegis128L, AeadCipher::Aegis128L) => self.key.open_aegis_in_place(pkt, guard).ok(),
       _ => None,
     }
   }

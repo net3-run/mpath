@@ -1,3 +1,4 @@
+use aegis::aegis128l::Aegis128L;
 use aes_gcm::{
   Aes128Gcm, Aes256Gcm,
   aead::{AeadInOut, KeyInit, Nonce, Tag},
@@ -36,7 +37,12 @@ pub enum ObfsMode {
   Aes128Gcm,
   /// Directional AES-256-GCM AEAD over payload with 16-byte header AAD (32B header).
   Aes256Gcm,
+  /// AEGIS-128L single-pass AEAD (AES rounds only, no GHASH) with 16-byte header AAD.
+  Aegis128L,
 }
+
+/// AEGIS-128L authentication tag width used on the wire.
+const AEGIS_TAG_BYTES: usize = 16;
 
 /// RFC 6479 2048-bit sliding anti-replay bitmap for monotonic `63`-bit counters.
 ///
@@ -284,6 +290,14 @@ const fn aead_nonce12(nonce_le: &[u8; 8]) -> [u8; 12] {
   ]
 }
 
+/// Expands the unique 8-byte wire counter into the 16-byte AEGIS nonce.
+#[inline]
+fn aegis_nonce16(nonce_le: &[u8; 8]) -> [u8; 16] {
+  let mut out = [0u8; 16];
+  out[..8].copy_from_slice(nonce_le);
+  out
+}
+
 /// Per-session obfuscation key derived from a 16-byte UUID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObfsKey {
@@ -470,6 +484,29 @@ impl ObfsKey {
     Ok(total)
   }
 
+  /// Single-pass AEGIS-128L seal in place over `buf[OBFS_AEAD_HDR_LEN..]`.
+  #[inline]
+  pub fn seal_aegis_in_place(
+    &self,
+    dir_client: bool,
+    ctr: u64,
+    buf: &mut [u8],
+    payload_len: usize,
+  ) -> Result<usize> {
+    let total = OBFS_AEAD_HDR_LEN
+      .checked_add(payload_len)
+      .ok_or(Error::BufferTooSmall)?;
+    if buf.len() < total {
+      return Err(Error::BufferTooSmall);
+    }
+    let (hdr, body) = buf[..total].split_at_mut(OBFS_AEAD_HDR_LEN);
+    let (_, nonce_le) = self.write_wire_prefix(dir_client, ctr, hdr);
+    let cipher = Aegis128L::<AEGIS_TAG_BYTES>::new(&self.uuid, &aegis_nonce16(&nonce_le));
+    let tag = cipher.encrypt_in_place(body, &hdr[..16]);
+    hdr[16..32].copy_from_slice(&tag);
+    Ok(total)
+  }
+
   /// Verifies session id + integrity tag and de-obfuscates `pkt` in place,
   /// returning the plaintext payload slice `&mut pkt[OBFS_HDR_LEN..]`.
   #[inline]
@@ -599,6 +636,33 @@ impl ObfsKey {
     let gcm_nonce = aead_nonce12(&nonce_le);
     cipher
       .decrypt_inout_detached((&gcm_nonce).into(), &hdr[..16], body.into(), (&tag).into())
+      .map_err(|_| Error::BadTag)?;
+    if let (Some(ctr), Some((_, replay))) = (ctr, guard) {
+      replay.commit(ctr);
+    }
+    Ok(body)
+  }
+
+  /// Verifies and decrypts an AEGIS-128L packet in place with multi-sender anti-replay.
+  #[inline]
+  pub(crate) fn open_aegis_in_place<'a, G: ReplayChecker>(
+    &self,
+    pkt: &'a mut [u8],
+    guard: Option<(bool, &mut G)>,
+  ) -> Result<&'a mut [u8]> {
+    let (nonce_le, nonce) =
+      self.verify_sid_and_dir(pkt, OBFS_AEAD_HDR_LEN, guard.as_ref().map(|(ec, _)| *ec))?;
+    let ctr = guard.as_ref().map(|(..)| self.parse_nonce(nonce).1);
+    if let (Some(ctr), Some((_, replay))) = (ctr, guard.as_ref())
+      && !replay.peek_fresh(ctr)
+    {
+      return Err(Error::Replay);
+    }
+    let (hdr, body) = pkt.split_at_mut(OBFS_AEAD_HDR_LEN);
+    let tag: [u8; AEGIS_TAG_BYTES] = hdr[16..32].try_into().map_err(|_| Error::Truncated)?;
+    let cipher = Aegis128L::<AEGIS_TAG_BYTES>::new(&self.uuid, &aegis_nonce16(&nonce_le));
+    cipher
+      .decrypt_in_place(body, &tag, &hdr[..16])
       .map_err(|_| Error::BadTag)?;
     if let (Some(ctr), Some((_, replay))) = (ctr, guard) {
       replay.commit(ctr);

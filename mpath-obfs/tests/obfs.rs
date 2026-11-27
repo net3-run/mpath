@@ -636,6 +636,42 @@ fn obfs_replay_window_and_direction_guard() -> Result<()> {
 }
 
 #[test]
+fn obfs_aegis_roundtrip_and_tamper() -> Result<()> {
+  let key = ObfsKey::from_uuid([0x55; 16]);
+  let cli = ObfsLink::new_aegis(RxSimLink::new(31040), key, true);
+  let srv = ObfsLink::new_aegis(RxSimLink::new(31041), key, false);
+  let payload = b"aegis single-pass payload";
+  let mut buf = HeadBuf::with_cap(128);
+  buf.reserve_head(cli.tx_headroom(), payload.len());
+  buf.as_mut_slice().copy_from_slice(payload);
+  cli.seal_tx_buf(&mut buf)?;
+  let dst = udp_loopback(31041);
+  let (sent, _) = block_ready(cli.send_prepared_to(&dst, buf));
+  assert_eq!(sent?, payload.len());
+
+  let wire = cli.inner().tx_q.borrow_mut().pop_front().expect("tx");
+  let mut tampered = wire.clone();
+  tampered[OBFS_AEAD_HDR_LEN] ^= 0x01;
+  {
+    let mut q = srv.inner().rx_meta_q.borrow_mut();
+    let meta = RxMeta {
+      len: wire.len(),
+      src: udp_loopback(31040),
+      gso_seg: 0,
+      ecn: 0,
+    };
+    q.push_back((wire, meta));
+    q.push_back((tampered, meta));
+  }
+  let (ok, out) = block_ready(srv.recv_meta_from(HeadBuf::with_cap(128)));
+  assert_eq!(ok?.len, payload.len());
+  assert_eq!(out.as_slice(), payload);
+  let (bad, _) = block_ready(srv.recv_meta_from(HeadBuf::with_cap(128)));
+  assert!(bad.is_err(), "tampered AEGIS payload must be rejected");
+  OK
+}
+
+#[test]
 fn obfs_nonce_exhaustion_is_reported() -> Result<()> {
   let key = ObfsKey::from_uuid([0x77; 16]);
   let cli = ObfsLink::new_aead(RxSimLink::new(31030), key, true).with_tx_ctr(SENDER_SEQ_MASK);
