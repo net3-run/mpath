@@ -14,7 +14,7 @@ pub use client::run_client_conn;
 use mpath_cc::CongestionMode;
 use mpath_core::MpConfig;
 use mpath_link::{AsyncLink, LinkAddr};
-use mpath_qio::{QioMpConn, QioMpListener, QioUdpLink, SlabPage};
+use mpath_qio::{QioMpConn, QioUdpLink, SlabPage};
 pub use session::SubscriptionSession;
 
 use crate::{
@@ -24,6 +24,7 @@ use crate::{
   model::{Path as WillowPath, PayloadDigest},
   pipeline::build_io_runtime,
   proto::{ConflictPolicy, SyncMode, SyncPathRule},
+  security::{SecureLink, SessionKey},
 };
 
 /// Default concurrent UDP ports (balanced for ECMP diversity, ISP policer
@@ -66,6 +67,8 @@ pub struct SyncConfig {
   pub watch_debounce_ms: u64,
   pub io_timeout: Duration,
   pub stall_timeout: Duration,
+  /// Directional AEAD key material for non-SSH transports.
+  pub session_key: Option<SessionKey>,
 }
 
 impl SyncConfig {
@@ -97,6 +100,7 @@ impl SyncConfig {
       watch_debounce_ms: 100,
       io_timeout: Duration::from_secs(30),
       stall_timeout: Duration::from_secs(DEFAULT_STALL_TIMEOUT_SECS),
+      session_key: None,
     }
   }
 }
@@ -149,11 +153,9 @@ pub(crate) fn active_port_cnt<L: AsyncLink<SlabPage> + 'static>(conn: &QioMpConn
 pub async fn bind_listener(
   listen_addr: SocketAddr,
   cfg: &SyncConfig,
-) -> Result<QioMpConn<QioUdpLink>> {
-  let conn = QioMpListener::plan(listen_addr, cfg.port_cnt.max(1), cfg.mp.clone())
-    .accept()
-    .await?;
-  Ok(conn)
+) -> Result<QioMpConn<SecureLink>> {
+  let link_li = QioUdpLink::bind_pool(listen_addr, cfg.port_cnt.max(1))?;
+  wrap_server_links(link_li, cfg)
 }
 
 /// Binds a multi-port multipath listener on exact local addresses (preserving
@@ -161,11 +163,18 @@ pub async fn bind_listener(
 pub async fn bind_listener_addr_li(
   addr_li: &[SocketAddr],
   cfg: &SyncConfig,
-) -> Result<QioMpConn<QioUdpLink>> {
-  let conn = QioMpListener::plan_addr_li(addr_li.to_vec(), cfg.mp.clone())
-    .accept()
-    .await?;
-  Ok(conn)
+) -> Result<QioMpConn<SecureLink>> {
+  let link_li = QioUdpLink::bind_addr_li(addr_li)?;
+  wrap_server_links(link_li, cfg)
+}
+
+fn wrap_server_links(link_li: Vec<QioUdpLink>, cfg: &SyncConfig) -> Result<QioMpConn<SecureLink>> {
+  let key = SessionKey::resolve(&cfg.session_key);
+  let secure_li = link_li
+    .into_iter()
+    .map(|link| key.wrap_udp(link, false))
+    .collect();
+  Ok(QioMpConn::listen(secure_li, cfg.mp.clone())?)
 }
 
 /// Serves one sync session on a pre-bound or accepted `QioMpConn`.
@@ -232,7 +241,12 @@ async fn run_client_mode<A: SyncAuth + 'static>(
     SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
   };
   let link_li = QioUdpLink::bind_pool(bind_addr, cfg.port_cnt.max(1))?;
-  let conn = QioMpConn::connect(link_li, peer_addr_li, cfg.mp.clone())?;
+  let key = SessionKey::resolve(&cfg.session_key);
+  let secure_li = link_li
+    .into_iter()
+    .map(|link| key.wrap_udp(link, true))
+    .collect();
+  let conn = QioMpConn::connect(secure_li, peer_addr_li, cfg.mp.clone())?;
   client::run_client_conn(conn, cfg, auth).await
 }
 

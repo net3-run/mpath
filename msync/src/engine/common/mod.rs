@@ -6,6 +6,7 @@ pub(crate) mod tx_sched;
 
 use std::{
   cell::Cell,
+  fs::remove_file,
   path::{Path as FsPath, PathBuf},
   rc::Rc,
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -186,6 +187,29 @@ pub struct ActiveFileDownload {
   pub last_rx_at: Instant,
   pub last_retry_at: Option<Instant>,
   pub retry_cnt: u8,
+  /// Removes the staging part if the download is dropped before finalization.
+  pub _part_guard: PartGuard,
+}
+
+/// Best-effort cleanup for an abandoned `.msync.part.*` staging file.
+#[derive(Debug)]
+pub struct PartGuard {
+  path: PathBuf,
+}
+
+impl PartGuard {
+  #[must_use]
+  pub fn new(path: PathBuf) -> Self {
+    Self { path }
+  }
+}
+
+impl Drop for PartGuard {
+  fn drop(&mut self) {
+    if !self.path.as_os_str().is_empty() {
+      let _ = remove_file(&self.path);
+    }
+  }
 }
 
 /// Early large-file data chunk buffered before its download state opens.

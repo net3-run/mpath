@@ -21,7 +21,7 @@ use crate::{
   catalog::{CatalogEntry, SyncCatalog},
   chunk::{ChunkCache, DeltaPlan, FileChunkIndex, chunk_offset_li, rc_chunk_li},
   engine::common::{
-    ActiveFileDownload, DownloadChunks, EarlyDataFrame, TransferCounter, UploadPacer,
+    ActiveFileDownload, DownloadChunks, EarlyDataFrame, PartGuard, TransferCounter, UploadPacer,
     load_local_state, now_ns, random_nonce, save_local_state,
   },
   ignore::{IgnoreConfig, IgnoreFilter, ScanStreamMsg, ScannedFile},
@@ -73,6 +73,8 @@ pub struct TransferCtx {
   pub active_dl_map: HashMap<u32, ActiveFileDownload>,
   pub early_data_map: HashMap<u32, Vec<EarlyDataFrame>>,
   pub early_data_bytes: usize,
+  /// Total buffered early frames (bounds zero-byte frame floods).
+  pub early_data_frame_cnt: usize,
   pub remote_meta_map: HashMap<WillowPath, CatalogEntry>,
   local_id_to_path: HashMap<u32, WillowPath>,
   path_to_local_id: HashMap<WillowPath, u32>,
@@ -102,6 +104,7 @@ impl TransferCtx {
       active_dl_map: HashMap::new(),
       early_data_map: HashMap::new(),
       early_data_bytes: 0,
+      early_data_frame_cnt: 0,
       remote_meta_map: HashMap::new(),
       local_id_to_path: HashMap::new(),
       path_to_local_id: HashMap::new(),
@@ -574,6 +577,7 @@ impl TransferCtx {
     Ok(Some(ActiveFileDownload {
       willow_path: remote.lengthy.entry.path.clone(),
       rel_path,
+      _part_guard: PartGuard::new(part_path.clone()),
       target_path,
       part_path,
       part_file,
@@ -617,6 +621,7 @@ impl TransferCtx {
     Ok(ActiveFileDownload {
       willow_path: remote.lengthy.entry.path.clone(),
       rel_path,
+      _part_guard: PartGuard::new(part_path.clone()),
       target_path,
       part_path,
       part_file,

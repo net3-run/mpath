@@ -8,7 +8,7 @@ use bytes::Bytes;
 pub(crate) use handler::insert_metadata_placeholder;
 use ihash::{HashMap, HashSet};
 use mpath_core::StreamClass;
-use mpath_qio::{QioMpConn, QioUdpLink};
+use mpath_qio::QioMpConn;
 
 use crate::{
   Error, Result,
@@ -23,12 +23,13 @@ use crate::{
   model::{LengthyEntry, Path as WillowPath, SubspaceId},
   pipeline::{async_remove_optional, async_write_atomic, is_valid_sync_rel},
   proto::{ChunkSelection, SyncFrame},
+  security::SecureLink,
   space::{SyncScope, rel_to_fs_path},
 };
 
 /// Long-lived Willow25 metadata-first subscription & seeding session.
 pub struct SubscriptionSession<A: SyncAuth + 'static> {
-  pub(crate) conn: QioMpConn<QioUdpLink>,
+  pub(crate) conn: QioMpConn<SecureLink>,
   pub(crate) ctx: TransferCtx,
   pub(crate) cfg: SyncConfig,
   pub(crate) auth: A,

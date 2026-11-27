@@ -193,6 +193,7 @@ fn default_common() -> CommonOpt {
     secret: Some("e2e-test-secret".to_owned()),
     secret_ro: false,
     secret_file: None,
+    insecure_dev_secret: false,
     json: false,
   }
 }

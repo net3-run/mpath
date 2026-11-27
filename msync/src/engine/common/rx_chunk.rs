@@ -16,6 +16,8 @@ use crate::{
 };
 
 const MAX_EARLY_DATA_BYTES: usize = MAX_EAGER_PUSH_BYTES;
+/// Upper bound on buffered early frames (a 0-byte frame flood must not OOM).
+const MAX_EARLY_FRAME_CNT: usize = 4096;
 
 impl TransferCtx {
   async fn submit_active_frame(
@@ -87,6 +89,7 @@ impl TransferCtx {
   /// Discards any buffered early `DataFrame`s for `file_id`.
   pub fn discard_early_data(&mut self, file_id: u32) {
     if let Some(frame_li) = self.early_data_map.remove(&file_id) {
+      self.early_data_frame_cnt = self.early_data_frame_cnt.saturating_sub(frame_li.len());
       for frame in frame_li {
         self.early_data_bytes = self.early_data_bytes.saturating_sub(frame.payload.len());
       }
@@ -126,7 +129,10 @@ impl TransferCtx {
           return Ok(None);
         }
       }
-      if self.early_data_bytes.saturating_add(frame.payload.len()) <= MAX_EARLY_DATA_BYTES {
+      if self.early_data_frame_cnt < MAX_EARLY_FRAME_CNT
+        && self.early_data_bytes.saturating_add(frame.payload.len()) <= MAX_EARLY_DATA_BYTES
+      {
+        self.early_data_frame_cnt += 1;
         self.early_data_bytes = self.early_data_bytes.saturating_add(frame.payload.len());
         self.early_data_map.entry(file_id).or_default().push(frame);
       }
@@ -145,8 +151,12 @@ impl TransferCtx {
     let Some(frame_li) = self.early_data_map.remove(&file_id) else {
       return Ok(());
     };
+    self.early_data_frame_cnt = self.early_data_frame_cnt.saturating_sub(frame_li.len());
+    // Deduct all queued bytes up front so an early return cannot leak the
+    // accounting and permanently reject later early frames.
+    let queued_bytes: usize = frame_li.iter().map(|frame| frame.payload.len()).sum();
+    self.early_data_bytes = self.early_data_bytes.saturating_sub(queued_bytes);
     for frame in frame_li {
-      self.early_data_bytes = self.early_data_bytes.saturating_sub(frame.payload.len());
       if let Some(job_id) = self.submit_active_frame(file_id, frame).await? {
         decompress_inflight.insert(job_id);
         if decompress_inflight.len() >= MAX_RX_PIPELINE {

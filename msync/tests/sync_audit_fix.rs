@@ -17,12 +17,12 @@ use mpath_qio::{QioMpConn, QioUdpLink};
 use msync::{
   AreaSlice, CatalogEntry, ChunkMeta, ChunkSelection, Compressor, ComputeOutput, ComputePool,
   ComputeTask, ConflictPolicy, Entry, Error, LengthyEntry, PROTO_VERSION, Path as WillowPath,
-  PayloadDigest, ReconciliationIndex, ReconciliationRange, SeedPolicy, StandaloneSecretAuth,
-  StreamFrameMux, SubspaceId, Summary, SyncAuth, SyncCatalog, SyncConfig, SyncEntryMeta, SyncFrame,
-  SyncMode, SyncStats, Timestamp, adaptive_chunk_spec, bind_listener, chunk_bytes,
-  chunk_file_streaming, chunk_file_with_avg, chunk_offset_li, decode_chunk_list, empty_chunk_li,
-  encode_chunk_list, encode_manifest_list, encode_wire_frame, hash_file_blake3, payload_root,
-  run_bidi_sync, run_pull, run_push, serve_conn,
+  PayloadDigest, ReconciliationIndex, ReconciliationRange, SeedPolicy, SessionKey,
+  StandaloneSecretAuth, StreamFrameMux, SubspaceId, Summary, SyncAuth, SyncCatalog, SyncConfig,
+  SyncEntryMeta, SyncFrame, SyncMode, SyncStats, Timestamp, adaptive_chunk_spec, bind_listener,
+  chunk_bytes, chunk_file_streaming, chunk_file_with_avg, chunk_offset_li, decode_chunk_list,
+  empty_chunk_li, encode_chunk_list, encode_manifest_list, encode_wire_frame, hash_file_blake3,
+  payload_root, run_bidi_sync, run_pull, run_push, serve_conn,
 };
 use qio::{Runtime, fs::set_time, spawn_local};
 
@@ -265,7 +265,12 @@ fn duplicate_and_ooo_data_frames_avoid_digest_mismatch() -> Void {
 
     let cli_auth = StandaloneSecretAuth::with_node_seed(b"ooo-secret", b"cli");
     let link_li = QioUdpLink::bind_pool(loopback_addr(), 4)?;
-    let conn = QioMpConn::connect(link_li, peer_addrs, MpConfig::default())?;
+    let key = SessionKey::dev();
+    let secure_li = link_li
+      .into_iter()
+      .map(|link| key.wrap_udp(link, true))
+      .collect();
+    let conn = QioMpConn::connect(secure_li, peer_addrs, MpConfig::default())?;
     conn.wait_established(Duration::from_secs(10)).await?;
     let handle = conn.handle();
     let ctrl_tx = handle.open_stream(StreamClass::Control, true).await?;
@@ -810,7 +815,7 @@ fn bootstrap_over_ctl_transfers_over_aead256() -> Void {
 }
 
 #[test]
-fn flat_path_ordering_and_rbsr_treap_matches_linear_scan() -> Void {
+fn flat_path_ordering_and_rbsr_matches_linear_scan() -> Void {
   use std::num::NonZeroU8;
 
   // Component-wise ordering keeps directory children before sibling names containing `-` or `.`.
@@ -864,7 +869,7 @@ fn flat_path_ordering_and_rbsr_treap_matches_linear_scan() -> Void {
     .collect();
   assert_eq!(prefixed, vec![p_a, p_az]);
 
-  // 2,000-entry insert/update/remove stress comparing OrderTreap summaries & splits vs linear folding.
+  // 2,000-entry insert/update/remove stress comparing flat catalog summaries and splits vs linear folding.
   let mut tree = SyncCatalog::new();
   let base_ts = 1_700_000_000_000u64;
   for idx in 0..2_000u64 {
@@ -1546,7 +1551,12 @@ fn eager_sent_drop_recovers_via_retry_chunk_need() -> Void {
 
     let cli_auth_b = StandaloneSecretAuth::with_node_seed(b"retry-b-secret", b"cli");
     let link_li = QioUdpLink::bind_pool(loopback_addr(), 4)?;
-    let conn = QioMpConn::connect(link_li, peer_addrs_b, MpConfig::default())?;
+    let key = SessionKey::dev();
+    let secure_li = link_li
+      .into_iter()
+      .map(|link| key.wrap_udp(link, true))
+      .collect();
+    let conn = QioMpConn::connect(secure_li, peer_addrs_b, MpConfig::default())?;
     conn.wait_established(Duration::from_secs(10)).await?;
     let handle = conn.handle();
     let ctrl_tx = handle.open_stream(StreamClass::Control, true).await?;
@@ -1784,4 +1794,14 @@ fn bidi_full_duplex_and_pack_need_batched_small_files() -> Void {
     assert_eq!(fs::read(&cli_conflict_path)?, b"client-newer-conflict");
     OK
   })
+}
+
+#[test]
+fn secret_material_is_redacted_from_debug() {
+  let auth = StandaloneSecretAuth::with_node_seed(b"debug-secret", b"debug-node");
+  let text = format!("{auth:?}");
+  assert!(text.contains("[REDACTED]"), "auth debug: {text}");
+  assert!(!text.contains("debug-secret"));
+  let key = SessionKey::dev();
+  assert_eq!(format!("{key:?}"), "SessionKey([REDACTED])");
 }

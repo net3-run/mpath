@@ -16,7 +16,7 @@ pub(crate) use transfer::{decompress_manifest, map_remote_error, transfer_io_tim
 use crate::{
   Error, Result,
   auth::SyncAuth,
-  catalog::CatalogEntry,
+  catalog::{CatalogEntry, SyncCatalog},
   engine::{
     SyncConfig, SyncStats,
     common::{ProgressHandle, TransferCtx},
@@ -133,12 +133,14 @@ pub async fn run_client_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
   } else {
     HashSet::new()
   };
+  let mut entry_li = Vec::with_capacity(indexed_li.len());
   for item in indexed_li {
     if collect_seen {
       seen_rel.insert(item.rel_path);
     }
-    ctx.catalog.put(item.entry);
+    entry_li.push(item.entry);
   }
+  ctx.catalog = SyncCatalog::from_entry_li(entry_li);
   if collect_seen {
     ctx.run_baseline_delete(
       &ignore_filter,

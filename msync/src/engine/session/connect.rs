@@ -12,6 +12,7 @@ use mpath_qio::{QioMpConn, QioUdpLink};
 use crate::{
   Error, Result,
   auth::SyncAuth,
+  catalog::SyncCatalog,
   engine::{
     SyncConfig,
     client::{decompress_manifest, map_remote_error},
@@ -22,6 +23,7 @@ use crate::{
   model::{AreaSlice, Path as WillowPath},
   pipeline::ComputePool,
   proto::{PROTO_VERSION, SyncFrame, SyncMode},
+  security::SessionKey,
   space::SyncScope,
 };
 
@@ -39,7 +41,12 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
       SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
     };
     let link_li = QioUdpLink::bind_pool(bind_addr, cfg.port_cnt.max(1))?;
-    let conn = QioMpConn::connect(link_li, peer_addr_li, cfg.mp.clone())?;
+    let key = SessionKey::resolve(&cfg.session_key);
+    let secure_li = link_li
+      .into_iter()
+      .map(|link| key.wrap_udp(link, true))
+      .collect();
+    let conn = QioMpConn::connect(secure_li, peer_addr_li, cfg.mp.clone())?;
     let started = Instant::now();
     let pool = ComputePool::with_policy(
       cfg.pin_cpu,
@@ -67,9 +74,8 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
       .scan_local_tree(ignore_cfg, cfg.subdir.clone(), local_subspace)
       .await?;
 
-    for item in indexed_li {
-      ctx.catalog.put(item.entry);
-    }
+    ctx.catalog =
+      SyncCatalog::from_entry_li(indexed_li.into_iter().map(|item| item.entry).collect());
 
     let scope_prefix = cfg.subdir.clone().unwrap_or_else(WillowPath::root);
     let scope = SyncScope::for_prefix(scope_prefix.clone(), None);
