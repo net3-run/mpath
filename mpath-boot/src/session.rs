@@ -395,11 +395,14 @@ pub async fn run_mux_sym_server_punch(
   ) else {
     return;
   };
-  const SYM_PROBE_CTR_BASE: u64 = 1u64 << 60;
+  // Start probe traffic halfway through its 40-bit sequence space. Each probe
+  // link keeps its own random sender id, so the base only separates probe
+  // counters from session counters on the same sender.
+  const SYM_PROBE_SEQ_BASE: u64 = 1u64 << 39;
   let carrier = ObfsCarrier::server(key);
   let mut wrapped_li: Vec<ObfsLink<QioLink, SlabPage>> = udp_li
     .into_iter()
-    .map(|l| carrier.wrap_udp(l).with_tx_ctr(SYM_PROBE_CTR_BASE))
+    .map(|l| carrier.wrap_udp(l).with_tx_ctr(SYM_PROBE_SEQ_BASE))
     .collect();
   let host = carrier.make_host();
   let signal = NoopSignal;

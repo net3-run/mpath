@@ -42,31 +42,7 @@ pub fn encode_varint(w: &mut Writer<'_>, v: u64) -> Result<()> {
 /// Decode an RFC 9000 2-bit VarInt from `r`.
 #[inline]
 pub fn decode_varint(r: &mut Reader<'_>) -> Result<u64> {
-  let first = r.u8()?;
-  let prefix = first >> 6;
-  let head = u64::from(first & 0x3F);
-  match prefix {
-    0 => Ok(head),
-    1 => {
-      let b1 = u64::from(r.u8()?);
-      Ok((head << 8) | b1)
-    }
-    2 => {
-      let buf = r.array::<3>()?;
-      Ok((head << 24) | (u64::from(buf[0]) << 16) | (u64::from(buf[1]) << 8) | u64::from(buf[2]))
-    }
-    _ => {
-      let buf = r.array::<7>()?;
-      Ok(
-        (head << 56)
-          | (u64::from(buf[0]) << 48)
-          | (u64::from(buf[1]) << 40)
-          | (u64::from(buf[2]) << 32)
-          | (u64::from(buf[3]) << 24)
-          | (u64::from(buf[4]) << 16)
-          | (u64::from(buf[5]) << 8)
-          | u64::from(buf[6]),
-      )
-    }
-  }
+  let (value, len) = mpath_codec::varint::decode_quic(r.rest())?;
+  r.skip(len)?;
+  Ok(value)
 }

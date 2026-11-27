@@ -183,8 +183,10 @@ impl<'a> Writer<'a> {
   fn fill_at(&mut self, at: usize, bytes: &[u8]) -> Result<()> {
     let end = at.checked_add(bytes.len()).ok_or(Error::BufferFull)?;
     let slot = self.buf.get_mut(at..end).ok_or(Error::BufferFull)?;
-    for (dst, &byte) in slot.iter_mut().zip(bytes) {
-      dst.write(byte);
+    // SAFETY: `slot` and `bytes` have the same length and cannot overlap
+    // (`slot` borrows `self.buf` mutably while `bytes` is a caller slice).
+    unsafe {
+      ptr::copy_nonoverlapping(bytes.as_ptr(), slot.as_mut_ptr().cast::<u8>(), bytes.len());
     }
     Ok(())
   }

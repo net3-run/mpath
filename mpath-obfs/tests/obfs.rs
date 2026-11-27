@@ -16,6 +16,7 @@ use mpath_link::{
 };
 use mpath_obfs::{
   Error as ObfsError, OBFS_AEAD_HDR_LEN, OBFS_HDR_LEN, ObfsKey, ObfsLink, ReplayWindow,
+  SENDER_SEQ_MASK,
 };
 
 fn block_ready<F: Future>(fut: F) -> F::Output {
@@ -565,12 +566,22 @@ fn obfs_replay_window_and_direction_guard() -> Result<()> {
   assert!(rw.check_and_accept(3));
   assert!(!rw.check_and_accept(3));
   assert!(rw.check_and_accept(64));
-  // Window [1..=64]: 0 is now outside the 64-bit window.
+  // 0 was accepted before, so it stays marked inside the widened window.
   assert!(!rw.check_and_accept(0));
   assert!(rw.check_and_accept(1));
   assert!(rw.check_and_accept(200));
-  assert!(!rw.check_and_accept(136));
+  // 136 and 137 sit 64 and 63 behind the newest counter: inside 2048 bits.
+  assert!(rw.check_and_accept(136));
   assert!(rw.check_and_accept(137));
+  // A 512-packet reorder burst is absorbed without dropping any packet.
+  let mut wide = ReplayWindow::new();
+  assert!(wide.check_and_accept(5000));
+  for ctr in (4489..5000).rev() {
+    assert!(wide.check_and_accept(ctr), "reordered counter {ctr}");
+  }
+  // Everything outside the 2048-bit window is stale.
+  assert!(!wide.peek_fresh(5000 - 2048));
+  assert!(!wide.check_and_accept(5000 - 2048));
 
   let key = ObfsKey::from_uuid([0x88; 16]);
   let cli = ObfsLink::new(RxSimLink::new(31010), key, true);
@@ -621,6 +632,20 @@ fn obfs_replay_window_and_direction_guard() -> Result<()> {
 
   let (r3, _) = block_ready(srv.recv_meta_from(HeadBuf::with_cap(128)));
   assert!(r3.is_err(), "same-direction packet must be rejected");
+  OK
+}
+
+#[test]
+fn obfs_nonce_exhaustion_is_reported() -> Result<()> {
+  let key = ObfsKey::from_uuid([0x77; 16]);
+  let cli = ObfsLink::new_aead(RxSimLink::new(31030), key, true).with_tx_ctr(SENDER_SEQ_MASK);
+  let mut buf = HeadBuf::with_cap(64);
+  buf.reserve_head(cli.tx_headroom(), 4);
+  buf.as_mut_slice()[..4].copy_from_slice(b"ping");
+  assert!(matches!(
+    cli.seal_tx_buf(&mut buf),
+    Err(Error::NonceExhausted)
+  ));
   OK
 }
 

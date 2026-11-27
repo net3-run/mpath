@@ -1370,6 +1370,7 @@ dependencies = [
  "aok",
  "criterion",
  "ctor",
+ "getrandom 0.4.3",
  "ihash",
  "log_init",
  "mpath-link",

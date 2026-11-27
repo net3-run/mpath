@@ -2,8 +2,7 @@ use std::{io::Error as IoError, result::Result as StdResult};
 
 use mpath_doh::DohError;
 use mpath_nat::Error as NatError;
-use qio::IoError as QioIoError;
-use qio::tcp::TcpError as QioTcpError;
+use qio::{IoError as QioIoError, tcp::TcpError as QioTcpError};
 use thiserror::Error;
 
 /// Crate-local error type for public IP discovery, BT DHT probing, and OS network monitoring.

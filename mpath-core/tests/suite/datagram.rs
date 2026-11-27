@@ -75,7 +75,9 @@ fn datagram_unreliable_skip_and_idle_zero() -> Result<()> {
       .next_timer(start)
       .is_none_or(|t| t >= start + Duration::from_secs(60)),
     "unexpected immediate timer: {:?}",
-    cli.next_timer(start).map(|t| t.saturating_duration_since(start))
+    cli
+      .next_timer(start)
+      .map(|t| t.saturating_duration_since(start))
   );
   assert_eq!(cli.last_recv_at(), start);
 
@@ -166,7 +168,9 @@ fn lane_keepalive_schedules_and_emits() -> Result<()> {
   };
   let (mut cli, _srv) = handshake_pair(cfg.clone(), cfg, start)?;
 
-  let due = cli.next_timer(start).expect("keepalive must schedule a wake");
+  let due = cli
+    .next_timer(start)
+    .expect("keepalive must schedule a wake");
   assert!(
     due <= start + Duration::from_secs(1),
     "keepalive wake is too late: {:?}",
