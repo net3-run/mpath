@@ -1,6 +1,5 @@
 use std::num::NonZeroU8;
 
-use ihash::HashMap;
 use log::debug;
 use mpath_core::StreamClass;
 use mpath_link::AsyncLink;
@@ -11,7 +10,7 @@ use crate::{
   auth::{AuthSession, SeedPolicy, SyncAuth},
   catalog::CatalogEntry,
   chunk::SMALL_FILE_MAX,
-  engine::common::{TransferCtx, stream_for_class},
+  engine::common::{PooledTxReq, TransferCtx, TxScheduler, stream_for_class},
   model::{AreaSlice, PayloadDigest, Summary},
   proto::{ChunkSelection, SyncFrame},
 };
@@ -208,11 +207,36 @@ pub(crate) async fn handle_get_sig<L: AsyncLink<SlabPage> + 'static, A: SyncAuth
     .await
 }
 
+pub(crate) async fn handle_pack_need<L: AsyncLink<SlabPage> + 'static, A: SyncAuth>(
+  ctx: &mut TransferCtx,
+  peer: &ServerPeer<'_, L, A>,
+  seed_policy: SeedPolicy,
+  stream_class: StreamClass,
+  item_li: Vec<(u32, PayloadDigest)>,
+  small_need_li: &mut Vec<(StreamClass, CatalogEntry)>,
+) -> Result<()> {
+  for (file_id, expected_root) in item_li {
+    let Some(entry) =
+      lookup_authorized_entry(ctx, peer, seed_policy, file_id, expected_root).await?
+    else {
+      return Ok(());
+    };
+    if entry.lengthy.entry.payload_len as usize <= SMALL_FILE_MAX {
+      ctx.baseline.set(
+        entry.lengthy.entry.path.as_rel().to_owned(),
+        entry.lengthy.entry.payload_digest,
+      );
+      small_need_li.push((stream_class, entry));
+    }
+  }
+  Ok(())
+}
+
 pub(crate) async fn handle_chunk_need<L: AsyncLink<SlabPage> + 'static, A: SyncAuth>(
   ctx: &mut TransferCtx,
   peer: &ServerPeer<'_, L, A>,
   seed_policy: SeedPolicy,
-  req_stream_map: &mut HashMap<u32, u32>,
+  tx_sched: &mut TxScheduler,
   small_need_li: &mut Vec<(StreamClass, CatalogEntry)>,
   req: ChunkNeedReq,
 ) -> Result<bool> {
@@ -228,7 +252,6 @@ pub(crate) async fn handle_chunk_need<L: AsyncLink<SlabPage> + 'static, A: SyncA
   else {
     return Ok(false);
   };
-  let handle = peer.conn.handle();
   let rel = entry.lengthy.entry.path.as_rel();
   if entry.lengthy.entry.payload_len as usize <= SMALL_FILE_MAX {
     ctx
@@ -240,21 +263,17 @@ pub(crate) async fn handle_chunk_need<L: AsyncLink<SlabPage> + 'static, A: SyncA
   ctx
     .baseline
     .set(rel.to_owned(), entry.lengthy.entry.payload_digest);
-  let out_stream = match req_stream_map.get(&req_id) {
-    Some(&s) => s,
-    None => {
-      let s = handle.open_stream(stream_class, false).await?;
-      req_stream_map.insert(req_id, s);
-      s
-    }
-  };
   let mut index_li = selection.to_index_li();
   if index_li.is_empty() && !entry.chunk_li.is_empty() {
     index_li = (0..u32::try_from(entry.chunk_li.len()).unwrap_or(u32::MAX)).collect();
   }
-  ctx
-    .stream_file_chunk_li(peer.conn, out_stream, req_id, file_id, &entry, &index_li)
-    .await?;
+  tx_sched.enqueue_pooled(PooledTxReq {
+    req_id,
+    file_id,
+    stream_class,
+    entry,
+    index_li,
+  });
   Ok(false)
 }
 
@@ -280,14 +299,12 @@ async fn send_slice_manifest<L: AsyncLink<SlabPage> + 'static, A: SyncAuth>(
     .await
 }
 
-pub(crate) async fn flush_small_need<L: AsyncLink<SlabPage> + 'static>(
-  ctx: &mut TransferCtx,
-  conn: &QioMpConn<L>,
+pub(crate) fn queue_small_need(
+  tx_sched: &mut TxScheduler,
   high_tx: u32,
   smooth_tx: u32,
   small_need_li: Vec<(StreamClass, CatalogEntry)>,
-  next_batch_id: &mut u32,
-) -> Result<()> {
+) {
   let mut high_li = Vec::new();
   let mut smooth_li = Vec::new();
   for (class, entry) in small_need_li {
@@ -298,20 +315,11 @@ pub(crate) async fn flush_small_need<L: AsyncLink<SlabPage> + 'static>(
     }
   }
   if !high_li.is_empty() {
-    let start_id = *next_batch_id;
-    *next_batch_id = next_batch_id.wrapping_add(16);
     let stream = stream_for_class(high_tx, smooth_tx, StreamClass::Highspeed);
-    ctx
-      .stream_small_pack_batch_li(conn, stream, &high_li, start_id)
-      .await?;
+    tx_sched.enqueue_small_li(stream, &high_li);
   }
   if !smooth_li.is_empty() {
-    let start_id = *next_batch_id;
-    *next_batch_id = next_batch_id.wrapping_add(16);
     let stream = stream_for_class(high_tx, smooth_tx, StreamClass::Smooth);
-    ctx
-      .stream_small_pack_batch_li(conn, stream, &smooth_li, start_id)
-      .await?;
+    tx_sched.enqueue_small_li(stream, &smooth_li);
   }
-  Ok(())
 }

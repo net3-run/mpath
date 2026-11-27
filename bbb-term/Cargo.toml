@@ -12,6 +12,9 @@ homepage.workspace = true
 [dependencies]
 autozstd = { workspace = true, features = ["adaptive"] }
 bytes = "1.12.2"
+fearless_simd = "1.3.0"
+ihash.workspace = true
+memchr = "2.8.3"
 mpath-codec = { version = "0.1.0", path = "../mpath-codec", features = ["bytes"] }
 thiserror = "2.0.21"
 unicode-width = "0.2.3"

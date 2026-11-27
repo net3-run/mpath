@@ -1,4 +1,5 @@
 use std::{
+  borrow::Cow,
   collections::VecDeque,
   time::{Duration, Instant},
 };
@@ -7,18 +8,21 @@ use autozstd::{Adaptive, NetSignal, Type, decode_limit};
 use bytes::Bytes;
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, decode_vec_bounded,
-  encode_slice,
+  encode_slice, encode_to_vec as codec_encode_to_vec,
 };
 
 use crate::{
-  diff::{FrameDiff, apply_diff, diff_screen},
+  diff::{decode_apply_diff, diff_is_full_screen, encode_diff_into},
   error::{Error, Result},
   grid::Screen,
   parser::VtParser,
 };
 
 const COALESCE_DELAY: Duration = Duration::from_millis(8);
-const RESEND_INTERVAL: Duration = Duration::from_millis(100);
+const SEND_INTERVAL_MIN: Duration = Duration::from_millis(20);
+const SEND_INTERVAL_MAX: Duration = Duration::from_millis(250);
+const ACK_TIMEOUT_MIN: Duration = Duration::from_millis(40);
+const ACK_TIMEOUT_MAX: Duration = Duration::from_millis(1000);
 const MAX_HOST_SNAPSHOT_CNT: usize = 32;
 const MAX_USER_EVENT_CNT: usize = 256;
 const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
@@ -26,6 +30,16 @@ const FRAG_HDR_LEN: usize = 12;
 const COMPRESS_MIN_BYTES: usize = 96;
 const DEFAULT_SSP_BW_BPS: u64 = 16 * 1024 * 1024;
 const DEFAULT_SSP_RTT_US: u64 = 20_000;
+
+#[inline]
+fn send_interval(rtt_us: u64) -> Duration {
+  Duration::from_micros(rtt_us / 2).clamp(SEND_INTERVAL_MIN, SEND_INTERVAL_MAX)
+}
+
+#[inline]
+fn ack_timeout(rtt_us: u64) -> Duration {
+  Duration::from_micros(rtt_us.saturating_mul(2)).clamp(ACK_TIMEOUT_MIN, ACK_TIMEOUT_MAX)
+}
 
 /// Client-to-host user input event.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,74 +113,94 @@ impl<'de> Decode<'de> for UserMsg {
 pub struct HostFrame {
   pub new_num: u64,
   pub old_num: u64,
+  pub throwaway_num: u64,
   pub echo_ack: u64,
   pub exit_code: Option<i32>,
   pub compressed: bool,
   pub diff_payload: Vec<u8>,
 }
 
-fn write_host_frame(
-  w: &mut Writer<'_>,
+struct HostFrameRef<'a> {
   new_num: u64,
   old_num: u64,
+  throwaway_num: u64,
   echo_ack: u64,
   exit_code: Option<i32>,
   compressed: bool,
-  diff_payload: &[u8],
-) -> CodecResult<()> {
-  w.u64_be(new_num)?;
-  w.u64_be(old_num)?;
-  w.u64_be(echo_ack)?;
-  match exit_code {
+  diff_payload: &'a [u8],
+}
+
+fn write_host_frame(w: &mut Writer<'_>, frame: &HostFrameRef<'_>) -> CodecResult<()> {
+  w.u64_be(frame.new_num)?;
+  w.u64_be(frame.old_num)?;
+  w.u64_be(frame.throwaway_num)?;
+  w.u64_be(frame.echo_ack)?;
+  match frame.exit_code {
     Some(code) => {
       w.u8(1)?;
       w.i32_be(code)?;
     }
     None => w.u8(0)?,
   }
-  w.bool(compressed)?;
-  let len = u32::try_from(diff_payload.len()).map_err(|_| CodecError::BufferFull)?;
+  w.bool(frame.compressed)?;
+  let len = u32::try_from(frame.diff_payload.len()).map_err(|_| CodecError::BufferFull)?;
   w.u32_be(len)?;
-  w.buf(diff_payload)
+  w.buf(frame.diff_payload)
+}
+
+fn decode_host_frame_ref<'de>(r: &mut Reader<'de>) -> CodecResult<HostFrameRef<'de>> {
+  let new_num = r.u64_be()?;
+  let old_num = r.u64_be()?;
+  let throwaway_num = r.u64_be()?;
+  let echo_ack = r.u64_be()?;
+  let exit_code = match r.u8()? {
+    0 => None,
+    1 => Some(r.i32_be()?),
+    _ => return Err(CodecError::Enum),
+  };
+  let compressed = r.bool()?;
+  let len = usize::try_from(r.u32_be()?).map_err(|_| CodecError::Truncated)?;
+  if len > MAX_PAYLOAD_BYTES {
+    return Err(CodecError::Truncated);
+  }
+  let diff_payload = r.take(len)?;
+  Ok(HostFrameRef {
+    new_num,
+    old_num,
+    throwaway_num,
+    echo_ack,
+    exit_code,
+    compressed,
+    diff_payload,
+  })
 }
 
 impl Encode for HostFrame {
   fn encode(&self, w: &mut Writer<'_>) -> CodecResult<()> {
-    write_host_frame(
-      w,
-      self.new_num,
-      self.old_num,
-      self.echo_ack,
-      self.exit_code,
-      self.compressed,
-      &self.diff_payload,
-    )
+    let frame_ref = HostFrameRef {
+      new_num: self.new_num,
+      old_num: self.old_num,
+      throwaway_num: self.throwaway_num,
+      echo_ack: self.echo_ack,
+      exit_code: self.exit_code,
+      compressed: self.compressed,
+      diff_payload: &self.diff_payload,
+    };
+    write_host_frame(w, &frame_ref)
   }
 }
 
 impl<'de> Decode<'de> for HostFrame {
   fn decode(r: &mut Reader<'de>) -> CodecResult<Self> {
-    let new_num = r.u64_be()?;
-    let old_num = r.u64_be()?;
-    let echo_ack = r.u64_be()?;
-    let exit_code = match r.u8()? {
-      0 => None,
-      1 => Some(r.i32_be()?),
-      _ => return Err(CodecError::Enum),
-    };
-    let compressed = r.bool()?;
-    let len = usize::try_from(r.u32_be()?).map_err(|_| CodecError::Truncated)?;
-    if len > MAX_PAYLOAD_BYTES {
-      return Err(CodecError::Truncated);
-    }
-    let diff_payload = r.take(len)?.to_vec();
+    let raw = decode_host_frame_ref(r)?;
     Ok(Self {
-      new_num,
-      old_num,
-      echo_ack,
-      exit_code,
-      compressed,
-      diff_payload,
+      new_num: raw.new_num,
+      old_num: raw.old_num,
+      throwaway_num: raw.throwaway_num,
+      echo_ack: raw.echo_ack,
+      exit_code: raw.exit_code,
+      compressed: raw.compressed,
+      diff_payload: raw.diff_payload.to_vec(),
     })
   }
 }
@@ -180,10 +214,12 @@ pub enum UserAction {
 
 struct Snapshot {
   num: u64,
+  sent_at: Instant,
   screen: Screen,
 }
 
-/// Server-side State Synchronization Protocol state machine.
+/// Server-side State Synchronization Protocol state machine with Mosh-style
+/// optimistic `assumed_receiver_state` pipelining and SRTT-adaptive cadence.
 pub struct SspHost {
   parser: VtParser,
   current: Screen,
@@ -197,6 +233,7 @@ pub struct SspHost {
   dirty_since: Option<Instant>,
   last_sent_at: Option<Instant>,
   last_sent_num: u64,
+  last_rtt_us: u64,
   diff_buf: Vec<u8>,
   frame_buf: Vec<u8>,
 }
@@ -204,10 +241,12 @@ pub struct SspHost {
 impl SspHost {
   #[must_use]
   pub fn new(col_cnt: u16, row_cnt: u16) -> Self {
+    let now = Instant::now();
     let initial = Screen::new(col_cnt, row_cnt);
     let mut sent_li = VecDeque::with_capacity(MAX_HOST_SNAPSHOT_CNT);
     sent_li.push_back(Snapshot {
       num: 0,
+      sent_at: now,
       screen: initial.clone(),
     });
     Self {
@@ -223,6 +262,7 @@ impl SspHost {
       dirty_since: None,
       last_sent_at: None,
       last_sent_num: 0,
+      last_rtt_us: DEFAULT_SSP_RTT_US,
       diff_buf: Vec::with_capacity(4096),
       frame_buf: Vec::with_capacity(4096),
     }
@@ -311,13 +351,54 @@ impl SspHost {
     action_li
   }
 
-  /// Next timer deadline for coalesced frame emission.
+  /// Next timer deadline for coalesced frame emission or ACK timeout retransmission.
   #[must_use]
   pub fn next_flush_at(&self) -> Option<Instant> {
-    self.dirty_since.map(|since| since + COALESCE_DELAY)
+    if let Some(since) = self.dirty_since {
+      let coalesce_at = since + COALESCE_DELAY;
+      if self.acked_num == self.last_sent_num {
+        return Some(coalesce_at);
+      }
+      let paced_at = self
+        .last_sent_at
+        .map_or(coalesce_at, |t| t + send_interval(self.last_rtt_us));
+      return Some(coalesce_at.max(paced_at));
+    }
+    if self.acked_num < self.cur_num {
+      return self.last_sent_at.map(|t| t + ack_timeout(self.last_rtt_us));
+    }
+    None
   }
 
-  /// Emits fragmented state-sync datagrams if dirty past the 8 ms coalesce gate or forced.
+  fn pick_assumed_base(
+    sent_li: &VecDeque<Snapshot>,
+    acked_num: u64,
+    now: Instant,
+    rtt_us: u64,
+  ) -> Option<&Snapshot> {
+    let acked = sent_li
+      .iter()
+      .rev()
+      .find(|s| s.num == acked_num)
+      .or_else(|| sent_li.front())?;
+    let timeout = ack_timeout(rtt_us);
+    let max_chain_age = timeout.saturating_mul(2);
+    // Bound total unacked chain age so a dropped early frame falls back even under nonstop typing.
+    let oldest_unacked_exceeded = sent_li
+      .iter()
+      .find(|s| s.num > acked.num)
+      .is_some_and(|s| now.saturating_duration_since(s.sent_at) >= max_chain_age);
+    if oldest_unacked_exceeded {
+      return Some(acked);
+    }
+    sent_li
+      .iter()
+      .rev()
+      .find(|s| s.num > acked.num && now.saturating_duration_since(s.sent_at) < timeout)
+      .or(Some(acked))
+  }
+
+  /// Emits fragmented state-sync datagrams if dirty past the coalesce/pacing gate or forced.
   pub fn poll_frame_li(
     &mut self,
     now: Instant,
@@ -342,42 +423,56 @@ impl SspHost {
     bw_bps: u64,
     rtt_us: u64,
   ) -> Vec<Bytes> {
+    let eff_rtt = if rtt_us == 0 {
+      DEFAULT_SSP_RTT_US
+    } else {
+      rtt_us
+    };
+    self.last_rtt_us = eff_rtt;
+
     let dirty = self.cur_num != self.last_sent_num || self.exit_code.is_some();
+    let timeout = ack_timeout(eff_rtt);
     let resend_due = self.acked_num < self.cur_num
       && self
         .last_sent_at
-        .is_some_and(|t| now.saturating_duration_since(t) >= RESEND_INTERVAL);
+        .is_some_and(|t| now.saturating_duration_since(t) >= timeout);
     if !force_sync {
       if !dirty && !resend_due {
         return Vec::new();
       }
-      if dirty
-        && let Some(since) = self.dirty_since
-        && now.saturating_duration_since(since) < COALESCE_DELAY
-      {
-        return Vec::new();
+      if dirty && !resend_due {
+        if let Some(since) = self.dirty_since
+          && now.saturating_duration_since(since) < COALESCE_DELAY
+        {
+          return Vec::new();
+        }
+        if self.acked_num < self.last_sent_num
+          && self
+            .last_sent_at
+            .is_some_and(|t| now.saturating_duration_since(t) < send_interval(eff_rtt))
+        {
+          return Vec::new();
+        }
       }
     }
 
-    let base_snap = self
-      .sent_li
-      .iter()
-      .rev()
-      .find(|s| s.num == self.acked_num)
-      .or_else(|| self.sent_li.front());
-    let (old_num, diff) = match base_snap {
-      Some(snap) => (snap.num, diff_screen(Some(&snap.screen), &self.current)),
-      None => (0, diff_screen(None, &self.current)),
+    let base_snap = Self::pick_assumed_base(&self.sent_li, self.acked_num, now, eff_rtt);
+    let (old_num, base_screen) = match base_snap {
+      Some(snap) => (snap.num, Some(&snap.screen)),
+      None => (0, None),
     };
+    let throwaway_num = self.sent_li.front().map_or(0, |s| s.num);
 
-    encode_into_vec(&diff, &mut self.diff_buf);
+    encode_buf_with(&mut self.diff_buf, |w| {
+      encode_diff_into(base_screen, &self.current, w)
+    });
     let env_opt = if self.diff_buf.len() >= COMPRESS_MIN_BYTES {
       let eff_bw = if bw_bps == 0 {
         DEFAULT_SSP_BW_BPS
       } else {
         bw_bps
       };
-      let sig = NetSignal::low_latency(eff_bw, rtt_us);
+      let sig = NetSignal::low_latency(eff_bw, eff_rtt);
       let env = self.adaptive.encode_signal(&self.diff_buf, &sig);
       if env.first() == Some(&(Type::Zstd as u8)) && env.len() < self.diff_buf.len() {
         Some(env)
@@ -394,17 +489,16 @@ impl SspHost {
 
     let new_num = self.cur_num.max(self.last_sent_num + u64::from(force_sync));
     self.cur_num = new_num;
-    encode_buf_with(&mut self.frame_buf, |w| {
-      write_host_frame(
-        w,
-        new_num,
-        old_num,
-        self.echo_ack,
-        self.exit_code,
-        compressed,
-        diff_payload,
-      )
-    });
+    let frame_ref = HostFrameRef {
+      new_num,
+      old_num,
+      throwaway_num,
+      echo_ack: self.echo_ack,
+      exit_code: self.exit_code,
+      compressed,
+      diff_payload,
+    };
+    encode_buf_with(&mut self.frame_buf, |w| write_host_frame(w, &frame_ref));
 
     if self.sent_li.back().is_none_or(|s| s.num < new_num) {
       if self.sent_li.len() >= MAX_HOST_SNAPSHOT_CNT {
@@ -416,8 +510,11 @@ impl SspHost {
       }
       self.sent_li.push_back(Snapshot {
         num: new_num,
+        sent_at: now,
         screen: self.current.clone(),
       });
+    } else if let Some(last) = self.sent_li.back_mut() {
+      last.sent_at = now;
     }
 
     self.dirty_since = None;
@@ -441,7 +538,7 @@ pub struct HostUpdate {
   pub exit_code: Option<i32>,
 }
 
-/// Fragment reassembler keeping only the newest frame id.
+/// Fragment reassembler with zero-copy pass-through for single-fragment frames (~95% of traffic).
 #[derive(Default)]
 struct FragAssembler {
   frame_num: u64,
@@ -452,7 +549,12 @@ struct FragAssembler {
 }
 
 impl FragAssembler {
-  fn push(&mut self, pkt: &[u8]) -> Result<Option<Vec<u8>>> {
+  fn push<'a>(
+    &mut self,
+    pkt: &'a [u8],
+    has_synced: bool,
+    applied_num: u64,
+  ) -> Result<Option<Cow<'a, [u8]>>> {
     const MAX_FRAG_CNT: usize = MAX_PAYLOAD_BYTES.div_ceil(256);
     if pkt.len() < FRAG_HDR_LEN {
       return Err(Error::InvalidFrame);
@@ -463,18 +565,26 @@ impl FragAssembler {
     if frag_cnt == 0 || frag_idx >= frag_cnt || usize::from(frag_cnt) > MAX_FRAG_CNT {
       return Err(Error::InvalidFrame);
     }
+    if has_synced && frame_num <= applied_num {
+      return Ok(None);
+    }
     if frame_num < self.frame_num {
       return Ok(None);
     }
-    if frame_num > self.frame_num {
+    if frag_cnt == 1 && frag_idx == 0 {
+      self.frame_num = frame_num;
+      self.frag_cnt = 0;
+      self.got_cnt = 0;
+      self.total_bytes = 0;
+      self.part_li.clear();
+      return Ok(Some(Cow::Borrowed(&pkt[FRAG_HDR_LEN..])));
+    }
+    if frame_num > self.frame_num || self.frag_cnt == 0 {
       self.frame_num = frame_num;
       self.frag_cnt = frag_cnt;
       self.part_li = vec![None; usize::from(frag_cnt)];
       self.got_cnt = 0;
       self.total_bytes = 0;
-    } else if self.frag_cnt == 0 {
-      // Duplicate or retransmitted fragment for an already-completed frame.
-      return Ok(None);
     } else if frag_cnt != self.frag_cnt {
       return Err(Error::InvalidFrame);
     }
@@ -499,7 +609,7 @@ impl FragAssembler {
     self.frag_cnt = 0;
     self.got_cnt = 0;
     self.total_bytes = 0;
-    Ok(Some(out))
+    Ok(Some(Cow::Owned(out)))
   }
 }
 
@@ -519,10 +629,12 @@ pub struct SspClient {
 impl SspClient {
   #[must_use]
   pub fn new(col_cnt: u16, row_cnt: u16) -> Self {
+    let now = Instant::now();
     let initial = Screen::new(col_cnt, row_cnt);
     let mut snap_li = VecDeque::with_capacity(MAX_HOST_SNAPSHOT_CNT);
     snap_li.push_back(Snapshot {
       num: 0,
+      sent_at: now,
       screen: initial.clone(),
     });
     Self {
@@ -606,48 +718,68 @@ impl SspClient {
       ack_host_num: self.cur_host_num,
       event_li,
     };
-    Some(Bytes::from(encode_to_vec(&msg)))
+    codec_encode_to_vec(&msg, 256).ok().map(Bytes::from)
   }
 
   /// Feeds one wire fragment from `MpSession::poll_datagram`; returns `Some` when a newer
-  /// complete host state frame is applied.
+  /// complete host state frame is applied. Drops optimistic diffs whose base snapshot is
+  /// missing so an incremental diff is never applied onto a blank screen.
   pub fn on_wire_fragment(&mut self, pkt: &[u8]) -> Result<Option<HostUpdate>> {
-    let Some(assembled) = self.assembler.push(pkt)? else {
+    let Some(assembled) = self
+      .assembler
+      .push(pkt, self.has_synced, self.cur_host_num)?
+    else {
       return Ok(None);
     };
     let mut r = Reader::new(&assembled);
-    let frame = HostFrame::decode(&mut r)?;
+    let frame = decode_host_frame_ref(&mut r)?;
     if self.has_synced && frame.new_num <= self.cur_host_num {
       return Ok(None);
     }
-    let raw = if frame.compressed {
-      decode_limit(&frame.diff_payload, MAX_PAYLOAD_BYTES)?
+
+    let decompressed_owned;
+    let raw: &[u8] = if frame.compressed {
+      decompressed_owned = decode_limit(frame.diff_payload, MAX_PAYLOAD_BYTES)?;
+      &decompressed_owned
     } else {
       frame.diff_payload
     };
-    let mut dr = Reader::new(&raw);
-    let diff = FrameDiff::decode(&mut dr)?;
 
-    let mut target = self
+    let base_opt = self
       .snap_li
       .iter()
       .rev()
       .find(|s| s.num == frame.old_num)
-      .map(|s| s.screen.clone())
-      .unwrap_or_else(|| Screen::new(diff.cols, diff.rows));
-    apply_diff(&mut target, &diff)?;
+      .map(|s| s.screen.clone());
+
+    let mut target = if let Some(base) = base_opt {
+      base
+    } else if frame.old_num == 0 && diff_is_full_screen(raw) {
+      Screen::new(self.screen.cols, self.screen.rows)
+    } else {
+      // Missing base snapshot from an optimistic diff: drop cleanly and wait for fallback to acked_num.
+      return Ok(None);
+    };
+
+    let mut dr = Reader::new(raw);
+    decode_apply_diff(&mut target, &mut dr)?;
 
     self.screen = target.clone();
-    while self.snap_li.len() > 1 && self.snap_li.front().is_some_and(|s| s.num < frame.old_num) {
+    while self.snap_li.len() > 1
+      && self
+        .snap_li
+        .front()
+        .is_some_and(|s| s.num < frame.throwaway_num)
+    {
       self.snap_li.pop_front();
     }
     if self.snap_li.len() >= MAX_HOST_SNAPSHOT_CNT {
-      // Keep the oldest retained anchor snapshot matching `SspHost` eviction when ACKs lag.
       let evict = self.snap_li.len() / 2;
       self.snap_li.remove(evict);
     }
     self.snap_li.push_back(Snapshot {
       num: frame.new_num,
+      sent_at: Instant::now(),
       screen: target,
     });
 
@@ -671,23 +803,27 @@ impl SspClient {
   }
 }
 
-fn encode_buf_with<F>(buf: &mut Vec<u8>, f: F)
+fn encode_buf_with<F>(buf: &mut Vec<u8>, mut f: F)
 where
-  F: Fn(&mut Writer<'_>) -> CodecResult<()>,
+  F: FnMut(&mut Writer<'_>) -> CodecResult<()>,
 {
-  if buf.len() < 4096 {
-    buf.resize(4096, 0);
+  buf.clear();
+  if buf.capacity() < 4096 {
+    buf.reserve(4096);
   }
   loop {
-    let mut w = Writer::new(buf);
+    let mut w = Writer::from_uninit(buf.spare_capacity_mut());
     match f(&mut w) {
       Ok(()) => {
         let len = w.position();
-        buf.truncate(len);
+        // SAFETY: `Writer` initializes every byte in `0..len` within `buf.spare_capacity_mut()`.
+        unsafe { buf.set_len(len) };
         return;
       }
       Err(CodecError::BufferFull) => {
-        buf.resize(buf.len() * 2, 0);
+        buf.clear();
+        let next_cap = buf.capacity().saturating_mul(2).max(4096);
+        buf.reserve(next_cap);
       }
       Err(_) => {
         buf.clear();
@@ -695,16 +831,6 @@ where
       }
     }
   }
-}
-
-fn encode_into_vec<T: Encode>(val: &T, buf: &mut Vec<u8>) {
-  encode_buf_with(buf, |w| val.encode(w));
-}
-
-fn encode_to_vec<T: Encode>(val: &T) -> Vec<u8> {
-  let mut buf = vec![0u8; 4096];
-  encode_into_vec(val, &mut buf);
-  buf
 }
 
 fn fragment_payload(frame_num: u64, data: &[u8], max_dgram: usize) -> Vec<Bytes> {

@@ -57,7 +57,7 @@ fn hash_screen(acc: u64, screen: &Screen) -> u64 {
     acc,
     &[screen.cols as u8, screen.rows as u8, screen.cursor_style],
   );
-  for row in screen.active_row_li() {
+  for row in screen.active_row_iter() {
     for cell in &row.cell_li {
       let mut buf = [0u8; 15];
       buf[..4].copy_from_slice(&(cell.ch as u32).to_be_bytes());

@@ -3,22 +3,25 @@ mod handshake;
 mod manifest;
 
 use std::{
+  collections::VecDeque,
   mem,
+  rc::Rc,
   time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use handler::{
-  ChunkNeedReq, ServerPeer, flush_small_need, handle_chunk_need, handle_get_sig, handle_rbsr_req,
+  ChunkNeedReq, ServerPeer, handle_chunk_need, handle_get_sig, handle_pack_need, handle_rbsr_req,
+  queue_small_need,
 };
 use handshake::server_handshake;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use log::debug;
-use manifest::{apply_manifest_entry_li, apply_tombstone};
+use manifest::{apply_manifest_entry_li, apply_tombstone, pump_queued_large_pushes};
 use mpath_core::StreamClass;
 use mpath_link::AsyncLink;
 use mpath_qio::{MpShardHandle, QioMpConn, SlabPage};
-use qio::time::timeout;
+use qio::{Either, select, time::timeout};
 
 use crate::{
   Error, Result,
@@ -28,13 +31,14 @@ use crate::{
     SyncConfig, SyncStats,
     client::{decompress_manifest, transfer_io_timeout},
     common::{
-      EarlyDataFrame, InboundChunkSig, MAX_RX_PIPELINE, PackApply, PendingSig, ProgressHandle,
-      TransferCtx, run_opt_stall,
+      DownloadChunks, EarlyDataFrame, InboundChunkSig, MAX_RX_PIPELINE, PackApply, PendingSig,
+      ProgressHandle, TransferCtx, TxScheduler, run_opt_stall,
     },
   },
   ignore::IgnoreConfig,
-  pipeline::ComputePool,
-  proto::SyncFrame,
+  model::{Path as WillowPath, PayloadDigest},
+  pipeline::{ComputeOutput, ComputePool},
+  proto::{ChunkSelection, SyncFrame},
   slab::PackBatchEntry,
   space::SyncScope,
 };
@@ -43,48 +47,209 @@ use crate::{
 const MAX_DEFERRED_PACK_CNT: usize = 64;
 /// Upper bound on decoded payload bytes held in deferred pack frames (24 MiB).
 const MAX_DEFERRED_PACK_BYTE_CNT: usize = 24 * 1024 * 1024;
+const SERVER_WAIT_SLICE: Duration = Duration::from_secs(2);
+const SERVER_RETRY_SLICE: Duration = Duration::from_millis(250);
+const RETRY_BASE_WAIT: Duration = Duration::from_millis(500);
+const MAX_EAGER_RETRY_CNT: u8 = 4;
 
 struct DeferredPack {
   entry_li: Vec<(PackBatchEntry, Bytes)>,
   byte_cnt: usize,
 }
 
-/// Upper bound on buffered out-of-order pack frames waiting for their manifest.
-const SERVER_WAIT_SLICE: Duration = Duration::from_secs(2);
+struct ServerRxState {
+  pending_small_push_set: HashSet<WillowPath>,
+  queued_large_push: VecDeque<(u32, CatalogEntry)>,
+  pending_sig_map: HashMap<u32, PendingSig>,
+  decompress_inflight: HashSet<u64>,
+  deferred_pack_li: Vec<DeferredPack>,
+  deferred_pack_byte_cnt: usize,
+  done_received: bool,
+  dirty: bool,
+}
 
-async fn recv_server_frame_li<L: AsyncLink<SlabPage> + 'static>(
-  ctx: &mut TransferCtx,
-  handle: &MpShardHandle,
-  conn: &QioMpConn<L>,
-  cfg: &SyncConfig,
-  progress: Option<&ProgressHandle>,
-) -> Result<Vec<(u32, SyncFrame)>> {
-  let wait_to = if progress.is_some() {
-    transfer_io_timeout(cfg)
-  } else {
-    cfg.io_timeout
-  };
-  let wait_slice = wait_to.min(SERVER_WAIT_SLICE);
-  let telemetry = conn.telemetry();
-  let mut last_bytes = telemetry.total_byte();
-  let mut last_active = Instant::now();
-  loop {
-    match run_opt_stall(progress, ctx.recv_frame_batch(handle, wait_slice)).await {
-      Ok(li) => return Ok(li),
-      Err(Error::Timeout) => {
-        let cur_bytes = telemetry.total_byte();
-        if cur_bytes > last_bytes {
-          last_bytes = cur_bytes;
-          last_active = Instant::now();
-          continue;
-        }
-        if last_active.elapsed() >= wait_to {
-          return Err(Error::Timeout);
-        }
-      }
-      Err(err) => return Err(err),
+impl ServerRxState {
+  fn new() -> Self {
+    Self {
+      pending_small_push_set: HashSet::new(),
+      queued_large_push: VecDeque::new(),
+      pending_sig_map: HashMap::new(),
+      decompress_inflight: HashSet::new(),
+      deferred_pack_li: Vec::new(),
+      deferred_pack_byte_cnt: 0,
+      done_received: false,
+      dirty: false,
     }
   }
+
+  fn is_complete(&self, ctx: &TransferCtx, tx_sched: &TxScheduler) -> bool {
+    self.done_received
+      && ctx.active_dl_map.is_empty()
+      && self.queued_large_push.is_empty()
+      && self.pending_small_push_set.is_empty()
+      && self.deferred_pack_li.is_empty()
+      && self.pending_sig_map.is_empty()
+      && self.decompress_inflight.is_empty()
+      && !tx_sched.has_pending()
+  }
+}
+
+enum ServerWaitOutcome {
+  Frames(Vec<(u32, SyncFrame)>),
+  Compute(ComputeOutput),
+  SliceTimeout,
+  Eof,
+}
+
+async fn wait_wire_or_compute(
+  ctx: &mut TransferCtx,
+  handle: &MpShardHandle,
+  wait_slice: Duration,
+) -> Result<ServerWaitOutcome> {
+  match select(timeout(wait_slice, handle.recv()), ctx.pool.recv()).await {
+    Either::Left(Ok(Some(chunk))) => {
+      ctx.counter.record_wire_rx(chunk.data.len());
+      let mut out: Vec<(u32, SyncFrame)> = ctx
+        .mux
+        .push_bytes(chunk.stream, chunk.data)?
+        .into_iter()
+        .map(|f| (chunk.stream, f))
+        .collect();
+      out.extend(ctx.try_recv_frame_batch(handle)?);
+      Ok(ServerWaitOutcome::Frames(out))
+    }
+    Either::Left(Ok(None)) => Ok(ServerWaitOutcome::Eof),
+    Either::Left(Err(_)) => Ok(ServerWaitOutcome::SliceTimeout),
+    Either::Right(out_res) => Ok(ServerWaitOutcome::Compute(out_res?)),
+  }
+}
+
+async fn wait_wire_only(
+  ctx: &mut TransferCtx,
+  handle: &MpShardHandle,
+  wait_slice: Duration,
+) -> Result<ServerWaitOutcome> {
+  match timeout(wait_slice, handle.recv()).await {
+    Ok(Some(chunk)) => {
+      ctx.counter.record_wire_rx(chunk.data.len());
+      let mut out: Vec<(u32, SyncFrame)> = ctx
+        .mux
+        .push_bytes(chunk.stream, chunk.data)?
+        .into_iter()
+        .map(|f| (chunk.stream, f))
+        .collect();
+      out.extend(ctx.try_recv_frame_batch(handle)?);
+      Ok(ServerWaitOutcome::Frames(out))
+    }
+    Ok(None) => Ok(ServerWaitOutcome::Eof),
+    Err(_) => Ok(ServerWaitOutcome::SliceTimeout),
+  }
+}
+
+async fn handle_server_compute<L: AsyncLink<SlabPage> + 'static>(
+  ctx: &mut TransferCtx,
+  conn: &QioMpConn<L>,
+  ctrl_tx: u32,
+  tx_sched: &mut TxScheduler,
+  state: &mut ServerRxState,
+  out: ComputeOutput,
+) -> Result<()> {
+  let Some(unhandled) = tx_sched.finish_output(ctx, conn, out).await? else {
+    return Ok(());
+  };
+  let ComputeOutput::DecompressChunk {
+    job_id,
+    file_id,
+    chunk_index,
+    offset,
+    raw_len,
+    chunk_digest,
+    result,
+    ..
+  } = unhandled
+  else {
+    return Err(Error::Protocol);
+  };
+  state.decompress_inflight.remove(&job_id);
+  if ctx
+    .finish_decompressed_chunk(file_id, chunk_index, offset, raw_len, chunk_digest, result)
+    .await?
+    .is_some()
+  {
+    pump_queued_large_pushes(
+      ctx,
+      conn.handle(),
+      ctrl_tx,
+      &mut state.queued_large_push,
+      &mut state.pending_sig_map,
+      &mut state.decompress_inflight,
+    )
+    .await?;
+  }
+  Ok(())
+}
+
+async fn retry_stalled_active_dl<L: AsyncLink<SlabPage> + 'static>(
+  ctx: &mut TransferCtx,
+  conn: &QioMpConn<L>,
+  ctrl_tx: u32,
+  decompress_inflight: &HashSet<u64>,
+) -> Result<()> {
+  if ctx.active_dl_map.is_empty() || !decompress_inflight.is_empty() {
+    return Ok(());
+  }
+  let base = conn.srtt().saturating_mul(4).max(RETRY_BASE_WAIT);
+  let mut retry_li: Vec<(u32, PayloadDigest, ChunkSelection)> = Vec::new();
+  for (&file_id, active) in &ctx.active_dl_map {
+    if active.retry_cnt >= MAX_EAGER_RETRY_CNT {
+      continue;
+    }
+    let wait = base.saturating_mul(1u32 << active.retry_cnt.min(3));
+    if active.last_rx_at.elapsed() >= wait
+      && active.last_retry_at.is_none_or(|t| t.elapsed() >= wait)
+    {
+      let selection = match &active.chunks {
+        DownloadChunks::Indexed {
+          chunk_li,
+          missing_idx_set,
+          ..
+        } => {
+          let mut missing_li: Vec<u32> = missing_idx_set.iter().copied().collect();
+          missing_li.sort_unstable();
+          ChunkSelection::from_missing(
+            &missing_li,
+            u32::try_from(chunk_li.len()).unwrap_or(u32::MAX),
+          )
+        }
+        DownloadChunks::FullStream { .. } => ChunkSelection::FullFile,
+      };
+      retry_li.push((file_id, active.entry.payload_digest, selection));
+    }
+  }
+  let handle = conn.handle();
+  let now = Instant::now();
+  for (file_id, expected_root, selection) in retry_li {
+    if let Some(active) = ctx.active_dl_map.get_mut(&file_id) {
+      active.last_retry_at = Some(now);
+      active.retry_cnt = active.retry_cnt.saturating_add(1);
+    }
+    let req_id = ctx.alloc_req_id();
+    ctx
+      .send_frame(
+        handle,
+        ctrl_tx,
+        &SyncFrame::ChunkNeed {
+          req_id,
+          file_id,
+          expected_root,
+          stream_class: StreamClass::Highspeed,
+          retry: true,
+          selection,
+        },
+      )
+      .await?;
+  }
+  Ok(())
 }
 
 /// Runs one authenticated server-side sync session over an established or
@@ -147,16 +312,8 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     );
   }
 
-  let mut pending_small_push_set = HashSet::new();
-  let mut pending_sig_map: HashMap<u32, PendingSig> = HashMap::new();
-  let mut req_stream_map: HashMap<u32, u32> = HashMap::new();
-  let mut next_batch_id = 1u32;
-  let mut done_received = false;
-  let mut dirty = false;
-  let mut decompress_inflight: HashSet<u64> = HashSet::new();
-  // Pack frames may overtake their manifest on unordered multipath streams.
-  let mut deferred_pack_li: Vec<DeferredPack> = Vec::new();
-  let mut deferred_pack_byte_cnt = 0usize;
+  let mut state = ServerRxState::new();
+  let mut tx_sched = TxScheduler::new();
   let mut ports_used = 1usize;
   let peer = ServerPeer {
     conn: &conn,
@@ -165,40 +322,96 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     session: &session,
   };
   let mut progress: Option<ProgressHandle> = None;
+  let telemetry = conn.telemetry();
+  let mut last_wire_bytes = telemetry.total_byte();
+  let mut last_wire_active = Instant::now();
+  let mut eof_closed = false;
 
-  // 3. Main server loop.
   'session: loop {
     ctx.sync_net_speed(&conn);
     ports_used = ports_used.max(super::active_port_cnt(&conn));
 
-    // Prefer already-buffered wire frames; when the wire is idle but compute
-    // jobs are still running, retire one completion and re-poll instead of
-    // draining the whole `decompress_inflight` queue at the batch boundary.
-    let mut frame_li = loop {
-      let li = ctx.try_recv_frame_batch(handle)?;
-      if !li.is_empty() {
-        break li;
+    run_opt_stall(progress.as_ref(), tx_sched.pump_submit(&mut ctx, handle)).await?;
+    while let Some(out) = ctx.pool.try_recv() {
+      last_wire_active = Instant::now();
+      run_opt_stall(
+        progress.as_ref(),
+        handle_server_compute(&mut ctx, &conn, ctrl_tx, &mut tx_sched, &mut state, out),
+      )
+      .await?;
+    }
+    if state.is_complete(&ctx, &tx_sched) {
+      break 'session;
+    }
+
+    run_opt_stall(
+      progress.as_ref(),
+      retry_stalled_active_dl(&mut ctx, &conn, ctrl_tx, &state.decompress_inflight),
+    )
+    .await?;
+
+    let mut frame_li = ctx.try_recv_frame_batch(handle)?;
+    if frame_li.is_empty() {
+      if tx_sched.has_submittable() {
+        continue 'session;
       }
-      if decompress_inflight.is_empty() {
-        match recv_server_frame_li(&mut ctx, handle, &conn, &cfg, progress.as_ref()).await {
-          Ok(li) => break li,
-          Err(Error::UnexpectedEof) => break 'session,
-          Err(err) => return Err(err),
+      let wait_to = if progress.is_some() {
+        transfer_io_timeout(&cfg)
+      } else {
+        cfg.io_timeout
+      };
+      let wait_slice = if !ctx.active_dl_map.is_empty() {
+        wait_to.min(SERVER_RETRY_SLICE)
+      } else {
+        wait_to.min(SERVER_WAIT_SLICE)
+      };
+      let outcome = if tx_sched.has_inflight() || !state.decompress_inflight.is_empty() {
+        run_opt_stall(
+          progress.as_ref(),
+          wait_wire_or_compute(&mut ctx, handle, wait_slice),
+        )
+        .await?
+      } else {
+        run_opt_stall(
+          progress.as_ref(),
+          wait_wire_only(&mut ctx, handle, wait_slice),
+        )
+        .await?
+      };
+      match outcome {
+        ServerWaitOutcome::Frames(li) => {
+          last_wire_bytes = telemetry.total_byte();
+          last_wire_active = Instant::now();
+          frame_li = li;
+        }
+        ServerWaitOutcome::Compute(out) => {
+          last_wire_active = Instant::now();
+          run_opt_stall(
+            progress.as_ref(),
+            handle_server_compute(&mut ctx, &conn, ctrl_tx, &mut tx_sched, &mut state, out),
+          )
+          .await?;
+          continue 'session;
+        }
+        ServerWaitOutcome::SliceTimeout => {
+          let cur_bytes = telemetry.total_byte();
+          if cur_bytes > last_wire_bytes {
+            last_wire_bytes = cur_bytes;
+            last_wire_active = Instant::now();
+          } else if last_wire_active.elapsed() >= wait_to {
+            return Err(Error::Timeout);
+          }
+          continue 'session;
+        }
+        ServerWaitOutcome::Eof => {
+          eof_closed = true;
+          break 'session;
         }
       }
-      let keep_cnt = decompress_inflight.len() - 1;
-      let _ = ctx
-        .drain_decompress_jobs(&mut decompress_inflight, keep_cnt)
-        .await?;
-      if done_received
-        && ctx.active_dl_map.is_empty()
-        && pending_small_push_set.is_empty()
-        && deferred_pack_li.is_empty()
-        && pending_sig_map.is_empty()
-      {
-        break Vec::new();
-      }
-    };
+    } else {
+      last_wire_bytes = telemetry.total_byte();
+      last_wire_active = Instant::now();
+    }
 
     let mut small_need_li: Vec<(StreamClass, CatalogEntry)> = Vec::new();
     let mut idx = 0usize;
@@ -233,7 +446,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           file_id,
           expected_root,
         } => {
-          dirty = true;
+          state.dirty = true;
           run_opt_stall(
             progress.as_ref(),
             handle_get_sig(
@@ -254,8 +467,8 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           payload,
           ..
         } => {
-          dirty = true;
-          let _ = ctx
+          state.dirty = true;
+          let finished = ctx
             .complete_pending_sig(
               handle,
               ctrl_tx,
@@ -265,10 +478,49 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
                 comp_type,
                 payload,
               },
-              &mut pending_sig_map,
-              &mut decompress_inflight,
+              &mut state.pending_sig_map,
+              &mut state.decompress_inflight,
             )
             .await?;
+          if finished.is_some() {
+            pump_queued_large_pushes(
+              &mut ctx,
+              handle,
+              ctrl_tx,
+              &mut state.queued_large_push,
+              &mut state.pending_sig_map,
+              &mut state.decompress_inflight,
+            )
+            .await?;
+          }
+        }
+        SyncFrame::PackNeed {
+          stream_class,
+          item_li,
+          ..
+        } => {
+          state.dirty = true;
+          if progress.is_none() && (cfg.progress || !cfg.stall_timeout.is_zero()) {
+            progress = Some(ProgressHandle::spawn(
+              &conn,
+              Rc::clone(&ctx.logical_progress),
+              0,
+              cfg.progress,
+              cfg.stall_timeout,
+            ));
+          }
+          run_opt_stall(
+            progress.as_ref(),
+            handle_pack_need(
+              &mut ctx,
+              &peer,
+              cfg.seed_policy,
+              stream_class,
+              item_li,
+              &mut small_need_li,
+            ),
+          )
+          .await?;
         }
         SyncFrame::ChunkNeed {
           req_id,
@@ -276,11 +528,13 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           expected_root,
           stream_class,
           selection,
+          ..
         } => {
-          dirty = true;
+          state.dirty = true;
           if progress.is_none() && (cfg.progress || !cfg.stall_timeout.is_zero()) {
             progress = Some(ProgressHandle::spawn(
               &conn,
+              Rc::clone(&ctx.logical_progress),
               0,
               cfg.progress,
               cfg.stall_timeout,
@@ -292,7 +546,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
               &mut ctx,
               &peer,
               cfg.seed_policy,
-              &mut req_stream_map,
+              &mut tx_sched,
               &mut small_need_li,
               ChunkNeedReq {
                 req_id,
@@ -304,7 +558,12 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
             ),
           )
           .await?;
-          if queued_small && idx >= frame_li.len() && small_need_li.len() < 512 {
+          if queued_small
+            && idx >= frame_li.len()
+            && small_need_li.len() < 512
+            && !tx_sched.has_pending()
+            && state.decompress_inflight.is_empty()
+          {
             if let Ok(Some(extra)) = timeout(Duration::from_millis(2), handle.recv()).await {
               ctx.counter.record_wire_rx(extra.data.len());
               for f in ctx.mux.push_bytes(extra.stream, extra.data)? {
@@ -320,23 +579,29 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           req_id,
           stream_class,
         } => {
-          if let Some(&stream) = req_stream_map.get(&req_id) {
-            handle.set_stream_class(stream, stream_class).await?;
-          }
+          tx_sched.set_req_class(handle, req_id, stream_class).await?;
         }
         SyncFrame::ManifestBatch {
           comp_type, payload, ..
         } => {
-          dirty = true;
+          state.dirty = true;
           ctx.counter.record_codec(comp_type, payload.len());
           let meta_li = decompress_manifest(&mut ctx.pool, comp_type, payload).await?;
           apply_manifest_entry_li(
             &mut ctx,
             &peer,
             meta_li,
-            &mut pending_small_push_set,
-            &mut pending_sig_map,
-            &mut decompress_inflight,
+            &mut state.pending_small_push_set,
+            &mut state.queued_large_push,
+          )
+          .await?;
+          pump_queued_large_pushes(
+            &mut ctx,
+            handle,
+            ctrl_tx,
+            &mut state.queued_large_push,
+            &mut state.pending_sig_map,
+            &mut state.decompress_inflight,
           )
           .await?;
         }
@@ -346,21 +611,20 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           if !session.can_write {
             return Err(Error::Permission("write denied".to_owned()));
           }
-          if deferred_pack_li.len() >= MAX_DEFERRED_PACK_CNT
-            || deferred_pack_byte_cnt.saturating_add(payload.len()) > MAX_DEFERRED_PACK_BYTE_CNT
+          if state.deferred_pack_li.len() >= MAX_DEFERRED_PACK_CNT
+            || state.deferred_pack_byte_cnt.saturating_add(payload.len())
+              > MAX_DEFERRED_PACK_BYTE_CNT
           {
             return Err(Error::Protocol);
           }
-          dirty = true;
-          // Unpack once here so waiting for an out-of-order manifest never
-          // re-runs Zstd/BLAKE3 or double-counts frame telemetry.
+          state.dirty = true;
           let entry_li = ctx.unpack_pack_batch(comp_type, payload).await?;
           match ctx
             .apply_unpacked_pack_batch(
               &entry_li,
               session.peer_subspace,
               Some((&auth, &session)),
-              &pending_small_push_set,
+              &state.pending_small_push_set,
               true,
               true,
             )
@@ -368,18 +632,21 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           {
             PackApply::Applied(applied_li) => {
               for path in applied_li {
-                pending_small_push_set.remove(&path);
+                state.pending_small_push_set.remove(&path);
               }
             }
             PackApply::PendingManifest => {
               let byte_cnt: usize = entry_li.iter().map(|(_, data)| data.len()).sum();
-              if deferred_pack_li.len() >= MAX_DEFERRED_PACK_CNT
-                || deferred_pack_byte_cnt.saturating_add(byte_cnt) > MAX_DEFERRED_PACK_BYTE_CNT
+              if state.deferred_pack_li.len() >= MAX_DEFERRED_PACK_CNT
+                || state.deferred_pack_byte_cnt.saturating_add(byte_cnt)
+                  > MAX_DEFERRED_PACK_BYTE_CNT
               {
                 return Err(Error::Protocol);
               }
-              deferred_pack_byte_cnt += byte_cnt;
-              deferred_pack_li.push(DeferredPack { entry_li, byte_cnt });
+              state.deferred_pack_byte_cnt += byte_cnt;
+              state
+                .deferred_pack_li
+                .push(DeferredPack { entry_li, byte_cnt });
             }
           }
         }
@@ -393,7 +660,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           payload,
           ..
         } => {
-          dirty = true;
+          state.dirty = true;
           if let Some(job_id) = ctx
             .submit_inbound_data_frame(
               file_id,
@@ -408,11 +675,22 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
             )
             .await?
           {
-            decompress_inflight.insert(job_id);
-            if decompress_inflight.len() >= MAX_RX_PIPELINE {
-              let _ = ctx
-                .drain_decompress_jobs(&mut decompress_inflight, MAX_RX_PIPELINE / 2)
+            state.decompress_inflight.insert(job_id);
+            if state.decompress_inflight.len() >= MAX_RX_PIPELINE {
+              let done_li = ctx
+                .drain_decompress_jobs(&mut state.decompress_inflight, MAX_RX_PIPELINE / 2)
                 .await?;
+              if !done_li.is_empty() {
+                pump_queued_large_pushes(
+                  &mut ctx,
+                  handle,
+                  ctrl_tx,
+                  &mut state.queued_large_push,
+                  &mut state.pending_sig_map,
+                  &mut state.decompress_inflight,
+                )
+                .await?;
+              }
             }
           }
         }
@@ -420,7 +698,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           if !auth.can_write(&session, &meta.path) {
             return Err(Error::Permission(meta.path.to_string()));
           }
-          dirty = true;
+          state.dirty = true;
           apply_tombstone(&mut ctx, meta.subspace, meta.path, meta.timestamp).await?;
         }
         SyncFrame::NotifyDelta {
@@ -429,7 +707,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           ..
         } => {
           if !tombstone_li.is_empty() || !upsert_li.is_empty() {
-            dirty = true;
+            state.dirty = true;
           }
           for tm in tombstone_li {
             if auth.can_write(&session, &tm.path) {
@@ -441,22 +719,30 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
               &mut ctx,
               &peer,
               upsert_li,
-              &mut pending_small_push_set,
-              &mut pending_sig_map,
-              &mut decompress_inflight,
+              &mut state.pending_small_push_set,
+              &mut state.queued_large_push,
+            )
+            .await?;
+            pump_queued_large_pushes(
+              &mut ctx,
+              handle,
+              ctrl_tx,
+              &mut state.queued_large_push,
+              &mut state.pending_sig_map,
+              &mut state.decompress_inflight,
             )
             .await?;
           }
         }
         SyncFrame::Done { .. } => {
           debug!("server: received Done");
-          done_received = true;
+          state.done_received = true;
         }
         _ => {}
       }
       if idx == frame_li.len()
-        && !decompress_inflight.is_empty()
-        && decompress_inflight.len() < MAX_RX_PIPELINE
+        && !state.decompress_inflight.is_empty()
+        && state.decompress_inflight.len() < MAX_RX_PIPELINE
       {
         let extra = ctx.try_recv_frame_batch(handle)?;
         if !extra.is_empty() {
@@ -465,16 +751,16 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
       }
     }
 
-    if !deferred_pack_li.is_empty() {
-      let mut retry_li = Vec::with_capacity(deferred_pack_li.len());
+    if !state.deferred_pack_li.is_empty() {
+      let mut retry_li = Vec::with_capacity(state.deferred_pack_li.len());
       let mut next_byte_cnt = 0usize;
-      for pack in mem::take(&mut deferred_pack_li) {
+      for pack in mem::take(&mut state.deferred_pack_li) {
         match ctx
           .apply_unpacked_pack_batch(
             &pack.entry_li,
             session.peer_subspace,
             Some((&auth, &session)),
-            &pending_small_push_set,
+            &state.pending_small_push_set,
             true,
             true,
           )
@@ -482,7 +768,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
         {
           PackApply::Applied(applied_li) => {
             for path in applied_li {
-              pending_small_push_set.remove(&path);
+              state.pending_small_push_set.remove(&path);
             }
           }
           PackApply::PendingManifest => {
@@ -491,85 +777,70 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
           }
         }
       }
-      deferred_pack_li = retry_li;
-      deferred_pack_byte_cnt = next_byte_cnt;
-      if done_received && !deferred_pack_li.is_empty() {
+      state.deferred_pack_li = retry_li;
+      state.deferred_pack_byte_cnt = next_byte_cnt;
+      if state.done_received && !state.deferred_pack_li.is_empty() {
         return Err(Error::Protocol);
       }
     }
 
     if !small_need_li.is_empty() {
-      run_opt_stall(
-        progress.as_ref(),
-        flush_small_need(
-          &mut ctx,
-          &conn,
-          high_tx,
-          smooth_tx,
-          small_need_li,
-          &mut next_batch_id,
-        ),
-      )
-      .await?;
+      queue_small_need(&mut tx_sched, high_tx, smooth_tx, small_need_li);
     }
 
-    if dirty && progress.is_none() && (cfg.progress || !cfg.stall_timeout.is_zero()) {
+    if state.dirty && progress.is_none() && (cfg.progress || !cfg.stall_timeout.is_zero()) {
       progress = Some(ProgressHandle::spawn(
         &conn,
+        Rc::clone(&ctx.logical_progress),
         0,
         cfg.progress,
         cfg.stall_timeout,
       ));
     }
 
-    if done_received
-      && ctx.active_dl_map.is_empty()
-      && pending_small_push_set.is_empty()
-      && deferred_pack_li.is_empty()
-      && pending_sig_map.is_empty()
-    {
-      if let Some(prog) = progress.take() {
-        prog.finish().await;
-      }
-      for entry in ctx.catalog.iter_prefix(&scope.area.path_prefix) {
-        if entry.tombstone {
-          dirty = true;
-          ctx.baseline.remove(entry.lengthy.entry.path.as_rel());
-        }
-      }
-      if !cfg.dry_run && dirty {
-        ctx.save_local_state().await?;
-      }
-      let (file_cnt, logical_byte_cnt) = ctx.catalog.logical_total(&scope.area.path_prefix);
-      let root_digest = ctx.catalog.directory_root_digest(&scope.area.path_prefix);
-      ctx
-        .send_frame(
-          handle,
-          ctrl_tx,
-          &SyncFrame::Done {
-            epoch: 1,
-            root_digest,
-            logical_byte_cnt,
-            file_cnt,
-          },
-        )
-        .await?;
-      // Wait for client to receive Done and close, avoiding premature local close.
-      ports_used = ports_used.max(super::active_port_cnt(&conn));
-      let close_wait = cfg.io_timeout.min(Duration::from_secs(10));
-      loop {
-        match ctx.recv_frame_batch(handle, close_wait).await {
-          Ok(_) => {}
-          Err(Error::UnexpectedEof | Error::Timeout) => break,
-          Err(err) => return Err(err),
-        }
-      }
-      break;
+    if state.is_complete(&ctx, &tx_sched) {
+      break 'session;
     }
   }
 
   if let Some(prog) = progress.take() {
     prog.finish().await;
+  }
+
+  if !eof_closed && state.is_complete(&ctx, &tx_sched) {
+    for entry in ctx.catalog.iter_prefix(&scope.area.path_prefix) {
+      if entry.tombstone {
+        state.dirty = true;
+        ctx.baseline.remove(entry.lengthy.entry.path.as_rel());
+      }
+    }
+    if !cfg.dry_run && state.dirty {
+      ctx.save_local_state().await?;
+    }
+    let (file_cnt, logical_byte_cnt) = ctx.catalog.logical_total(&scope.area.path_prefix);
+    let root_digest = ctx.catalog.directory_root_digest(&scope.area.path_prefix);
+    ctx
+      .send_frame(
+        handle,
+        ctrl_tx,
+        &SyncFrame::Done {
+          epoch: 1,
+          root_digest,
+          logical_byte_cnt,
+          file_cnt,
+        },
+      )
+      .await?;
+    // Wait for client to receive Done and close, avoiding premature local close.
+    ports_used = ports_used.max(super::active_port_cnt(&conn));
+    let close_wait = cfg.io_timeout.min(Duration::from_secs(10));
+    loop {
+      match ctx.recv_frame_batch(handle, close_wait).await {
+        Ok(_) => {}
+        Err(Error::UnexpectedEof | Error::Timeout) => break,
+        Err(err) => return Err(err),
+      }
+    }
   }
 
   let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, mem, path::PathBuf, rc::Rc};
+use std::{collections::VecDeque, mem, rc::Rc};
 
 use bytes::Bytes;
 use ihash::{HashMap, HashSet, HashSetExt};
@@ -57,7 +57,6 @@ pub(crate) fn group_small_entry_li(entry_li: &[CatalogEntry]) -> Vec<Vec<Catalog
 
 struct PendingSmallFile {
   rel: String,
-  fs_path: PathBuf,
   mtime_ns: u64,
   digest: PayloadDigest,
   len: u64,
@@ -407,7 +406,6 @@ impl TransferCtx {
       }
       pending_li.push(PendingSmallFile {
         rel,
-        fs_path,
         mtime_ns: item.lengthy.entry.timestamp.as_u64(),
         digest: item.lengthy.entry.payload_digest,
         len,

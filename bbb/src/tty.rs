@@ -6,17 +6,14 @@ use std::{io, os::windows::io::AsRawHandle};
 
 #[cfg(unix)]
 use libc::{STDIN_FILENO, STDOUT_FILENO};
-#[cfg(unix)]
-use qio::signal::Signal;
-#[cfg(not(unix))]
-use qio::time::sleep;
 use qio::{
   chan::{MAsyncTx, mpsc},
   rt::{PlatDriver, current_driver},
+  signal::{Signal, SignalKind},
   tty::{TtyDriver, TtyInfo},
 };
-#[cfg(unix)]
-use qio_trait::SignalKind;
+#[cfg(not(unix))]
+use qio::{signal::SignalSet, time::sleep};
 #[cfg(windows)]
 use windows_sys::Win32::{
   Foundation::HANDLE,
@@ -26,6 +23,14 @@ use windows_sys::Win32::{
 };
 
 use crate::Result;
+
+/// Asynchronous local client control signals delivered by the terminal/process signal watcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientSignal {
+  Resize(u16, u16),
+  Redraw,
+  Terminate,
+}
 
 /// Guard keeping the local terminal in raw mode (and Windows VT output active) until dropped.
 pub struct RawTtyGuard {
@@ -120,31 +125,71 @@ fn enable_win_vt_out(h: HANDLE) -> Option<(HANDLE, u32)> {
   None
 }
 
-/// Watches terminal resize events and forwards `(col_cnt, row_cnt)` to `tx`.
-pub async fn watch_window_resize(tx: MAsyncTx<mpsc::Ring<(u16, u16)>>) {
+/// Watches terminal resize, resume (`SIGCONT`), and shutdown signals (`SIGTERM`/`SIGHUP`).
+pub async fn watch_client_signals(tx: MAsyncTx<mpsc::Ring<ClientSignal>>) {
   #[cfg(unix)]
   {
-    let Ok(sig) = Signal::open(current_driver(), SignalKind::WindowResize.as_set()) else {
+    let set = SignalKind::WindowResize.as_set()
+      | SignalKind::Terminate.as_set()
+      | SignalKind::Hangup.as_set()
+      | SignalKind::Continue.as_set();
+    let Ok(sig) = Signal::open_supported(current_driver(), set) else {
       return;
     };
-    while let Ok(_kind) = sig.recv().await {
-      let info = local_tty_info();
-      if info.col > 0 && info.row > 0 && tx.send((info.col, info.row)).await.is_err() {
-        break;
+    while let Ok(kind) = sig.recv().await {
+      match kind {
+        SignalKind::WindowResize => {
+          let info = local_tty_info();
+          if info.col > 0
+            && info.row > 0
+            && tx
+              .send(ClientSignal::Resize(info.col, info.row))
+              .await
+              .is_err()
+          {
+            break;
+          }
+        }
+        SignalKind::Continue => {
+          if tx.send(ClientSignal::Redraw).await.is_err() {
+            break;
+          }
+        }
+        SignalKind::Terminate | SignalKind::Hangup => {
+          let _ = tx.send(ClientSignal::Terminate).await;
+          break;
+        }
+        _ => {}
       }
     }
   }
   #[cfg(not(unix))]
   {
+    let sig_opt = Signal::open_supported(current_driver(), SignalSet::SHUTDOWN).ok();
     let mut last = local_tty_info();
     loop {
-      sleep(Duration::from_millis(150)).await;
-      let cur = local_tty_info();
-      if (cur.col, cur.row) != (last.col, last.row) && cur.col > 0 && cur.row > 0 {
-        last = cur;
-        if tx.send((cur.col, cur.row)).await.is_err() {
-          break;
+      if let Some(ref sig) = sig_opt {
+        match qio::select(sleep(Duration::from_millis(150)), sig.recv()).await {
+          qio::Either::Left(()) => {}
+          qio::Either::Right(Ok(_)) => {
+            let _ = tx.send(ClientSignal::Terminate).await;
+            break;
+          }
+          qio::Either::Right(Err(_)) => break,
         }
+      } else {
+        sleep(Duration::from_millis(150)).await;
+      }
+      let cur = local_tty_info();
+      if (cur.col, cur.row) != (last.col, last.row)
+        && cur.col > 0
+        && cur.row > 0
+        && tx
+          .send(ClientSignal::Resize(cur.col, cur.row))
+          .await
+          .is_err()
+      {
+        break;
       }
     }
   }

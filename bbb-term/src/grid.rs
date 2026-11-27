@@ -1,8 +1,8 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, rc::Rc};
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::cell::{Cell, Row, attr};
+use crate::cell::{Cell, Row, attr, shared_blank_row};
 
 const MAX_KBD_STACK: usize = 16;
 pub(crate) const MAX_OSC_QUEUE: usize = 16;
@@ -33,13 +33,227 @@ pub struct Cursor {
   pub wrap_pending: bool,
 }
 
-/// Complete deterministic terminal screen buffer (primary + alternate screens).
+/// Copy-on-write ring buffer of shared terminal rows providing O(1) full-screen scrolling
+/// and O(R) `Rc` pointer screen snapshots.
+#[derive(Clone, Debug)]
+pub struct RowBuf {
+  row_li: Vec<Rc<Row>>,
+  head: usize,
+}
+
+impl PartialEq for RowBuf {
+  fn eq(&self, other: &Self) -> bool {
+    self.row_li.len() == other.row_li.len()
+      && self
+        .iter()
+        .zip(other.iter())
+        .all(|(a, b)| Rc::ptr_eq(a, b) || **a == **b)
+  }
+}
+
+impl Eq for RowBuf {}
+
+impl RowBuf {
+  #[must_use]
+  pub fn blank(cols: u16, rows: u16) -> Self {
+    let row = shared_blank_row(cols);
+    Self {
+      row_li: vec![row; usize::from(rows)],
+      head: 0,
+    }
+  }
+
+  #[must_use]
+  #[inline]
+  pub fn len(&self) -> usize {
+    self.row_li.len()
+  }
+
+  #[must_use]
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.row_li.is_empty()
+  }
+
+  #[inline]
+  fn phys(&self, logical: usize) -> usize {
+    let n = self.row_li.len();
+    let p = self.head + logical;
+    if p >= n { p - n } else { p }
+  }
+
+  #[must_use]
+  #[inline]
+  pub fn row(&self, logical: usize) -> &Row {
+    let p = self.phys(logical);
+    &self.row_li[p]
+  }
+
+  #[must_use]
+  #[inline]
+  pub fn row_rc(&self, logical: usize) -> &Rc<Row> {
+    let p = self.phys(logical);
+    &self.row_li[p]
+  }
+
+  #[must_use]
+  #[inline]
+  pub fn get_rc(&self, logical: usize) -> Option<&Rc<Row>> {
+    if logical >= self.row_li.len() {
+      None
+    } else {
+      Some(&self.row_li[self.phys(logical)])
+    }
+  }
+
+  #[inline]
+  pub fn row_mut(&mut self, logical: usize) -> &mut Row {
+    let p = self.phys(logical);
+    Rc::make_mut(&mut self.row_li[p])
+  }
+
+  #[inline]
+  pub fn set_rc(&mut self, logical: usize, row: Rc<Row>) {
+    let p = self.phys(logical);
+    self.row_li[p] = row;
+  }
+
+  /// Iterates logical rows in visual top-to-bottom order without rotating.
+  #[inline]
+  pub fn iter(&self) -> impl Iterator<Item = &Rc<Row>> {
+    let (tail, wrap_head) = self.row_li.split_at(self.head);
+    wrap_head.iter().chain(tail.iter())
+  }
+
+  fn normalize(&mut self) {
+    if self.head != 0 {
+      self.row_li.rotate_left(self.head);
+      self.head = 0;
+    }
+  }
+
+  pub fn reset_all(&mut self, cols: u16, fill: Cell, rev: u64) {
+    let replacement = if fill.is_blank() {
+      shared_blank_row(cols)
+    } else {
+      Rc::new(Row::filled(cols, fill, rev))
+    };
+    self.row_li.fill(replacement);
+    self.head = 0;
+  }
+
+  pub fn scroll_up(
+    &mut self,
+    top: usize,
+    bottom: usize,
+    shift: usize,
+    cols: u16,
+    fill: Cell,
+    rev: u64,
+  ) {
+    let n = self.row_li.len();
+    let replacement = if fill.is_blank() {
+      shared_blank_row(cols)
+    } else {
+      Rc::new(Row::filled(cols, fill, rev))
+    };
+    if top == 0 && bottom + 1 == n {
+      for logical in 0..shift {
+        let p = self.phys(logical);
+        self.row_li[p] = Rc::clone(&replacement);
+      }
+      self.head = self.phys(shift);
+      return;
+    }
+    for logical in top..=(bottom - shift) {
+      let dst = self.phys(logical);
+      let src = self.phys(logical + shift);
+      self.row_li[dst] = Rc::clone(&self.row_li[src]);
+    }
+    for logical in (bottom + 1 - shift)..=bottom {
+      let dst = self.phys(logical);
+      self.row_li[dst] = Rc::clone(&replacement);
+    }
+  }
+
+  pub fn scroll_down(
+    &mut self,
+    top: usize,
+    bottom: usize,
+    shift: usize,
+    cols: u16,
+    fill: Cell,
+    rev: u64,
+  ) {
+    let n = self.row_li.len();
+    let replacement = if fill.is_blank() {
+      shared_blank_row(cols)
+    } else {
+      Rc::new(Row::filled(cols, fill, rev))
+    };
+    if top == 0 && bottom + 1 == n {
+      self.head = (self.head + n - shift) % n;
+      for logical in 0..shift {
+        let p = self.phys(logical);
+        self.row_li[p] = Rc::clone(&replacement);
+      }
+      return;
+    }
+    for logical in (top + shift..=bottom).rev() {
+      let dst = self.phys(logical);
+      let src = self.phys(logical - shift);
+      self.row_li[dst] = Rc::clone(&self.row_li[src]);
+    }
+    for logical in top..(top + shift) {
+      let dst = self.phys(logical);
+      self.row_li[dst] = Rc::clone(&replacement);
+    }
+  }
+
+  pub fn resize(
+    &mut self,
+    cols: u16,
+    rows: u16,
+    cursor_row: &mut u16,
+    rev: u64,
+    clamp_cursor: bool,
+  ) {
+    self.normalize();
+    let blank = shared_blank_row(cols);
+    let target_cols = usize::from(cols);
+    for slot in &mut self.row_li {
+      if slot.cell_li.len() != target_cols {
+        if slot.is_blank_cells() {
+          *slot = Rc::clone(&blank);
+        } else {
+          Rc::make_mut(slot).resize(cols, rev);
+        }
+      }
+    }
+    let target_rows = usize::from(rows);
+    if self.row_li.len() < target_rows {
+      self.row_li.resize_with(target_rows, || Rc::clone(&blank));
+    } else if self.row_li.len() > target_rows {
+      let excess = self.row_li.len() - target_rows;
+      let top_drop = excess.min(usize::from(*cursor_row).saturating_sub(usize::from(rows - 1)));
+      if top_drop > 0 {
+        self.row_li.drain(0..top_drop);
+        if clamp_cursor {
+          *cursor_row = cursor_row.saturating_sub(top_drop as u16);
+        }
+      }
+      self.row_li.truncate(target_rows);
+    }
+  }
+}
+
+/// Complete deterministic terminal screen buffer (primary + lazy alternate screen).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Screen {
   pub cols: u16,
   pub rows: u16,
-  pub primary_li: Vec<Row>,
-  pub alt_li: Vec<Row>,
+  primary_buf: RowBuf,
+  alt_buf: Option<RowBuf>,
   pub cursor: Cursor,
   pub cursor_style: u8,
   pub saved_primary: Cursor,
@@ -61,18 +275,16 @@ pub struct Screen {
 }
 
 impl Screen {
-  /// Creates a clean `cols x rows` terminal screen.
+  /// Creates a clean `cols x rows` terminal screen with lazily allocated alternate screen.
   #[must_use]
   pub fn new(cols: u16, rows: u16) -> Self {
     let cols = cols.max(1);
     let rows = rows.max(1);
-    let primary_li = (0..rows).map(|_| Row::blank(cols, 1)).collect();
-    let alt_li = (0..rows).map(|_| Row::blank(cols, 1)).collect();
     Self {
       cols,
       rows,
-      primary_li,
-      alt_li,
+      primary_buf: RowBuf::blank(cols, rows),
+      alt_buf: None,
       cursor: Cursor::default(),
       cursor_style: 0,
       saved_primary: Cursor::default(),
@@ -200,24 +412,66 @@ impl Screen {
     }
   }
 
-  /// Active row slice (either primary or alternate screen).
-  #[must_use]
+  /// Ensures the alternate screen buffer is initialized when needed.
   #[inline]
-  pub fn active_row_li(&self) -> &[Row] {
-    if self.is_alt_screen() {
-      &self.alt_li
-    } else {
-      &self.primary_li
+  pub fn ensure_alt_buf(&mut self) {
+    if self.alt_buf.is_none() {
+      self.alt_buf = Some(RowBuf::blank(self.cols, self.rows));
     }
   }
 
+  /// Read-only reference to the active row ring buffer.
+  #[must_use]
   #[inline]
-  pub fn active_row_li_mut(&mut self) -> &mut Vec<Row> {
+  pub fn active_buf(&self) -> &RowBuf {
     if self.is_alt_screen() {
-      &mut self.alt_li
+      match &self.alt_buf {
+        Some(buf) => buf,
+        None => &self.primary_buf,
+      }
     } else {
-      &mut self.primary_li
+      &self.primary_buf
     }
+  }
+
+  /// Mutable reference to the active row ring buffer (lazily allocating alt screen if active).
+  #[inline]
+  pub fn active_buf_mut(&mut self) -> &mut RowBuf {
+    if self.is_alt_screen() {
+      let cols = self.cols;
+      let rows = self.rows;
+      self
+        .alt_buf
+        .get_or_insert_with(|| RowBuf::blank(cols, rows))
+    } else {
+      &mut self.primary_buf
+    }
+  }
+
+  /// Logical row iterator for the active screen.
+  #[inline]
+  pub fn active_row_iter(&self) -> impl Iterator<Item = &Rc<Row>> {
+    self.active_buf().iter()
+  }
+
+  /// Returns read-only access to row `idx` on the active screen.
+  #[must_use]
+  #[inline]
+  pub fn row(&self, idx: usize) -> &Row {
+    self.active_buf().row(idx)
+  }
+
+  /// Returns read-only `Rc<Row>` handle for row `idx` on the active screen.
+  #[must_use]
+  #[inline]
+  pub fn row_rc(&self, idx: usize) -> &Rc<Row> {
+    self.active_buf().row_rc(idx)
+  }
+
+  /// Copy-on-write mutable access to row `idx` on the active screen.
+  #[inline]
+  pub fn row_mut(&mut self, idx: usize) -> &mut Row {
+    self.active_buf_mut().row_mut(idx)
   }
 
   /// Writes a contiguous slice of printable ASCII bytes (`0x20..=0x7E`),
@@ -231,15 +485,16 @@ impl Screen {
     let fg = self.cursor.fg;
     let bg = self.cursor.bg;
     let cur_attr = self.cursor.attr & !attr::WIDE_CONT;
+    let has_sgr = fg != 0 || bg != 0 || cur_attr != 0;
 
     while !bytes.is_empty() {
       if self.cursor.wrap_pending {
         if autowrap {
           let rev = self.next_gen();
           let row_idx = usize::from(self.cursor.row);
-          let row = &mut self.active_row_li_mut()[row_idx];
+          let row = self.row_mut(row_idx);
           row.wrapped = true;
-          row.rev = rev;
+          row.mark_dirty(rev);
           self.cursor.col = 0;
           self.linefeed();
         } else {
@@ -255,29 +510,37 @@ impl Screen {
       let end = col + take;
 
       let rev = self.next_gen();
-      let row = &mut self.active_row_li_mut()[row_idx];
+      let row = self.row_mut(row_idx);
       if row.cell_li[col].is_wide_cont() && col > 0 {
         row.cell_li[col - 1] = Cell::BLANK;
       }
       if row.cell_li[end - 1].width == 2 && end < cols {
         row.cell_li[end] = Cell::BLANK;
       }
+      let mut any_visible = has_sgr;
       for (dst, &b) in row.cell_li[col..end].iter_mut().zip(chunk) {
+        if b != b' ' {
+          any_visible = true;
+        }
         *dst = Cell::new(char::from(b), fg, bg, cur_attr, 1);
       }
-      row.rev = rev;
+      if any_visible {
+        row.occ = row.occ.max(end as u16);
+      } else if end >= usize::from(row.occ) {
+        row.trim_occ();
+      }
+      row.mark_dirty(rev);
       self.last_ch = char::from(chunk[take - 1]);
 
       if end >= cols {
         self.cursor.col = (cols - 1) as u16;
         self.cursor.wrap_pending = autowrap;
         if !autowrap && bytes.len() > take {
-          // Overwrite the rightmost column with remaining bytes without wrapping.
           let last = bytes[bytes.len() - 1];
           let rev_last = self.next_gen();
-          let row_tail = &mut self.active_row_li_mut()[row_idx];
-          row_tail.cell_li[cols - 1] = Cell::new(char::from(last), fg, bg, cur_attr, 1);
-          row_tail.rev = rev_last;
+          let row_tail = self.row_mut(row_idx);
+          row_tail.set_cell(cols - 1, Cell::new(char::from(last), fg, bg, cur_attr, 1));
+          row_tail.mark_dirty(rev_last);
           self.last_ch = char::from(last);
           break;
         }
@@ -327,9 +590,9 @@ impl Screen {
           };
           dirty_row = None;
           let row_idx = usize::from(self.cursor.row);
-          let row = &mut self.active_row_li_mut()[row_idx];
+          let row = self.row_mut(row_idx);
           row.wrapped = true;
-          row.rev = r;
+          row.mark_dirty(r);
           self.cursor.col = 0;
           self.linefeed();
         } else {
@@ -346,10 +609,10 @@ impl Screen {
           dirty_row = None;
           let row_idx = usize::from(self.cursor.row);
           let col_idx = usize::from(self.cursor.col);
-          let row = &mut self.active_row_li_mut()[row_idx];
-          row.cell_li[col_idx] = Cell::BLANK;
+          let row = self.row_mut(row_idx);
+          row.set_cell(col_idx, Cell::BLANK);
           row.wrapped = true;
-          row.rev = r;
+          row.mark_dirty(r);
           self.cursor.col = 0;
           self.linefeed();
         } else {
@@ -363,20 +626,23 @@ impl Screen {
         rev = self.next_gen();
         dirty_row = Some(row_idx);
       }
-      let row = &mut self.active_row_li_mut()[row_idx];
+      let row = self.row_mut(row_idx);
       if row.cell_li[col].is_wide_cont() && col > 0 {
-        row.cell_li[col - 1] = Cell::BLANK;
+        row.set_cell(col - 1, Cell::BLANK);
       } else if row.cell_li[col].width == 2 && col + 1 < cols {
-        row.cell_li[col + 1] = Cell::BLANK;
+        row.set_cell(col + 1, Cell::BLANK);
       }
 
       if w == 2 && col + 1 < cols {
         if row.cell_li[col + 1].width == 2 && col + 2 < cols {
-          row.cell_li[col + 2] = Cell::BLANK;
+          row.set_cell(col + 2, Cell::BLANK);
         }
-        row.cell_li[col] = Cell::new(ch, fg, bg, cur_attr, 2);
-        row.cell_li[col + 1] = Cell::new(' ', fg, bg, cur_attr | attr::WIDE_CONT, 0);
-        row.rev = rev;
+        row.set_cell(col, Cell::new(ch, fg, bg, cur_attr, 2));
+        row.set_cell(
+          col + 1,
+          Cell::new(' ', fg, bg, cur_attr | attr::WIDE_CONT, 0),
+        );
+        row.mark_dirty(rev);
         if col + 2 >= cols {
           self.cursor.col = (cols - 1) as u16;
           self.cursor.wrap_pending = autowrap;
@@ -384,8 +650,8 @@ impl Screen {
           self.cursor.col = (col + 2) as u16;
         }
       } else {
-        row.cell_li[col] = Cell::new(ch, fg, bg, cur_attr, 1);
-        row.rev = rev;
+        row.set_cell(col, Cell::new(ch, fg, bg, cur_attr, 1));
+        row.mark_dirty(rev);
         if col + 1 >= cols {
           self.cursor.wrap_pending = autowrap;
         } else {
@@ -402,7 +668,7 @@ impl Screen {
     Cell::blank_with(0, self.cursor.bg, 0)
   }
 
-  /// Resizes both primary and alternate buffers, clamping cursor and scroll margins.
+  /// Resizes primary and (if initialized) alternate buffers, clamping cursor and scroll margins.
   pub fn resize(&mut self, cols: u16, rows: u16) {
     let cols = cols.max(1);
     let rows = rows.max(1);
@@ -410,24 +676,15 @@ impl Screen {
       return;
     }
     let rev = self.next_gen();
-    for buf in [&mut self.primary_li, &mut self.alt_li] {
-      for row in buf.iter_mut() {
-        row.resize(cols, rev);
-      }
-      if buf.len() < usize::from(rows) {
-        buf.resize_with(usize::from(rows), || Row::blank(cols, rev));
-      } else if buf.len() > usize::from(rows) {
-        // Drop top lines first on shrink when cursor sits near bottom.
-        let excess = buf.len() - usize::from(rows);
-        let top_drop =
-          excess.min(usize::from(self.cursor.row).saturating_sub(usize::from(rows - 1)));
-        if top_drop > 0 {
-          buf.drain(0..top_drop);
-          self.cursor.row = self.cursor.row.saturating_sub(top_drop as u16);
-        }
-        buf.truncate(usize::from(rows));
-      }
+    let is_alt = self.is_alt_screen();
+    let mut cur_row = self.cursor.row;
+    self
+      .primary_buf
+      .resize(cols, rows, &mut cur_row, rev, !is_alt);
+    if let Some(ref mut alt) = self.alt_buf {
+      alt.resize(cols, rows, &mut cur_row, rev, is_alt);
     }
+    self.cursor.row = cur_row;
     self.cols = cols;
     self.rows = rows;
     self.scroll_top = 0;
@@ -437,7 +694,7 @@ impl Screen {
     self.cursor.wrap_pending = false;
   }
 
-  /// Switches between primary and alternate screens.
+  /// Switches between primary and alternate screens, lazily allocating alternate rows on first use.
   pub fn set_alt_screen(&mut self, enable: bool, clear_alt: bool) {
     if enable == self.is_alt_screen() {
       return;
@@ -446,9 +703,11 @@ impl Screen {
     if enable {
       self.saved_primary = self.cursor;
       self.set_mode(term_mode::ALT_SCREEN, true);
+      self.ensure_alt_buf();
       if clear_alt {
-        for row in &mut self.alt_li {
-          row.reset(Cell::BLANK, rev);
+        let cols = self.cols;
+        if let Some(ref mut alt) = self.alt_buf {
+          alt.reset_all(cols, Cell::BLANK, rev);
         }
       }
     } else {
@@ -465,12 +724,9 @@ impl Screen {
   /// Resets terminal state (RIS `ESC c`).
   pub fn reset(&mut self) {
     let rev = self.next_gen();
-    for row in &mut self.primary_li {
-      row.reset(Cell::BLANK, rev);
-    }
-    for row in &mut self.alt_li {
-      row.reset(Cell::BLANK, rev);
-    }
+    let cols = self.cols;
+    self.primary_buf.reset_all(cols, Cell::BLANK, rev);
+    self.alt_buf = None;
     self.cursor = Cursor::default();
     self.cursor_style = 0;
     self.saved_primary = Cursor::default();
@@ -546,15 +802,14 @@ impl Screen {
     let rev = self.next_gen();
     let blank = self.erase_cell();
     let cols = self.cols;
-    let rows = self.active_row_li_mut();
-    let slice = &mut rows[usize::from(top)..=usize::from(bottom)];
-    slice.rotate_left(shift);
-    for row in &mut slice[span - shift..] {
-      if row.cell_li.len() != usize::from(cols) {
-        row.cell_li.resize(usize::from(cols), blank);
-      }
-      row.reset(blank, rev);
-    }
+    self.active_buf_mut().scroll_up(
+      usize::from(top),
+      usize::from(bottom),
+      shift,
+      cols,
+      blank,
+      rev,
+    );
   }
 
   /// Scrolls `[top..=bottom]` down by `cnt` lines, inserting blank rows at the top.
@@ -569,15 +824,14 @@ impl Screen {
     let rev = self.next_gen();
     let blank = self.erase_cell();
     let cols = self.cols;
-    let rows = self.active_row_li_mut();
-    let slice = &mut rows[usize::from(top)..=usize::from(bottom)];
-    slice.rotate_right(shift);
-    for row in &mut slice[..shift] {
-      if row.cell_li.len() != usize::from(cols) {
-        row.cell_li.resize(usize::from(cols), blank);
-      }
-      row.reset(blank, rev);
-    }
+    self.active_buf_mut().scroll_down(
+      usize::from(top),
+      usize::from(bottom),
+      shift,
+      cols,
+      blank,
+      rev,
+    );
   }
 
   pub fn linefeed(&mut self) {
@@ -610,8 +864,9 @@ impl Screen {
       if self.has_mode(term_mode::AUTOWRAP) {
         let rev = self.next_gen();
         let row_idx = usize::from(self.cursor.row);
-        self.active_row_li_mut()[row_idx].wrapped = true;
-        self.active_row_li_mut()[row_idx].rev = rev;
+        let row = self.row_mut(row_idx);
+        row.wrapped = true;
+        row.mark_dirty(rev);
         self.cursor.col = 0;
         self.linefeed();
       } else {
@@ -623,10 +878,10 @@ impl Screen {
         let rev = self.next_gen();
         let row_idx = usize::from(self.cursor.row);
         let col_idx = usize::from(self.cursor.col);
-        let row = &mut self.active_row_li_mut()[row_idx];
-        row.cell_li[col_idx] = Cell::BLANK;
+        let row = self.row_mut(row_idx);
+        row.set_cell(col_idx, Cell::BLANK);
         row.wrapped = true;
-        row.rev = rev;
+        row.mark_dirty(rev);
         self.cursor.col = 0;
         self.linefeed();
       } else {
@@ -642,21 +897,23 @@ impl Screen {
     let cur_attr = self.cursor.attr & !attr::WIDE_CONT;
     let cols = usize::from(self.cols);
 
-    let row = &mut self.active_row_li_mut()[row_idx];
-    // Clear the partner half if overwriting an existing wide cell.
+    let row = self.row_mut(row_idx);
     if row.cell_li[col].is_wide_cont() && col > 0 {
-      row.cell_li[col - 1] = Cell::BLANK;
+      row.set_cell(col - 1, Cell::BLANK);
     } else if row.cell_li[col].width == 2 && col + 1 < cols {
-      row.cell_li[col + 1] = Cell::BLANK;
+      row.set_cell(col + 1, Cell::BLANK);
     }
 
     if width == 2 && col + 1 < cols {
       if row.cell_li[col + 1].width == 2 && col + 2 < cols {
-        row.cell_li[col + 2] = Cell::BLANK;
+        row.set_cell(col + 2, Cell::BLANK);
       }
-      row.cell_li[col] = Cell::new(ch, fg, bg, cur_attr, 2);
-      row.cell_li[col + 1] = Cell::new(' ', fg, bg, cur_attr | attr::WIDE_CONT, 0);
-      row.rev = rev;
+      row.set_cell(col, Cell::new(ch, fg, bg, cur_attr, 2));
+      row.set_cell(
+        col + 1,
+        Cell::new(' ', fg, bg, cur_attr | attr::WIDE_CONT, 0),
+      );
+      row.mark_dirty(rev);
       if col + 2 >= cols {
         self.cursor.col = (cols - 1) as u16;
         self.cursor.wrap_pending = self.has_mode(term_mode::AUTOWRAP);
@@ -664,8 +921,8 @@ impl Screen {
         self.cursor.col = (col + 2) as u16;
       }
     } else {
-      row.cell_li[col] = Cell::new(ch, fg, bg, cur_attr, 1);
-      row.rev = rev;
+      row.set_cell(col, Cell::new(ch, fg, bg, cur_attr, 1));
+      row.mark_dirty(rev);
       if col + 1 >= cols {
         self.cursor.wrap_pending = self.has_mode(term_mode::AUTOWRAP);
       } else {
@@ -676,53 +933,76 @@ impl Screen {
 
   /// Erases cells inside the current row over `start..end`.
   pub fn erase_row_range(&mut self, row_idx: u16, start: u16, end: u16) {
+    let cols = self.cols;
+    let start = usize::from(start);
+    let end = usize::from(end).min(usize::from(cols));
     if row_idx >= self.rows || start >= end {
       return;
     }
-    let start = usize::from(start);
-    let end = usize::from(end).min(usize::from(self.cols));
     let blank = self.erase_cell();
     let rev = self.next_gen();
-    let row = &mut self.active_row_li_mut()[usize::from(row_idx)];
-    if start < end {
-      row.cell_li[start..end].fill(blank);
-      row.rev = rev;
+    let r = usize::from(row_idx);
+    if blank.is_blank() && start >= usize::from(self.row(r).occ) && !self.row(r).wrapped {
+      return;
     }
+    if blank.is_blank() && start == 0 && end >= usize::from(cols) {
+      self.active_buf_mut().set_rc(r, shared_blank_row(cols));
+      return;
+    }
+    let row = self.row_mut(r);
+    row.cell_li[start..end].fill(blank);
+    if blank.is_blank() {
+      if end >= usize::from(row.occ) {
+        row.trim_occ();
+      }
+    } else {
+      row.occ = row.occ.max(end as u16);
+    }
+    row.mark_dirty(rev);
   }
 
   /// ED (`CSI n J`): `0` = cursor to end, `1` = start to cursor, `2`/`3` = whole display.
   pub fn erase_display(&mut self, mode: u16) {
     let cols = self.cols;
-    let rows = self.rows;
+    let rows = usize::from(self.rows);
     let c_row = self.cursor.row;
     let c_col = self.cursor.col;
+    let blank = self.erase_cell();
     match mode {
       0 => {
         self.erase_row_range(c_row, c_col, cols);
-        let blank = self.erase_cell();
         let rev = self.next_gen();
-        for row in &mut self.active_row_li_mut()[usize::from(c_row + 1)..] {
-          row.reset(blank, rev);
+        let template = if blank.is_blank() {
+          shared_blank_row(cols)
+        } else {
+          Rc::new(Row::filled(cols, blank, rev))
+        };
+        let buf = self.active_buf_mut();
+        for r in usize::from(c_row + 1)..rows {
+          buf.set_rc(r, Rc::clone(&template));
         }
       }
       1 => {
-        let blank = self.erase_cell();
         let rev = self.next_gen();
-        for row in &mut self.active_row_li_mut()[..usize::from(c_row)] {
-          row.reset(blank, rev);
+        let template = if blank.is_blank() {
+          shared_blank_row(cols)
+        } else {
+          Rc::new(Row::filled(cols, blank, rev))
+        };
+        {
+          let buf = self.active_buf_mut();
+          for r in 0..usize::from(c_row) {
+            buf.set_rc(r, Rc::clone(&template));
+          }
         }
         self.erase_row_range(c_row, 0, c_col + 1);
       }
       2 | 3 => {
-        let blank = self.erase_cell();
         let rev = self.next_gen();
-        for row in self.active_row_li_mut().iter_mut() {
-          row.reset(blank, rev);
-        }
+        self.active_buf_mut().reset_all(cols, blank, rev);
       }
       _ => {}
     }
-    let _ = rows;
   }
 
   /// EL (`CSI n K`): `0` = cursor to EOL, `1` = BOL to cursor, `2` = whole row.
@@ -736,7 +1016,15 @@ impl Screen {
       2 => {
         let blank = self.erase_cell();
         let rev = self.next_gen();
-        self.active_row_li_mut()[usize::from(r)].reset(blank, rev);
+        if blank.is_blank() {
+          self
+            .active_buf_mut()
+            .set_rc(usize::from(r), shared_blank_row(cols));
+        } else {
+          self
+            .active_buf_mut()
+            .set_rc(usize::from(r), Rc::new(Row::filled(cols, blank, rev)));
+        }
       }
       _ => {}
     }
@@ -753,10 +1041,12 @@ impl Screen {
     let blank = self.erase_cell();
     let rev = self.next_gen();
     let row_idx = usize::from(self.cursor.row);
-    let row = &mut self.active_row_li_mut()[row_idx];
+    let row = self.row_mut(row_idx);
     row.cell_li.copy_within(col + cnt..cols, col);
     row.cell_li[cols - cnt..cols].fill(blank);
-    row.rev = rev;
+    row.occ = cols as u16;
+    row.trim_occ();
+    row.mark_dirty(rev);
   }
 
   /// ICH (`CSI n @`): inserts `cnt` blanks at cursor, shifting remaining right.
@@ -770,10 +1060,12 @@ impl Screen {
     let blank = self.erase_cell();
     let rev = self.next_gen();
     let row_idx = usize::from(self.cursor.row);
-    let row = &mut self.active_row_li_mut()[row_idx];
+    let row = self.row_mut(row_idx);
     row.cell_li.copy_within(col..cols - cnt, col + cnt);
     row.cell_li[col..col + cnt].fill(blank);
-    row.rev = rev;
+    row.occ = cols as u16;
+    row.trim_occ();
+    row.mark_dirty(rev);
   }
 
   /// ECH (`CSI n X`): erases `cnt` characters starting at cursor without moving cursor.

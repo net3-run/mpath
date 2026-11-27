@@ -1,12 +1,16 @@
-use std::time::{Duration, Instant};
+use std::{
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use aok::{OK, Result};
 use bbb_term::{
-  Color, PredictMode, PredictionEngine, Screen, SspClient, SspHost, StatusBanner, UserAction,
-  UserMsg, VtParser, apply_diff, attr, diff_screen, render_ansi, term_mode,
+  Color, HostFrame, PredictMode, PredictionEngine, Screen, SspClient, SspHost, StatusBanner,
+  UserAction, UserMsg, VtParser, apply_diff, attr, decode_apply_diff, diff_screen,
+  encode_diff_into, render_ansi, term_mode,
 };
 use ctor::ctor;
-use mpath_codec::{Decode, Reader};
+use mpath_codec::{Decode, Encode, Reader, Writer};
 
 #[ctor(unsafe)]
 fn init() {
@@ -14,7 +18,8 @@ fn init() {
 }
 
 fn row_text(screen: &Screen, row_idx: usize) -> String {
-  screen.active_row_li()[row_idx]
+  screen
+    .row(row_idx)
     .cell_li
     .iter()
     .filter(|c| !c.is_wide_cont())
@@ -37,7 +42,7 @@ fn vt_parser_cjk_sgr_scroll_alt_and_dsr() -> Result<()> {
     &mut reply,
   );
   assert_eq!(row_text(&screen, 0), "Hi中文");
-  let row0 = &screen.active_row_li()[0];
+  let row0 = screen.row(0);
   assert_eq!(row0.cell_li[0].fg, Color::rgb(255, 128, 0).0);
   assert_ne!(row0.cell_li[0].attr & attr::BOLD, 0);
   assert_eq!(row0.cell_li[2].width, 2);
@@ -77,12 +82,8 @@ fn diff_apply_and_render_ansi_roundtrip() -> Result<()> {
   assert!(diff.scroll_opt.is_some());
   let mut applied = s1.clone();
   apply_diff(&mut applied, &diff)?;
-  assert_eq!(applied.active_row_li().len(), s2.active_row_li().len());
-  for (a, b) in applied
-    .active_row_li()
-    .iter()
-    .zip(s2.active_row_li().iter())
-  {
+  assert_eq!(applied.active_buf().len(), s2.active_buf().len());
+  for (a, b) in applied.active_row_iter().zip(s2.active_row_iter()) {
     assert_eq!(a.cell_li, b.cell_li);
   }
   assert_eq!(applied.cursor.col, s2.cursor.col);
@@ -95,11 +96,7 @@ fn diff_apply_and_render_ansi_roundtrip() -> Result<()> {
   let mut replayed = Screen::new(40, 12);
   let mut p2 = VtParser::new();
   p2.feed(&ansi, &mut replayed, &mut reply);
-  for (a, b) in replayed
-    .active_row_li()
-    .iter()
-    .zip(s2.active_row_li().iter())
-  {
+  for (a, b) in replayed.active_row_iter().zip(s2.active_row_iter()) {
     assert_eq!(a.cell_li, b.cell_li);
   }
   assert_eq!(replayed.cursor.col, s2.cursor.col);
@@ -128,16 +125,13 @@ fn ssp_fragment_loss_and_prediction_confirm_rollback() -> Result<()> {
     }),
     t0,
   );
-  assert_eq!(view.active_row_li()[0].cell_li[0].ch, 'b'); // top status banner row 0
+  assert_eq!(view.row(0).cell_li[0].ch, 'b'); // top status banner row 0
 
   // Apply without banner to inspect predicted cells at row 0
   let mut view_no_banner = cli.screen().clone();
   pred.apply_overlay(&mut view_no_banner, None, t0);
   assert_eq!(row_text(&view_no_banner, 0), "abc");
-  assert_ne!(
-    view_no_banner.active_row_li()[0].cell_li[0].attr & attr::UNDERLINE,
-    0
-  );
+  assert_ne!(view_no_banner.row(0).cell_li[0].attr & attr::UNDERLINE, 0);
 
   // Host receives user msg, echoes "abc", and emits big output across multiple fragments.
   let user_msg_bytes = cli.build_user_msg(false, t0).expect("msg");
@@ -187,10 +181,7 @@ fn ssp_fragment_loss_and_prediction_confirm_rollback() -> Result<()> {
   assert_eq!(row_text(&final_view, 1), "line1");
   assert_eq!(row_text(&final_view, 2), "line2");
   // Confirmed prediction clears underline.
-  assert_eq!(
-    final_view.active_row_li()[0].cell_li[0].attr & attr::UNDERLINE,
-    0
-  );
+  assert_eq!(final_view.row(0).cell_li[0].attr & attr::UNDERLINE, 0);
 
   // Password prompt mismatch rollback: client types "sec", host does not echo.
   let t2 = t1 + Duration::from_millis(30);
@@ -323,7 +314,7 @@ fn vt_decscusr_colon_sgr_decrqm_kitty_osc_and_predict_csi() -> Result<()> {
   for f in host.poll_frame_li(t0 + Duration::from_millis(110), 1024, true) {
     let _ = cli.on_wire_fragment(&f)?;
   }
-  let row0 = &cli.screen().active_row_li()[0];
+  let row0 = cli.screen().row(0);
   assert_eq!(row0.cell_li[0].ch, 'H');
   assert_eq!(row0.cell_li[0].fg, Color::rgb(255, 128, 0).0);
   assert_eq!(attr::underline_style(row0.cell_li[0].attr), attr::UL_CURLY);
@@ -340,7 +331,7 @@ fn vt_decscusr_colon_sgr_decrqm_kitty_osc_and_predict_csi() -> Result<()> {
   let mut replay_parser = VtParser::new();
   let mut replay_reply = Vec::new();
   replay_parser.feed(sgr_str.as_bytes(), &mut replay_screen, &mut replay_reply);
-  assert_eq!(replay_screen.active_row_li()[0].cell_li, row0.cell_li);
+  assert_eq!(replay_screen.row(0).cell_li, row0.cell_li);
   prev = cli.screen().clone();
 
   // 3. One-shot OSC 52 write / OSC 133 / OSC 112 passthrough deduplication (OSC 52 query blocked).
@@ -454,11 +445,7 @@ fn utf8_and_csi_fast_paths_match_bytewise_and_scroll_render() -> Result<()> {
   assert_eq!(s_fast.cursor, s_byte.cursor);
   assert_eq!(s_fast.cursor_style, s_byte.cursor_style);
   assert_eq!(s_fast.mode, s_byte.mode);
-  for (a, b) in s_fast
-    .active_row_li()
-    .iter()
-    .zip(s_byte.active_row_li().iter())
-  {
+  for (a, b) in s_fast.active_row_iter().zip(s_byte.active_row_iter()) {
     assert_eq!(a.cell_li, b.cell_li);
     assert_eq!(a.wrapped, b.wrapped);
   }
@@ -499,14 +486,246 @@ fn utf8_and_csi_fast_paths_match_bytewise_and_scroll_render() -> Result<()> {
   let mut replayed = s1.clone();
   let mut pr = VtParser::new();
   pr.feed(&ansi, &mut replayed, &mut rep);
-  for (a, b) in replayed
-    .active_row_li()
-    .iter()
-    .zip(s2.active_row_li().iter())
-  {
+  for (a, b) in replayed.active_row_iter().zip(s2.active_row_iter()) {
     assert_eq!(a.cell_li, b.cell_li);
   }
   assert_eq!(replayed.cursor.col, s2.cursor.col);
   assert_eq!(replayed.cursor.row, s2.cursor.row);
+  OK
+}
+
+#[test]
+fn ssp_client_drops_diff_when_base_missing_without_garble() -> Result<()> {
+  let mut host = SspHost::new(40, 8);
+  let mut cli = SspClient::new(40, 8);
+  let t0 = Instant::now();
+
+  // Frame 1: host draws "HEADER" and client receives it + ACKs nothing yet.
+  host.push_pty_bytes(b"HEADER-LINE\r\n", t0);
+  let f1_li = host.poll_frame_li(t0 + Duration::from_millis(20), 1024, false);
+  assert!(!f1_li.is_empty());
+  for f in &f1_li {
+    assert!(cli.on_wire_fragment(f)?.is_some());
+  }
+  assert_eq!(row_text(cli.screen(), 0), "HEADER-LINE");
+
+  // Frame 2 is LOST on the wire (client never sees new_num=2).
+  let t1 = t0 + Duration::from_millis(30);
+  host.push_pty_bytes(b"SECOND-LINE\r\n", t1);
+  let _f2_lost = host.poll_frame_li(t1 + Duration::from_millis(20), 1024, false);
+
+  // Frame 3 is built optimistically against unacked Frame 2 (`old_num == 2`).
+  // Client does NOT hold snapshot 2, so it MUST drop Frame 3 without garbling into a blank screen.
+  let t2 = t1 + Duration::from_millis(25);
+  host.push_pty_bytes(b"THIRD-LINE\r\n", t2);
+  let f3_li = host.poll_frame_li(t2 + Duration::from_millis(20), 1024, false);
+  for f in &f3_li {
+    assert!(
+      cli.on_wire_fragment(f)?.is_none(),
+      "optimistic diff referencing unseen base frame must be dropped cleanly"
+    );
+  }
+  assert_eq!(row_text(cli.screen(), 0), "HEADER-LINE");
+
+  // Once ack timeout elapses (>40ms at default RTT), host falls back to acked/safe base and recovers.
+  let t3 = t2 + Duration::from_millis(80);
+  let f4_li = host.poll_frame_li(t3, 1024, false);
+  assert!(!f4_li.is_empty());
+  for f in &f4_li {
+    let _ = cli.on_wire_fragment(f)?;
+  }
+  assert_eq!(row_text(cli.screen(), 0), "HEADER-LINE");
+  assert_eq!(row_text(cli.screen(), 1), "SECOND-LINE");
+  assert_eq!(row_text(cli.screen(), 2), "THIRD-LINE");
+
+  // Also test `HostFrame` encoding with non-zero missing `old_num` directly.
+  let mut diff_buf = vec![0u8; 512];
+  let mut next = host.current_screen().clone();
+  next.move_to(0, 3, false);
+  next.put_utf8_run("FOURTH");
+  let diff_len = {
+    let mut dw = Writer::new(&mut diff_buf);
+    encode_diff_into(Some(host.current_screen()), &next, &mut dw)?;
+    dw.position()
+  };
+  let rogue = HostFrame {
+    new_num: 99,
+    old_num: 77,
+    throwaway_num: 0,
+    echo_ack: 0,
+    exit_code: None,
+    compressed: false,
+    diff_payload: diff_buf[..diff_len].to_vec(),
+  };
+  let mut fbuf = vec![0u8; 1024];
+  let flen = {
+    let mut fw = Writer::new(&mut fbuf);
+    rogue.encode(&mut fw)?;
+    fw.position()
+  };
+  let mut pkt = Vec::with_capacity(12 + flen);
+  pkt.extend_from_slice(&99u64.to_be_bytes());
+  pkt.extend_from_slice(&0u16.to_be_bytes());
+  pkt.extend_from_slice(&1u16.to_be_bytes());
+  pkt.extend_from_slice(&fbuf[..flen]);
+  assert!(cli.on_wire_fragment(&pkt)?.is_none());
+  assert_eq!(row_text(cli.screen(), 3), "");
+  OK
+}
+
+#[test]
+fn vt_parser_trailing_semicolon_sgr_and_dcs_ignore_osc_esc() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(40, 6);
+  let mut reply = Vec::new();
+
+  // Trailing semicolon in `\x1b[1;m` must push default `0` reset after BOLD!
+  parser.feed(b"\x1b[1;31mA\x1b[1;mB", &mut screen, &mut reply);
+  let row0 = screen.row(0);
+  assert_eq!(row0.cell_li[0].ch, 'A');
+  assert_ne!(row0.cell_li[0].attr & attr::BOLD, 0);
+  assert_eq!(row0.cell_li[0].fg, Color::indexed(1).0);
+  assert_eq!(row0.cell_li[1].ch, 'B');
+  assert_eq!(row0.cell_li[1].attr, 0);
+  assert_eq!(row0.cell_li[1].fg, Color::DEFAULT.0);
+
+  // DcsIgnore ending on BEL must clear `osc_esc` so a subsequent `\` in OscString works cleanly.
+  let mut screen2 = Screen::new(40, 6);
+  parser.feed(
+    b"\x1bPignored\x1b\x07\x1b]2;Title\\Here\x07Z",
+    &mut screen2,
+    &mut reply,
+  );
+  assert_eq!(screen2.title, "Title\\Here");
+  assert_eq!(row_text(&screen2, 0), "Z");
+  OK
+}
+
+#[test]
+fn predict_wide_char_backspace_and_password_box_original_contents() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(40, 4);
+  let mut reply = Vec::new();
+  let t0 = Instant::now();
+
+  // 1. Wide-char backspace removes BOTH columns of CJK character.
+  parser.feed("A中B".as_bytes(), &mut screen, &mut reply);
+  let mut pred = PredictionEngine::new(PredictMode::Always);
+  // Move back onto 'B' then backspace 'B' and backspace '中'.
+  pred.on_user_bytes(b"\x7f\x7f", &screen, 1, t0);
+  let mut view = screen.clone();
+  pred.apply_overlay(&mut view, None, t0);
+  assert_eq!(view.cursor.col, 1);
+  assert_eq!(row_text(&view, 0), "A");
+
+  // Also test typing a wide char locally then immediately backspacing it.
+  let mut empty = Screen::new(40, 4);
+  let mut pred2 = PredictionEngine::new(PredictMode::Always);
+  pred2.on_user_bytes("中\x7f".as_bytes(), &empty, 1, t0);
+  pred2.apply_overlay(&mut empty, None, t0);
+  assert_eq!(empty.cursor.col, 0);
+  assert_eq!(row_text(&empty, 0), "");
+
+  // 2. Typing Space over already-blank cell in a password prompt does not false-confirm without cursor advance.
+  let mut pw_screen = Screen::new(40, 4);
+  parser.feed(b"Password: ", &mut pw_screen, &mut reply);
+  let mut pred3 = PredictionEngine::new(PredictMode::Always);
+  pred3.on_user_bytes(b"   ", &pw_screen, 10, t0);
+  // Host ACKs echo_ack=10 while keeping cursor at col 10 (no echo).
+  pred3.cull(&pw_screen, 10, t0 + Duration::from_millis(10));
+  pred3.on_user_bytes(b"x", &pw_screen, 11, t0 + Duration::from_millis(20));
+  let mut pw_view = pw_screen.clone();
+  pred3.apply_overlay(&mut pw_view, None, t0 + Duration::from_millis(20));
+  assert_eq!(
+    row_text(&pw_view, 0),
+    "Password:",
+    "password no-echo mismatch must roll back and suppress tentative predictions"
+  );
+  OK
+}
+
+#[test]
+fn scroll_histogram_up_down_decstbm_and_blank_screen_roundtrip() -> Result<()> {
+  // 1. COW blank row sharing: Screen::new shares identical Rc<Row> across all blank rows.
+  let s_blank = Screen::new(80, 30);
+  assert!(Rc::ptr_eq(s_blank.row_rc(0), s_blank.row_rc(29)));
+  let s_clone = s_blank.clone();
+  assert!(Rc::ptr_eq(s_blank.row_rc(0), s_clone.row_rc(0)));
+
+  // 2. Partial DECSTBM scrolling up and down preserves top header and bottom status bar.
+  let mut parser = VtParser::new();
+  let mut s1 = Screen::new(50, 12);
+  let mut reply = Vec::new();
+  parser.feed(
+    b"\x1b[1;1H=== FIXED TOP HEADER ===\
+      \x1b[12;1H=== FIXED STATUS BAR ===\
+      \x1b[2;11r",
+    &mut s1,
+    &mut reply,
+  );
+  for idx in 1..=10u32 {
+    let line = format!("\x1b[{};1Hbody-row-{idx:02}", idx + 1);
+    parser.feed(line.as_bytes(), &mut s1, &mut reply);
+  }
+
+  // Scroll UP 2 lines inside DECSTBM [2..=11].
+  let mut s_up = s1.clone();
+  parser.feed(
+    b"\x1b[2S\x1b[10;1Hnew-11\x1b[11;1Hnew-12",
+    &mut s_up,
+    &mut reply,
+  );
+  let diff_up = diff_screen(Some(&s1), &s_up);
+  let hint_up = diff_up.scroll_opt.expect("expected DECSTBM scroll up hint");
+  assert_eq!(hint_up.top, 1);
+  assert_eq!(hint_up.bottom, 10);
+  assert_eq!(hint_up.delta, 2);
+
+  let mut ansi_up = Vec::new();
+  render_ansi(Some(&s1), &s_up, &mut ansi_up);
+  assert!(String::from_utf8_lossy(&ansi_up).contains("\x1b[2;11r"));
+  let mut replay_up = s1.clone();
+  parser.feed(&ansi_up, &mut replay_up, &mut reply);
+  for r in 0..12 {
+    assert_eq!(replay_up.row(r).cell_li, s_up.row(r).cell_li);
+  }
+
+  // Streaming encode_diff_into -> decode_apply_diff roundtrip for scroll DOWN inside DECSTBM.
+  let mut s_dn = s1.clone();
+  parser.feed(
+    b"\x1b[3T\x1b[2;1Htop-a\x1b[3;1Htop-b\x1b[4;1Htop-c",
+    &mut s_dn,
+    &mut reply,
+  );
+  let mut wire = vec![0u8; 4096];
+  let n = {
+    let mut w = Writer::new(&mut wire);
+    encode_diff_into(Some(&s1), &s_dn, &mut w)?;
+    w.position()
+  };
+  let mut applied_dn = s1.clone();
+  let mut rd = Reader::new(&wire[..n]);
+  decode_apply_diff(&mut applied_dn, &mut rd)?;
+  assert!(rd.is_empty());
+  for r in 0..12 {
+    assert_eq!(applied_dn.row(r).cell_li, s_dn.row(r).cell_li);
+  }
+  assert_eq!(applied_dn.cursor.col, s_dn.cursor.col);
+  assert_eq!(applied_dn.cursor.row, s_dn.cursor.row);
+
+  // 3. Large mostly-blank screen O(R) check: 2 non-blank rows scrolled up by 1 out of 200 rows.
+  let mut big1 = Screen::new(120, 200);
+  big1.move_to(0, 5, false);
+  big1.put_utf8_run("alpha");
+  big1.move_to(0, 6, false);
+  big1.put_utf8_run("beta");
+  let mut big2 = big1.clone();
+  big2.scroll_up_range(0, 199, 1);
+  let big_diff = diff_screen(Some(&big1), &big2);
+  let big_hint = big_diff
+    .scroll_opt
+    .expect("expected 1-line scroll on 200 rows");
+  assert_eq!(big_hint.delta, 1);
+  assert!(big_diff.patch_li.is_empty());
   OK
 }

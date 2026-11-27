@@ -59,7 +59,6 @@ use sha2::{Digest, Sha256};
 use signature::Signer;
 use ssh_encoding::Encode as _;
 use ssh_key::{LineEnding, PrivateKey, private::Ed25519Keypair};
-use uuid::Uuid;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
 
 #[ctor(unsafe)]
@@ -71,7 +70,9 @@ struct TempDir(PathBuf);
 
 impl TempDir {
   fn new(label: &str) -> Result<Self> {
-    let id = Uuid::new_v4().simple().to_string();
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).map_err(|e| anyhow!("getrandom: {e}"))?;
+    let id = format!("{:016x}", u64::from_le_bytes(rnd));
     #[cfg(unix)]
     let base = if Path::new("/tmp").is_dir() {
       PathBuf::from("/tmp")
@@ -177,7 +178,7 @@ async fn ipc_create_session(
 
 fn screen_text(screen: &Screen) -> String {
   let mut out = String::new();
-  for row in screen.active_row_li() {
+  for row in screen.active_row_iter() {
     let line: String = row
       .cell_li
       .iter()
@@ -637,14 +638,9 @@ fn e2e_5_lossy_15pct_150ms_ssp_prediction_and_ctrl_c() -> Result<()> {
     pred.on_user_bytes(b"xyz", ssp.screen(), seq, Instant::now());
     let mut view = ssp.screen().clone();
     pred.apply_overlay(&mut view, None, Instant::now());
-    let row0: String = view.active_row_li()[0]
-      .cell_li
-      .iter()
-      .take(3)
-      .map(|c| c.ch)
-      .collect();
+    let row0: String = view.row(0).cell_li.iter().take(3).map(|c| c.ch).collect();
     assert_eq!(row0, "xyz");
-    assert_ne!(view.active_row_li()[0].cell_li[0].attr & attr::UNDERLINE, 0);
+    assert_ne!(view.row(0).cell_li[0].attr & attr::UNDERLINE, 0);
 
     // End the dummy `xyz` line and verify Ctrl-C interrupts noisy output without HoL stalling.
     let spam_cmd = if cfg!(windows) {

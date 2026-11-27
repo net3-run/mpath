@@ -16,7 +16,7 @@ use mpath_boot::{
   local_port_li, mux_daemon_spray, obfs_tcp_sim_open, prepare_dual_stack_punch, prepare_tcp_punch,
   run_mux_sym_server_punch,
 };
-use mpath_codec::{Decode, Encode, Reader, Writer};
+use mpath_codec::{decode_exact, encode_to_vec};
 use mpath_core::{MpConfig, StreamClass};
 use mpath_obfs::ObfsKey;
 use mpath_punch::DualStackProfile;
@@ -45,13 +45,14 @@ use crate::{
   pty::{PtyEvent, PtyReactor, PtySession, PtySpec},
 };
 
-const COALESCE_TICK: Duration = Duration::from_millis(8);
 const SILENCE_DISCONNECT: Duration = Duration::from_secs(15);
 const WATCH_TICK: Duration = Duration::from_millis(100);
 const STUN_REFRESH_AGE: Duration = Duration::from_secs(300);
 const DEFAULT_DGRAM_MAX: usize = 1150;
 const HANDSHAKE_WAIT_MAX: Duration = Duration::from_secs(30);
 const TCP_SIM_OPEN_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_PTY_DRAIN_BATCH: usize = 16;
+const IDLE_FALLBACK_TICK: Duration = Duration::from_secs(30);
 
 /// Startup configuration for the per-user multi-session `bbb --daemon`.
 #[derive(Clone, Debug)]
@@ -253,13 +254,17 @@ pub async fn run_daemon(
     let idle_dur = Duration::from_secs(cfg.daemon_idle_sec);
     let idle_wait = async {
       loop {
-        if state.active_cnt.get() == 0
-          && let Some(since) = state.zero_since.get()
-          && Instant::now().saturating_duration_since(since) >= idle_dur
-        {
+        if state.active_cnt.get() > 0 {
+          state.state_notify.notified().await;
+          continue;
+        }
+        let since = state.zero_since.get().unwrap_or_else(Instant::now);
+        let elapsed = Instant::now().saturating_duration_since(since);
+        if elapsed >= idle_dur {
           break;
         }
-        let _ = timeout(WATCH_TICK, state.state_notify.notified()).await;
+        let rem = idle_dur.saturating_sub(elapsed);
+        let _ = timeout(rem, state.state_notify.notified()).await;
       }
     };
     let _ = select(sig_stop, idle_wait).await;
@@ -320,30 +325,13 @@ async fn handle_ipc_conn(state: Rc<DaemonState>, mut stream: UnixStream) {
   }
 }
 
-fn encode_codec<T: Encode>(val: &T) -> Vec<u8> {
-  let mut buf = vec![0u8; 4096];
-  let mut w = Writer::new(&mut buf);
-  if val.encode(&mut w).is_ok() {
-    let n = w.position();
-    buf.truncate(n);
-    buf
-  } else {
-    Vec::new()
-  }
-}
-
-fn decode_codec<T: for<'de> Decode<'de>>(raw: &[u8]) -> Result<T> {
-  let mut r = Reader::new(raw);
-  Ok(T::decode(&mut r)?)
-}
-
 async fn handle_ipc_tcp_punch(
   state: &Rc<DaemonState>,
   uuid: [u8; 16],
   peer_visible_ip: Option<IpAddr>,
   client_cand_raw: &[u8],
 ) -> IpcResp {
-  let cli_cand: TcpPunchCand = match decode_codec(client_cand_raw) {
+  let cli_cand: TcpPunchCand = match decode_exact(client_cand_raw) {
     Ok(c) => c,
     Err(err) => {
       return IpcResp::TcpPunchReady {
@@ -359,7 +347,7 @@ async fn handle_ipc_tcp_punch(
     .or(state.loopback_ip)
     .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
   let prep = prepare_tcp_punch(peer_ip, SERVER_GLARE_NONCE).await;
-  let server_cand_byte_li = encode_codec(&prep.cand);
+  let server_cand_byte_li = encode_to_vec(&prep.cand, 256).unwrap_or_default();
 
   let mux = Rc::clone(&state.mux);
   let local_bind = prep.local_bind;
@@ -412,10 +400,10 @@ fn create_daemon_session(
     let bp = state.boot_pool.borrow();
     bp.build_profile(SERVER_GLARE_NONCE, peer_visible_ip.or(state.loopback_ip))
   };
-  let server_prof_byte_li = encode_codec(&server_prof);
+  let server_prof_byte_li = encode_to_vec(&server_prof, 256).unwrap_or_default();
 
   if !client_prof_raw.is_empty()
-    && let Ok(cli_prof) = decode_codec::<DualStackProfile>(client_prof_raw)
+    && let Ok(cli_prof) = decode_exact::<DualStackProfile>(client_prof_raw)
   {
     mux_daemon_spray(&state.mux, sid, &server_prof, &cli_prof);
     let spray_state = Rc::clone(state);
@@ -468,7 +456,6 @@ fn create_daemon_session(
           spawn_local(async move {
             run_pty_session(
               Rc::clone(&st),
-              sid,
               handle,
               pty,
               col_cnt,
@@ -497,7 +484,7 @@ fn create_daemon_session(
     SessionMode::Exec { cmd_li } => match ExecSession::spawn(&cmd_li) {
       Ok(exec) => {
         spawn_local(async move {
-          run_exec_session(Rc::clone(&st), sid, handle, exec, idle_timeout_sec).await;
+          run_exec_session(Rc::clone(&st), handle, exec, idle_timeout_sec).await;
           st.mux.unregister(sid);
           st.dec_session();
         })
@@ -528,7 +515,6 @@ fn create_daemon_session(
 
 async fn run_pty_session(
   state: Rc<DaemonState>,
-  _sid: u64,
   handle: MuxSessionHandle,
   mut pty: PtySession,
   col_cnt: u16,
@@ -572,39 +558,72 @@ async fn run_pty_session(
     }
 
     let disconnected = silence > SILENCE_DISCONNECT;
-    let wait_dur = if host.next_flush_at().is_some() && !disconnected {
-      COALESCE_TICK
+    let wait_dur = if let Some(_ex) = exit_at {
+      if handle.is_established() {
+        let est_ex = *established_exit_at.get_or_insert(now);
+        Duration::from_millis(800)
+          .saturating_sub(now.saturating_duration_since(est_ex))
+          .max(Duration::from_millis(1))
+      } else {
+        HANDSHAKE_WAIT_MAX
+          .saturating_sub(now.saturating_duration_since(started_at))
+          .max(Duration::from_millis(1))
+      }
+    } else if !disconnected && let Some(flush_at) = host.next_flush_at() {
+      flush_at
+        .saturating_duration_since(now)
+        .max(Duration::from_millis(1))
+    } else if idle_timeout_sec > 0 {
+      Duration::from_secs(idle_timeout_sec)
+        .saturating_sub(silence)
+        .max(Duration::from_millis(1))
     } else {
-      WATCH_TICK
+      IDLE_FALLBACK_TICK
     };
 
     if pty_done {
-      if let Ok(dgram) = timeout(wait_dur, handle.recv_datagram()).await {
-        match dgram {
-          Some(raw) => {
+      if let Ok(ev) = timeout(
+        wait_dur,
+        select(state.stop.aborted(), handle.recv_datagram()),
+      )
+      .await
+      {
+        match ev {
+          Either::Left(()) => {
+            pty.terminate();
+            break;
+          }
+          Either::Right(Some(raw)) => {
             last_contact = Instant::now();
             dispatch_user_dgram(&raw, &mut host, &mut pty);
           }
-          None => break,
+          Either::Right(None) => break,
         }
       }
     } else {
       let dgram_fut = handle.recv_datagram();
       let pty_fut = pty.recv();
-      let combined = select(dgram_fut, pty_fut);
-      if let Ok(evt) = timeout(wait_dur, combined).await {
-        match evt {
-          Either::Left(Some(raw)) => {
+      let combined = select(state.stop.aborted(), select(dgram_fut, pty_fut));
+      if let Ok(ev) = timeout(wait_dur, combined).await {
+        match ev {
+          Either::Left(()) => {
+            pty.terminate();
+            break;
+          }
+          Either::Right(Either::Left(Some(raw))) => {
             last_contact = Instant::now();
             dispatch_user_dgram(&raw, &mut host, &mut pty);
           }
-          Either::Left(None) => break,
-          Either::Right(Some(PtyEvent::Output(bytes))) => {
+          Either::Right(Either::Left(None)) => break,
+          Either::Right(Either::Right(Some(PtyEvent::Output(bytes)))) => {
             let reply = host.push_pty_bytes(&bytes, Instant::now());
             if !reply.is_empty() {
               let _ = pty.write(&reply);
             }
-            while let Some(more) = pty.try_recv() {
+            for _ in 0..MAX_PTY_DRAIN_BATCH {
+              let Some(more) = pty.try_recv() else {
+                break;
+              };
               match more {
                 PtyEvent::Output(b) => {
                   let rep = host.push_pty_bytes(&b, Instant::now());
@@ -622,13 +641,13 @@ async fn run_pty_session(
               }
             }
           }
-          Either::Right(Some(PtyEvent::Exit(code))) => {
+          Either::Right(Either::Right(Some(PtyEvent::Exit(code)))) => {
             host.mark_exit(code, Instant::now());
             exit_at = Some(Instant::now());
             exit_force_pending = true;
             pty_done = true;
           }
-          Either::Right(None) => {
+          Either::Right(Either::Right(None)) => {
             pty_done = true;
             if exit_at.is_none() {
               host.mark_exit(0, Instant::now());
@@ -661,8 +680,7 @@ async fn run_pty_session(
 }
 
 fn dispatch_user_dgram(raw: &[u8], host: &mut SspHost, pty: &mut PtySession) {
-  let mut r = Reader::new(raw);
-  if let Ok(msg) = UserMsg::decode(&mut r) {
+  if let Ok(msg) = decode_exact::<UserMsg>(raw) {
     for act in host.on_user_msg(&msg) {
       match act {
         UserAction::Input(bytes) => {
@@ -692,7 +710,6 @@ async fn drain_exec_peer_close(handle: &MuxSessionHandle, max_wait: Duration) {
 
 async fn run_exec_session(
   state: Rc<DaemonState>,
-  _sid: u64,
   handle: MuxSessionHandle,
   mut exec: ExecSession,
   idle_timeout_sec: u64,
@@ -731,12 +748,23 @@ async fn run_exec_session(
 
     let now = Instant::now();
     last_contact = last_contact.max(handle.last_recv_at());
-    if idle_timeout_sec > 0
-      && now.saturating_duration_since(last_contact) >= Duration::from_secs(idle_timeout_sec)
-    {
+    let silence = now.saturating_duration_since(last_contact);
+    if idle_timeout_sec > 0 && silence >= Duration::from_secs(idle_timeout_sec) {
       exec.terminate();
       break;
     }
+
+    let wait_dur = if exec_done && out_stream.is_none() {
+      HANDSHAKE_WAIT_MAX
+        .saturating_sub(now.saturating_duration_since(started_at))
+        .max(Duration::from_millis(1))
+    } else if idle_timeout_sec > 0 {
+      Duration::from_secs(idle_timeout_sec)
+        .saturating_sub(silence)
+        .max(Duration::from_millis(1))
+    } else {
+      IDLE_FALLBACK_TICK
+    };
 
     let stream_fut = handle.recv();
     let dgram_fut = handle.recv_datagram();
@@ -748,19 +776,39 @@ async fn run_exec_session(
           break;
         }
         // `wait_established` fails fast once the handshake is rejected, so pair it with a
-        // real sleep to keep a dead session from spinning this task at 100% CPU.
-        let _ = handle.wait_established(WATCH_TICK).await;
-        sleep(WATCH_TICK).await;
+        // real sleep (cancellable by `state.stop`) to prevent spinning at 100% CPU.
+        let step = wait_dur.min(WATCH_TICK);
+        let _ = handle.wait_established(step).await;
+        if let Either::Left(()) = select(state.stop.aborted(), sleep(step)).await {
+          exec.terminate();
+          break;
+        }
         continue;
       }
       if exit_code_opt.is_some() {
         drain_exec_peer_close(&handle, Duration::from_millis(3000)).await;
         break;
       }
-      timeout(WATCH_TICK, net_fut).await.ok()
+      match timeout(wait_dur, select(state.stop.aborted(), net_fut)).await {
+        Ok(Either::Left(())) => {
+          exec.terminate();
+          break;
+        }
+        Ok(Either::Right(ev)) => Some(ev),
+        Err(_) => None,
+      }
     } else {
-      match timeout(WATCH_TICK, select(exec.recv(), net_fut)).await {
-        Ok(Either::Left(Some(ExecEvent::Stdout(b)))) => {
+      match timeout(
+        wait_dur,
+        select(state.stop.aborted(), select(exec.recv(), net_fut)),
+      )
+      .await
+      {
+        Ok(Either::Left(())) => {
+          exec.terminate();
+          break;
+        }
+        Ok(Either::Right(Either::Left(Some(ExecEvent::Stdout(b))))) => {
           let payload = ExecStreamFrame::Stdout(b).encode_bytes();
           if let Some(sid) = out_stream {
             let _ = handle.send(sid, payload, false).await;
@@ -769,7 +817,7 @@ async fn run_exec_session(
           }
           None
         }
-        Ok(Either::Left(Some(ExecEvent::Stderr(b)))) => {
+        Ok(Either::Right(Either::Left(Some(ExecEvent::Stderr(b))))) => {
           let payload = ExecStreamFrame::Stderr(b).encode_bytes();
           if let Some(sid) = out_stream {
             let _ = handle.send(sid, payload, false).await;
@@ -778,7 +826,7 @@ async fn run_exec_session(
           }
           None
         }
-        Ok(Either::Left(Some(ExecEvent::Exit(code)))) => {
+        Ok(Either::Right(Either::Left(Some(ExecEvent::Exit(code))))) => {
           exit_code_opt = Some(code);
           exec_done = true;
           let payload = ExecStreamFrame::Exit(code).encode_bytes();
@@ -790,7 +838,7 @@ async fn run_exec_session(
           buffered_li.push((payload, true));
           None
         }
-        Ok(Either::Left(None)) => {
+        Ok(Either::Right(Either::Left(None))) => {
           exec_done = true;
           if exit_code_opt.is_none() {
             exit_code_opt = Some(1);
@@ -804,7 +852,7 @@ async fn run_exec_session(
           }
           None
         }
-        Ok(Either::Right(ev)) => Some(ev),
+        Ok(Either::Right(Either::Right(ev))) => Some(ev),
         Err(_) => None,
       }
     };

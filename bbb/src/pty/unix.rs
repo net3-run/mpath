@@ -3,21 +3,19 @@ use std::ffi::CStr;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::mem::zeroed;
 use std::{
-  cell::Cell,
+  cell::{Cell, RefCell},
   collections::VecDeque,
   env,
   ffi::CString,
-  io::{Error as IoError, ErrorKind},
-  os::fd::RawFd,
+  io::Error as IoError,
+  os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
   path::Path,
   ptr,
   rc::Rc,
-  sync::mpsc::{Receiver, Sender, channel},
-  thread::{self, JoinHandle},
   time::Duration,
 };
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 #[cfg(target_os = "linux")]
 use libc::TIOCGPTN;
 #[cfg(target_os = "macos")]
@@ -25,150 +23,95 @@ use libc::TIOCPTYGNAME;
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 use libc::ptsname;
 use libc::{
-  _exit, EAGAIN, EBADF, EINTR, EIO, EWOULDBLOCK, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC,
-  O_NOCTTY, O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, SIGHUP, SIGKILL,
-  TIOCSCTTY, TIOCSWINSZ, WEXITSTATUS, WIFEXITED, WIFSIGNALED, WNOHANG, WTERMSIG, c_char, c_int,
-  c_void, close, dup2, execve, fcntl, fork, grantpt, ioctl, kill, open, pipe, poll, pollfd,
-  posix_openpt, read, setsid, unlockpt, waitpid, winsize, write,
+  _exit, EAGAIN, EINTR, EWOULDBLOCK, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, O_NOCTTY,
+  O_NONBLOCK, O_RDWR, SIGHUP, SIGKILL, TIOCSCTTY, TIOCSWINSZ, c_char, c_int, c_void, close, dup2,
+  execve, fcntl, fork, grantpt, ioctl, kill, open, posix_openpt, read, setsid, unlockpt, winsize,
+  write,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use libc::{IUTF8, TCSANOW, tcgetattr, tcsetattr, termios};
-use qio::chan::{AsyncRx, MTx, TrySendErr, mpsc};
+use qio::{
+  Either,
+  chan::{AsyncRx, MAsyncTx, mpsc},
+  select, spawn_local,
+  sync::{AbortSource, Notify},
+  time::timeout,
+  watch::{ProcExitStatus, RawPollKind, wait_proc_exit, wait_raw_fd},
+};
 
 use super::{PtyEvent, PtySpec};
 use crate::{Error, Result};
 
 const EVT_CAP: usize = 256;
 const READ_CHUNK: usize = 16 * 1024;
+const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(50);
+const REAP_GRACE_FIRST: Duration = Duration::from_millis(50);
+const REAP_GRACE_AFTER_HUP: Duration = Duration::from_millis(80);
+const EXIT_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(200);
 
-enum PollCmd {
-  Add {
-    id: u64,
-    fd: RawFd,
-    pid: c_int,
-    tx: MTx<mpsc::Ring<PtyEvent>>,
-  },
-  Write {
-    id: u64,
-    data: Vec<u8>,
-  },
-  Resize {
-    id: u64,
-    col_cnt: u16,
-    row_cnt: u16,
-  },
-  Remove {
-    id: u64,
-    terminate: bool,
-  },
-  Shutdown,
-}
-
-struct PollSlot {
-  id: u64,
-  fd: RawFd,
+struct PtyShared {
+  // `-1` once `pty_io_task` closes the owned master descriptor after polling ends.
+  fd: Cell<RawFd>,
   pid: c_int,
-  tx: MTx<mpsc::Ring<PtyEvent>>,
-  rx_pending: Option<PtyEvent>,
-  tx_queue: VecDeque<u8>,
-  eof_seen: bool,
+  child_exit: Cell<Option<i32>>,
+  stop: AbortSource,
+  tx_queue: RefCell<VecDeque<Bytes>>,
+  tx_notify: Notify,
+  exit_notify: Notify,
 }
 
-struct ImpReactorInner {
-  cmd_tx: Sender<PollCmd>,
-  wake_wr: RawFd,
-  thread_opt: Option<JoinHandle<()>>,
-}
-
-impl ImpReactorInner {
-  fn send_cmd(&self, cmd: PollCmd) {
-    let _ = self.cmd_tx.send(cmd);
-    self.wake();
-  }
-
-  fn wake(&self) {
-    let b = [1u8; 1];
-    // SAFETY: `wake_wr` stays open until `ImpReactorInner::drop` joins the poller thread.
-    unsafe {
-      let _ = write(self.wake_wr, b.as_ptr().cast::<c_void>(), 1);
-    }
-  }
-}
-
-impl Drop for ImpReactorInner {
-  fn drop(&mut self) {
-    self.send_cmd(PollCmd::Shutdown);
-    if let Some(h) = self.thread_opt.take() {
-      let _ = h.join();
-    }
-    // SAFETY: poller thread finished and closed `wake_rd`; `wake_wr` is ours to close.
-    unsafe {
-      let _ = close(self.wake_wr);
-    }
-  }
-}
-
-pub(super) struct ImpReactor {
-  inner: Rc<ImpReactorInner>,
-  next_id: Cell<u64>,
-}
+/// Zero-thread single-reactor Unix PTY spawner backed by `qio::watch`.
+pub(super) struct ImpReactor;
 
 impl ImpReactor {
   pub(super) fn new() -> Result<Self> {
-    let mut fds = [0 as RawFd; 2];
-    // SAFETY: `fds` points to 2 valid uninitialized RawFds.
-    if unsafe { pipe(fds.as_mut_ptr()) } < 0 {
-      return Err(Error::Io(IoError::last_os_error()));
-    }
-    let wake_rd = fds[0];
-    let wake_wr = fds[1];
-    set_nonblock_cloexec(wake_rd)?;
-    set_nonblock_cloexec(wake_wr)?;
-
-    let (cmd_tx, cmd_rx) = channel();
-    let handle = thread::Builder::new()
-      .name("bbb-pty-poll".into())
-      .spawn(move || poll_loop(wake_rd, cmd_rx))
-      .map_err(Error::Io)?;
-
-    Ok(Self {
-      inner: Rc::new(ImpReactorInner {
-        cmd_tx,
-        wake_wr,
-        thread_opt: Some(handle),
-      }),
-      next_id: Cell::new(1),
-    })
+    Ok(Self)
   }
 
   pub(super) fn spawn(&self, spec: &PtySpec<'_>) -> Result<ImpSession> {
     let (master_fd, slave_path) = open_pty_pair()?;
-    let pid = spawn_pty_child(master_fd, &slave_path, spec)?;
+    // SAFETY: `master_fd` is newly created and owned uniquely until handed to `pty_io_task`.
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(master_fd) };
+    let pid = spawn_pty_child(owned_fd.as_raw_fd(), &slave_path, spec)?;
 
-    let id = self.next_id.get();
-    self.next_id.set(id.wrapping_add(1));
-
-    let (tx, rx) = mpsc::bounded_block_async(EVT_CAP);
-    self.inner.send_cmd(PollCmd::Add {
-      id,
-      fd: master_fd,
+    let (evt_tx, evt_rx) = mpsc::bounded_async(EVT_CAP);
+    let shared = Rc::new(PtyShared {
+      fd: Cell::new(owned_fd.as_raw_fd()),
       pid,
-      tx,
+      child_exit: Cell::new(None),
+      stop: AbortSource::new(),
+      tx_queue: RefCell::new(VecDeque::new()),
+      tx_notify: Notify::new(),
+      exit_notify: Notify::new(),
     });
 
+    // Register pidfd reaper immediately after fork so PID reuse cannot occur even if
+    // the child exits before `pty_io_task` finishes draining the PTY buffer.
+    let reaper_shared = Rc::clone(&shared);
+    spawn_local(async move {
+      let code = match wait_proc_exit(pid as u32).await {
+        Ok(ProcExitStatus::Exited(c)) => c,
+        Ok(ProcExitStatus::Signaled(sig)) => 128 + sig,
+        Err(_) => 0,
+      };
+      reaper_shared.child_exit.set(Some(code));
+      reaper_shared.exit_notify.notify_waiter_li();
+    })
+    .detach();
+
+    spawn_local(pty_io_task(owned_fd, Rc::clone(&shared), evt_tx)).detach();
+
     Ok(ImpSession {
-      id,
-      rx,
-      inner: Rc::clone(&self.inner),
+      shared,
+      rx: evt_rx,
       closed: false,
     })
   }
 }
 
 pub(super) struct ImpSession {
-  id: u64,
+  shared: Rc<PtyShared>,
   rx: AsyncRx<mpsc::Ring<PtyEvent>>,
-  inner: Rc<ImpReactorInner>,
   closed: bool,
 }
 
@@ -177,18 +120,41 @@ impl ImpSession {
     if self.closed {
       return Err(Error::Closed);
     }
+    let fd = self.shared.fd.get();
+    if fd < 0 {
+      return Err(Error::Closed);
+    }
     if data.is_empty() {
       return Ok(());
     }
-    self
-      .inner
-      .cmd_tx
-      .send(PollCmd::Write {
-        id: self.id,
-        data: data.to_vec(),
-      })
-      .map_err(|_| Error::Closed)?;
-    self.inner.wake();
+
+    let mut off = 0usize;
+    if self.shared.tx_queue.borrow().is_empty() {
+      while off < data.len() {
+        // SAFETY: fast-path non-blocking write directly into live owned PTY master fd.
+        let n = unsafe { write(fd, data[off..].as_ptr().cast::<c_void>(), data.len() - off) };
+        if n > 0 {
+          off += n as usize;
+        } else {
+          let code = IoError::last_os_error().raw_os_error().unwrap_or(0);
+          if code == EINTR {
+            continue;
+          }
+          if code == EAGAIN || code == EWOULDBLOCK {
+            break;
+          }
+          return Err(Error::Io(IoError::from_raw_os_error(code)));
+        }
+      }
+    }
+    if off < data.len() {
+      self
+        .shared
+        .tx_queue
+        .borrow_mut()
+        .push_back(Bytes::copy_from_slice(&data[off..]));
+      self.shared.tx_notify.notify_one();
+    }
     Ok(())
   }
 
@@ -196,16 +162,20 @@ impl ImpSession {
     if self.closed {
       return Err(Error::Closed);
     }
-    self
-      .inner
-      .cmd_tx
-      .send(PollCmd::Resize {
-        id: self.id,
-        col_cnt,
-        row_cnt,
-      })
-      .map_err(|_| Error::Closed)?;
-    self.inner.wake();
+    let fd = self.shared.fd.get();
+    if fd < 0 {
+      return Err(Error::Closed);
+    }
+    let ws = winsize {
+      ws_row: row_cnt.max(1),
+      ws_col: col_cnt.max(1),
+      ws_xpixel: 0,
+      ws_ypixel: 0,
+    };
+    // SAFETY: valid PTY master fd receiving `TIOCSWINSZ`.
+    if unsafe { ioctl(fd, TIOCSWINSZ, &raw const ws) } < 0 {
+      return Err(Error::Io(IoError::last_os_error()));
+    }
     Ok(())
   }
 
@@ -218,12 +188,19 @@ impl ImpSession {
   }
 
   pub(super) fn terminate(&mut self) {
-    if !self.closed {
-      self.closed = true;
-      self.inner.send_cmd(PollCmd::Remove {
-        id: self.id,
-        terminate: true,
-      });
+    if self.closed {
+      return;
+    }
+    self.closed = true;
+    self.shared.stop.abort();
+    // Never signal after `wait_proc_exit` has already reaped the PID.
+    if self.shared.child_exit.get().is_none() {
+      // SAFETY: process group/pid is still live and un-reaped; non-blocking kill avoids blocking reactor.
+      unsafe {
+        let _ = kill(-self.shared.pid, SIGHUP);
+        let _ = kill(-self.shared.pid, SIGKILL);
+        let _ = kill(self.shared.pid, SIGKILL);
+      }
     }
   }
 }
@@ -232,6 +209,186 @@ impl Drop for ImpSession {
   fn drop(&mut self) {
     self.terminate();
   }
+}
+
+fn flush_pty_write(fd: RawFd, tx_queue: &RefCell<VecDeque<Bytes>>) {
+  let mut queue = tx_queue.borrow_mut();
+  while let Some(front) = queue.front_mut() {
+    if front.is_empty() {
+      queue.pop_front();
+      continue;
+    }
+    // SAFETY: non-blocking write of immutable contiguous chunk into live PTY master fd.
+    let n = unsafe { write(fd, front.as_ptr().cast::<c_void>(), front.len()) };
+    if n > 0 {
+      front.advance(n as usize);
+      if front.is_empty() {
+        queue.pop_front();
+      }
+    } else {
+      let code = IoError::last_os_error().raw_os_error().unwrap_or(0);
+      if code == EINTR {
+        continue;
+      }
+      if code != EAGAIN && code != EWOULDBLOCK {
+        queue.clear();
+      }
+      break;
+    }
+  }
+}
+
+enum DrainRes {
+  Continue,
+  Eof,
+}
+
+async fn drain_pty_reads(
+  fd: RawFd,
+  read_buf: &mut [u8],
+  shared: &PtyShared,
+  evt_tx: &MAsyncTx<mpsc::Ring<PtyEvent>>,
+) -> DrainRes {
+  loop {
+    // SAFETY: non-blocking read from task-owned PTY master descriptor into stack buffer.
+    let n = unsafe { read(fd, read_buf.as_mut_ptr().cast::<c_void>(), read_buf.len()) };
+    if n > 0 {
+      let evt = PtyEvent::Output(Bytes::copy_from_slice(&read_buf[..n as usize]));
+      match select(shared.stop.aborted(), evt_tx.send(evt)).await {
+        Either::Left(()) | Either::Right(Err(_)) => return DrainRes::Eof,
+        Either::Right(Ok(())) => {}
+      }
+    } else if n == 0 {
+      return DrainRes::Eof;
+    } else {
+      let code = IoError::last_os_error().raw_os_error().unwrap_or(0);
+      if code == EINTR {
+        continue;
+      }
+      if code == EAGAIN || code == EWOULDBLOCK {
+        return DrainRes::Continue;
+      }
+      return DrainRes::Eof;
+    }
+  }
+}
+
+async fn wait_child_exit_bounded(shared: &PtyShared, dur: Duration) -> Option<i32> {
+  if let Some(code) = shared.child_exit.get() {
+    return Some(code);
+  }
+  let _ = timeout(dur, async {
+    loop {
+      let notified = shared.exit_notify.notified();
+      if shared.child_exit.get().is_some() {
+        break;
+      }
+      notified.await;
+      if shared.child_exit.get().is_some() {
+        break;
+      }
+    }
+  })
+  .await;
+  shared.child_exit.get()
+}
+
+async fn pty_io_task(
+  master_fd: OwnedFd,
+  shared: Rc<PtyShared>,
+  evt_tx: MAsyncTx<mpsc::Ring<PtyEvent>>,
+) {
+  let fd = master_fd.as_raw_fd();
+  let mut read_buf = [0u8; READ_CHUNK];
+  let mut eof = false;
+
+  while !shared.stop.is_aborted() && !eof {
+    flush_pty_write(fd, &shared.tx_queue);
+    if shared.child_exit.get().is_some() {
+      // Child already exited; drain buffered output plus brief grace for trailing bytes.
+      if matches!(
+        drain_pty_reads(fd, &mut read_buf, &shared, &evt_tx).await,
+        DrainRes::Eof
+      ) {
+        break;
+      }
+      while let Ok(Ok(ready)) = timeout(EXIT_DRAIN_GRACE, wait_raw_fd(fd, RawPollKind::Read)).await
+      {
+        if (ready.readable || ready.hup || ready.err)
+          && matches!(
+            drain_pty_reads(fd, &mut read_buf, &shared, &evt_tx).await,
+            DrainRes::Eof
+          )
+        {
+          break;
+        }
+      }
+      break;
+    }
+
+    let kind = if shared.tx_queue.borrow().is_empty() {
+      RawPollKind::Read
+    } else {
+      RawPollKind::ReadWrite
+    };
+    let exit_fut = async {
+      loop {
+        let notified = shared.exit_notify.notified();
+        if shared.child_exit.get().is_some() {
+          break;
+        }
+        notified.await;
+        if shared.child_exit.get().is_some() {
+          break;
+        }
+      }
+    };
+    let io_or_tx = select(wait_raw_fd(fd, kind), shared.tx_notify.notified());
+    match select(shared.stop.aborted(), select(exit_fut, io_or_tx)).await {
+      Either::Left(()) => break,
+      Either::Right(Either::Left(())) => {
+        continue;
+      }
+      Either::Right(Either::Right(Either::Left(Ok(ready)))) => {
+        if ready.writable {
+          flush_pty_write(fd, &shared.tx_queue);
+        }
+        if (ready.readable || ready.hup || ready.err)
+          && matches!(
+            drain_pty_reads(fd, &mut read_buf, &shared, &evt_tx).await,
+            DrainRes::Eof
+          )
+        {
+          eof = true;
+        }
+      }
+      Either::Right(Either::Right(Either::Left(Err(_)))) => {
+        eof = true;
+      }
+      Either::Right(Either::Right(Either::Right(()))) => {}
+    }
+  }
+
+  // Close `master_fd` only after every `wait_raw_fd` future has been dropped.
+  shared.fd.set(-1);
+  drop(master_fd);
+
+  if shared.stop.is_aborted() {
+    return;
+  }
+
+  let code = if let Some(c) = wait_child_exit_bounded(&shared, REAP_GRACE_FIRST).await {
+    c
+  } else {
+    // SAFETY: slave PTY closed; notify child process group without blocking siblings/poller.
+    unsafe {
+      let _ = kill(-shared.pid, SIGHUP);
+    }
+    wait_child_exit_bounded(&shared, REAP_GRACE_AFTER_HUP)
+      .await
+      .unwrap_or(0)
+  };
+  let _ = timeout(EXIT_EVENT_SEND_TIMEOUT, evt_tx.send(PtyEvent::Exit(code))).await;
 }
 
 fn set_nonblock_cloexec(fd: RawFd) -> Result<()> {
@@ -295,7 +452,6 @@ fn slave_pts_path(master: RawFd) -> Result<CString> {
   if unsafe { ioctl(master, TIOCPTYGNAME as _, buf.as_mut_ptr()) } < 0 {
     return Err(Error::Io(IoError::last_os_error()));
   }
-  // SAFETY: the ioctl above filled `buf` with a NUL-terminated slave device path.
   let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
   Ok(cstr.to_owned())
 }
@@ -404,297 +560,4 @@ fn spawn_pty_child(master_fd: RawFd, slave_path: &CString, spec: &PtySpec<'_>) -
     }
   }
   Ok(pid)
-}
-
-fn wait_child_status(pid: c_int, block: bool) -> Option<i32> {
-  let mut status: c_int = 0;
-  let opt = if block { 0 } else { WNOHANG };
-  loop {
-    // SAFETY: `pid` is a valid direct child spawned by `fork()`.
-    let res = unsafe { waitpid(pid, &raw mut status, opt) };
-    if res < 0 && IoError::last_os_error().raw_os_error() == Some(EINTR) {
-      continue;
-    }
-    if res != pid {
-      return None;
-    }
-    if WIFEXITED(status) {
-      return Some(WEXITSTATUS(status));
-    }
-    if WIFSIGNALED(status) {
-      return Some(128 + WTERMSIG(status));
-    }
-    return Some(1);
-  }
-}
-
-fn reap_slot(mut slot: PollSlot, terminate: bool) {
-  // SAFETY: `slot.fd` is exclusively owned by this poller thread.
-  unsafe {
-    let _ = close(slot.fd);
-  }
-  if terminate {
-    // SAFETY: send SIGHUP then SIGKILL if child is still alive before reaping to avoid zombies.
-    unsafe {
-      let _ = kill(-slot.pid, SIGHUP);
-      if wait_child_status(slot.pid, false).is_none() {
-        let _ = kill(-slot.pid, SIGKILL);
-        let _ = kill(slot.pid, SIGKILL);
-        let _ = wait_child_status(slot.pid, true);
-      }
-    }
-  } else {
-    flush_slot_pending(&mut slot, 50);
-    // Bound wait to a short non-blocking poll so one background orphan never freezes the shared poller.
-    let mut code_opt = wait_child_status(slot.pid, false);
-    if code_opt.is_none() {
-      for _ in 0..5 {
-        thread::sleep(Duration::from_millis(2));
-        code_opt = wait_child_status(slot.pid, false);
-        if code_opt.is_some() {
-          break;
-        }
-      }
-    }
-    let code = code_opt.unwrap_or_else(|| {
-      // SAFETY: PTY slave is closed; signal child process group so exiting state converges promptly.
-      unsafe {
-        let _ = kill(-slot.pid, SIGHUP);
-      }
-      wait_child_status(slot.pid, false).unwrap_or(0)
-    });
-    let mut evt = Some(PtyEvent::Exit(code));
-    for _ in 0..25 {
-      let Some(e) = evt.take() else { break };
-      match slot.tx.try_send(e) {
-        Ok(()) | Err(TrySendErr::Closed(_)) => break,
-        Err(TrySendErr::Full(returned)) => {
-          evt = Some(returned);
-          thread::sleep(Duration::from_millis(2));
-        }
-      }
-    }
-  }
-}
-
-fn flush_slot_pending(slot: &mut PollSlot, max_spins: usize) {
-  for _ in 0..=max_spins {
-    let Some(evt) = slot.rx_pending.take() else {
-      return;
-    };
-    match slot.tx.try_send(evt) {
-      Ok(()) => return,
-      Err(TrySendErr::Closed(_)) => {
-        slot.eof_seen = true;
-        return;
-      }
-      Err(TrySendErr::Full(returned)) => {
-        slot.rx_pending = Some(returned);
-        if max_spins == 0 {
-          return;
-        }
-        thread::sleep(Duration::from_millis(2));
-      }
-    }
-  }
-}
-
-fn poll_loop(wake_rd: RawFd, cmd_rx: Receiver<PollCmd>) {
-  let mut slot_li: Vec<PollSlot> = Vec::new();
-  let mut pfd_li: Vec<pollfd> = Vec::new();
-  let mut remove_idx_li: Vec<usize> = Vec::new();
-  let mut read_buf = [0u8; READ_CHUNK];
-  let mut wake_drain = [0u8; 64];
-
-  loop {
-    while let Ok(cmd) = cmd_rx.try_recv() {
-      match cmd {
-        PollCmd::Shutdown => {
-          for slot in slot_li.drain(..) {
-            reap_slot(slot, true);
-          }
-          // SAFETY: closing reactor-owned wake pipe read end on shutdown.
-          unsafe {
-            let _ = close(wake_rd);
-          }
-          return;
-        }
-        PollCmd::Add { id, fd, pid, tx } => {
-          slot_li.push(PollSlot {
-            id,
-            fd,
-            pid,
-            tx,
-            rx_pending: None,
-            tx_queue: VecDeque::new(),
-            eof_seen: false,
-          });
-        }
-        PollCmd::Write { id, data } => {
-          if let Some(slot) = slot_li.iter_mut().find(|s| s.id == id) {
-            slot.tx_queue.extend(data);
-          }
-        }
-        PollCmd::Resize {
-          id,
-          col_cnt,
-          row_cnt,
-        } => {
-          if let Some(slot) = slot_li.iter().find(|s| s.id == id) {
-            let ws = winsize {
-              ws_row: row_cnt.max(1),
-              ws_col: col_cnt.max(1),
-              ws_xpixel: 0,
-              ws_ypixel: 0,
-            };
-            // SAFETY: valid PTY master fd receiving `TIOCSWINSZ`.
-            unsafe {
-              let _ = ioctl(slot.fd, TIOCSWINSZ, &raw const ws);
-            }
-          }
-        }
-        PollCmd::Remove { id, terminate } => {
-          if let Some(pos) = slot_li.iter().position(|s| s.id == id) {
-            let slot = slot_li.swap_remove(pos);
-            reap_slot(slot, terminate);
-          }
-        }
-      }
-    }
-
-    pfd_li.clear();
-    pfd_li.push(pollfd {
-      fd: wake_rd,
-      events: POLLIN,
-      revents: 0,
-    });
-    let mut any_backpressured = false;
-    for slot in &mut slot_li {
-      flush_slot_pending(slot, 0);
-      // Flush any immediately writable queued input before polling.
-      flush_slot_write(slot);
-      let mut ev = if slot.rx_pending.is_none() {
-        POLLIN
-      } else {
-        any_backpressured = true;
-        0
-      };
-      if !slot.tx_queue.is_empty() {
-        ev |= POLLOUT;
-      }
-      pfd_li.push(pollfd {
-        fd: slot.fd,
-        events: ev,
-        revents: 0,
-      });
-    }
-
-    let poll_ms = if any_backpressured { 10 } else { 250 };
-    // SAFETY: `pfd_li` contains valid descriptors (`wake_rd` + live master PTY fds).
-    let rc = unsafe { poll(pfd_li.as_mut_ptr(), pfd_li.len() as libc::nfds_t, poll_ms) };
-    if rc < 0 {
-      let err = IoError::last_os_error();
-      if err.kind() == ErrorKind::Interrupted {
-        continue;
-      }
-      break;
-    }
-
-    if (pfd_li[0].revents & POLLIN) != 0 {
-      loop {
-        // SAFETY: draining non-blocking wakeup pipe.
-        let n = unsafe {
-          read(
-            wake_rd,
-            wake_drain.as_mut_ptr().cast::<c_void>(),
-            wake_drain.len(),
-          )
-        };
-        if n <= 0 {
-          break;
-        }
-      }
-    }
-
-    remove_idx_li.clear();
-    for (idx, pfd) in pfd_li.iter().skip(1).enumerate() {
-      let slot = &mut slot_li[idx];
-      if (pfd.revents & POLLOUT) != 0 {
-        flush_slot_write(slot);
-      }
-      if (pfd.revents & POLLIN) != 0 {
-        loop {
-          // SAFETY: non-blocking read from PTY master into stack buffer.
-          let n = unsafe {
-            read(
-              slot.fd,
-              read_buf.as_mut_ptr().cast::<c_void>(),
-              read_buf.len(),
-            )
-          };
-          if n > 0 {
-            let slice = &read_buf[..n as usize];
-            match slot
-              .tx
-              .try_send(PtyEvent::Output(Bytes::copy_from_slice(slice)))
-            {
-              Ok(()) => {}
-              Err(TrySendErr::Full(returned)) => {
-                // Pause reads for this slot instead of stalling other sessions or Ctrl-C writes.
-                slot.rx_pending = Some(returned);
-                break;
-              }
-              Err(TrySendErr::Closed(_)) => {
-                slot.eof_seen = true;
-                break;
-              }
-            }
-          } else if n == 0 {
-            slot.eof_seen = true;
-            break;
-          } else {
-            let code = IoError::last_os_error().raw_os_error().unwrap_or(0);
-            if code == EINTR {
-              continue;
-            }
-            if code == EAGAIN || code == EWOULDBLOCK {
-              break;
-            }
-            if code == EIO || code == EBADF {
-              slot.eof_seen = true;
-            }
-            break;
-          }
-        }
-      }
-      if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 || slot.eof_seen {
-        remove_idx_li.push(idx);
-      }
-    }
-    for idx in remove_idx_li.drain(..).rev() {
-      let slot = slot_li.swap_remove(idx);
-      reap_slot(slot, false);
-    }
-  }
-}
-
-fn flush_slot_write(slot: &mut PollSlot) {
-  while !slot.tx_queue.is_empty() {
-    let (front, _) = slot.tx_queue.as_slices();
-    if front.is_empty() {
-      slot.tx_queue.make_contiguous();
-      continue;
-    }
-    // SAFETY: non-blocking write of contiguous slice into owned PTY master fd.
-    let n = unsafe { write(slot.fd, front.as_ptr().cast::<c_void>(), front.len()) };
-    if n > 0 {
-      slot.tx_queue.drain(..n as usize);
-    } else {
-      let code = IoError::last_os_error().raw_os_error().unwrap_or(0);
-      if code == EINTR {
-        continue;
-      }
-      break;
-    }
-  }
 }

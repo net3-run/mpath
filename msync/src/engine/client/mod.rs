@@ -1,7 +1,7 @@
 mod plan;
 mod transfer;
 
-use std::time::Instant;
+use std::{rc::Rc, time::Instant};
 
 use getrandom::fill as rand_fill;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -10,8 +10,8 @@ use mpath_core::StreamClass;
 use mpath_link::AsyncLink;
 use mpath_qio::{QioMpConn, SlabPage};
 use plan::plan_sync;
+use transfer::{ClientStreams, execute_sync};
 pub(crate) use transfer::{decompress_manifest, map_remote_error, transfer_io_timeout};
-use transfer::{execute_pull, execute_push};
 
 use crate::{
   Error, Result,
@@ -305,6 +305,7 @@ pub async fn run_client_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     let mut progress = if cfg.progress || !cfg.stall_timeout.is_zero() {
       Some(ProgressHandle::spawn(
         &conn,
+        Rc::clone(&ctx.logical_progress),
         plan.planned_byte_cnt(),
         cfg.progress,
         cfg.stall_timeout,
@@ -312,18 +313,32 @@ pub async fn run_client_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     } else {
       None
     };
+    let streams = ClientStreams { ctrl_tx, high_tx };
     let totals = match progress {
       Some(ref prog) => {
         prog
-          .race_stall(async {
-            execute_pull(&mut ctx, &conn, ctrl_tx, &cfg, local_subspace, &mut plan).await?;
-            execute_push(&mut ctx, &conn, ctrl_tx, high_tx, &cfg, &scope, &plan).await
-          })
+          .race_stall(execute_sync(
+            &mut ctx,
+            &conn,
+            streams,
+            &cfg,
+            &scope,
+            local_subspace,
+            &mut plan,
+          ))
           .await
       }
       None => {
-        execute_pull(&mut ctx, &conn, ctrl_tx, &cfg, local_subspace, &mut plan).await?;
-        execute_push(&mut ctx, &conn, ctrl_tx, high_tx, &cfg, &scope, &plan).await
+        execute_sync(
+          &mut ctx,
+          &conn,
+          streams,
+          &cfg,
+          &scope,
+          local_subspace,
+          &mut plan,
+        )
+        .await
       }
     };
     if let Some(prog) = progress.take() {

@@ -572,7 +572,7 @@ fn daemon_kill(pid: u32) {
 
 /// True when a command line is a `bbb --daemon` bound to `sock`.
 fn cmd_is_daemon(cmd: &str, sock: &str) -> bool {
-  cmd.contains("--daemon") && cmd.contains(sock)
+  cmd.split_whitespace().any(|tok| tok == "--daemon") && cmd.contains(sock)
 }
 
 /// Verifies a recorded pid still belongs to the daemon bound to `sock_path` before signalling it.
@@ -619,11 +619,12 @@ fn find_daemon_pid(sock_path: &Path) -> Option<u32> {
       .lines()
       .find_map(|line| {
         let line = line.trim_start();
-        let (pid, cmd) = line.split_once(' ')?;
-        if !cmd_is_daemon(cmd, sock.as_ref()) {
+        let (pid_str, cmd) = line.split_once(' ')?;
+        let pid: u32 = pid_str.parse().ok()?;
+        if pid == process::id() || !cmd_is_daemon(cmd, sock.as_ref()) {
           return None;
         }
-        pid.parse().ok()
+        Some(pid)
       })
   }
   #[cfg(windows)]

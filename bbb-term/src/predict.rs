@@ -18,6 +18,8 @@ const GLITCH_THRESHOLD: Duration = Duration::from_millis(250);
 const GLITCH_FLAG_THRESHOLD: Duration = Duration::from_secs(5);
 const GLITCH_REPAIR_MIN_INTERVAL: Duration = Duration::from_millis(150);
 const GLITCH_REPAIR_CNT: u32 = 10;
+const MAX_PREDICT_CELL_CNT: usize = 256;
+const MAX_PREDICT_CURSOR_CNT: usize = 256;
 
 /// User-selectable local echo prediction policy (matches Mosh `--predict`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,6 +49,7 @@ struct PredictedCell {
   row: u16,
   col: u16,
   ch: char,
+  orig_ch: char,
   width: u8,
   expire_seq: u64,
   epoch: u64,
@@ -69,7 +72,7 @@ pub struct StatusBanner {
   pub text: String,
 }
 
-/// Adaptive local input prediction engine and network status overlay.
+/// Bounded O(1)-amortized local echo prediction engine and network status overlay.
 pub struct PredictionEngine {
   mode: PredictMode,
   utf8_buf: [u8; 4],
@@ -155,12 +158,56 @@ impl PredictionEngine {
       .map_or((base.cursor.row, base.cursor.col), |c| (c.row, c.col))
   }
 
-  fn become_tentative(&mut self) {
-    if self.confirmed_epoch == self.prediction_epoch {
-      self.prediction_epoch = self.prediction_epoch.saturating_add(1);
-    } else if self.cell_li.is_empty() && self.cursor_li.is_empty() {
-      self.prediction_epoch = self.confirmed_epoch.saturating_add(1);
+  fn push_cell(&mut self, pred: PredictedCell) {
+    if self.cell_li.len() >= MAX_PREDICT_CELL_CNT {
+      self.cell_li.pop_front();
     }
+    self.cell_li.push_back(pred);
+  }
+
+  fn push_cursor(&mut self, cur: PredictedCursor) {
+    if self.cursor_li.len() >= MAX_PREDICT_CURSOR_CNT {
+      self.cursor_li.pop_front();
+    }
+    self.cursor_li.push_back(cur);
+  }
+
+  fn become_tentative(&mut self) {
+    let tentative = self.confirmed_epoch.saturating_add(2);
+    if self.prediction_epoch < tentative {
+      self.prediction_epoch = tentative;
+    }
+  }
+
+  fn base_char_at(base: &Screen, row: u16, col: u16) -> char {
+    if row < base.rows && col < base.cols {
+      base.row(usize::from(row)).cell_li[usize::from(col)].ch
+    } else {
+      ' '
+    }
+  }
+
+  fn backspace_width(&self, base: &Screen, row: u16, col: u16) -> u8 {
+    let prev_col = col - 1;
+    if let Some(pred) = self
+      .cell_li
+      .iter()
+      .rev()
+      .find(|p| p.row == row && (p.col == prev_col || (p.width == 2 && p.col + 1 == prev_col)))
+    {
+      if !pred.blank && pred.width == 2 && pred.col + 2 == col && col >= 2 {
+        return 2;
+      }
+      return 1;
+    }
+    if row < base.rows
+      && prev_col < base.cols
+      && base.row(usize::from(row)).cell_li[usize::from(prev_col)].is_wide_cont()
+      && col >= 2
+    {
+      return 2;
+    }
+    1
   }
 
   /// Processes newly typed local bytes against `base` screen and `user_seq`.
@@ -210,13 +257,13 @@ impl PredictionEngine {
         self.csi_pending = false;
         let has_param = self.csi_has_param;
         self.csi_has_param = false;
-        let (mut r, mut c) = self.current_cursor(base);
+        let (r, mut c) = self.current_cursor(base);
         match b {
           b'C' if !has_param => {
             if c + 1 < base.cols {
               c += 1;
             }
-            self.cursor_li.push_back(PredictedCursor {
+            self.push_cursor(PredictedCursor {
               row: r,
               col: c,
               expire_seq: user_seq,
@@ -226,7 +273,7 @@ impl PredictionEngine {
           }
           b'D' if !has_param => {
             c = c.saturating_sub(1);
-            self.cursor_li.push_back(PredictedCursor {
+            self.push_cursor(PredictedCursor {
               row: r,
               col: c,
               expire_seq: user_seq,
@@ -236,8 +283,6 @@ impl PredictionEngine {
           }
           b'~' | b'u' | b'M' | b'm' | b'I' | b'O' => {}
           _ => {
-            r = base.cursor.row;
-            let _ = r;
             self.become_tentative();
           }
         }
@@ -261,7 +306,7 @@ impl PredictionEngine {
           let (r, _) = self.current_cursor(base);
           let next_r = if r + 1 < base.rows { r + 1 } else { r };
           self.become_tentative();
-          self.cursor_li.push_back(PredictedCursor {
+          self.push_cursor(PredictedCursor {
             row: next_r,
             col: 0,
             expire_seq: user_seq,
@@ -272,18 +317,21 @@ impl PredictionEngine {
         0x7F | 0x08 => {
           let (r, c) = self.current_cursor(base);
           if c > 0 {
-            let target_col = c - 1;
-            self.cell_li.push_back(PredictedCell {
+            let bw = self.backspace_width(base, r, c);
+            let target_col = c - u16::from(bw);
+            let orig_ch = Self::base_char_at(base, r, target_col);
+            self.push_cell(PredictedCell {
               row: r,
               col: target_col,
               ch: ' ',
-              width: 1,
+              orig_ch,
+              width: bw,
               expire_seq: user_seq,
               epoch: self.prediction_epoch,
               created_at: now,
               blank: true,
             });
-            self.cursor_li.push_back(PredictedCursor {
+            self.push_cursor(PredictedCursor {
               row: r,
               col: target_col,
               expire_seq: user_seq,
@@ -326,10 +374,12 @@ impl PredictionEngine {
         return;
       }
     }
-    self.cell_li.push_back(PredictedCell {
+    let orig_ch = Self::base_char_at(base, r, c);
+    self.push_cell(PredictedCell {
       row: r,
       col: c,
       ch,
+      orig_ch,
       width,
       expire_seq: user_seq,
       epoch: self.prediction_epoch,
@@ -337,7 +387,7 @@ impl PredictionEngine {
       blank: false,
     });
     let next_c = (c + u16::from(width)).min(base.cols - 1);
-    self.cursor_li.push_back(PredictedCursor {
+    self.push_cursor(PredictedCursor {
       row: r,
       col: next_c,
       expire_seq: user_seq,
@@ -346,71 +396,90 @@ impl PredictionEngine {
     });
   }
 
-  /// Reconciles pending predictions against newly confirmed host screen and `echo_ack`.
+  /// Reconciles pending predictions in O(1) amortized `pop_front` order against
+  /// the newly confirmed host screen and `echo_ack`.
   pub fn cull(&mut self, base: &Screen, echo_ack: u64, now: Instant) {
-    let row_li = base.active_row_li();
-    let mut mismatch = false;
-    let mut any_glitch = false;
-
     if self.cell_li.is_empty() && self.cursor_li.is_empty() {
       return;
     }
+    let mut mismatch = false;
+    let mut any_glitch = false;
+    let mut max_confirmed_cell_epoch = self.confirmed_epoch;
 
-    // Retire confirmed or mismatched cell predictions in-place.
-    self.cell_li.retain(|pred| {
-      let age = now.saturating_duration_since(pred.created_at);
-      if age >= GLITCH_THRESHOLD {
+    while let Some(front) = self.cell_li.front() {
+      if echo_ack < front.expire_seq {
+        break;
+      }
+      let pred = self.cell_li.pop_front().expect("checked front");
+      if now.saturating_duration_since(pred.created_at) >= GLITCH_THRESHOLD {
         any_glitch = true;
       }
       if pred.row >= base.rows || pred.col >= base.cols {
         mismatch = true;
-        return false;
+        continue;
       }
-      let actual = &row_li[usize::from(pred.row)].cell_li[usize::from(pred.col)];
-      if echo_ack < pred.expire_seq {
-        return true;
-      }
+      let row = base.row(usize::from(pred.row));
+      let c = usize::from(pred.col);
+      let actual = &row.cell_li[c];
       let matched = if pred.blank {
-        actual.ch == ' '
+        actual.ch == ' ' && (pred.width < 2 || row.cell_li.get(c + 1).is_some_and(|n| n.ch == ' '))
       } else {
         actual.ch == pred.ch
       };
       if matched {
-        if pred.epoch > self.confirmed_epoch {
-          self.confirmed_epoch = pred.epoch;
-        }
-        if self.glitch_trigger > 0
-          && self
-            .last_quick_confirm
-            .is_none_or(|t| now.saturating_duration_since(t) >= GLITCH_REPAIR_MIN_INTERVAL)
-        {
-          self.last_quick_confirm = Some(now);
-          self.glitch_trigger = self.glitch_trigger.saturating_sub(1);
+        // Guard against false confirmation on unchanged cells (e.g. typing Space on blank password fields).
+        if pred.ch != pred.orig_ch || pred.blank {
+          if pred.epoch > max_confirmed_cell_epoch {
+            max_confirmed_cell_epoch = pred.epoch;
+          }
+          if self.glitch_trigger > 0
+            && self
+              .last_quick_confirm
+              .is_none_or(|t| now.saturating_duration_since(t) >= GLITCH_REPAIR_MIN_INTERVAL)
+          {
+            self.last_quick_confirm = Some(now);
+            self.glitch_trigger = self.glitch_trigger.saturating_sub(1);
+          }
         }
       } else {
         mismatch = true;
       }
-      false
-    });
+    }
 
-    let mut confirmed_cursor_opt: Option<(u16, u16)> = None;
-    self.cursor_li.retain(|cur| {
+    let mut confirmed_cursor_opt: Option<(u16, u16, u64)> = None;
+    while let Some(front) = self.cursor_li.front() {
+      if echo_ack < front.expire_seq {
+        break;
+      }
+      let cur = self.cursor_li.pop_front().expect("checked front");
       if now.saturating_duration_since(cur.created_at) >= GLITCH_THRESHOLD {
         any_glitch = true;
       }
-      if echo_ack < cur.expire_seq {
-        return true;
+      confirmed_cursor_opt = Some((cur.row, cur.col, cur.epoch));
+    }
+
+    if let Some((row, col, cur_epoch)) = confirmed_cursor_opt {
+      if row != base.cursor.row || col != base.cursor.col {
+        mismatch = true;
+      } else {
+        self.confirmed_epoch = self
+          .confirmed_epoch
+          .max(max_confirmed_cell_epoch)
+          .max(cur_epoch);
       }
-      if cur.epoch > self.confirmed_epoch {
-        self.confirmed_epoch = cur.epoch;
-      }
-      confirmed_cursor_opt = Some((cur.row, cur.col));
-      false
-    });
-    if let Some((row, col)) = confirmed_cursor_opt
-      && (row != base.cursor.row || col != base.cursor.col)
+    } else if !mismatch {
+      self.confirmed_epoch = self.confirmed_epoch.max(max_confirmed_cell_epoch);
+    }
+
+    if let Some(front) = self.cell_li.front()
+      && now.saturating_duration_since(front.created_at) >= GLITCH_THRESHOLD
     {
-      mismatch = true;
+      any_glitch = true;
+    }
+    if let Some(front) = self.cursor_li.front()
+      && now.saturating_duration_since(front.created_at) >= GLITCH_THRESHOLD
+    {
+      any_glitch = true;
     }
 
     if any_glitch {
@@ -420,7 +489,7 @@ impl PredictionEngine {
       // Mismatch (e.g. password prompt with no echo) suppresses future tentative epochs until confirmed.
       self.cell_li.clear();
       self.cursor_li.clear();
-      self.prediction_epoch = self.confirmed_epoch.saturating_add(1);
+      self.prediction_epoch = self.confirmed_epoch.saturating_add(2);
     }
   }
 
@@ -460,21 +529,28 @@ impl PredictionEngine {
         }
         let underline =
           self.flagging || now.saturating_duration_since(pred.created_at) >= GLITCH_FLAG_THRESHOLD;
-        let row = &mut view.active_row_li_mut()[usize::from(pred.row)];
+        let row = view.row_mut(usize::from(pred.row));
         let c = usize::from(pred.col);
         let cur_cell = row.cell_li[c];
         let mut new_attr = cur_cell.attr & !attr::WIDE_CONT;
         if underline && !pred.blank {
           new_attr |= attr::UNDERLINE;
         }
-        if pred.width == 2 && c + 1 < usize::from(cols) {
-          row.cell_li[c] = Cell::new(pred.ch, cur_cell.fg, cur_cell.bg, new_attr, 2);
-          row.cell_li[c + 1] =
-            Cell::new(' ', cur_cell.fg, cur_cell.bg, new_attr | attr::WIDE_CONT, 0);
+        if pred.blank {
+          row.set_cell(c, Cell::blank_with(cur_cell.fg, cur_cell.bg, new_attr));
+          if pred.width == 2 && c + 1 < usize::from(cols) {
+            row.set_cell(c + 1, Cell::blank_with(cur_cell.fg, cur_cell.bg, new_attr));
+          }
+        } else if pred.width == 2 && c + 1 < usize::from(cols) {
+          row.set_cell(c, Cell::new(pred.ch, cur_cell.fg, cur_cell.bg, new_attr, 2));
+          row.set_cell(
+            c + 1,
+            Cell::new(' ', cur_cell.fg, cur_cell.bg, new_attr | attr::WIDE_CONT, 0),
+          );
         } else {
-          row.cell_li[c] = Cell::new(pred.ch, cur_cell.fg, cur_cell.bg, new_attr, 1);
+          row.set_cell(c, Cell::new(pred.ch, cur_cell.fg, cur_cell.bg, new_attr, 1));
         }
-        row.rev = rev;
+        row.mark_dirty(rev);
       }
       if let Some(cur) = self.cursor_li.back()
         && cur.epoch <= confirmed_epoch + 1
@@ -495,9 +571,8 @@ impl PredictionEngine {
       let bg = Color::indexed(4).0;
       let bar_attr = attr::BOLD;
       let rev = view.next_gen();
-      let row = &mut view.active_row_li_mut()[0];
-      row.cell_li.fill(Cell::blank_with(fg, bg, bar_attr));
-      row.rev = rev;
+      let row = view.row_mut(0);
+      row.reset(Cell::blank_with(fg, bg, bar_attr), rev);
       let mut col = 0usize;
       for ch in banner.text.chars() {
         let w = ch.width().unwrap_or(0);
@@ -508,13 +583,17 @@ impl PredictionEngine {
           break;
         }
         if w == 2 && col + 1 < cols {
-          row.cell_li[col] = Cell::new(ch, fg, bg, bar_attr, 2);
-          row.cell_li[col + 1] = Cell::new(' ', fg, bg, bar_attr | attr::WIDE_CONT, 0);
+          row.set_cell(col, Cell::new(ch, fg, bg, bar_attr, 2));
+          row.set_cell(
+            col + 1,
+            Cell::new(' ', fg, bg, bar_attr | attr::WIDE_CONT, 0),
+          );
         } else {
-          row.cell_li[col] = Cell::new(ch, fg, bg, bar_attr, 1);
+          row.set_cell(col, Cell::new(ch, fg, bg, bar_attr, 1));
         }
         col += w;
       }
+      row.mark_dirty(rev);
       if view.cursor.row == 0 {
         view.set_mode(term_mode::CURSOR_VISIBLE, false);
       }

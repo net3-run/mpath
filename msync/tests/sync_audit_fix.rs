@@ -4,7 +4,7 @@ use std::{
   net::SocketAddr,
   path::{Path, PathBuf},
   thread::sleep,
-  time::{Duration, UNIX_EPOCH},
+  time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use aok::{OK, Void, anyhow};
@@ -15,14 +15,14 @@ use fastcdc::v2020::FastCDC;
 use mpath_core::{MpConfig, StreamClass};
 use mpath_qio::{QioMpConn, QioUdpLink};
 use msync::{
-  AreaSlice, CatalogEntry, ChunkMeta, Compressor, ComputeOutput, ComputePool, ComputeTask,
-  ConflictPolicy, Entry, Error, LengthyEntry, PROTO_VERSION, Path as WillowPath, PayloadDigest,
-  ReconciliationIndex, ReconciliationRange, SeedPolicy, StandaloneSecretAuth, StreamFrameMux,
-  SubspaceId, Summary, SyncAuth, SyncCatalog, SyncConfig, SyncEntryMeta, SyncFrame, SyncMode,
-  SyncStats, Timestamp, adaptive_chunk_spec, bind_listener, chunk_bytes, chunk_file_streaming,
-  chunk_file_with_avg, chunk_offset_li, decode_chunk_list, empty_chunk_li, encode_chunk_list,
-  encode_manifest_list, encode_wire_frame, hash_file_blake3, payload_root, run_bidi_sync, run_pull,
-  run_push, serve_conn,
+  AreaSlice, CatalogEntry, ChunkMeta, ChunkSelection, Compressor, ComputeOutput, ComputePool,
+  ComputeTask, ConflictPolicy, Entry, Error, LengthyEntry, PROTO_VERSION, Path as WillowPath,
+  PayloadDigest, ReconciliationIndex, ReconciliationRange, SeedPolicy, StandaloneSecretAuth,
+  StreamFrameMux, SubspaceId, Summary, SyncAuth, SyncCatalog, SyncConfig, SyncEntryMeta, SyncFrame,
+  SyncMode, SyncStats, Timestamp, adaptive_chunk_spec, bind_listener, chunk_bytes,
+  chunk_file_streaming, chunk_file_with_avg, chunk_offset_li, decode_chunk_list, empty_chunk_li,
+  encode_chunk_list, encode_manifest_list, encode_wire_frame, hash_file_blake3, payload_root,
+  run_bidi_sync, run_pull, run_push, serve_conn,
 };
 use qio::{Runtime, fs::set_time, spawn_local};
 
@@ -1294,4 +1294,494 @@ fn zero_copy_mux_and_mzstd_worker_codec_roundtrip() -> Void {
     assert_eq!(autozstd_decode(&env)?, raw);
   }
   OK
+}
+
+fn make_tagged_compressible(total: usize, tag: &str) -> Vec<u8> {
+  let mut buf = make_compressible_payload(total);
+  let prefix = tag.as_bytes();
+  let take = prefix.len().min(buf.len());
+  buf[..take].copy_from_slice(&prefix[..take]);
+  buf
+}
+
+#[test]
+fn large_file_sliding_window_handles_over_2000_files_without_emfile() -> Void {
+  Runtime::new()?.block_on(async {
+    const FILE_CNT: usize = 2_050;
+    const FILE_LEN: usize = 33_792; // > SMALL_FILE_MAX (32 KiB)
+
+    let src_dir = TempDir::new("emfile-src")?;
+    let dst_push_dir = TempDir::new("emfile-push-dst")?;
+    let dst_pull_dir = TempDir::new("emfile-pull-dst")?;
+
+    for idx in 0..FILE_CNT {
+      let bucket = idx / 100;
+      let dir = src_dir.path().join(format!("d_{bucket:02}"));
+      if idx % 100 == 0 {
+        fs::create_dir_all(&dir)?;
+      }
+      let data = make_tagged_compressible(FILE_LEN, &format!("large-{idx:04}-"));
+      fs::write(dir.join(format!("f_{idx:04}.dat")), &data)?;
+    }
+
+    // 1. Push 2,050 large files client -> server without exceeding process FD limits.
+    let srv_auth = StandaloneSecretAuth::with_node_seed(b"emfile-secret", b"srv");
+    let cli_auth = StandaloneSecretAuth::with_node_seed(b"emfile-secret", b"cli");
+    let mut srv_cfg = SyncConfig::new(dst_push_dir.path().to_path_buf());
+    srv_cfg.pin_cpu = false;
+    srv_cfg.seed_policy = SeedPolicy::Public;
+    srv_cfg.io_timeout = Duration::from_secs(60);
+
+    let mut cli_cfg = SyncConfig::new(src_dir.path().to_path_buf());
+    cli_cfg.pin_cpu = false;
+    cli_cfg.io_timeout = Duration::from_secs(60);
+
+    let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
+    let peer_addrs = srv_conn.local_addr_li();
+    let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+    let cli_push = run_push(peer_addrs, cli_cfg, cli_auth).await?;
+    let srv_push = srv_task
+      .await
+      .map_err(|_| anyhow!("server task panicked"))??;
+
+    assert_eq!(srv_push.total_files, FILE_CNT as u64);
+    assert_eq!(cli_push.root_digest, srv_push.root_digest);
+
+    // 2. Pull all 2,050 large files server -> fresh client.
+    let srv_auth2 = StandaloneSecretAuth::with_node_seed(b"emfile-secret", b"srv2");
+    let cli_auth2 = StandaloneSecretAuth::with_node_seed(b"emfile-secret", b"cli2");
+    let mut srv_cfg2 = SyncConfig::new(dst_push_dir.path().to_path_buf());
+    srv_cfg2.pin_cpu = false;
+    srv_cfg2.seed_policy = SeedPolicy::Public;
+    srv_cfg2.io_timeout = Duration::from_secs(60);
+
+    let mut cli_cfg2 = SyncConfig::new(dst_pull_dir.path().to_path_buf());
+    cli_cfg2.pin_cpu = false;
+    cli_cfg2.io_timeout = Duration::from_secs(60);
+
+    let srv_conn2 = bind_listener(loopback_addr(), &srv_cfg2).await?;
+    let peer_addrs2 = srv_conn2.local_addr_li();
+    let srv_task2 = spawn_local(async move { serve_conn(srv_conn2, srv_cfg2, srv_auth2).await });
+    let cli_pull = run_pull(peer_addrs2, cli_cfg2, cli_auth2).await?;
+    let srv_pull = srv_task2
+      .await
+      .map_err(|_| anyhow!("server pull task panicked"))??;
+
+    assert_eq!(cli_pull.total_files, FILE_CNT as u64);
+    assert_eq!(cli_pull.root_digest, srv_pull.root_digest);
+    assert_eq!(cli_pull.root_digest, cli_push.root_digest);
+    for idx in [0usize, 1024, FILE_CNT - 1] {
+      let bucket = idx / 100;
+      let rel = format!("d_{bucket:02}/f_{idx:04}.dat");
+      let expected = make_tagged_compressible(FILE_LEN, &format!("large-{idx:04}-"));
+      assert_eq!(fs::read(dst_pull_dir.path().join(&rel))?, expected);
+    }
+    OK
+  })
+}
+
+#[test]
+fn eager_sent_drop_recovers_via_retry_chunk_need() -> Void {
+  Runtime::new()?.block_on(async {
+    // Part A: client honors `ChunkNeed { retry: true }` after eager frames are lost.
+    let cli_dir = TempDir::new("retry-cli")?;
+    let payload = make_random_payload(256 * 1024, 0xE46E_5201_0000_0001);
+    let (root, chunk_li) = chunk_bytes(&payload);
+    let payload_len = payload.len();
+    let chunk_cnt = chunk_li.len();
+    fs::write(cli_dir.path().join("eager.bin"), &payload)?;
+
+    let mut srv_cfg = SyncConfig::new(cli_dir.path().to_path_buf());
+    srv_cfg.pin_cpu = false;
+    let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
+    let peer_addrs = srv_conn.local_addr_li();
+
+    let srv_task = spawn_local(async move {
+      let srv_auth = StandaloneSecretAuth::with_node_seed(b"retry-secret", b"srv");
+      srv_conn.wait_established(Duration::from_secs(10)).await?;
+      let handle = srv_conn.handle();
+      let ctrl_tx = handle.open_stream(StreamClass::Control, true).await?;
+      let mut mux = StreamFrameMux::new();
+
+      let srv_nonce = [0x5Au8; 32];
+      handle
+        .send(
+          ctrl_tx,
+          encode_wire_frame(&SyncFrame::AuthChallenge {
+            version: PROTO_VERSION,
+            subspace: srv_auth.local_subspace(),
+            nonce: srv_nonce,
+          })?,
+          false,
+        )
+        .await?;
+
+      let client_nonce = loop {
+        let chunk = handle.recv().await.ok_or_else(|| anyhow!("eof"))?;
+        if let Some(SyncFrame::HandshakeReq { client_nonce, .. }) = mux
+          .push_bytes(chunk.stream, chunk.data)?
+          .into_iter()
+          .find(|f| matches!(f, SyncFrame::HandshakeReq { .. }))
+        {
+          break client_nonce;
+        }
+      };
+
+      handle
+        .send(
+          ctrl_tx,
+          encode_wire_frame(&SyncFrame::HandshakeAck {
+            accepted: true,
+            server_subspace: srv_auth.local_subspace(),
+            server_proof: srv_auth.make_hello_proof(&client_nonce)?,
+            seed_policy: SeedPolicy::Public,
+            reason: String::new(),
+          })?,
+          false,
+        )
+        .await?;
+
+      // Consume RBSR and wait until client finishes sending ManifestBatch, eager frames, and Done.
+      let mut eager_file_id = 1u32;
+      let mut saw_done = false;
+      while !saw_done {
+        let chunk = handle.recv().await.ok_or_else(|| anyhow!("eof"))?;
+        for frame in mux.push_bytes(chunk.stream, chunk.data)? {
+          match frame {
+            SyncFrame::RbsrRangeReq { req_id, .. } => {
+              handle
+                .send(
+                  ctrl_tx,
+                  encode_wire_frame(&SyncFrame::RbsrRangeResp {
+                    req_id,
+                    matched: false,
+                    subslice_li: Vec::new(),
+                  })?,
+                  false,
+                )
+                .await?;
+            }
+            SyncFrame::DataFrame { file_id, .. } => {
+              // Simulate network dropping all eager DataFrames.
+              eager_file_id = file_id;
+            }
+            SyncFrame::Done { .. } => {
+              saw_done = true;
+            }
+            _ => {}
+          }
+        }
+      }
+
+      // Send retry=true recovery request; client must honor and resend every chunk with req_id=88.
+      handle
+        .send(
+          ctrl_tx,
+          encode_wire_frame(&SyncFrame::ChunkNeed {
+            req_id: 88,
+            file_id: eager_file_id,
+            expected_root: root,
+            stream_class: StreamClass::Highspeed,
+            retry: true,
+            selection: ChunkSelection::FullFile,
+          })?,
+          false,
+        )
+        .await?;
+
+      let mut reassembled = vec![0u8; payload_len];
+      let mut recv_cnt = 0usize;
+      while recv_cnt < chunk_cnt {
+        let chunk = handle.recv().await.ok_or_else(|| anyhow!("eof"))?;
+        for frame in mux.push_bytes(chunk.stream, chunk.data)? {
+          if let SyncFrame::DataFrame {
+            req_id: 88,
+            offset,
+            comp_type,
+            raw_len,
+            payload: df_payload,
+            ..
+          } = frame
+          {
+            let raw = Compressor::decode_payload(comp_type, df_payload, raw_len as usize)?;
+            let off = usize::try_from(offset)?;
+            reassembled[off..off + raw.len()].copy_from_slice(&raw);
+            recv_cnt += 1;
+          }
+        }
+      }
+      handle
+        .send(
+          ctrl_tx,
+          encode_wire_frame(&SyncFrame::Done {
+            epoch: 1,
+            root_digest: root,
+            logical_byte_cnt: payload_len as u64,
+            file_cnt: 1,
+          })?,
+          false,
+        )
+        .await?;
+      Ok::<Vec<u8>, aok::Error>(reassembled)
+    });
+
+    let mut cli_cfg = SyncConfig::new(cli_dir.path().to_path_buf());
+    cli_cfg.pin_cpu = false;
+    let cli_auth = StandaloneSecretAuth::with_node_seed(b"retry-secret", b"cli");
+    let _cli_stats = run_push(peer_addrs, cli_cfg, cli_auth).await?;
+    let got_part_a = srv_task
+      .await
+      .map_err(|_| anyhow!("raw server panicked"))??;
+    assert_eq!(got_part_a, payload);
+
+    // Part B: real `serve_conn` detects stalled download and emits `ChunkNeed { retry: true }`.
+    let srv_dir_b = TempDir::new("retry-srv-b")?;
+    let mut srv_cfg_b = SyncConfig::new(srv_dir_b.path().to_path_buf());
+    srv_cfg_b.pin_cpu = false;
+    let srv_auth_b = StandaloneSecretAuth::with_node_seed(b"retry-b-secret", b"srv");
+    let srv_conn_b = bind_listener(loopback_addr(), &srv_cfg_b).await?;
+    let peer_addrs_b = srv_conn_b.local_addr_li();
+    let srv_task_b =
+      spawn_local(async move { serve_conn(srv_conn_b, srv_cfg_b, srv_auth_b).await });
+
+    let cli_auth_b = StandaloneSecretAuth::with_node_seed(b"retry-b-secret", b"cli");
+    let link_li = QioUdpLink::bind_pool(loopback_addr(), 4)?;
+    let conn = QioMpConn::connect(link_li, peer_addrs_b, MpConfig::default())?;
+    conn.wait_established(Duration::from_secs(10)).await?;
+    let handle = conn.handle();
+    let ctrl_tx = handle.open_stream(StreamClass::Control, true).await?;
+    let high_tx = handle.open_stream(StreamClass::Highspeed, false).await?;
+    let mut mux = StreamFrameMux::new();
+
+    let challenge_nonce = loop {
+      let chunk = handle.recv().await.ok_or_else(|| anyhow!("eof"))?;
+      if let Some(SyncFrame::AuthChallenge { nonce, .. }) = mux
+        .push_bytes(chunk.stream, chunk.data)?
+        .into_iter()
+        .find(|f| matches!(f, SyncFrame::AuthChallenge { .. }))
+      {
+        break nonce;
+      }
+    };
+    let mut client_nonce = [0u8; 32];
+    getrandom::fill(&mut client_nonce)?;
+    handle
+      .send(
+        ctrl_tx,
+        encode_wire_frame(&SyncFrame::HandshakeReq {
+          version: PROTO_VERSION,
+          subspace: cli_auth_b.local_subspace(),
+          client_nonce,
+          proof: cli_auth_b.make_hello_proof(&challenge_nonce)?,
+          scope_prefix: WillowPath::root(),
+          mode: SyncMode::Push,
+          conflict_policy: ConflictPolicy::Newest,
+        })?,
+        false,
+      )
+      .await?;
+    loop {
+      let chunk = handle.recv().await.ok_or_else(|| anyhow!("eof"))?;
+      if mux
+        .push_bytes(chunk.stream, chunk.data)?
+        .into_iter()
+        .any(|f| matches!(f, SyncFrame::HandshakeAck { accepted: true, .. }))
+      {
+        break;
+      }
+    }
+
+    let entry = Entry::new(
+      cli_auth_b.local_subspace(),
+      WillowPath::parse("retry.bin")?,
+      Timestamp::new(1_700_000_000_000_000_000),
+      payload.len() as u64,
+      root,
+    );
+    let meta = SyncEntryMeta {
+      file_id: 1,
+      chunk_avg_len: u32::try_from(adaptive_chunk_spec(payload.len() as u64).1).unwrap_or(65_536),
+      lengthy: LengthyEntry::new(entry, payload.len() as u64),
+      tombstone: false,
+    };
+    handle
+      .send(
+        ctrl_tx,
+        encode_wire_frame(&SyncFrame::ManifestBatch {
+          batch_id: 1,
+          is_last: true,
+          comp_type: 0,
+          payload: Bytes::from(encode_manifest_list(&[meta])?),
+        })?,
+        false,
+      )
+      .await?;
+    handle
+      .send(
+        ctrl_tx,
+        encode_wire_frame(&SyncFrame::Done {
+          epoch: 1,
+          root_digest: root,
+          logical_byte_cnt: payload.len() as u64,
+          file_cnt: 1,
+        })?,
+        false,
+      )
+      .await?;
+
+    let mut initial_req_id = None;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let retry_req_id = loop {
+      assert!(
+        Instant::now() < deadline,
+        "server did not emit ChunkNeed {{ retry: true }} within timeout"
+      );
+      let chunk = handle.recv().await.ok_or_else(|| anyhow!("eof"))?;
+      let mut found = None;
+      for frame in mux.push_bytes(chunk.stream, chunk.data)? {
+        if let SyncFrame::ChunkNeed {
+          req_id,
+          retry,
+          file_id: 1,
+          ..
+        } = frame
+        {
+          if !retry && initial_req_id.is_none() {
+            initial_req_id = Some(req_id);
+            // Ignore initial request so server download stalls and triggers retry watchdog.
+          } else if retry {
+            found = Some(req_id);
+            break;
+          }
+        }
+      }
+      if let Some(rid) = found {
+        break rid;
+      }
+    };
+    assert_ne!(Some(retry_req_id), initial_req_id);
+
+    let offset_li = chunk_offset_li(&chunk_li);
+    for (idx, meta) in chunk_li.iter().enumerate() {
+      let off = offset_li[idx];
+      let slice = &payload[off as usize..off as usize + meta.len as usize];
+      handle
+        .send(
+          high_tx,
+          encode_wire_frame(&SyncFrame::DataFrame {
+            req_id: retry_req_id,
+            file_id: 1,
+            chunk_index: u32::try_from(idx)?,
+            offset: off,
+            raw_len: meta.len,
+            chunk_digest: meta.digest,
+            comp_type: 0,
+            payload: Bytes::copy_from_slice(slice),
+          })?,
+          false,
+        )
+        .await?;
+    }
+
+    loop {
+      let chunk = handle.recv().await.ok_or_else(|| anyhow!("eof"))?;
+      if mux
+        .push_bytes(chunk.stream, chunk.data)?
+        .into_iter()
+        .any(|f| matches!(f, SyncFrame::Done { .. }))
+      {
+        break;
+      }
+    }
+    let _ = handle.close().await;
+    let _srv_stats_b = srv_task_b
+      .await
+      .map_err(|_| anyhow!("server B panicked"))??;
+    assert_eq!(fs::read(srv_dir_b.path().join("retry.bin"))?, payload);
+    OK
+  })
+}
+
+#[test]
+fn bidi_full_duplex_and_pack_need_batched_small_files() -> Void {
+  Runtime::new()?.block_on(async {
+    const SMALL_PER_SIDE: usize = 600; // > PACK_NEED_BATCH_MAX (512)
+    const LARGE_PER_SIDE: usize = 24; // > MAX_ACTIVE_LARGE_FILES (16)
+    const LARGE_LEN: usize = 64 * 1024;
+
+    let srv_dir = TempDir::new("bidi-srv")?;
+    let cli_dir = TempDir::new("bidi-cli")?;
+    fs::create_dir_all(srv_dir.path().join("s"))?;
+    fs::create_dir_all(srv_dir.path().join("l"))?;
+    fs::create_dir_all(cli_dir.path().join("s"))?;
+    fs::create_dir_all(cli_dir.path().join("l"))?;
+
+    for idx in 0..SMALL_PER_SIDE {
+      let srv_small = make_tagged_compressible(1024, &format!("srv-s-{idx:04}-"));
+      fs::write(
+        srv_dir.path().join(format!("s/srv_{idx:04}.txt")),
+        &srv_small,
+      )?;
+      let cli_small = make_tagged_compressible(1024, &format!("cli-s-{idx:04}-"));
+      fs::write(
+        cli_dir.path().join(format!("s/cli_{idx:04}.txt")),
+        &cli_small,
+      )?;
+    }
+    for idx in 0..LARGE_PER_SIDE {
+      let srv_large = make_tagged_compressible(LARGE_LEN, &format!("srv-l-{idx:02}-"));
+      fs::write(
+        srv_dir.path().join(format!("l/srv_{idx:02}.bin")),
+        &srv_large,
+      )?;
+      let cli_large = make_tagged_compressible(LARGE_LEN, &format!("cli-l-{idx:02}-"));
+      fs::write(
+        cli_dir.path().join(format!("l/cli_{idx:02}.bin")),
+        &cli_large,
+      )?;
+    }
+
+    let srv_conflict_path = srv_dir.path().join("conflict.txt");
+    let cli_conflict_path = cli_dir.path().join("conflict.txt");
+    fs::write(&srv_conflict_path, b"server-older-conflict")?;
+    fs::write(&cli_conflict_path, b"client-newer-conflict")?;
+    set_time(&srv_conflict_path, None, Some(1_000_000_000_000)).await?;
+    set_time(&cli_conflict_path, None, Some(2_000_000_000_000)).await?;
+
+    let mut srv_cfg = SyncConfig::new(srv_dir.path().to_path_buf());
+    srv_cfg.pin_cpu = false;
+    srv_cfg.seed_policy = SeedPolicy::Public;
+    srv_cfg.conflict_policy = ConflictPolicy::KeepBoth;
+
+    let mut cli_cfg = SyncConfig::new(cli_dir.path().to_path_buf());
+    cli_cfg.pin_cpu = false;
+    cli_cfg.conflict_policy = ConflictPolicy::KeepBoth;
+
+    let (srv_stats, cli_stats) = run_pair(srv_cfg, cli_cfg, false).await?;
+    let expected_files = (SMALL_PER_SIDE * 2 + LARGE_PER_SIDE * 2 + 2) as u64;
+    assert_eq!(cli_stats.conflict_cnt, 1);
+    assert_eq!(cli_stats.total_files, expected_files);
+    assert_eq!(srv_stats.total_files, expected_files);
+    assert_eq!(cli_stats.root_digest, srv_stats.root_digest);
+
+    assert_eq!(
+      fs::read(cli_dir.path().join("s/srv_0599.txt"))?,
+      make_tagged_compressible(1024, "srv-s-0599-")
+    );
+    assert_eq!(
+      fs::read(srv_dir.path().join("s/cli_0599.txt"))?,
+      make_tagged_compressible(1024, "cli-s-0599-")
+    );
+    assert_eq!(
+      fs::read(cli_dir.path().join("l/srv_23.bin"))?,
+      make_tagged_compressible(LARGE_LEN, "srv-l-23-")
+    );
+    assert_eq!(
+      fs::read(srv_dir.path().join("l/cli_23.bin"))?,
+      make_tagged_compressible(LARGE_LEN, "cli-l-23-")
+    );
+    assert_eq!(fs::read(&srv_conflict_path)?, b"client-newer-conflict");
+    assert_eq!(fs::read(&cli_conflict_path)?, b"client-newer-conflict");
+    OK
+  })
 }

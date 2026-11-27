@@ -1,4 +1,11 @@
-use std::mem::size_of;
+use std::{
+  cell::{Cell as StdCell, RefCell},
+  mem::size_of,
+  rc::Rc,
+  slice,
+};
+
+use ihash::hash64;
 
 /// Compact 32-bit packed terminal color: default, 256-indexed, or 24-bit RGB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -174,13 +181,28 @@ impl Cell {
   }
 }
 
-/// One terminal row carrying a generation stamp for O(1) diff skipping.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One terminal row carrying an occupied-column watermark (`occ`), generation stamp,
+/// and lazily memoized 64-bit content fingerprint for COW sharing and O(R) scroll diffing.
+#[derive(Clone, Debug)]
 pub struct Row {
   pub cell_li: Vec<Cell>,
   pub rev: u64,
   pub wrapped: bool,
+  pub occ: u16,
+  fp_cache: StdCell<(u64, bool)>,
 }
+
+impl PartialEq for Row {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.cell_li.len() == other.cell_li.len()
+      && self.wrapped == other.wrapped
+      && self.occ == other.occ
+      && self.cell_li[..usize::from(self.occ)] == other.cell_li[..usize::from(other.occ)]
+  }
+}
+
+impl Eq for Row {}
 
 impl Row {
   #[must_use]
@@ -189,20 +211,134 @@ impl Row {
       cell_li: vec![Cell::BLANK; usize::from(cols)],
       rev,
       wrapped: false,
+      occ: 0,
+      fp_cache: StdCell::new((0, false)),
     }
   }
 
-  pub fn reset(&mut self, fill: Cell, rev: u64) {
-    self.cell_li.fill(fill);
-    self.wrapped = false;
+  #[must_use]
+  pub fn filled(cols: u16, fill: Cell, rev: u64) -> Self {
+    if fill.is_blank() {
+      return Self::blank(cols, rev);
+    }
+    Self {
+      cell_li: vec![fill; usize::from(cols)],
+      rev,
+      wrapped: false,
+      occ: cols,
+      fp_cache: StdCell::new((0, false)),
+    }
+  }
+
+  #[must_use]
+  #[inline]
+  pub const fn is_blank_cells(&self) -> bool {
+    !self.wrapped && self.occ == 0
+  }
+
+  #[inline]
+  pub fn invalidate_fp(&mut self) {
+    self.fp_cache.set((0, false));
+  }
+
+  #[inline]
+  pub fn mark_dirty(&mut self, rev: u64) {
     self.rev = rev;
+    self.invalidate_fp();
+  }
+
+  /// Trims trailing default blank cells off the `occ` watermark in O(delta).
+  #[inline]
+  pub fn trim_occ(&mut self) {
+    let mut occ = usize::from(self.occ).min(self.cell_li.len());
+    while occ > 0 && self.cell_li[occ - 1].is_blank() {
+      occ -= 1;
+    }
+    self.occ = occ as u16;
+  }
+
+  /// Recomputes `occ` from the full row length and invalidates the fingerprint cache.
+  #[inline]
+  pub fn recompute_occ(&mut self) {
+    self.occ = self.cell_li.len() as u16;
+    self.trim_occ();
+    self.invalidate_fp();
+  }
+
+  #[inline]
+  pub fn set_cell(&mut self, col: usize, cell: Cell) {
+    self.cell_li[col] = cell;
+    if !cell.is_blank() {
+      self.occ = self.occ.max((col + 1) as u16);
+    } else if col + 1 == usize::from(self.occ) {
+      self.trim_occ();
+    }
+    self.invalidate_fp();
+  }
+
+  pub fn reset(&mut self, fill: Cell, rev: u64) {
+    if fill.is_blank() {
+      let clear_end = usize::from(self.occ).min(self.cell_li.len());
+      self.cell_li[..clear_end].fill(Cell::BLANK);
+      self.occ = 0;
+    } else {
+      self.cell_li.fill(fill);
+      self.occ = self.cell_li.len() as u16;
+    }
+    self.wrapped = false;
+    self.mark_dirty(rev);
   }
 
   pub fn resize(&mut self, cols: u16, rev: u64) {
     let target = usize::from(cols);
     if self.cell_li.len() != target {
       self.cell_li.resize(target, Cell::BLANK);
-      self.rev = rev;
+      self.occ = self.occ.min(cols);
+      self.trim_occ();
+      self.mark_dirty(rev);
     }
   }
+
+  /// Lazily computes and caches a 64-bit content fingerprint over `cell_li[..occ]`.
+  #[must_use]
+  pub fn fingerprint(&self) -> u64 {
+    let (cached, valid) = self.fp_cache.get();
+    if valid {
+      return cached;
+    }
+    let occ = usize::from(self.occ).min(self.cell_li.len());
+    let fp = if occ == 0 && !self.wrapped {
+      0
+    } else {
+      let slice = &self.cell_li[..occ];
+      // SAFETY: `Cell` is `#[repr(C)]` with `size_of::<Cell>() == 16` and no padding holes.
+      let raw =
+        unsafe { slice::from_raw_parts(slice.as_ptr().cast::<u8>(), occ * size_of::<Cell>()) };
+      hash64(raw)
+        ^ (u64::from(self.wrapped) << 63)
+        ^ u64::from(self.occ).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    };
+    self.fp_cache.set((fp, true));
+    fp
+  }
+}
+
+thread_local! {
+  static BLANK_ROW_CACHE: RefCell<Option<(u16, Rc<Row>)>> = const { RefCell::new(None) };
+}
+
+/// Returns a globally shared copy-on-write blank [`Row`] for width `cols`.
+#[must_use]
+pub fn shared_blank_row(cols: u16) -> Rc<Row> {
+  BLANK_ROW_CACHE.with(|cache| {
+    let mut slot = cache.borrow_mut();
+    if let Some((cached_cols, ref row)) = *slot
+      && cached_cols == cols
+    {
+      return Rc::clone(row);
+    }
+    let fresh = Rc::new(Row::blank(cols, 0));
+    *slot = Some((cols, Rc::clone(&fresh)));
+    fresh
+  })
 }

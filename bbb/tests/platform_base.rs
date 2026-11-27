@@ -356,3 +356,56 @@ fn cli_schema_and_ssh_compatible_modes() -> Result<()> {
   ));
   OK
 }
+
+#[cfg(unix)]
+#[test]
+fn pty_stuck_child_does_not_block_sibling_session_or_terminate() -> Result<()> {
+  Runtime::new()?.block_on(async {
+    let reactor = PtyReactor::new()?;
+    let stuck_cmd = vec!["trap '' HUP; exec </dev/null >/dev/null 2>&1; sleep 30".to_string()];
+    let mut pty_a = reactor.spawn(&PtySpec {
+      col_cnt: 80,
+      row_cnt: 24,
+      term: "xterm-256color",
+      cmd_li: &stuck_cmd,
+    })?;
+
+    let fast_cmd = vec!["echo fast-sibling-ok; exit 0".to_string()];
+    let pty_b = reactor.spawn(&PtySpec {
+      col_cnt: 80,
+      row_cnt: 24,
+      term: "xterm-256color",
+      cmd_li: &fast_cmd,
+    })?;
+
+    let mut out_b = Vec::new();
+    let mut code_b = None;
+    let deadline_b = Instant::now() + Duration::from_secs(1);
+    while let Some(rem) = deadline_b.checked_duration_since(Instant::now()) {
+      match timeout(rem, pty_b.recv()).await {
+        Ok(Some(PtyEvent::Output(chunk))) => out_b.extend_from_slice(&chunk),
+        Ok(Some(PtyEvent::Exit(code))) => {
+          code_b = Some(code);
+          break;
+        }
+        Ok(None) => break,
+        Err(_) => panic!("sibling pty session B stalled behind session A"),
+      }
+    }
+    let text_b = String::from_utf8_lossy(&out_b);
+    assert!(
+      text_b.contains("fast-sibling-ok"),
+      "unexpected sibling output: {text_b:?}"
+    );
+    assert_eq!(code_b, Some(0));
+
+    let t_term = Instant::now();
+    pty_a.terminate();
+    assert!(
+      t_term.elapsed() < Duration::from_millis(100),
+      "terminate() blocked for {:?}",
+      t_term.elapsed()
+    );
+    OK
+  })
+}

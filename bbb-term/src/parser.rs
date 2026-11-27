@@ -1,4 +1,5 @@
-use std::mem;
+use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x32};
+use memchr::memchr2;
 
 use crate::{
   cell::{Color, attr},
@@ -7,6 +8,40 @@ use crate::{
 
 const MAX_PARAM_CNT: usize = 32;
 const MAX_OSC_LEN: usize = 128 * 1024;
+const OSC_RETAIN_CAP: usize = 4096;
+
+#[inline]
+fn find_non_printable_ascii_simd<S: Simd>(simd: S, data: &[u8]) -> usize {
+  let lo = u8x32::splat(simd, 0x20);
+  let hi = u8x32::splat(simd, 0x5F);
+  let mut i = 0usize;
+  while i + 32 <= data.len() {
+    let v = u8x32::from_slice(simd, &data[i..i + 32]);
+    let diff = simd.sub_u8x32(v, lo);
+    let mask = simd.simd_ge_u8x32(diff, hi);
+    let bits = simd.to_bitmask_mask8x32(mask) as u32;
+    if bits != 0 {
+      return i + bits.trailing_zeros() as usize;
+    }
+    i += 32;
+  }
+  while i < data.len() && data[i] >= 0x20 && data[i] < 0x7F {
+    i += 1;
+  }
+  i
+}
+
+#[inline]
+fn find_non_printable_ascii(level: Level, data: &[u8]) -> usize {
+  if data.len() < 32 {
+    let mut i = 0usize;
+    while i < data.len() && data[i] >= 0x20 && data[i] < 0x7F {
+      i += 1;
+    }
+    return i;
+  }
+  dispatch!(level, simd => find_non_printable_ascii_simd(simd, data))
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct CsiParam {
@@ -27,9 +62,11 @@ enum VtState {
   DcsIgnore,
 }
 
-/// Paul Williams VT500 single-pass DFA parser with incremental UTF-8 accumulator.
+/// Paul Williams VT500 single-pass DFA parser with SIMD printable/UTF-8/OSC scanning
+/// and incremental UTF-8 accumulator.
 #[derive(Clone, Debug)]
 pub struct VtParser {
+  simd_level: Level,
   state: VtState,
   utf8_buf: [u8; 4],
   utf8_len: u8,
@@ -39,6 +76,7 @@ pub struct VtParser {
   cur_param: u16,
   has_cur_param: bool,
   cur_is_sub: bool,
+  trailing_sep: bool,
   private_prefix: u8,
   interm: u8,
   osc_buf: Vec<u8>,
@@ -55,6 +93,7 @@ impl VtParser {
   #[must_use]
   pub fn new() -> Self {
     Self {
+      simd_level: Level::new(),
       state: VtState::Ground,
       utf8_buf: [0; 4],
       utf8_len: 0,
@@ -64,6 +103,7 @@ impl VtParser {
       cur_param: 0,
       has_cur_param: false,
       cur_is_sub: false,
+      trailing_sep: false,
       private_prefix: 0,
       interm: 0,
       osc_buf: Vec::new(),
@@ -75,14 +115,12 @@ impl VtParser {
   pub fn feed(&mut self, data: &[u8], screen: &mut Screen, reply: &mut Vec<u8>) {
     let mut i = 0usize;
     while i < data.len() {
-      // Fast batch paths while parser is cleanly in Ground state without pending UTF-8 bytes.
+      // Fast SIMD batch paths while cleanly in Ground state without pending UTF-8 bytes.
       if self.state == VtState::Ground && self.utf8_need == 0 {
-        let start = i;
-        while i < data.len() && data[i] >= 0x20 && data[i] < 0x7F {
-          i += 1;
-        }
-        if i > start {
-          screen.put_ascii_run(&data[start..i]);
+        let ascii_len = find_non_printable_ascii(self.simd_level, &data[i..]);
+        if ascii_len > 0 {
+          screen.put_ascii_run(&data[i..i + ascii_len]);
+          i += ascii_len;
         }
         while i < data.len() && (data[i] == b'\r' || data[i] == b'\n') {
           if data[i] == b'\r' {
@@ -106,9 +144,9 @@ impl VtParser {
             }
             Err(err) if err.valid_up_to() > 0 => {
               let valid = err.valid_up_to();
-              if let Ok(s) = str::from_utf8(&data[u_start..u_start + valid]) {
-                screen.put_utf8_run(s);
-              }
+              // SAFETY: `Utf8Error::valid_up_to()` guarantees prefix UTF-8 validity.
+              let s = unsafe { str::from_utf8_unchecked(&data[u_start..u_start + valid]) };
+              screen.put_utf8_run(s);
               i = u_start + valid;
             }
             Err(_) => i = u_start,
@@ -198,6 +236,7 @@ impl VtParser {
                 self.state = VtState::OscString;
               }
               b'P' | b'^' | b'_' | b'X' => {
+                self.osc_esc = false;
                 self.state = VtState::DcsIgnore;
               }
               0x20..=0x2F => {
@@ -218,9 +257,6 @@ impl VtParser {
             self.state = VtState::Escape;
           } else if b < 0x20 {
             Self::exec_c0(b, screen);
-          } else if (0x30..=0x7E).contains(&b) {
-            // Charset designators like `ESC ( B` or `ESC ) 0` are accepted silently.
-            self.state = VtState::Ground;
           } else if !(0x20..=0x2F).contains(&b) {
             self.state = VtState::Ground;
           }
@@ -234,13 +270,16 @@ impl VtParser {
           } else if b.is_ascii_digit() {
             self.cur_param = u16::from(b - b'0');
             self.has_cur_param = true;
+            self.trailing_sep = false;
             self.state = VtState::CsiParam;
           } else if b == b';' {
             self.push_param(0, false);
+            self.trailing_sep = true;
             self.state = VtState::CsiParam;
           } else if b == b':' {
             self.push_param(0, false);
             self.cur_is_sub = true;
+            self.trailing_sep = true;
             self.state = VtState::CsiParam;
           } else if (0x3C..=0x3F).contains(&b) {
             self.private_prefix = b;
@@ -265,6 +304,7 @@ impl VtParser {
               .saturating_mul(10)
               .saturating_add(u16::from(b - b'0'));
             self.has_cur_param = true;
+            self.trailing_sep = false;
           } else if b == b';' {
             let val = if self.has_cur_param {
               self.cur_param
@@ -275,6 +315,7 @@ impl VtParser {
             self.cur_param = 0;
             self.has_cur_param = false;
             self.cur_is_sub = false;
+            self.trailing_sep = true;
           } else if b == b':' {
             let val = if self.has_cur_param {
               self.cur_param
@@ -285,6 +326,7 @@ impl VtParser {
             self.cur_param = 0;
             self.has_cur_param = false;
             self.cur_is_sub = true;
+            self.trailing_sep = true;
           } else if (0x20..=0x2F).contains(&b) {
             self.flush_cur_param();
             self.interm = b;
@@ -341,22 +383,56 @@ impl VtParser {
             self.state = VtState::Ground;
           } else if b == 0x1B {
             self.osc_esc = true;
-          } else if b >= 0x20 && b != 0x7F && self.osc_buf.len() < MAX_OSC_LEN {
-            self.osc_buf.push(b);
+          } else {
+            if b >= 0x20 && b != 0x7F && self.osc_buf.len() < MAX_OSC_LEN {
+              self.osc_buf.push(b);
+            }
+            if i < data.len() {
+              let rest = &data[i..];
+              let span = memchr2(0x07, 0x1B, rest).unwrap_or(rest.len());
+              if span > 0 {
+                let take = span.min(MAX_OSC_LEN.saturating_sub(self.osc_buf.len()));
+                let chunk = &rest[..take];
+                if chunk.iter().all(|&c| c >= 0x20 && c != 0x7F) {
+                  self.osc_buf.extend_from_slice(chunk);
+                } else {
+                  for &c in chunk {
+                    if c >= 0x20 && c != 0x7F {
+                      self.osc_buf.push(c);
+                    }
+                  }
+                }
+                i += span;
+              }
+            }
           }
         }
         VtState::DcsIgnore => {
           if self.osc_esc {
-            if b == b'\\' {
-              self.osc_esc = false;
+            self.osc_esc = false;
+            if b == b'\\' || b == 0x07 {
               self.state = VtState::Ground;
-            } else if b != 0x1B {
-              self.osc_esc = false;
+            } else if b == 0x1B {
+              self.osc_esc = true;
             }
           } else if b == 0x1B {
             self.osc_esc = true;
           } else if b == 0x07 {
+            self.osc_esc = false;
             self.state = VtState::Ground;
+          } else if i < data.len() {
+            let rest = &data[i..];
+            if let Some(off) = memchr2(0x07, 0x1B, rest) {
+              i += off + 1;
+              if rest[off] == 0x1B {
+                self.osc_esc = true;
+              } else {
+                self.osc_esc = false;
+                self.state = VtState::Ground;
+              }
+            } else {
+              break;
+            }
           }
         }
       }
@@ -388,6 +464,7 @@ impl VtParser {
           .saturating_mul(10)
           .saturating_add(u16::from(b - b'0'));
         self.has_cur_param = true;
+        self.trailing_sep = false;
         j += 1;
       } else if b == b';' {
         let val = if self.has_cur_param {
@@ -399,6 +476,7 @@ impl VtParser {
         self.cur_param = 0;
         self.has_cur_param = false;
         self.cur_is_sub = false;
+        self.trailing_sep = true;
         j += 1;
       } else if b == b':' {
         let val = if self.has_cur_param {
@@ -410,6 +488,7 @@ impl VtParser {
         self.cur_param = 0;
         self.has_cur_param = false;
         self.cur_is_sub = true;
+        self.trailing_sep = true;
         j += 1;
       } else {
         break;
@@ -434,6 +513,7 @@ impl VtParser {
     self.cur_param = 0;
     self.has_cur_param = false;
     self.cur_is_sub = false;
+    self.trailing_sep = false;
     self.private_prefix = 0;
     self.interm = 0;
   }
@@ -448,7 +528,7 @@ impl VtParser {
 
   #[inline]
   fn flush_cur_param(&mut self) {
-    if self.has_cur_param || self.cur_is_sub {
+    if self.has_cur_param || self.cur_is_sub || self.trailing_sep {
       let val = if self.has_cur_param {
         self.cur_param
       } else {
@@ -458,6 +538,7 @@ impl VtParser {
       self.cur_param = 0;
       self.has_cur_param = false;
       self.cur_is_sub = false;
+      self.trailing_sep = false;
     }
   }
 
@@ -518,28 +599,34 @@ impl VtParser {
   }
 
   fn exec_osc(&mut self, screen: &mut Screen) {
-    let raw = mem::take(&mut self.osc_buf);
-    let (kind, body_opt) = match raw.iter().position(|&b| b == b';') {
-      Some(sep) => (&raw[..sep], Some(&raw[sep + 1..])),
-      None => (raw.as_slice(), None),
-    };
-    match kind {
-      b"0" | b"2" => {
-        if let Some(body) = body_opt
-          && let Ok(title) = str::from_utf8(body)
-        {
-          screen.title.clear();
-          screen.title.push_str(title);
-          screen.title_rev = screen.title_rev.wrapping_add(1);
+    {
+      let raw = self.osc_buf.as_slice();
+      let (kind, body_opt) = match raw.iter().position(|&b| b == b';') {
+        Some(sep) => (&raw[..sep], Some(&raw[sep + 1..])),
+        None => (raw, None),
+      };
+      match kind {
+        b"0" | b"2" => {
+          if let Some(body) = body_opt
+            && let Ok(title) = str::from_utf8(body)
+          {
+            screen.title.clear();
+            screen.title.push_str(title);
+            screen.title_rev = screen.title_rev.wrapping_add(1);
+          }
         }
+        b"112" if body_opt.is_none() => screen.push_osc(raw.to_vec()),
+        b"7" | b"8" | b"9" | b"133" if body_opt.is_some() => screen.push_osc(raw.to_vec()),
+        b"12" if body_opt.is_some_and(|b| b != b"?") => screen.push_osc(raw.to_vec()),
+        b"52" if body_opt.is_some_and(|b| b != b"?" && !b.ends_with(b";?")) => {
+          screen.push_osc(raw.to_vec());
+        }
+        _ => {}
       }
-      b"112" if body_opt.is_none() => screen.push_osc(raw),
-      b"7" | b"8" | b"9" | b"133" if body_opt.is_some() => screen.push_osc(raw),
-      b"12" if body_opt.is_some_and(|b| b != b"?") => screen.push_osc(raw),
-      b"52" if body_opt.is_some_and(|b| b != b"?" && !b.ends_with(b";?")) => {
-        screen.push_osc(raw);
-      }
-      _ => {}
+    }
+    self.osc_buf.clear();
+    if self.osc_buf.capacity() > OSC_RETAIN_CAP {
+      self.osc_buf.shrink_to(OSC_RETAIN_CAP);
     }
   }
 

@@ -19,7 +19,7 @@ use mpath_core::StreamClass;
 pub(crate) use progress::{ProgressHandle, run_opt_stall};
 use qio::{fs::File, time::sleep};
 pub(crate) use transfer::PackApply;
-pub(crate) use tx_sched::TxScheduler;
+pub(crate) use tx_sched::{PooledTxReq, TxScheduler};
 
 use crate::{
   Result,

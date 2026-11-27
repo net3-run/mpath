@@ -1,8 +1,10 @@
+use std::collections::VecDeque;
+
 use bytes::Bytes;
 use ihash::{HashMap, HashSet};
 use mpath_core::StreamClass;
 use mpath_link::AsyncLink;
-use mpath_qio::SlabPage;
+use mpath_qio::{MpShardHandle, SlabPage};
 
 use super::handler::ServerPeer;
 use crate::{
@@ -10,7 +12,7 @@ use crate::{
   auth::SyncAuth,
   catalog::CatalogEntry,
   chunk::{FileChunkIndex, SMALL_FILE_MAX, empty_chunk_li},
-  engine::common::{PendingSig, TransferCtx, random_nonce},
+  engine::common::{MAX_ACTIVE_LARGE_FILES, PendingSig, TransferCtx, random_nonce},
   model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
   pipeline::{async_remove_optional, async_write_atomic, is_valid_sync_rel},
   proto::{ChunkSelection, SyncEntryMeta, SyncFrame},
@@ -43,16 +45,9 @@ pub(crate) async fn apply_manifest_entry_li<L: AsyncLink<SlabPage> + 'static, A:
   peer: &ServerPeer<'_, L, A>,
   meta_li: Vec<SyncEntryMeta>,
   pending_small_push_set: &mut HashSet<WillowPath>,
-  pending_sig_map: &mut HashMap<u32, PendingSig>,
-  decompress_inflight: &mut HashSet<u64>,
+  queued_large_push: &mut VecDeque<(u32, CatalogEntry)>,
 ) -> Result<()> {
-  let &ServerPeer {
-    conn,
-    ctrl_tx,
-    auth,
-    session,
-  } = peer;
-  let handle = conn.handle();
+  let &ServerPeer { auth, session, .. } = peer;
   for meta in meta_li {
     let file_id = meta.file_id;
     let path = meta.lengthy.entry.path.clone();
@@ -129,7 +124,35 @@ pub(crate) async fn apply_manifest_entry_li<L: AsyncLink<SlabPage> + 'static, A:
       continue;
     }
 
-    let has_local_baseline = ctx.catalog.get(&path).is_some_and(|e| {
+    queued_large_push.push_back((file_id, remote));
+  }
+  Ok(())
+}
+
+/// Opens up to `MAX_ACTIVE_LARGE_FILES` queued inbound large pushes using a
+/// sliding window to stay well below process FD limits (`EMFILE`).
+pub(crate) async fn pump_queued_large_pushes(
+  ctx: &mut TransferCtx,
+  handle: &MpShardHandle,
+  ctrl_tx: u32,
+  queued_large_push: &mut VecDeque<(u32, CatalogEntry)>,
+  pending_sig_map: &mut HashMap<u32, PendingSig>,
+  decompress_inflight: &mut HashSet<u64>,
+) -> Result<()> {
+  while ctx.active_dl_map.len() + pending_sig_map.len() < MAX_ACTIVE_LARGE_FILES {
+    let Some((file_id, remote)) = queued_large_push.pop_front() else {
+      break;
+    };
+    let path = &remote.lengthy.entry.path;
+    if let Some(cur) = ctx.catalog.get(path)
+      && !cur.tombstone
+      && cur.lengthy.is_complete()
+      && cur.lengthy.entry.payload_digest == remote.lengthy.entry.payload_digest
+    {
+      ctx.discard_early_data(file_id);
+      continue;
+    }
+    let has_local_baseline = ctx.catalog.get(path).is_some_and(|e| {
       !e.tombstone
         && e.lengthy.is_complete()
         && e.lengthy.entry.payload_len as usize > SMALL_FILE_MAX
@@ -168,6 +191,7 @@ pub(crate) async fn apply_manifest_entry_li<L: AsyncLink<SlabPage> + 'static, A:
             file_id,
             expected_root,
             stream_class: StreamClass::Highspeed,
+            retry: false,
             selection: ChunkSelection::FullFile,
           },
         )

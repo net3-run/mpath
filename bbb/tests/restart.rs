@@ -14,7 +14,7 @@ use bbb::{
   ipc::{daemon_pid_path, ping_daemon_pid, read_daemon_pid, stop_daemon},
   proto::{BbbSetupAck, PROTO_VER, decode_vered, encode_vered},
 };
-use mpath_codec::Reader;
+use mpath_codec::{Error as MpathCodecError, Reader};
 use qio::Runtime;
 
 struct TempDir(PathBuf);
@@ -206,7 +206,7 @@ fn bootstrap_payload_is_version_prefixed_and_strict() -> Result<()> {
   tail.push(0xff);
   assert!(matches!(
     decode_vered::<BbbSetupAck>(&tail),
-    Err(Error::Codec(mpath_codec::Error::Trailing))
+    Err(Error::Codec(MpathCodecError::Trailing))
   ));
   OK
 }

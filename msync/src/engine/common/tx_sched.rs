@@ -8,7 +8,7 @@ use mpath_qio::{MpShardHandle, QioMpConn, SlabPage};
 use qio::fs::{File, OpenOpt};
 
 use crate::{
-  Error, Result,
+  Result,
   catalog::CatalogEntry,
   chunk::chunk_offset_li,
   engine::common::{MAX_ACTIVE_LARGE_FILES, TransferCtx, transfer::group_small_entry_li},
@@ -300,7 +300,9 @@ impl TxScheduler {
         break;
       };
       let (job_id, logical_bytes) = ctx.submit_small_pack_group(group).await?;
-      self.pack_job_map.insert(job_id, (out_stream, logical_bytes));
+      self
+        .pack_job_map
+        .insert(job_id, (out_stream, logical_bytes));
     }
 
     Ok(())
@@ -311,7 +313,7 @@ impl TxScheduler {
     ctx: &mut TransferCtx,
     conn: &QioMpConn<L>,
     out: ComputeOutput,
-  ) -> Result<bool> {
+  ) -> Result<Option<ComputeOutput>> {
     let handle = conn.handle();
     match out {
       ComputeOutput::CompressChunk {
@@ -326,7 +328,17 @@ impl TxScheduler {
         payload,
       } => {
         let Some((out_stream, tracked_req_id, pooled)) = self.chunk_job_map.remove(&job_id) else {
-          return Ok(false);
+          return Ok(Some(ComputeOutput::CompressChunk {
+            job_id,
+            req_id,
+            file_id,
+            chunk_index,
+            offset,
+            raw_len,
+            digest,
+            comp_type,
+            payload,
+          }));
         };
         trace!(
           "tx chunk file_id={file_id} idx={chunk_index} off={offset} raw={raw_len} enc={}",
@@ -356,22 +368,22 @@ impl TxScheduler {
         if pooled {
           self.release_pooled_chunk(tracked_req_id);
         }
-        Ok(true)
+        Ok(None)
       }
-      ComputeOutput::PackSmallBatch { job_id, result, .. } => {
+      ComputeOutput::PackSmallBatch { job_id, result } => {
         let Some((out_stream, logical_bytes)) = self.pack_job_map.remove(&job_id) else {
-          return Ok(false);
+          return Ok(Some(ComputeOutput::PackSmallBatch { job_id, result }));
         };
         let mut batch_id = self.next_batch_id;
-        let packed_li = result.map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+        let packed_li = result?;
         let frame_cnt = u32::try_from(packed_li.len()).unwrap_or(1);
         self.next_batch_id = batch_id.wrapping_add(frame_cnt.max(1));
         ctx
           .send_packed_batch_li(conn, out_stream, packed_li, logical_bytes, &mut batch_id)
           .await?;
-        Ok(true)
+        Ok(None)
       }
-      _ => Ok(false),
+      other => Ok(Some(other)),
     }
   }
 }
