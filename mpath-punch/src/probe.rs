@@ -236,8 +236,12 @@ async fn drive_tx<H, S>(
         seq = seq.wrapping_add(1);
         let pkt = PunchPacket::ping(ctx.session_token, ctx.local.nonce, seq);
         if ctx.fill_probe_buf(&mut tx_buf, &pkt).is_ok() {
-          let (_, returned) = link.send_to(&dst, tx_buf).await;
-          tx_buf = returned;
+          // Non-blocking fast path: a burst must not serialize one await per
+          // candidate port. Fall back to the async send only on backpressure.
+          if link.try_send_to(&dst, tx_buf.as_slice()).is_none() {
+            let (_, returned) = link.send_to(&dst, tx_buf).await;
+            tx_buf = returned;
+          }
         }
       }
     }

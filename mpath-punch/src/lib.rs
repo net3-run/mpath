@@ -9,6 +9,7 @@ mod error;
 mod host;
 mod packet;
 mod policy;
+mod port;
 mod probe;
 mod profile;
 mod sym;
