@@ -778,7 +778,7 @@ async fn run_pty_session(
 
 fn dispatch_user_dgram(raw: &[u8], host: &mut SspHost, pty: &mut PtySession) {
   if let Ok(msg) = decode_exact::<UserMsg>(raw) {
-    for act in host.on_user_msg(&msg) {
+    for act in host.on_user_msg(&msg, Instant::now()) {
       match act {
         UserAction::Input(bytes) => {
           let _ = pty.write(&bytes);

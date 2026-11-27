@@ -149,6 +149,12 @@ impl PredictionEngine {
     }
   }
 
+  /// Highest host-confirmed prediction epoch, exposed for diagnostics and tests.
+  #[must_use]
+  pub const fn confirmed_epoch(&self) -> u64 {
+    self.confirmed_epoch
+  }
+
   #[must_use]
   pub fn is_active(&self) -> bool {
     match self.mode {
@@ -297,10 +303,12 @@ impl PredictionEngine {
               created_at: now,
             });
           }
-          b'~' | b'u' | b'M' | b'm' | b'I' | b'O' => {}
-          _ => {
-            self.become_tentative();
-          }
+          // Mouse reports and focus events do not touch the text.
+          b'M' | b'm' | b'I' | b'O' => {}
+          // Everything else edits or moves the line in a way local echo cannot mirror, so the
+          // overlay has to stop being authoritative (`~` covers Delete/Home/End/PageUp and `u` is
+          // the Kitty keyboard form).
+          _ => self.become_tentative(),
         }
         continue;
       }
@@ -443,8 +451,10 @@ impl PredictionEngine {
         actual.ch == pred.ch
       };
       if matched {
-        // Guard against false confirmation on unchanged cells (e.g. typing Space on blank password fields).
-        if pred.ch != pred.orig_ch || pred.blank {
+        // Only a cell whose content really changed proves the host applied the edit. A predicted
+        // blank matches an already-blank cell, which is exactly what a password prompt looks like:
+        // crediting it would confirm the epoch and start echoing the secret in clear text.
+        if pred.ch != pred.orig_ch {
           if pred.epoch > max_confirmed_cell_epoch {
             max_confirmed_cell_epoch = pred.epoch;
           }

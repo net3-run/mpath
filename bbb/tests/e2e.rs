@@ -548,7 +548,7 @@ fn e2e_5_lossy_15pct_150ms_ssp_prediction_and_ctrl_c() -> Result<()> {
           Ok(Either::Left(Some(raw))) => {
             let mut r = Reader::new(&raw);
             if let Ok(msg) = UserMsg::decode(&mut r) {
-              for act in host.on_user_msg(&msg) {
+              for act in host.on_user_msg(&msg, Instant::now()) {
                 match act {
                   UserAction::Input(b) => {
                     let _ = pty.write(&b);

@@ -820,6 +820,15 @@ pub fn diff_is_full_screen(raw: &[u8]) -> bool {
   raw.len() >= 2 && (u16::from_be_bytes([raw[0], raw[1]]) & HDR_FULL) != 0
 }
 
+/// Terminal mode bits that are worth synchronising to the client.
+///
+/// Synchronized output (`DEC 2026`) is a *host-side* rendering hint: the host already aggregates
+/// frames for it, and the client wraps every frame in its own BSU/ESU pair, so shipping the bit
+/// would only make an unrelated mode change look like a redraw trigger.
+fn wire_mode(screen: &Screen) -> u16 {
+  screen.mode & !term_mode::SYNC_OUTPUT
+}
+
 /// Zero-allocation streaming screen delta encoder writing directly into `w`.
 pub fn encode_diff_into(
   base: Option<&Screen>,
@@ -852,7 +861,7 @@ pub fn encode_diff_into(
   }
   if full
     || base.is_none_or(|p| {
-      p.mode != next.mode
+      wire_mode(p) != wire_mode(next)
         || p.mouse_mode != next.mouse_mode
         || p.kbd_flags() != next.kbd_flags()
         || p.modify_other_keys != next.modify_other_keys
@@ -914,7 +923,7 @@ pub fn encode_diff_into(
     w.u8(next.cursor_style)?;
   }
   if (hdr_flags & HDR_MODES) != 0 {
-    w.u16_be(next.mode)?;
+    w.u16_be(wire_mode(next))?;
     w.u16_be(next.mouse_mode)?;
     w.u16_be(next.kbd_flags())?;
     w.u8(next.modify_other_keys)?;
@@ -1711,13 +1720,21 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
     if let Some(pr) = prev_row_opt
       && rows_equal_rc(pr, next_rc)
     {
-      wrap_ready_row = None;
+      // The real cursor is still parked at the end of the wrapped row, so the believed
+      // position must be dropped before any later move is computed from it.
+      if wrap_ready_row.take().is_some() {
+        cur_x = -1;
+        cur_y = -1;
+      }
       continue;
     }
 
     let visible_end = usize::from(next_rc.occ).min(next_rc.cell_li.len());
     if row_is_fresh_blank && visible_end == 0 {
-      wrap_ready_row = None;
+      if wrap_ready_row.take().is_some() {
+        cur_x = -1;
+        cur_y = -1;
+      }
       continue;
     }
     let prev_non_blank_end = prev_row_opt.map_or(0, |pr| usize::from(pr.occ).min(pr.cell_li.len()));
@@ -1745,7 +1762,10 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
               && pr.cell_li[c_idx..blank_end].iter().any(|c| !c.is_blank())
           });
           if any_prev_dirty {
-            wrap_ready_row = None;
+            if wrap_ready_row.take().is_some() {
+              cur_x = -1;
+              cur_y = -1;
+            }
             push_move_cursor(out, &mut cur_x, &mut cur_y, r_idx as u16, c_idx as u16);
             push_sgr(out, cur_sgr, (0, 0, 0));
             cur_sgr = (0, 0, 0);
@@ -1764,10 +1784,15 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
         continue;
       }
 
-      if r_idx > 0 && wrap_ready_row == Some(r_idx - 1) && c_idx == 0 {
-        wrap_ready_row = None;
-      } else {
-        wrap_ready_row = None;
+      // A pending wrap from the previous row only materialises once a printable character lands
+      // in column 0; anything else (a skipped first cell, a later column) leaves the real cursor
+      // at the end of the previous row, where relative CUF/CUB moves would paint the wrong line.
+      let consumes_pending_wrap = r_idx > 0 && wrap_ready_row == Some(r_idx - 1) && c_idx == 0;
+      if wrap_ready_row.take().is_some() && !consumes_pending_wrap {
+        cur_x = -1;
+        cur_y = -1;
+      }
+      if !consumes_pending_wrap {
         push_move_cursor(out, &mut cur_x, &mut cur_y, r_idx as u16, c_idx as u16);
       }
 
@@ -1794,7 +1819,10 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
     }
 
     if visible_end < cols && !row_is_fresh_blank && prev_non_blank_end > visible_end {
-      wrap_ready_row = None;
+      if wrap_ready_row.take().is_some() {
+        cur_x = -1;
+        cur_y = -1;
+      }
       push_move_cursor(
         out,
         &mut cur_x,

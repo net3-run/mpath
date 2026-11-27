@@ -14,7 +14,7 @@ use mpath_codec::{
 use crate::{
   diff::{decode_apply_diff, diff_is_full_screen, encode_diff_into},
   error::{Error, Result},
-  grid::Screen,
+  grid::{Screen, term_mode},
   parser::VtParser,
 };
 
@@ -27,6 +27,15 @@ const MAX_HOST_SNAPSHOT_CNT: usize = 32;
 const MAX_USER_EVENT_CNT: usize = 256;
 const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const FRAG_HDR_LEN: usize = 12;
+/// Upper bound for fragments in one frame. The header is attacker-controlled, so this caps the
+/// reassembly buffer a single forged datagram can allocate (512 fragments of ~1 KiB datagrams).
+const MAX_FRAG_CNT: u16 = 512;
+/// Frames are reassembled in parallel slots so an early fragment of frame `N+1` arriving on a
+/// faster path cannot destroy the partial fragments of frame `N`.
+const FRAG_SLOT_CNT: usize = 4;
+/// Synchronized-output mode (`DEC 2026`) may hold a frame back for at most this long: enough to
+/// make a TUI redraw atomic, short enough that a missing `?2026l` cannot freeze the session.
+const SYNC_OUTPUT_HOLD_MAX: Duration = Duration::from_millis(120);
 const COMPRESS_MIN_BYTES: usize = 96;
 const DEFAULT_SSP_BW_BPS: u64 = 16 * 1024 * 1024;
 const DEFAULT_SSP_RTT_US: u64 = 20_000;
@@ -231,6 +240,8 @@ pub struct SspHost {
   echo_ack: u64,
   exit_code: Option<i32>,
   dirty_since: Option<Instant>,
+  /// Set while the remote application holds synchronized output (`DEC 2026`) open.
+  sync_hold_since: Option<Instant>,
   last_sent_at: Option<Instant>,
   last_sent_num: u64,
   last_rtt_us: u64,
@@ -260,6 +271,7 @@ impl SspHost {
       echo_ack: 0,
       exit_code: None,
       dirty_since: None,
+      sync_hold_since: None,
       last_sent_at: None,
       last_sent_num: 0,
       last_rtt_us: DEFAULT_SSP_RTT_US,
@@ -314,7 +326,7 @@ impl SspHost {
   }
 
   /// Processes an inbound client [`UserMsg`], deduplicating already-seen event seqs.
-  pub fn on_user_msg(&mut self, msg: &UserMsg) -> Vec<UserAction> {
+  pub fn on_user_msg(&mut self, msg: &UserMsg, now: Instant) -> Vec<UserAction> {
     if msg.ack_host_num > self.acked_num {
       self.acked_num = msg.ack_host_num;
       while self.sent_li.len() > 1 && self.sent_li.front().is_some_and(|s| s.num < self.acked_num) {
@@ -340,6 +352,11 @@ impl SspHost {
         UserEvent::Resize { col_cnt, row_cnt } if *col_cnt > 0 && *row_cnt > 0 => {
           self.current.resize(*col_cnt, *row_cnt);
           self.cur_num = self.cur_num.saturating_add(1);
+          // Without this the resize stays unpublished until the application happens to write,
+          // which leaves the client rendering at the old size.
+          if self.dirty_since.is_none() {
+            self.dirty_since = Some(now);
+          }
           action_li.push(UserAction::Resize {
             col_cnt: *col_cnt,
             row_cnt: *row_cnt,
@@ -429,6 +446,19 @@ impl SspHost {
       rtt_us
     };
     self.last_rtt_us = eff_rtt;
+
+    // A terminal in synchronized-output mode is halfway through one logical redraw; emitting
+    // a frame now would tear Neovim/Zellij in half. Hold the coalesced frame, but never longer
+    // than the cap, so an application that forgets `?2026l` cannot freeze the session.
+    if self.current.has_mode(term_mode::SYNC_OUTPUT) {
+      let since = *self.sync_hold_since.get_or_insert(now);
+      if !force_sync && now.saturating_duration_since(since) < SYNC_OUTPUT_HOLD_MAX {
+        return Vec::new();
+      }
+    } else {
+      self.sync_hold_since = None;
+    }
+    let in_sync_output = self.sync_hold_since.is_some();
 
     let dirty = self.cur_num != self.last_sent_num || self.exit_code.is_some();
     let timeout = ack_timeout(eff_rtt);
@@ -520,6 +550,9 @@ impl SspHost {
     self.dirty_since = None;
     self.last_sent_at = Some(now);
     self.last_sent_num = new_num;
+    if in_sync_output {
+      self.sync_hold_since = Some(now);
+    }
 
     fragment_payload(new_num, &self.frame_buf, max_dgram_payload)
   }
@@ -538,14 +571,44 @@ pub struct HostUpdate {
   pub exit_code: Option<i32>,
 }
 
-/// Fragment reassembler with zero-copy pass-through for single-fragment frames (~95% of traffic).
+/// One partially reassembled frame.
 #[derive(Default)]
-struct FragAssembler {
+struct FragSlot {
   frame_num: u64,
   frag_cnt: u16,
   part_li: Vec<Option<Vec<u8>>>,
   got_cnt: u16,
   total_bytes: usize,
+}
+
+impl FragSlot {
+  fn start(&mut self, frame_num: u64, frag_cnt: u16) {
+    self.frame_num = frame_num;
+    self.frag_cnt = frag_cnt;
+    self.got_cnt = 0;
+    self.total_bytes = 0;
+    // Allocated lazily on the first fragment of this slot, and bounded by `MAX_FRAG_CNT`, so a
+    // forged header cannot amplify a 12-byte datagram into a large allocation.
+    self.part_li.clear();
+    self.part_li.resize(usize::from(frag_cnt), None);
+  }
+
+  fn clear(&mut self) {
+    self.frame_num = 0;
+    self.frag_cnt = 0;
+    self.got_cnt = 0;
+    self.total_bytes = 0;
+    self.part_li.clear();
+  }
+}
+
+/// Fragment reassembler with zero-copy pass-through for single-fragment frames (~95% of traffic).
+///
+/// Frames arrive interleaved when several paths carry the session, so a small set of slots keeps
+/// a late fragment of frame `N` from being discarded by an early fragment of frame `N+1`.
+#[derive(Default)]
+struct FragAssembler {
+  slot_li: [FragSlot; FRAG_SLOT_CNT],
 }
 
 impl FragAssembler {
@@ -555,60 +618,67 @@ impl FragAssembler {
     has_synced: bool,
     applied_num: u64,
   ) -> Result<Option<Cow<'a, [u8]>>> {
-    const MAX_FRAG_CNT: usize = MAX_PAYLOAD_BYTES.div_ceil(256);
     if pkt.len() < FRAG_HDR_LEN {
       return Err(Error::InvalidFrame);
     }
     let frame_num = u64::from_be_bytes(pkt[..8].try_into().map_err(|_| Error::InvalidFrame)?);
     let frag_idx = u16::from_be_bytes(pkt[8..10].try_into().map_err(|_| Error::InvalidFrame)?);
     let frag_cnt = u16::from_be_bytes(pkt[10..12].try_into().map_err(|_| Error::InvalidFrame)?);
-    if frag_cnt == 0 || frag_idx >= frag_cnt || usize::from(frag_cnt) > MAX_FRAG_CNT {
+    if frag_cnt == 0 || frag_idx >= frag_cnt || frag_cnt > MAX_FRAG_CNT {
       return Err(Error::InvalidFrame);
     }
     if has_synced && frame_num <= applied_num {
       return Ok(None);
     }
-    if frame_num < self.frame_num {
-      return Ok(None);
-    }
     if frag_cnt == 1 && frag_idx == 0 {
-      self.frame_num = frame_num;
-      self.frag_cnt = 0;
-      self.got_cnt = 0;
-      self.total_bytes = 0;
-      self.part_li.clear();
       return Ok(Some(Cow::Borrowed(&pkt[FRAG_HDR_LEN..])));
     }
-    if frame_num > self.frame_num || self.frag_cnt == 0 {
-      self.frame_num = frame_num;
-      self.frag_cnt = frag_cnt;
-      self.part_li = vec![None; usize::from(frag_cnt)];
-      self.got_cnt = 0;
-      self.total_bytes = 0;
-    } else if frag_cnt != self.frag_cnt {
-      return Err(Error::InvalidFrame);
-    }
-    let slot = &mut self.part_li[usize::from(frag_idx)];
-    if slot.is_none() {
+
+    let slot_idx = match self
+      .slot_li
+      .iter()
+      .position(|s| s.frag_cnt > 0 && s.frame_num == frame_num)
+    {
+      Some(idx) => {
+        if self.slot_li[idx].frag_cnt != frag_cnt {
+          return Err(Error::InvalidFrame);
+        }
+        idx
+      }
+      None => {
+        let idx = match self.slot_li.iter().position(|s| s.frag_cnt == 0) {
+          Some(idx) => idx,
+          // All slots are busy: drop the oldest frame rather than the newest one.
+          None => (0..FRAG_SLOT_CNT)
+            .min_by_key(|&i| self.slot_li[i].frame_num)
+            .unwrap_or(0),
+        };
+        self.slot_li[idx].start(frame_num, frag_cnt);
+        idx
+      }
+    };
+
+    let slot = &mut self.slot_li[slot_idx];
+    let pos = usize::from(frag_idx);
+    if slot.part_li[pos].is_none() {
       let chunk = &pkt[FRAG_HDR_LEN..];
-      let next_total = self.total_bytes.saturating_add(chunk.len());
+      let next_total = slot.total_bytes.saturating_add(chunk.len());
       if next_total > MAX_PAYLOAD_BYTES {
+        slot.clear();
         return Err(Error::InvalidFrame);
       }
-      self.total_bytes = next_total;
-      *slot = Some(chunk.to_vec());
-      self.got_cnt += 1;
+      slot.total_bytes = next_total;
+      slot.part_li[pos] = Some(chunk.to_vec());
+      slot.got_cnt += 1;
     }
-    if self.got_cnt < self.frag_cnt {
+    if slot.got_cnt < slot.frag_cnt {
       return Ok(None);
     }
-    let mut out = Vec::with_capacity(self.total_bytes);
-    for chunk in self.part_li.drain(..).flatten() {
+    let mut out = Vec::with_capacity(slot.total_bytes);
+    for chunk in slot.part_li.drain(..).flatten() {
       out.extend_from_slice(&chunk);
     }
-    self.frag_cnt = 0;
-    self.got_cnt = 0;
-    self.total_bytes = 0;
+    slot.clear();
     Ok(Some(Cow::Owned(out)))
   }
 }

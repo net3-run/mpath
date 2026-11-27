@@ -137,7 +137,7 @@ fn ssp_fragment_loss_and_prediction_confirm_rollback() -> Result<()> {
   let user_msg_bytes = cli.build_user_msg(false, t0).expect("msg");
   let mut r = Reader::new(&user_msg_bytes);
   let user_msg = UserMsg::decode(&mut r)?;
-  let action_li = host.on_user_msg(&user_msg);
+  let action_li = host.on_user_msg(&user_msg, t0);
   assert_eq!(action_li.len(), 1);
   host.push_pty_bytes(b"abc", t0);
 
@@ -190,7 +190,7 @@ fn ssp_fragment_loss_and_prediction_confirm_rollback() -> Result<()> {
   let msg2_bytes = cli.build_user_msg(false, t2).expect("msg2");
   let mut r2 = Reader::new(&msg2_bytes);
   let msg2 = UserMsg::decode(&mut r2)?;
-  let _ = host.on_user_msg(&msg2);
+  let _ = host.on_user_msg(&msg2, t2);
   // Host stays silent except echo_ack update
   let frag_pw_li = host.poll_frame_li(t2 + Duration::from_millis(20), 1024, true);
   for f in &frag_pw_li {
@@ -215,7 +215,7 @@ fn ssp_user_msg_retransmit_no_dup_and_host_base_snap() -> Result<()> {
   let msg1_bytes = cli.build_user_msg(false, t0).expect("m1");
   let msg1 = UserMsg::decode(&mut Reader::new(&msg1_bytes))?;
   assert_eq!(
-    host.on_user_msg(&msg1),
+    host.on_user_msg(&msg1, t0),
     vec![UserAction::Input(b"A".to_vec())]
   );
 
@@ -227,7 +227,7 @@ fn ssp_user_msg_retransmit_no_dup_and_host_base_snap() -> Result<()> {
   let msg2 = UserMsg::decode(&mut Reader::new(&msg2_bytes))?;
   // Host MUST NOT re-deliver Key 1! Only Key 2 should be emitted.
   assert_eq!(
-    host.on_user_msg(&msg2),
+    host.on_user_msg(&msg2, t0 + Duration::from_millis(5)),
     vec![UserAction::Input(b"B".to_vec())]
   );
 
@@ -788,6 +788,196 @@ fn prediction_survives_kitty_keyboard_flags() -> Result<()> {
   assert!(
     !pred2.has_overlay(&esc, None),
     "escape-code keys cannot be predicted"
+  );
+  OK
+}
+
+/// Regression: a full last row leaves the real terminal in pending-wrap at the end of that row,
+/// while the renderer used to believe the cursor had already moved to column 0 of the next row.
+/// When the next row's first cells were unchanged and a later column changed, the emitted CUF
+/// painted onto the wrong line.
+#[test]
+fn pending_wrap_second_row_repaint_is_not_offset() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut reply = Vec::new();
+  let mut s1 = Screen::new(10, 3);
+  parser.feed(b"012345678Xabcdefghij", &mut s1, &mut reply);
+  let mut s2 = Screen::new(10, 3);
+  parser.feed(b"012345678YabcdefghYj", &mut s2, &mut reply);
+  assert_eq!(row_text(&s1, 0), "012345678X");
+  assert_eq!(row_text(&s1, 1), "abcdefghij");
+  assert_eq!(row_text(&s2, 0), "012345678Y");
+  assert_eq!(row_text(&s2, 1), "abcdefghYj");
+
+  // Rebuild the terminal state from the first frame, then apply only the diff.
+  let mut out = Vec::new();
+  render_ansi(None, &s1, &mut out);
+  render_ansi(Some(&s1), &s2, &mut out);
+  let mut replayed = Screen::new(10, 3);
+  VtParser::new().feed(&out, &mut replayed, &mut reply);
+  for r in 0..3 {
+    assert_eq!(
+      row_text(&replayed, r),
+      row_text(&s2, r),
+      "row {r} diverged after diff replay"
+    );
+  }
+  OK
+}
+
+/// Two frames interleaved across paths must both reassemble: the old single-slot assembler threw
+/// away every fragment collected for frame N as soon as any fragment of frame N+1 arrived.
+#[test]
+fn fragment_reassembly_keeps_interleaved_frame() -> Result<()> {
+  let mut host = SspHost::new(80, 24);
+  let mut cli = SspClient::new(80, 24);
+  let t0 = Instant::now();
+  let mut payload_li = Vec::new();
+  for i in 0..3u32 {
+    let mut text = Vec::new();
+    let mut seed = 0x5eed_0001u32.wrapping_add(i);
+    for _ in 0..40u32 {
+      let mut line = String::new();
+      for _ in 0..120u32 {
+        // Deterministic pseudo-random letters keep the payload incompressible so each frame really
+        // spans several datagrams at the small MTU used here.
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        line.push((b'a' + (seed >> 24) as u8 % 26) as char);
+      }
+      text.extend_from_slice(line.as_bytes());
+      text.extend_from_slice(b"\r\n");
+    }
+    host.push_pty_bytes(&text, t0);
+    // Forced sync bypasses the coalesce/pacing gates so each round emits exactly one frame.
+    payload_li.extend(host.poll_frame_li(t0 + Duration::from_millis(10 * u64::from(i)), 120, true));
+  }
+
+  let mut by_frame: Vec<(u64, Vec<Vec<u8>>)> = Vec::new();
+  for pkt in &payload_li {
+    let num = u64::from_be_bytes(
+      pkt[..8]
+        .try_into()
+        .map_err(|_| bbb_term::Error::InvalidFrame)?,
+    );
+    match by_frame.iter_mut().find(|(n, _)| *n == num) {
+      Some((_, li)) => li.push(pkt.to_vec()),
+      None => by_frame.push((num, vec![pkt.to_vec()])),
+    }
+  }
+  assert!(by_frame.len() >= 2, "need at least two frames");
+  let (_, f0) = by_frame[0].clone();
+  let (n1, f1) = by_frame[1].clone();
+  assert!(f0.len() >= 2, "frame 0 must be fragmented");
+  assert!(f1.len() >= 2, "frame 1 must be fragmented");
+
+  // Interleave: the tail of frame N+1 arrives before the fragments of frame N.
+  assert!(cli.on_wire_fragment(&f1[1])?.is_none());
+  for frag in &f0 {
+    let _ = cli.on_wire_fragment(frag)?;
+  }
+  let mut got_n1 = None;
+  for (idx, frag) in f1.iter().enumerate() {
+    if idx == 1 {
+      continue; // already delivered out of order above
+    }
+    if let Some(update) = cli.on_wire_fragment(frag)? {
+      got_n1 = Some(update.frame_num);
+    }
+  }
+  assert_eq!(got_n1, Some(n1), "frame N+1 must still reassemble");
+  OK
+}
+
+/// A forged 12-byte header claiming a huge fragment count must be rejected without allocating.
+#[test]
+fn fragment_header_with_huge_count_is_rejected() -> Result<()> {
+  let mut cli = SspClient::new(40, 8);
+  let mut pkt = vec![0u8; 12 + 8];
+  pkt[..8].copy_from_slice(&7u64.to_be_bytes());
+  pkt[8..10].copy_from_slice(&0u16.to_be_bytes());
+  pkt[10..12].copy_from_slice(&60_000u16.to_be_bytes());
+  assert!(cli.on_wire_fragment(&pkt).is_err());
+  OK
+}
+
+/// `DEC 2026` must hold the frame while the application is mid-redraw, but never longer than the
+/// cap, and a resize has to mark the session dirty so it flushes without further output.
+#[test]
+fn sync_output_holds_frames_and_resize_marks_dirty() -> Result<()> {
+  let mut host = SspHost::new(40, 8);
+  let t0 = Instant::now();
+  host.push_pty_bytes(b"\x1b[?2026hhello", t0);
+  assert!(
+    host
+      .poll_frame_li(t0 + Duration::from_millis(30), 1024, false)
+      .is_empty(),
+    "frame must be held while synchronized output is open"
+  );
+  let released = host.poll_frame_li(t0 + Duration::from_millis(200), 1024, false);
+  assert!(!released.is_empty(), "hold must expire after the cap");
+  host.push_pty_bytes(b"\x1b[?2026l", t0 + Duration::from_millis(210));
+  let after_close = host.poll_frame_li(t0 + Duration::from_millis(240), 1024, false);
+  assert!(
+    !after_close.is_empty(),
+    "closing sync output flushes at once"
+  );
+
+  // A resize with no further PTY output must still produce a frame.
+  let mut cli = SspClient::new(40, 8);
+  let _ = cli.queue_resize(60, 20);
+  let msg_bytes = cli
+    .build_user_msg(false, t0 + Duration::from_millis(300))
+    .expect("resize msg");
+  let msg = UserMsg::decode(&mut Reader::new(&msg_bytes))?;
+  let action_li = host.on_user_msg(&msg, t0 + Duration::from_millis(300));
+  assert!(matches!(action_li[0], UserAction::Resize { .. }));
+  assert!(
+    !host
+      .poll_frame_li(t0 + Duration::from_millis(330), 1024, false)
+      .is_empty(),
+    "resize must mark the session dirty"
+  );
+  OK
+}
+
+/// A predicted blank that matches an already-blank host cell must not credit an epoch: that is
+/// exactly what a password prompt looks like, and crediting it made later characters echo locally.
+#[test]
+fn blank_prediction_does_not_confirm_epoch() -> Result<()> {
+  let mut pred = PredictionEngine::new(PredictMode::Always);
+  let base = Screen::new(40, 6);
+  let t0 = Instant::now();
+  // Backspace over an empty prompt predicts a blank cell; the host cell is already blank.
+  pred.on_user_bytes(b"\x7f", &base, 1, t0);
+  pred.cull(&base, 1, t0 + Duration::from_millis(10));
+  assert_eq!(
+    pred.confirmed_epoch(),
+    0,
+    "unchanged blank cell must not confirm the epoch"
+  );
+  OK
+}
+
+/// Delete/Home/End (and the Kitty `CSI u` form) rewrite the line in ways local echo cannot model,
+/// so the overlay must stop painting new characters until the host confirms.
+#[test]
+fn edit_keys_suspend_prediction_painting() -> Result<()> {
+  let mut pred = PredictionEngine::new(PredictMode::Always);
+  let base = Screen::new(40, 6);
+  let t0 = Instant::now();
+  pred.on_user_bytes(b"ab", &base, 1, t0);
+  let mut view = base.clone();
+  pred.apply_overlay(&mut view, None, t0);
+  assert_eq!(row_text(&view, 0), "ab");
+
+  // Delete key: the following characters must not be painted on top of a line we no longer know.
+  pred.on_user_bytes(b"\x1b[3~", &base, 2, t0);
+  pred.on_user_bytes(b"c", &base, 3, t0);
+  let mut view2 = base.clone();
+  pred.apply_overlay(&mut view2, None, t0);
+  assert!(
+    !row_text(&view2, 0).contains('c'),
+    "prediction must pause after an unmodelled edit key"
   );
   OK
 }

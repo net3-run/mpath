@@ -74,6 +74,18 @@ impl ImpReactor {
     let (master_fd, slave_path) = open_pty_pair()?;
     // SAFETY: `master_fd` is newly created and owned uniquely until handed to `pty_io_task`.
     let owned_fd = unsafe { OwnedFd::from_raw_fd(master_fd) };
+    // Hold one slave descriptor for the whole session. Once the last slave closes (the child
+    // exiting does that), BSD/macOS drop whatever is still queued on the master, which races with
+    // the reaper: a fast `cmd; exit` then delivers its exit status but none of its output.
+    let slave_hold = {
+      // SAFETY: `slave_path` is a NUL-terminated device path owned by this PTY.
+      let raw = unsafe { open(slave_path.as_ptr(), O_RDWR | O_NOCTTY) };
+      if raw < 0 {
+        return Err(Error::Io(IoError::last_os_error()));
+      }
+      // SAFETY: `raw` is a freshly opened descriptor owned uniquely by this call.
+      unsafe { OwnedFd::from_raw_fd(raw) }
+    };
     let pid = spawn_pty_child(owned_fd.as_raw_fd(), &slave_path, spec)?;
 
     let (evt_tx, evt_rx) = mpsc::bounded_async(EVT_CAP);
@@ -108,6 +120,7 @@ impl ImpReactor {
       shared,
       rx: evt_rx,
       closed: false,
+      _slave_hold: slave_hold,
     })
   }
 }
@@ -116,6 +129,8 @@ pub(super) struct ImpSession {
   shared: Rc<PtyShared>,
   rx: AsyncRx<mpsc::Ring<PtyEvent>>,
   closed: bool,
+  /// Keeps the slave side alive so the master keeps returning buffered output after child exit.
+  _slave_hold: OwnedFd,
 }
 
 impl ImpSession {
