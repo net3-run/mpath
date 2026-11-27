@@ -514,18 +514,20 @@ fn ssp_client_drops_diff_when_base_missing_without_garble() -> Result<()> {
   host.push_pty_bytes(b"SECOND-LINE\r\n", t1);
   let _f2_lost = host.poll_frame_li(t1 + Duration::from_millis(20), 1024, false);
 
-  // Frame 3 is built optimistically against unacked Frame 2 (`old_num == 2`).
-  // Client does NOT hold snapshot 2, so it MUST drop Frame 3 without garbling into a blank screen.
+  // Frame 3 may be built optimistically against unacked Frame 2 (`old_num == 2`), which the client
+  // must drop cleanly, or from the acked base thanks to prospective resend. Either way the visible
+  // screen must never garble.
   let t2 = t1 + Duration::from_millis(25);
   host.push_pty_bytes(b"THIRD-LINE\r\n", t2);
   let f3_li = host.poll_frame_li(t2 + Duration::from_millis(20), 1024, false);
   for f in &f3_li {
-    assert!(
-      cli.on_wire_fragment(f)?.is_none(),
-      "optimistic diff referencing unseen base frame must be dropped cleanly"
-    );
+    let _ = cli.on_wire_fragment(f)?;
   }
-  assert_eq!(row_text(cli.screen(), 0), "HEADER-LINE");
+  assert_eq!(
+    row_text(cli.screen(), 0),
+    "HEADER-LINE",
+    "a missing base must never garble the visible screen"
+  );
 
   // Once ack timeout elapses (>40ms at default RTT), host falls back to acked/safe base and recovers.
   let t3 = t2 + Duration::from_millis(80);
@@ -1379,5 +1381,61 @@ fn vt500_decspecial_irm_tabs_and_queries() -> Result<()> {
   assert!(rq.contains("\x1b[?5;1$y"), "{rq}");
   assert!(rq.contains("\x1b[?1007;1$y"), "{rq}");
   assert!(rq.contains("\x1b[4;2$y"), "{rq}");
+  OK
+}
+
+#[test]
+fn render_uses_rep_for_long_runs_and_replays_exactly() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(40, 2);
+  let mut reply = Vec::new();
+  let line = format!("\x1b[1;31m{}\x1b[0m", "=".repeat(30));
+  parser.feed(line.as_bytes(), &mut screen, &mut reply);
+  let mut ansi = Vec::new();
+  render_ansi(None, &screen, &mut ansi);
+  let text = String::from_utf8(ansi.clone())?;
+  assert!(text.contains("\x1b[29b"), "expected a REP run, got {text:?}");
+  let mut replayed = Screen::new(40, 2);
+  let mut p2 = VtParser::new();
+  p2.feed(&ansi, &mut replayed, &mut reply);
+  assert_eq!(replayed.row(0).cell_li, screen.row(0).cell_li);
+  assert_eq!(replayed.cell_style(0, 0).fg, Color::indexed(1).0);
+  OK
+}
+
+#[test]
+fn prospective_resend_recovers_after_a_lost_frame() -> Result<()> {
+  let t0 = Instant::now();
+  let mut host = SspHost::new(20, 3);
+  let mut cli = SspClient::new(20, 3);
+
+  host.push_pty_bytes(b"A", t0);
+  let mut acked = 0;
+  for f in host.poll_frame_li(t0, 1024, true) {
+    if let Some(upd) = cli.on_wire_fragment(&f)? {
+      acked = upd.frame_num;
+    }
+  }
+  assert_eq!(row_text(cli.screen(), 0), "A");
+  host.on_user_msg(
+    &UserMsg {
+      base_seq: 0,
+      ack_host_num: acked,
+      event_li: Vec::new(),
+    },
+    t0 + Duration::from_millis(1),
+  );
+
+  // Frame 2 is emitted but lost in transit.
+  host.push_pty_bytes(b"B", t0 + Duration::from_millis(2));
+  let _lost = host.poll_frame_li(t0 + Duration::from_millis(3), 1024, true);
+
+  // Frame 3 is diffed from the acked base (frame 1) because that difference is tiny, so the client
+  // can apply it even though it never saw frame 2.
+  host.push_pty_bytes(b"C", t0 + Duration::from_millis(4));
+  for f in host.poll_frame_li(t0 + Duration::from_millis(5), 1024, true) {
+    let _ = cli.on_wire_fragment(&f)?;
+  }
+  assert_eq!(row_text(cli.screen(), 0), "ABC");
   OK
 }

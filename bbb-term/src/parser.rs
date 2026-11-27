@@ -1,4 +1,4 @@
-use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x32};
+use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x16, u8x32};
 use memchr::memchr2;
 
 use crate::{
@@ -32,13 +32,37 @@ fn find_non_printable_ascii_simd<S: Simd>(simd: S, data: &[u8]) -> usize {
 }
 
 #[inline]
+fn find_non_printable_ascii_simd16<S: Simd>(simd: S, data: &[u8]) -> usize {
+  let lo = u8x16::splat(simd, 0x20);
+  let hi = u8x16::splat(simd, 0x5F);
+  let mut i = 0usize;
+  while i + 16 <= data.len() {
+    let v = u8x16::from_slice(simd, &data[i..i + 16]);
+    let diff = simd.sub_u8x16(v, lo);
+    let mask = simd.simd_ge_u8x16(diff, hi);
+    let bits = simd.to_bitmask_mask8x16(mask) as u32;
+    if bits != 0 {
+      return i + bits.trailing_zeros() as usize;
+    }
+    i += 16;
+  }
+  while i < data.len() && data[i] >= 0x20 && data[i] < 0x7F {
+    i += 1;
+  }
+  i
+}
+
+#[inline]
 fn find_non_printable_ascii(level: Level, data: &[u8]) -> usize {
-  if data.len() < 32 {
+  if data.len() < 16 {
     let mut i = 0usize;
     while i < data.len() && data[i] >= 0x20 && data[i] < 0x7F {
       i += 1;
     }
     return i;
+  }
+  if data.len() < 32 {
+    return dispatch!(level, simd => find_non_printable_ascii_simd16(simd, data));
   }
   dispatch!(level, simd => find_non_printable_ascii_simd(simd, data))
 }
@@ -453,6 +477,30 @@ impl VtParser {
     screen: &mut Screen,
     reply: &mut Vec<u8>,
   ) -> Option<usize> {
+    // Single-purpose sequences that dominate real traffic; skip the param machinery entirely.
+    match &data[esc_idx..] {
+      [0x1B, b'[', b'0', b'm', ..] | [0x1B, b'[', b'm', ..] => {
+        let len = if data[esc_idx + 2] == b'0' { 4 } else { 3 };
+        screen.cursor.fg = Color::DEFAULT.0;
+        screen.cursor.bg = Color::DEFAULT.0;
+        screen.cursor.ul = Color::DEFAULT.0;
+        screen.cursor.attr = 0;
+        return Some(esc_idx + len);
+      }
+      [0x1B, b'[', b'K', ..] => {
+        screen.erase_line(0);
+        return Some(esc_idx + 3);
+      }
+      [0x1B, b'[', b'2', b'J', ..] => {
+        screen.erase_display(2);
+        return Some(esc_idx + 4);
+      }
+      [0x1B, b'[', b'H', ..] => {
+        screen.move_to(0, 0, false);
+        return Some(esc_idx + 3);
+      }
+      _ => {}
+    }
     let mut j = esc_idx + 2;
     let n = data.len();
     if j >= n {

@@ -812,11 +812,19 @@ impl Screen {
         row.clear_gr(end as u16);
       }
       let mut any_visible = has_sgr;
-      for (dst, &b) in row.cell_li[col..end].iter_mut().zip(chunk) {
-        if b != b' ' {
-          any_visible = true;
+      let dst_li = &mut row.cell_li[col..end];
+      if has_sgr {
+        // Styled runs are visible regardless of spaces, so skip the per-byte test.
+        for (dst, &b) in dst_li.iter_mut().zip(chunk) {
+          *dst = Cell::new(char::from(b), sid, cur_attr);
         }
-        *dst = Cell::new(char::from(b), sid, cur_attr);
+      } else {
+        for (dst, &b) in dst_li.iter_mut().zip(chunk) {
+          if b != b' ' {
+            any_visible = true;
+          }
+          *dst = Cell::new(char::from(b), sid, cur_attr);
+        }
       }
       if any_visible {
         row.occ = row.occ.max(end as u16);

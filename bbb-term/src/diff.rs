@@ -1495,7 +1495,26 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
         out.extend_from_slice(gr.as_bytes());
       }
       let step = if cell.width() == 2 { 2 } else { 1 };
-      c_idx += step;
+      // Long runs of one glyph (progress bars, box rules, padding) collapse into `REP`.
+      let mut repeat = 0usize;
+      if step == 1 && cell.ch != ' ' {
+        while c_idx + repeat + 1 < visible_end {
+          let k = c_idx + repeat + 1;
+          if next_rc.cell_li[k] == cell && next_rc.gr_at(k as u16).is_none() {
+            repeat += 1;
+          } else {
+            break;
+          }
+        }
+      }
+      if repeat >= 5 {
+        out.extend_from_slice(b"\x1b[");
+        push_dec_u16(out, repeat as u16);
+        out.push(b'b');
+        c_idx += step * (repeat + 1);
+      } else {
+        c_idx += step;
+      }
       if c_idx >= cols {
         if next_rc.wrapped && autowrap {
           wrap_ready_row = Some(r_idx);

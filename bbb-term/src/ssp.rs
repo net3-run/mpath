@@ -43,6 +43,8 @@ const FRAG_SLOT_CNT: usize = 4;
 /// make a TUI redraw atomic, short enough that a missing `?2026l` cannot freeze the session.
 const SYNC_OUTPUT_HOLD_MAX: Duration = Duration::from_millis(120);
 const COMPRESS_MIN_BYTES: usize = 96;
+/// Extra bytes a diff from the acked base may cost before the cheaper optimistic base wins.
+const PROSPECTIVE_SLACK: usize = 256;
 const DEFAULT_SSP_BW_BPS: u64 = 16 * 1024 * 1024;
 const DEFAULT_SSP_RTT_US: u64 = 20_000;
 
@@ -254,6 +256,8 @@ pub struct SspHost {
   last_sent_num: u64,
   last_rtt_us: u64,
   diff_buf: Vec<u8>,
+  /// Scratch buffer for the prospective (acked-base) diff.
+  ack_diff_buf: Vec<u8>,
   frame_buf: Vec<u8>,
 }
 
@@ -285,6 +289,7 @@ impl SspHost {
       last_sent_num: 0,
       last_rtt_us: DEFAULT_SSP_RTT_US,
       diff_buf: Vec::with_capacity(ENCODE_BUF_MIN),
+      ack_diff_buf: Vec::with_capacity(ENCODE_BUF_MIN),
       frame_buf: Vec::with_capacity(ENCODE_BUF_MIN),
     }
   }
@@ -512,7 +517,7 @@ impl SspHost {
     }
 
     let base_snap = Self::pick_assumed_base(&self.sent_li, self.acked_num, now, eff_rtt);
-    let (old_num, base_screen) = match base_snap {
+    let (mut old_num, base_screen) = match base_snap {
       Some(snap) => (snap.num, Some(&snap.screen)),
       None => (0, None),
     };
@@ -523,6 +528,17 @@ impl SspHost {
       // the client while the host already advanced its frame number.
       log::warn!("bbb-term: diff encode failed: {err}");
       return Vec::new();
+    }
+    // Mosh-style prospective resend: the client is guaranteed to hold the acked screen, so when a
+    // diff from there is barely larger than the optimistic one, prefer it. A single lost frame
+    // then no longer forces the client to drop the next incremental frame and wait a full RTO.
+    if old_num != self.acked_num
+      && let Some(acked_snap) = self.sent_li.iter().find(|s| s.num == self.acked_num)
+      && encode_diff_to_vec(Some(&acked_snap.screen), &self.current, &mut self.ack_diff_buf).is_ok()
+      && self.ack_diff_buf.len() <= self.diff_buf.len() + PROSPECTIVE_SLACK
+    {
+      old_num = self.acked_num;
+      std::mem::swap(&mut self.diff_buf, &mut self.ack_diff_buf);
     }
     let env_opt = if self.diff_buf.len() >= COMPRESS_MIN_BYTES {
       let eff_bw = if bw_bps == 0 {
