@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use aok::{OK, Void};
+use bytes::Bytes;
 use mpath_core::{MTU_BASE, MTU_MAX, MTU_MIN, MpConfig, MpSession, Role, StreamClass};
 use mpath_link::{LinkAddr, LinkCaps, LinkKind};
 
@@ -174,6 +175,98 @@ fn blackhole_falls_back_to_floor_and_relearns() -> Void {
     sink.data_of.get(&stream).map(Vec::as_slice),
     Some(expect_stream(0x4000, block_len, blocks).as_slice()),
     "delivered bytes diverged from the queued stream"
+  );
+  OK
+}
+
+/// Heterogeneous path MTUs (1200 overlay on path 0 + 1452 WAN on path 1) never
+/// clamp the 1452 path down to 1200, and oversized 1452-byte packets split
+/// cleanly when repaired onto the 1200 path.
+#[test]
+fn heterogeneous_mtu_avoids_min_active_cap_and_splits_rtx() -> Void {
+  let t0 = Instant::now();
+  let mut cfg = lan_cfg();
+  cfg.mtu_base = MTU_MAX;
+  let mut cli = MpSession::new(Role::Client, cfg.clone(), vec![41000, 41001], t0)?;
+  let mut srv = MpSession::new(Role::Server, cfg, vec![42000, 42001], t0)?;
+  cli.add_path_with_meta(0, test_addr(42000), LinkCaps::NONE, MTU_MIN, t0)?;
+  cli.add_path_with_meta(1, test_addr(42001), LinkCaps::NONE, MTU_MAX, t0)?;
+  srv.add_path_with_meta(0, test_addr(41000), LinkCaps::NONE, MTU_MIN, t0)?;
+  srv.add_path_with_meta(1, test_addr(41001), LinkCaps::NONE, MTU_MAX, t0)?;
+
+  let owd = Duration::from_millis(10);
+  let mut wire: Vec<(Instant, bool, usize, Vec<u8>)> = Vec::new();
+  let mut max_p1_len = 0usize;
+  let mut sink = Sink::default();
+  let expected = expect_stream(0x5100, 16 * 1024, 16);
+  let mut stream_id: Option<u32> = None;
+  let mut dropped_p1_large = false;
+
+  for step in 0..800u64 {
+    let now = t0 + Duration::from_millis(step * 2);
+    let mut keep = Vec::new();
+    for ev in wire {
+      if ev.0 <= now {
+        if ev.1 {
+          let _ = srv.on_datagram(ev.2, &ev.3, now);
+        } else {
+          let _ = cli.on_datagram(ev.2, &ev.3, now);
+        }
+      } else {
+        keep.push(ev);
+      }
+    }
+    wire = keep;
+    while let Some(c) = srv.poll_chunk() {
+      sink.push(c);
+    }
+    while cli.poll_chunk().is_some() {}
+
+    if stream_id.is_none() && cli.is_active() && srv.is_active() && cli.stats().active_path_cnt == 2
+    {
+      let id = cli.open_stream(StreamClass::Highspeed, true);
+      cli.queue_send(id, Bytes::copy_from_slice(&expected))?;
+      cli.finish_stream(id)?;
+      stream_id = Some(id);
+    }
+    cli.poll_transmit(now, &mut |path_id, buf| {
+      if path_id == 1 && buf.get(1).copied() == Some(3) {
+        max_p1_len = max_p1_len.max(buf.len());
+        // Drop one large >1200B path-1 packet once and kill path 1 so it must
+        // split onto the 1200-MTU path 0.
+        if !dropped_p1_large && buf.len() > MTU_MIN as usize {
+          dropped_p1_large = true;
+          return buf.len();
+        }
+      }
+      if path_id == 0 && buf.len() > MTU_MIN as usize {
+        return buf.len();
+      }
+      wire.push((now + owd, true, path_id, buf.to_vec()));
+      buf.len()
+    });
+    if dropped_p1_large && max_p1_len > 1280 {
+      cli.on_path_lost(1, now);
+    }
+    srv.poll_transmit(now, &mut |path_id, buf| {
+      wire.push((now + owd, false, path_id, buf.to_vec()));
+      buf.len()
+    });
+    if let Some(id) = stream_id
+      && sink.fin(id)
+    {
+      break;
+    }
+  }
+  let id = stream_id.expect("stream never started");
+  assert!(
+    max_p1_len > 1280,
+    "path 1 stayed clamped near 1200: max_p1_len={max_p1_len}"
+  );
+  assert!(sink.fin(id), "stream stalled after split failover");
+  assert_eq!(
+    sink.data_of.get(&id).map(Vec::as_slice),
+    Some(expected.as_slice())
   );
   OK
 }

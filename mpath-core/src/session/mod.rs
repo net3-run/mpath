@@ -13,9 +13,11 @@ use crate::{
   class::StreamClass,
   config::MpConfig,
   error::Result,
-  path::{LinkPath, PathState, SentBody},
+  path::{INLINE_SKIP_LEN, LinkPath, PathState, SentBody},
   stream::{Chunk, Stream},
-  wire::{CloseReason, Frame, PacketKind, SkipSeq, seq_ahead},
+  wire::{
+    CloseReason, DATA_HEAD_LEN, Frame, HEADER_LEN, PacketKind, PathProbe, SkipSeq, seq_ahead,
+  },
 };
 
 mod handshake;
@@ -82,6 +84,7 @@ pub struct MpSession {
   peer_wnd: u64,
   path_li: Vec<LinkPath>,
   known_peer_li: Vec<LinkAddr>,
+  observed_addr: Option<LinkAddr>,
   stream_of: HashMap<u32, Stream>,
   /// Active stream queues partitioned by `StreamClass as usize` for O(1) scheduling.
   ready_tx_stream: [VecDeque<u32>; 3],
@@ -189,6 +192,7 @@ impl MpSession {
       peer_mtu: cfg.mtu_clamped(cfg.mtu_max),
       path_li: Vec::new(),
       known_peer_li: Vec::new(),
+      observed_addr: None,
       stream_of: HashMap::new(),
       ready_tx_stream: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
       pending_tx_byte_by_class: [0; 3],
@@ -348,24 +352,44 @@ impl MpSession {
   }
 
   /// Queues a wire-seq retirement for reliable batched transmission.
-  pub(crate) fn queue_skip(&mut self, skip: SkipSeq) {
+  pub(crate) fn queue_skip(&mut self, skip: SkipSeq, now: Instant) {
+    for path in &mut self.path_li {
+      if path.slot == skip.slot {
+        path.mark_lost_retired(skip.seq, now);
+      }
+    }
     if self.pending_skip.len() < PENDING_SKIP_CAP {
       self.pending_skip.push_back(skip);
     }
   }
 
-  /// Minimum usable MTU across all currently active paths (clamped by `peer_mtu`),
-  /// ensuring every data datagram fits any active path during cross-path repair.
+  /// Most recent client external address observed and reported by the peer server.
   #[must_use]
-  pub(crate) fn min_active_mtu(&self) -> u16 {
-    self
-      .path_li
-      .iter()
-      .filter(|p| p.state == PathState::Active)
-      .map(|p| p.mtu)
-      .min()
-      .unwrap_or_else(|| self.cfg.mtu_clamped(self.cfg.mtu_base))
-      .min(self.peer_mtu())
+  pub const fn observed_addr(&self) -> Option<LinkAddr> {
+    self.observed_addr
+  }
+
+  pub(crate) const fn set_observed_addr(&mut self, addr: LinkAddr) {
+    self.observed_addr = Some(addr);
+  }
+
+  /// Queues a peer-observed address notification on `path_id`.
+  pub fn announce_observed_addr(&mut self, path_id: usize, addr: LinkAddr) {
+    self.queue_ctl(
+      path_id,
+      PacketKind::ObservedAddr,
+      vec![Frame::ObservedAddr(addr)],
+    );
+  }
+
+  /// Per-path payload budget: `min(path.mtu, peer_mtu)` minus frame & SkipSeq slack.
+  #[must_use]
+  pub(crate) fn path_payload_budget(&self, path_id: usize) -> usize {
+    self.path_li.get(path_id).map_or(0, |p| {
+      usize::from(p.mtu)
+        .min(usize::from(self.peer_mtu()))
+        .saturating_sub(HEADER_LEN + DATA_HEAD_LEN + 1 + INLINE_SKIP_LEN)
+    })
   }
 
   /// Announces receive-window growth via a `WindowUpdate` on the first path.
@@ -423,26 +447,155 @@ impl MpSession {
   }
 
   /// Effective ACK-frequency threshold for `path` (immediate for initial
-  /// 8 slow-start packets, every 2 through 32, then `ack_every_pkt`).
+  /// 8 slow-start packets, every 2 through 32, then `ack_every_pkt`, scaled up at high BDP).
   #[must_use]
   pub(crate) fn ack_every_thresh(&self, path: &LinkPath) -> u16 {
+    let base = self.cfg.ack_every_pkt.max(1);
     if path.rcv.recv_pkt <= ACK_IMMEDIATE_PKT {
       1
     } else if path.rcv.recv_pkt < ACK_WARMUP_PKT {
-      ACK_WARMUP_EVERY.min(self.cfg.ack_every_pkt.max(1))
+      ACK_WARMUP_EVERY.min(base)
+    } else if path.flight.len() > 64 || self.rate_bps >= 50_000_000 {
+      base.saturating_mul(2).min(16)
     } else {
-      self.cfg.ack_every_pkt.max(1)
+      base
     }
   }
 
-  /// Count of currently active paths.
+  /// Count of currently live (`Active` or `Standby`) paths.
   #[must_use]
   pub(crate) fn active_path_cnt(&self) -> usize {
+    self.path_li.iter().filter(|p| p.state.is_live()).count()
+  }
+
+  /// True when any path other than `exclude` is still live.
+  #[must_use]
+  pub(crate) fn has_other_live_path(&self, exclude: usize) -> bool {
     self
       .path_li
       .iter()
-      .filter(|p| p.state == PathState::Active)
-      .count()
+      .enumerate()
+      .any(|(i, p)| i != exclude && p.state.is_live())
+  }
+
+  /// Transitions a live path into `Draining` (no new data scheduled; retires to
+  /// `Closed` once in-flight packets finish draining).
+  pub fn drain_path(&mut self, path_id: usize) {
+    let Some(path) = self.path_li.get_mut(path_id) else {
+      return;
+    };
+    if !path.state.is_live() {
+      return;
+    }
+    path.state = if path.flight.is_empty() {
+      PathState::Closed
+    } else {
+      PathState::Draining
+    };
+  }
+
+  fn drain_flight_to_rtx(&mut self, path_id: usize) {
+    let Some(path) = self.path_li.get_mut(path_id) else {
+      return;
+    };
+    let mut flight = mem::take(&mut path.flight);
+    flight.drain_non_handshake(|seq, sent| {
+      if sent.kind == PacketKind::Data {
+        self.credit_wnd(u64::from(sent.size));
+      }
+      if self.rtx_li.len() < rx_seq::RTX_CAP {
+        self.rtx_li.push_back(RtxJob {
+          kind: sent.kind,
+          class: sent.class,
+          body: sent.body,
+          try_cnt: sent.reinject.saturating_add(1),
+          home: path_id,
+          orig_seq: seq,
+          fresh_seq: false,
+          retire_orig: true,
+        });
+      }
+    });
+    if let Some(path) = self.path_li.get_mut(path_id) {
+      path.flight = flight;
+    }
+  }
+
+  /// Demotes a floor-MTU stalled path back to `Probe` so reactivation probes can
+  /// confirm recovery or retire it via `flush_activate`, draining flight first.
+  pub(crate) fn demote_path_to_probe(&mut self, path_id: usize, now: Instant) {
+    let Some(path) = self.path_li.get_mut(path_id) else {
+      return;
+    };
+    if !path.state.is_live() {
+      return;
+    }
+    path.state = PathState::Probe;
+    path.activate_try_cnt = 0;
+    path.activate_at = Some(now);
+    path.pto_backoff = 0;
+    self.drain_flight_to_rtx(path_id);
+  }
+
+  /// Closes `path_id` cleanly while preserving `path_li` indices, draining all
+  /// non-handshake in-flight packets into `rtx_li` for fast failover.
+  pub fn on_path_lost(&mut self, path_id: usize, now: Instant) {
+    let Some(path) = self.path_li.get_mut(path_id) else {
+      return;
+    };
+    if path.state == PathState::Closed {
+      return;
+    }
+    path.state = PathState::Closed;
+    path.activate_at = None;
+    path.probe_token = 0;
+    path.lane[0].on_timeout(now);
+    path.lane[1].on_timeout(now);
+    self.drain_flight_to_rtx(path_id);
+  }
+
+  /// Migrates an existing path in place to `new_remote` (NAT rebinding), resetting
+  /// validation state and emitting a `PathProbe` + `ObservedAddr`.
+  pub fn rebind_path(&mut self, path_id: usize, new_remote: LinkAddr, now: Instant) {
+    let role = self.role;
+    let token = getrandom::u64().unwrap_or(1) | 1;
+    let Some(path) = self.path_li.get_mut(path_id) else {
+      return;
+    };
+    if path.state == PathState::Closed {
+      return;
+    }
+    path.remote = new_remote;
+    path.rx_unverified = 0;
+    path.tx_unverified = 0;
+    path.validated = role == Role::Client;
+    path.probe_token = token;
+    if !path.reliable {
+      path.state = PathState::Active;
+      path.pto_backoff = 0;
+    }
+    let _ = now;
+    self.register_peer_addr(new_remote);
+    self.queue_ctl(
+      path_id,
+      PacketKind::PathProbe,
+      vec![Frame::PathProbe(PathProbe { token, pad_len: 0 })],
+    );
+    if new_remote.port_hint != 0 {
+      self.announce_observed_addr(path_id, new_remote);
+    }
+  }
+
+  /// Notifies non-reliable live paths of a kernel-observed ECN CE mark.
+  pub fn on_ecn_ce(&mut self, path_id: usize, now: Instant) {
+    let Some(path) = self.path_li.get_mut(path_id) else {
+      return;
+    };
+    if path.reliable || !path.state.is_live() {
+      return;
+    }
+    path.lane[0].on_ecn_ce(now);
+    path.lane[1].on_ecn_ce(now);
   }
 
   /// True when `stream_id` has no remaining queued or half-fragmented messages.

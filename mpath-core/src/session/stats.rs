@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use super::{MpSession, RATE_WIN};
-use crate::{class::StreamClass, path::PathState, stats::SessionStats, stream::Stream};
+use crate::{class::StreamClass, stats::SessionStats, stream::Stream};
 
 impl MpSession {
   /// Debug: flight-table size, retained bytes, reinject queue length plus
@@ -71,7 +71,7 @@ impl MpSession {
     };
     let mut srtt: Option<Duration> = None;
     for path in &self.path_li {
-      if path.state == PathState::Active {
+      if path.state.is_live() {
         st.active_path_cnt += 1;
       }
       let high = &path.lane[0];

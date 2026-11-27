@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
-use crate::{AckSample, CongestionState, CoreState, WindowedMax, micro};
+use super::ECN_BETA_PPM;
+use crate::{AckSample, CongestionState, CoreState, WindowedMax, micro, mul_div};
 
 mod filter;
 mod probe;
@@ -273,6 +274,26 @@ impl HighspeedState {
     self.lt_probe_mul = 1;
     self.extra.reset();
     core.restart_pacing(now);
+    self.update_pacing(core);
+  }
+
+  pub(crate) fn on_ecn_ce(&mut self, core: &mut CoreState, now: Instant) {
+    let span = core.srtt.max(Duration::from_millis(10));
+    if now.saturating_duration_since(self.lo_stamp) < span {
+      return;
+    }
+    self.lo_stamp = now;
+    if self.phase == HsPhase::Startup {
+      self.set_phase(core, HsPhase::ProbeBwDown);
+      self.cycle_stamp = now;
+    }
+    let floor = core.cfg.min_cwnd.max(1);
+    let base = core.cwnd.min(self.inflight_lo);
+    let trimmed = mul_div(base, ECN_BETA_PPM, 1_000_000).max(floor);
+    self.inflight_lo = trimmed;
+    core.cwnd = trimmed;
+    core.clamp_cwnd();
+    self.bound_cwnd(core);
     self.update_pacing(core);
   }
 }

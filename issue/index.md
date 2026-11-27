@@ -21,7 +21,7 @@
 | 领域             | 参考论文 / 工程                                                                        | 核心机制                                                                                                                                                             | 对应 Issue                                                                                                                           |
 | ---------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | 内容分块与摘要   | FastCDC (ATC '16), UltraCDC (IPCCC '22), SuperCDC (ICCD '22), **VectorCDC (FAST '25)** | hashless RAM/VRAM 极值搜索 SIMD（15x–207x）、单滑动窗零拷贝切分、以 `ihash::hash128/256`（20–40 GB/s）替代单块重复 BLAKE3                                            | [`006`](./done/006_msync_sota_cdc_ihash_and_delta_protocol.md)                                                                       |
-| 高速 WAN 传输    | IBM Aspera FASP / Raysync、BBRv3、Copa (MIT)、PCC Vivace (NSDI '18)                    | Pacing 整形防突发、延迟梯度避拥塞（Bufferbloat）、随机丢包与拥塞退让解耦、选择性 SACK/NACK 精准补传、trTCM policer 自适应重探测                                      | [`005`](./todo/005_qio_subms_pacing_gro_and_tx_nonblocking.md), [`007`](./done/007_aspera_raysync_adaptive_cc_and_mp_scheduler.md)   |
+| 高速 WAN 传输    | IBM Aspera FASP / Raysync、BBRv3、Copa (MIT)、PCC Vivace (NSDI '18)                    | Pacing 整形防突发、延迟梯度避拥塞（Bufferbloat）、随机丢包与拥塞退让解耦、选择性 SACK/NACK 精准补传、trTCM policer 自适应重探测                                      | [`005`](./done/005_qio_subms_pacing_gro_and_tx_nonblocking.md), [`007`](./done/007_aspera_raysync_adaptive_cc_and_mp_scheduler.md)   |
 | 多路径与端口调度 | SIGCOMM '11 / '16、Altman et al. (INFOCOM '06)、ECF / BLEST / Peekaboo                 | UDP 默认 `4`（上限 `8`）与 TCP 默认 `3`（上限 `6`）解耦并发；公网 V4/V6 + 覆盖网/Tailscale/LAN 四通道并发抢先建联与动态热聚合；1280-MTU 安全探测                     | [`002`](./done/002_random_fixed_port_and_udp_tcp_concurrency.md), [`007`](./done/007_aspera_raysync_adaptive_cc_and_mp_scheduler.md) |
 | NAT 穿透         | `../easytier` (`easytier-core/src/connectivity/`)、RFC 5128 / 6887                     | 多公网 STUN 无 `CHANGE-REQUEST` 判定、`EasySym` 步长+回绕预测、`HardSym` 84+ socket 预置置换喷射、UDP 双向确认、TCP STUN + `accept`/`connect` 协同、UPnP/NAT-PMP/PCP | [`008`](./todo/008_easytier_nat_punch_and_all_pairs_server_matrix.md)                                                                |
 
@@ -35,15 +35,17 @@
 | `002` | 操作系统随机固定端口池与 UDP/TCP 解耦并发                              | Done (`12a7a93`) | [002](./done/002_random_fixed_port_and_udp_tcp_concurrency.md)          |
 | `003` | 全工作区 `clippy.toml` 零原子/零锁门禁与奥卡姆剃刀 Crate 合并          | Done             | [003](./done/003_clippy_zero_atomic_and_occam_crate_consolidation.md)   |
 | `004` | `mpath-core`/`mpath-qio` 热路径 $O(1)$ 数据结构与零拷贝 `qio_buf` 重构 | Done             | [004](./done/004_mpath_core_hotpath_o1_structures_and_zero_copy_qio.md) |
+| `005` | `qio` 亚毫秒 Pacing 与 `UDP_GRO` 分段元数据补齐（`005` 闭环）          | Done             | [005](./done/005_qio_subms_pacing_gro_and_tx_nonblocking.md)            |
 | `006` | `msync` SOTA 分块/`ihash128` 引擎、`mtime`/RBSR 修复与单遍遍历         | Done             | [006](./done/006_msync_sota_cdc_ihash_and_delta_protocol.md)            |
 | `007` | Aspera/Raysync 自适应拥塞控制（无喷泉码）、PMTUD 降档与 ECF/BLEST 调度 | Done             | [007](./done/007_aspera_raysync_adaptive_cc_and_mp_scheduler.md)        |
 | `009` | 广域网高保真仿真对齐（`BinaryHeap`、trTCM/CoDel/PMTUD/有损 TCP）       | Done             | [009](./done/009_wan_sim_calibration_and_cpu_alloc_profiling.md)        |
 | `011` | 双栈公网 IP 发现、多源 DoH、BT IPv6 DHT 冷启动与并发热加打洞           | Done             | [011](./done/011_pubip_doh_dualstack_punch.md)                          |
+| `012` | 参考 `tquic`/`xquic`/`picoquic`/`noq`/`gm-quic` 的 MPQUIC 优化         | Done             | [012](./done/012_mpquic_reference_optimizations.md)                     |
+| `013` | 深度 Profile、热路径反汇编打磨、VectorCDC 实测与竞品基准对比           | Done             | [013](./done/013_profiling_disasm_and_vectorcdc.md)                     |
 
 ### 待办 (`todo/`)
 
 | 编号  | 标题                                                             | 依赖         | 优先级 | 文档                                                                |
 | ----- | ---------------------------------------------------------------- | ------------ | ------ | ------------------------------------------------------------------- |
-| `005` | `qio` 亚毫秒 Pacing 与 `UDP_GRO` 分段元数据补齐（TX 并发已合入） | `003`, `004` | P0     | [005](./todo/005_qio_subms_pacing_gro_and_tx_nonblocking.md)        |
-| `008` | 跨主机实测 `~/.config/action` 全服务器两两打洞矩阵（代码已就绪） | `003`        | P1     | [008](./todo/008_easytier_nat_punch_and_all_pairs_server_matrix.md) |
+| `008` | 跨主机实测 `~/.config/action` 全服务器两两打洞矩阵（代码已就绪） | `003`        | P0     | [008](./todo/008_easytier_nat_punch_and_all_pairs_server_matrix.md) |
 | `010` | 广域网实机 `msync` vs `rsync` 多场景基准采集（清理脚本已固化）   | `005`..`009` | P1     | [010](./todo/010_wan_bench_vs_rsync_and_ssh_cleanup_hardening.md)   |

@@ -18,9 +18,9 @@ use ihash::HashMap;
 use libc::EBADF;
 use mpath_core::{
   Chunk, Error, MpSession, Role, SessionState, SessionStats, TxSink,
-  wire::{CloseReason, PacketKind},
+  wire::{CloseReason, Header, PacketKind},
 };
-use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkKind};
+use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkKind, RxMeta};
 use mpath_punch::{PunchedPath, select2};
 use qio::{
   chan::{OneshotTx, TryRecvErr, TrySendErr},
@@ -37,8 +37,8 @@ use super::{
 
 /// Reactor tick cap so command channels stay responsive without busy spin.
 const TICK_MAX: Duration = Duration::from_millis(50);
-/// Sleep floor when `next_timer` sits in the past yet nothing could be emitted.
-const SPIN_FLOOR: Duration = Duration::from_millis(1);
+/// Sub-ms sleep floor when `next_timer` sits in the past yet nothing could be emitted.
+const SPIN_FLOOR: Duration = Duration::from_micros(150);
 /// Maximum consecutive non-yielding burst rounds before yielding to sibling tasks.
 const BURST_ROUND_MAX: u16 = 4;
 /// Pages preallocated per reactor `LocalSlabPool`.
@@ -46,14 +46,14 @@ pub(super) const SLAB_PREALLOC: usize = 64;
 /// Contiguous arena chunk capacity for zero-copy inbound `PacketKind::Data` slicing.
 pub(super) const RX_ARENA_CAP: usize = 256 * 1024;
 /// Max non-blocking UDP datagrams drained per RX completion wakeup.
-const RX_DRAIN_MAX: usize = 31;
-/// Batch size for non-blocking `recvmmsg` / `sendmmsg` calls.
-const RX_MMSG_BATCH: usize = 16;
-const TX_MMSG_BATCH: usize = 16;
+const RX_DRAIN_MAX: usize = 64;
+/// Batch size for non-blocking `recvmmsg` / `sendmmsg` calls (matches `qio_udp::BATCH_CAP`).
+const RX_MMSG_BATCH: usize = 64;
+const TX_MMSG_BATCH: usize = 64;
 /// Max UDP segments packed into a single Linux `UDP_SEGMENT` GSO send.
-const GSO_SEG_MAX: usize = 8;
-/// Total payload ceiling per GSO batch.
-const GSO_BYTE_MAX: usize = 11_200;
+const GSO_SEG_MAX: usize = 44;
+/// Total payload ceiling per GSO batch (matches Linux 64 KiB `UDP_SEGMENT` limit).
+const GSO_BYTE_MAX: usize = 64_000;
 /// Minimum datagram payload eligible for GSO coalescing.
 const GSO_SEG_MIN: usize = 64;
 /// Grace period to flush already-queued outbound data when all shard handles drop.
@@ -139,10 +139,12 @@ fn is_fatal_tx_err(err: &LinkError) -> bool {
   )
 }
 
-/// One inbound datagram waiting for the driver.
+/// One inbound datagram (or GRO-coalesced run) waiting for the driver.
 pub(crate) struct InPkt {
   link_idx: usize,
   src: LinkAddr,
+  gso_seg: u16,
+  ecn: u8,
   page: SlabPage,
 }
 
@@ -272,17 +274,70 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
     Some(path_id)
   }
 
-  /// Path id for `(link_idx, src)`; registers verified peer pairs lazily.
-  fn route(&self, link_idx: usize, src: LinkAddr, now: Instant) -> Option<usize> {
+  /// Path id for `(link_idx, src)`; validates header/conv before path creation
+  /// and migrates NAT-rebound peers in place.
+  fn route(&self, link_idx: usize, src: LinkAddr, data: &[u8], now: Instant) -> Option<usize> {
     if let Some(path_id) = self.find_path(link_idx, src) {
       return Some(path_id);
     }
-    let can_add = {
+    let header = Header::decode_slice(data).ok()?;
+    let (role, session_state, conv, known_peer, path_cnt, path_max) = {
       let session = self.session.borrow();
-      session.path_li_len() < session.path_max()
-        && (session.role() == Role::Server || session.is_known_peer(src))
+      (
+        session.role(),
+        session.state(),
+        session.conv(),
+        session.is_known_peer(src),
+        session.path_li_len(),
+        session.path_max(),
+      )
     };
-    if !can_add {
+    let header_ok = match session_state {
+      SessionState::Closed(_) => false,
+      SessionState::Handshaking => role == Role::Server && header.kind == PacketKind::Hello,
+      SessionState::Active => {
+        (role == Role::Server && header.kind == PacketKind::Hello) || header.conv_id == conv
+      }
+    };
+    if !header_ok {
+      return None;
+    }
+    if matches!(session_state, SessionState::Active) && !known_peer && header.conv_id == conv {
+      let matched = {
+        let bind_li = self.bind_li.borrow();
+        let same_ip = |&(lidx, old_remote): &(usize, LinkAddr)| {
+          lidx == link_idx
+            && old_remote.kind == src.kind
+            && old_remote.ip == src.ip
+            && old_remote.scope_id == src.scope_id
+            && old_remote.port_hint != src.port_hint
+        };
+        bind_li
+          .get(usize::from(header.path_slot))
+          .filter(|e| same_ip(e))
+          .map(|&(_, old_remote)| (usize::from(header.path_slot), old_remote))
+          .or_else(|| {
+            bind_li
+              .iter()
+              .enumerate()
+              .find(|&(_, entry)| same_ip(entry))
+              .map(|(id, &(_, old_remote))| (id, old_remote))
+          })
+      };
+      if let Some((old_id, old_remote)) = matched {
+        if let Some(entry) = self.bind_li.borrow_mut().get_mut(old_id) {
+          *entry = (link_idx, src);
+        }
+        {
+          let mut map = self.path_map.borrow_mut();
+          map.remove(&(link_idx, old_remote));
+          map.insert((link_idx, src), old_id);
+        }
+        self.session.borrow_mut().rebind_path(old_id, src, now);
+        return Some(old_id);
+      }
+    }
+    if path_cnt >= path_max || (role != Role::Server && !known_peer) {
       return None;
     }
     self.register_path(link_idx, src, now)
@@ -375,28 +430,47 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
     }
   }
 
-  /// Feeds inbound datagrams into the session and returns slab pages to the pool.
+  /// Delivers one single-datagram slice (or split GRO segment) into `session`.
+  fn deliver_datagram(&self, path_id: usize, slice: &[u8], ecn: u8, now: Instant) {
+    let accepted = if slice.len() >= 2 && slice[1] == PacketKind::Data.to_u8() {
+      let raw = {
+        let mut arena = self.rx_arena.borrow_mut();
+        if arena.capacity() < slice.len() {
+          *arena = BytesMut::with_capacity(RX_ARENA_CAP.max(slice.len()));
+        }
+        arena.extend_from_slice(slice);
+        arena.split().freeze()
+      };
+      self
+        .session
+        .borrow_mut()
+        .on_datagram_bytes(path_id, raw, now)
+    } else {
+      self.session.borrow_mut().on_datagram(path_id, slice, now)
+    };
+    if let Ok(n) = accepted
+      && n > 0
+      && (ecn & 0x03) == 0x03
+    {
+      self.session.borrow_mut().on_ecn_ce(path_id, now);
+    }
+  }
+
+  /// Feeds inbound datagrams (including kernel `UDP_GRO` coalesced batches)
+  /// into the session and returns slab pages to the pool.
   fn drain_inbox(&self, now: Instant) {
     let mut inbox = mem::take(&mut *self.inbox.borrow_mut());
     for pkt in inbox.drain(..) {
-      if let Some(path_id) = self.route(pkt.link_idx, pkt.src, now) {
-        let slice = pkt.page.as_slice();
-        if slice.len() >= 2 && slice[1] == PacketKind::Data.to_u8() {
-          let raw = {
-            let mut arena = self.rx_arena.borrow_mut();
-            if arena.capacity() < slice.len() {
-              *arena = BytesMut::with_capacity(RX_ARENA_CAP.max(slice.len()));
-            }
-            arena.extend_from_slice(slice);
-            arena.split().freeze()
-          };
-          let _ = self
-            .session
-            .borrow_mut()
-            .on_datagram_bytes(path_id, raw, now);
-        } else {
-          let _ = self.session.borrow_mut().on_datagram(path_id, slice, now);
+      let slice = pkt.page.as_slice();
+      let seg_len = usize::from(pkt.gso_seg);
+      if seg_len > 0 && slice.len() > seg_len {
+        for seg in slice.chunks(seg_len) {
+          if let Some(path_id) = self.route(pkt.link_idx, pkt.src, seg, now) {
+            self.deliver_datagram(path_id, seg, pkt.ecn, now);
+          }
         }
+      } else if let Some(path_id) = self.route(pkt.link_idx, pkt.src, slice, now) {
+        self.deliver_datagram(path_id, slice, pkt.ecn, now);
       }
       self.pool.put(pkt.page);
     }
@@ -432,7 +506,8 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
 
   /// Attempts one Linux `UDP_SEGMENT` coalesced send from the front of `queue`.
   fn try_flush_gso(&self, link: &L, remote: LinkAddr, queue: &mut VecDeque<SlabPage>) -> bool {
-    if !link.gso_enabled() || queue.len() < 2 {
+    let seg_cap = GSO_SEG_MAX.min(usize::from(link.meta().gso_max_seg));
+    if !link.gso_enabled() || seg_cap < 2 || queue.len() < 2 {
       return false;
     }
     let seg_len = queue.front().map_or(0, SlabPage::len);
@@ -441,7 +516,7 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
     }
     let mut run = 1usize;
     let mut total_bytes = seg_len;
-    for page in queue.iter().skip(1).take(GSO_SEG_MAX - 1) {
+    for page in queue.iter().skip(1).take(seg_cap - 1) {
       let next_len = page.len();
       if next_len == 0 || total_bytes + next_len > GSO_BYTE_MAX || next_len > seg_len {
         break;
@@ -815,14 +890,30 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
     let Some(link) = core.link_li.borrow().get(link_idx).cloned() else {
       return;
     };
+    let use_gro = link.meta().caps.contains(LinkCaps::GRO);
+    let alloc_rx_page = || {
+      if use_gro {
+        core
+          .pool
+          .take_for(65_536)
+          .unwrap_or_else(|| core.pool.take())
+      } else {
+        core.pool.take()
+      }
+    };
     let mut use_mmsg = true;
     let mut rx_batch_page: Vec<SlabPage> = Vec::with_capacity(RX_MMSG_BATCH);
-    let mut out_arr = [(0usize, LinkAddr::unspec(LinkKind::UdpV4)); RX_MMSG_BATCH];
+    let mut out_arr = [RxMeta {
+      len: 0,
+      src: LinkAddr::unspec(LinkKind::UdpV4),
+      gso_seg: 0,
+      ecn: 0,
+    }; RX_MMSG_BATCH];
     loop {
-      let page = core.pool.take();
+      let page = alloc_rx_page();
       let Some((res, mut page)) = ({
         let wait = core.stop.aborted();
-        let mut fut = pin!(link.recv_from(page));
+        let mut fut = pin!(link.recv_meta_from(page));
         OrStop {
           wait,
           fut: fut.as_mut(),
@@ -831,8 +922,13 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       }) else {
         break;
       };
-      let (len, src) = match res {
-        Ok(res) => res,
+      let RxMeta {
+        len,
+        src,
+        gso_seg,
+        ecn,
+      } = match res {
+        Ok(meta) => meta,
         Err(err) => {
           core.pool.put(page);
           if core.stop.is_aborted() || is_fatal_rx_err(&err) {
@@ -856,6 +952,8 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         inbox.push(InPkt {
           link_idx,
           src,
+          gso_seg,
+          ecn,
           page,
         });
         was_empty
@@ -865,7 +963,7 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         while drained < RX_DRAIN_MAX {
           let need = (RX_DRAIN_MAX - drained).min(RX_MMSG_BATCH);
           while rx_batch_page.len() < need {
-            let mut batch_page = core.pool.take();
+            let mut batch_page = alloc_rx_page();
             batch_page.prepare_for_rx();
             rx_batch_page.push(batch_page);
           }
@@ -881,19 +979,19 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
               drained += take;
               let mut inbox = core.inbox.borrow_mut();
               should_notify |= inbox.is_empty();
-              for (mut extra_page, &(nbyte, extra_src)) in
-                rx_batch_page.drain(..take).zip(&out_arr[..take])
-              {
-                extra_page.truncate(nbyte);
+              for (mut extra_page, meta) in rx_batch_page.drain(..take).zip(&out_arr[..take]) {
+                extra_page.truncate(meta.len);
                 inbox.push(InPkt {
                   link_idx,
-                  src: extra_src,
+                  src: meta.src,
+                  gso_seg: meta.gso_seg,
+                  ecn: meta.ecn,
                   page: extra_page,
                 });
               }
               drop(inbox);
               // Leave unused pre-prepared pages in `rx_batch_page` across
-              // wakeups so we avoid resetting and re-zeroing `SLAB_CAP` bytes
+              // wakeups so we avoid resetting and re-zeroing slab bytes
               // for slots the kernel did not touch.
               if take < need {
                 break;
@@ -912,7 +1010,7 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       }
       if !use_mmsg {
         while drained < RX_DRAIN_MAX {
-          let mut extra_page = core.pool.take();
+          let mut extra_page = alloc_rx_page();
           extra_page.prepare_for_rx();
           let Some(Ok((n, extra_src))) = link.try_recv_from(extra_page.as_mut_slice()) else {
             core.pool.put(extra_page);
@@ -924,6 +1022,8 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
           inbox.push(InPkt {
             link_idx,
             src: extra_src,
+            gso_seg: 0,
+            ecn: 0,
             page: extra_page,
           });
           drained += 1;

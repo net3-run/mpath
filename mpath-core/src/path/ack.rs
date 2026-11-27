@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use mpath_cc::{AckSample, LossSample};
 
-use super::{LinkPath, SentPacket};
+use super::{LOST_ENTRY_TTL, LinkPath, PathState, SentPacket, pmtud::FULL_SIZE_SLACK};
 use crate::{
   class::StreamClass,
   wire::{PacketKind, SACK_MAX, SackRange, SkipSeq, seq_ahead},
@@ -165,6 +165,37 @@ impl LinkPath {
         }
       }
     }
+    if batch.cnt > 0 && !self.reliable {
+      self.pto_backoff = 0;
+      if self.state == PathState::Draining && self.flight.is_empty() {
+        self.state = PathState::Closed;
+      }
+      if self.lost_active != 0 {
+        let half_min = self.sensor.min_rtt().unwrap_or(Duration::ZERO) / 2;
+        let mut mask = self.lost_active;
+        while mask != 0 {
+          let idx = mask.trailing_zeros() as usize;
+          mask &= mask - 1;
+          let (lseq, lsize, lhigh, lmarked, lretired) = self.lost_ring[idx];
+          if now.saturating_duration_since(lmarked) >= LOST_ENTRY_TTL {
+            self.lost_active &= !(1u32 << idx);
+            continue;
+          }
+          let covered = seq_ahead(una, lseq)
+            || sack_li
+              .iter()
+              .any(|r| r.len > 0 && lseq.wrapping_sub(r.start) < u32::from(r.len));
+          if covered {
+            self.lost_active &= !(1u32 << idx);
+            if lretired.is_none_or(|ret| now.saturating_duration_since(ret) < half_min) {
+              reordered_cnt = reordered_cnt.saturating_add(1);
+              reorder_at = Some(now);
+              self.lane[usize::from(!lhigh)].refund_spurious_loss(u32::from(lsize));
+            }
+          }
+        }
+      }
+    }
     if reordered_cnt > 0
       && reorder_at.is_some_and(|at| now.saturating_duration_since(at) >= REORDER_MEMORY)
     {
@@ -179,8 +210,8 @@ impl LinkPath {
       None
     } else {
       self.delivered += u64::from(batch.high_byte + batch.smooth_byte);
-      if batch.max_size > 0 {
-        // Any delivered data datagram proves the path is not blackholed.
+      if batch.max_size >= self.mtu.saturating_sub(FULL_SIZE_SLACK) {
+        // Any full-size delivered datagram proves the path is not MTU-blackholed.
         self.pmtud.on_progress(now);
       }
       self.mark_local_loss_li(una, sack_li, rtx_avail, now, &mut batch);
@@ -313,6 +344,7 @@ impl LinkPath {
         );
         if sent.kind == PacketKind::Data {
           batch.wnd_credit += u64::from(sent.size);
+          self.record_lost(check, sent.size, sent.class.lane_high(), now);
         }
         batch.lost.push((check, sent));
       }
@@ -342,6 +374,9 @@ impl LinkPath {
   /// retained body for reinjection.
   pub fn loss_take(&mut self, seq: u32, persistent: bool, now: Instant) -> Option<SentPacket> {
     let sent = self.flight.remove(seq)?;
+    if sent.kind == PacketKind::Data {
+      self.record_lost(seq, sent.size, sent.class.lane_high(), now);
+    }
     let repeat_loss = sent.reinject > 0 && !sent.is_tail_clone();
     self.lane_of_mut(sent.class).on_loss_detail(
       LossSample {

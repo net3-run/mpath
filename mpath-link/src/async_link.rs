@@ -1,7 +1,7 @@
 use std::future::Future;
 
 use crate::{
-  addr::{LinkAddr, LinkMeta},
+  addr::{LinkAddr, LinkMeta, RxMeta},
   error::Result,
 };
 
@@ -109,6 +109,22 @@ pub trait AsyncLink<B: OwnedBuf> {
   /// Receives one message/datagram into `buf`, returning `((len, src), buf)`.
   fn recv_from(&self, buf: B) -> impl Future<Output = (Result<(usize, LinkAddr)>, B)>;
 
+  /// Receives one message/datagram into `buf` along with kernel offload and ECN metadata.
+  fn recv_meta_from(&self, buf: B) -> impl Future<Output = (Result<RxMeta>, B)> {
+    async move {
+      let (res, buf) = self.recv_from(buf).await;
+      (
+        res.map(|(len, src)| RxMeta {
+          len,
+          src,
+          gso_seg: 0,
+          ecn: 0,
+        }),
+        buf,
+      )
+    }
+  }
+
   /// Fast non-blocking send bypassing async op overhead when space is free;
   /// returns `None` on `WouldBlock` or when the carrier is async-only.
   fn try_send_to(&self, _dst: &LinkAddr, _buf: &[u8]) -> Option<Result<usize>> {
@@ -144,7 +160,7 @@ pub trait AsyncLink<B: OwnedBuf> {
   fn try_recv_mmsg(
     &self,
     _buf_li: &mut [&mut [u8]],
-    _out_li: &mut [(usize, LinkAddr)],
+    _out_li: &mut [RxMeta],
   ) -> Option<Result<usize>> {
     None
   }

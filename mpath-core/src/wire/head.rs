@@ -31,6 +31,7 @@ pub enum PacketKind {
   WindowUpdate = 7,
   Ping = 8,
   Close = 9,
+  ObservedAddr = 11,
 }
 
 impl PacketKind {
@@ -47,6 +48,7 @@ impl PacketKind {
       7 => Some(Self::WindowUpdate),
       8 => Some(Self::Ping),
       9 => Some(Self::Close),
+      11 => Some(Self::ObservedAddr),
       _ => None,
     }
   }
@@ -143,6 +145,12 @@ impl Header {
       pkt_seq: r.u32_be()?,
       ts_us: r.u32_be()?,
     })
+  }
+
+  /// Decodes the leading 16-byte fixed header directly from a raw datagram slice.
+  pub fn decode_slice(data: &[u8]) -> Result<Self> {
+    let mut r = Reader::new(data);
+    Self::decode(&mut r)
   }
 }
 

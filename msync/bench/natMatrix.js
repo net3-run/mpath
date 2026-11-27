@@ -65,10 +65,18 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
         if (WIN_ID.has(id) || (id === 'm2' && process.platform !== 'darwin')) {
           continue
         }
+        const tag_li = Array.isArray(meta.tag_li) ? meta.tag_li : [],
+          target =
+            meta.target ||
+            (id === 'local'
+              ? ''
+              : tag_li.includes('arm64')
+                ? 'aarch64-unknown-linux-musl'
+                : 'x86_64-unknown-linux-musl')
         by_id.set(id, {
           id,
           ssh: id === 'local' ? '' : id,
-          target: meta.target ?? '',
+          target,
           pin: meta.pin ?? ''
         })
       }
@@ -110,8 +118,10 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
     }
     for (const target of target_set) {
       const cmd = target
-        ? 'cargo +nightly zigbuild --release --target ' + target + ' -p msync --bin msync'
-        : 'cargo +nightly build --release -p msync --bin msync'
+        ? 'env -u RUSTC_WRAPPER cargo +nightly zigbuild --release --target ' +
+          target +
+          ' -p msync --bin msync'
+        : 'env -u RUSTC_WRAPPER cargo +nightly build --release -p msync --bin msync'
       console.log('[build] ' + (target || 'host'))
       await hostMust(local, 'cd ' + shQuote(REPO_ROOT) + ' && ' + cmd, 600000)
     }
@@ -144,12 +154,7 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
     await scpSend(src, host, dst + '.new', BIN_TIMEOUT_MS)
     await hostMust(
       host,
-      'mv ' +
-        shQuote(dst + '.new') +
-        ' ' +
-        shQuote(dst) +
-        ' && chmod +x ' +
-        shQuote(dst),
+      'mv ' + shQuote(dst + '.new') + ' ' + shQuote(dst) + ' && chmod +x ' + shQuote(dst),
       30000
     )
     console.log('[deploy] ' + host.id + ' ready')
@@ -157,7 +162,7 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
   hostIpGet = async (host) => {
     const out = await hostMust(
       host,
-      "curl -fsS --max-time 6 https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}'",
+      "curl -4 -fsS --max-time 6 https://api.ipify.org 2>/dev/null || curl -4 -fsS --max-time 6 https://ifconfig.me/ip 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}'",
       20000
     )
     const ip = out.split(/\s+/)[0]
@@ -291,14 +296,7 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
               tcp = tcp_only ? null : await punchProbe(src, dst, ip_of[dst.id], true)
             row_li.push({ pair: src.id + '->' + dst.id, udp, tcp })
             console.log(
-              '[punch] ' +
-                src.id +
-                '->' +
-                dst.id +
-                ' udp=' +
-                cellFmt(udp) +
-                ' tcp=' +
-                cellFmt(tcp)
+              '[punch] ' + src.id + '->' + dst.id + ' udp=' + cellFmt(udp) + ' tcp=' + cellFmt(tcp)
             )
           }
         }

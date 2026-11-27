@@ -1648,3 +1648,173 @@ fn multipath_25pct_random_loss_holds_cwnd_and_completes() -> Void {
   );
   OK
 }
+
+/// Reliable TCP (`Standby`) stays idle while UDP (`Active`) is healthy,
+/// and takes over seamlessly once `on_path_lost` closes the UDP path.
+#[test]
+fn tcp_standby_isolation_and_failover() -> Void {
+  let t0 = Instant::now();
+  let cfg = small_cfg();
+  let mut cli = MpSession::new(Role::Client, cfg.clone(), vec![41000, 41001], t0)?;
+  let mut srv = MpSession::new(Role::Server, cfg, vec![42000, 42001], t0)?;
+  cli.add_path_with_caps(0, fake_addr(42000), LinkCaps::NONE, t0)?;
+  cli.add_path_with_caps(1, fake_addr(42001), LinkCaps::RELIABLE_STREAM, t0)?;
+  srv.add_path_with_caps(0, fake_addr(41000), LinkCaps::NONE, t0)?;
+  srv.add_path_with_caps(1, fake_addr(41001), LinkCaps::RELIABLE_STREAM, t0)?;
+
+  let owd = Duration::from_millis(10);
+  let mut wire: Vec<WireMsg> = Vec::new();
+  let mut sink = Sink::default();
+  let mut tcp_data_before_fail = 0usize;
+  let mut tcp_data_after_fail = 0usize;
+  let mut failed_udp = false;
+  let expected = fill_block(0x70, 64 * 1024);
+  let mut stream_id = None;
+
+  for step in 0..800u64 {
+    let now = t0 + Duration::from_millis(step * 2);
+    let mut keep = Vec::new();
+    for msg in wire {
+      if msg.deliver_at <= now {
+        if msg.to_server {
+          let _ = srv.on_datagram(msg.path_id, &msg.data, now);
+        } else {
+          let _ = cli.on_datagram(msg.path_id, &msg.data, now);
+        }
+      } else {
+        keep.push(msg);
+      }
+    }
+    wire = keep;
+    while let Some(c) = srv.poll_chunk() {
+      sink.push(c);
+    }
+    while cli.poll_chunk().is_some() {}
+
+    if stream_id.is_none() && cli.is_active() && srv.is_active() && cli.stats().active_path_cnt == 2
+    {
+      let id = cli.open_stream(StreamClass::Highspeed, true);
+      cli.queue_send(id, expected.clone())?;
+      cli.finish_stream(id)?;
+      stream_id = Some(id);
+    }
+
+    cli.poll_transmit(now, &mut |path_id, buf| {
+      if wire_pkt_kind(buf) == 3 && path_id == 1 {
+        if failed_udp {
+          tcp_data_after_fail += 1;
+        } else {
+          tcp_data_before_fail += 1;
+        }
+      }
+      if path_id == 0 && failed_udp {
+        return buf.len();
+      }
+      wire.push(WireMsg {
+        deliver_at: now + owd,
+        to_server: true,
+        path_id,
+        data: buf.to_vec(),
+      });
+      buf.len()
+    });
+    if stream_id.is_some() && !failed_udp && cli.stats().inflight > 0 {
+      failed_udp = true;
+      cli.on_path_lost(0, now);
+    }
+    srv.poll_transmit(now, &mut |path_id, buf| {
+      wire.push(WireMsg {
+        deliver_at: now + owd,
+        to_server: false,
+        path_id,
+        data: buf.to_vec(),
+      });
+      buf.len()
+    });
+    if let Some(id) = stream_id
+      && sink.fin(id)
+    {
+      break;
+    }
+  }
+
+  let id = stream_id.expect("stream never started");
+  assert_eq!(tcp_data_before_fail, 0, "standby TCP should stay idle");
+  assert!(
+    tcp_data_after_fail > 0,
+    "standby TCP must take over after on_path_lost"
+  );
+  assert!(sink.fin(id), "stream did not finish over TCP fallback");
+  assert_eq!(
+    sink.data_of.get(&id).map(Vec::as_slice),
+    Some(expected.as_ref())
+  );
+
+  // Verify `drain_path` puts an empty live path cleanly into Closed.
+  let active_cnt_before = cli.stats().active_path_cnt;
+  cli.drain_path(1);
+  assert!(cli.stats().active_path_cnt < active_cnt_before);
+  OK
+}
+
+/// Server enforces 3x anti-amplification before validation and announces `ObservedAddr`.
+#[test]
+fn server_anti_amplification_and_observed_addr() -> Void {
+  let t0 = Instant::now();
+  let cfg = small_cfg();
+  let mut cli = MpSession::new(Role::Client, cfg.clone(), vec![41000], t0)?;
+  let mut srv = MpSession::new(Role::Server, cfg, vec![42000], t0)?;
+  let cli_addr = fake_addr(41000);
+  cli.add_path(0, fake_addr(42000), t0)?;
+  srv.add_path(0, cli_addr, t0)?;
+
+  // Client emits Hello (~45 B); deliver ONLY Hello to server (hold back Client's
+  // post-HelloAck ACK so server stays unvalidated for step 1).
+  let mut hello_pkt = Vec::new();
+  cli.poll_transmit(t0, &mut |_, buf| {
+    hello_pkt = buf.to_vec();
+    buf.len()
+  });
+  let rx_len = hello_pkt.len();
+  srv.on_datagram(0, &hello_pkt, t0 + Duration::from_millis(5))?;
+  assert!(srv.is_active());
+
+  // Server queues 64 KiB stream before receiving a conv-validated ACK; TX stays <= 3 * rx.
+  let sid = srv.open_stream(StreamClass::Highspeed, true);
+  srv.queue_send(sid, fill_block(1, 64 * 1024))?;
+  srv.finish_stream(sid)?;
+  let mut srv_tx_total = 0usize;
+  let mut to_cli = Vec::new();
+  srv.poll_transmit(t0 + Duration::from_millis(5), &mut |_, buf| {
+    srv_tx_total += buf.len();
+    to_cli.push(buf.to_vec());
+    buf.len()
+  });
+  assert!(
+    srv_tx_total <= rx_len * 3,
+    "server exceeded 3x anti-amplification before validation: tx={srv_tx_total} rx={rx_len}"
+  );
+
+  for pkt in to_cli {
+    cli.on_datagram(0, &pkt, t0 + Duration::from_millis(10))?;
+  }
+  assert_eq!(cli.observed_addr(), Some(cli_addr));
+
+  // Client emits its validating ACK; server lifts the cap and delivers all 64 KiB.
+  let mut cli_ack = Vec::new();
+  cli.poll_transmit(t0 + Duration::from_millis(10), &mut |_, buf| {
+    cli_ack = buf.to_vec();
+    buf.len()
+  });
+  srv.on_datagram(0, &cli_ack, t0 + Duration::from_millis(15))?;
+  let mut after_tx = 0usize;
+  srv.poll_transmit(t0 + Duration::from_millis(15), &mut |_, buf| {
+    after_tx += buf.len();
+    buf.len()
+  });
+  assert!(
+    after_tx > 8_192,
+    "server stayed throttled after path validation: after_tx={after_tx}"
+  );
+  OK
+}

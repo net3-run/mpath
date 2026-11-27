@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use super::ECN_BETA_PPM;
 use crate::{
   AckSample, CongestionState, CoreState, LossSample, MSS_BYTE, deadline, micro, mul_div, mul_dur,
 };
@@ -150,6 +151,20 @@ impl SmoothState {
     self.probe_until = None;
     self.prior_cwnd = 0;
     self.slowdown_stamp = now;
+    let span = core.srtt.max(MIN_COOLDOWN);
+    self.loss_until = Some(deadline(now, span));
+    Self::finish(core);
+  }
+
+  pub(crate) fn on_ecn_ce(&mut self, core: &mut CoreState, now: Instant) {
+    if self.loss_until.is_some_and(|until| now < until) {
+      return;
+    }
+    let floor = core.cfg.min_cwnd.max(1);
+    let trimmed = mul_div(core.cwnd, ECN_BETA_PPM, 1_000_000).max(floor);
+    core.cwnd = trimmed;
+    core.ssthresh = trimmed;
+    core.state = CongestionState::CongestionAvoidance;
     let span = core.srtt.max(MIN_COOLDOWN);
     self.loss_until = Some(deadline(now, span));
     Self::finish(core);

@@ -1,25 +1,55 @@
 use std::{
+  collections::VecDeque,
   fs,
   path::{Path as FsPath, PathBuf},
-  thread,
+  pin::pin,
+  rc::Rc,
   time::{Duration, UNIX_EPOCH},
 };
 
 use mpath_link::LinkAddr;
+use mpath_punch::{Either, select2};
+use qio::{
+  current_driver, spawn_local,
+  sync::{AbortSource, Notify},
+  time::{sleep, timeout},
+  watch::{DirEvent, WatchFilter, dir_watch_close, dir_watch_next, dir_watch_open},
+};
 
 use super::build_auth;
 use crate::{
   cli::CommonOpt,
-  engine::{SyncConfig, SyncStats, run_bidi_sync_blocking, run_push_blocking},
+  engine::{SyncConfig, SyncStats, run_bidi_sync, run_push},
   error::Result,
-  ignore::{IgnoreConfig, IgnoreFilter},
+  ignore::{IgnoreConfig, IgnoreFilter, is_reserved_os, rel_path_string},
   json::format_stat_json,
   model::Path as WillowPath,
+  pipeline::build_io_runtime,
+  space::{rel_to_fs_path, willow_to_rel_path},
 };
 
-const WATCH_POLL_MS: u64 = 200;
+const WATCH_DEBOUNCE_MIN_MS: u64 = 100;
+const WATCH_FALLBACK_POLL_MS: u64 = 1_000;
+const WATCH_DIR_MAX: usize = 128;
 
 type FileSnapshot = Vec<(String, u64, u64)>;
+
+#[derive(Clone, Copy)]
+enum WatchKind {
+  Push,
+  Bidi,
+}
+
+struct WatchSet {
+  stop: Rc<AbortSource>,
+  all_covered: bool,
+}
+
+impl Drop for WatchSet {
+  fn drop(&mut self) {
+    self.stop.abort();
+  }
+}
 
 pub(super) fn watch_push_loop(
   root: &FsPath,
@@ -29,19 +59,15 @@ pub(super) fn watch_push_loop(
   cfg: SyncConfig,
   common: &CommonOpt,
 ) -> Result<()> {
-  let mut prev = take_snapshot(root, subdir.as_ref(), single_file.as_deref(), common)?;
-  let step = Duration::from_millis(cfg.watch_debounce_ms.max(WATCH_POLL_MS));
-  loop {
-    thread::sleep(step);
-
-    let next = take_snapshot(root, subdir.as_ref(), single_file.as_deref(), common)?;
-    if next != prev {
-      let auth = build_auth("push", root, common)?;
-      let stat = run_push_blocking(peer_addr_li.clone(), cfg.clone(), auth)?;
-      emit_watch_stat(&stat, common.json);
-      prev = next;
-    }
-  }
+  run_watch_loop(
+    WatchKind::Push,
+    root,
+    subdir,
+    single_file,
+    peer_addr_li,
+    cfg,
+    common,
+  )
 }
 
 pub(super) fn watch_bidi_loop(
@@ -51,19 +77,196 @@ pub(super) fn watch_bidi_loop(
   cfg: SyncConfig,
   common: &CommonOpt,
 ) -> Result<()> {
-  let mut prev = take_snapshot(root, subdir.as_ref(), None, common)?;
-  let step = Duration::from_millis(cfg.watch_debounce_ms.max(WATCH_POLL_MS));
-  loop {
-    thread::sleep(step);
+  run_watch_loop(
+    WatchKind::Bidi,
+    root,
+    subdir,
+    None,
+    peer_addr_li,
+    cfg,
+    common,
+  )
+}
 
-    let next = take_snapshot(root, subdir.as_ref(), None, common)?;
-    if next != prev {
-      let auth = build_auth("sync", root, common)?;
-      let stat = run_bidi_sync_blocking(peer_addr_li.clone(), cfg.clone(), auth)?;
-      emit_watch_stat(&stat, common.json);
-      prev = take_snapshot(root, subdir.as_ref(), None, common)?;
+fn run_watch_loop(
+  kind: WatchKind,
+  root: &FsPath,
+  subdir: Option<WillowPath>,
+  single_file: Option<PathBuf>,
+  peer_addr_li: Vec<LinkAddr>,
+  cfg: SyncConfig,
+  common: &CommonOpt,
+) -> Result<()> {
+  let rt = build_io_runtime(cfg.pin_cpu)?;
+  rt.block_on(async move {
+    let mut prev = take_snapshot(root, subdir.as_ref(), single_file.as_deref(), common)?;
+    let debounce = Duration::from_millis(cfg.watch_debounce_ms.max(WATCH_DEBOUNCE_MIN_MS));
+    let fallback_poll = Duration::from_millis(WATCH_FALLBACK_POLL_MS);
+    let notify = Rc::new(Notify::new());
+    let mut watches = spawn_dir_watches(
+      root,
+      subdir.as_ref(),
+      single_file.as_deref(),
+      common,
+      &notify,
+    );
+
+    loop {
+      if watches.all_covered {
+        notify.notified().await;
+      } else {
+        let _ = timeout(fallback_poll, notify.notified()).await;
+      }
+      sleep(debounce).await;
+
+      let next = take_snapshot(root, subdir.as_ref(), single_file.as_deref(), common)?;
+      if next != prev {
+        let auth = build_auth(
+          match kind {
+            WatchKind::Push => "push",
+            WatchKind::Bidi => "sync",
+          },
+          root,
+          common,
+        )?;
+        let stat = match kind {
+          WatchKind::Push => run_push(peer_addr_li.clone(), cfg.clone(), auth).await?,
+          WatchKind::Bidi => run_bidi_sync(peer_addr_li.clone(), cfg.clone(), auth).await?,
+        };
+        emit_watch_stat(&stat, common.json);
+        prev = match kind {
+          WatchKind::Push => next,
+          WatchKind::Bidi => take_snapshot(root, subdir.as_ref(), None, common)?,
+        };
+        if single_file.is_none() {
+          watches = spawn_dir_watches(root, subdir.as_ref(), None, common, &notify);
+        }
+      }
+    }
+  })
+}
+
+fn spawn_dir_watches(
+  root: &FsPath,
+  subdir: Option<&WillowPath>,
+  single_file: Option<&FsPath>,
+  common: &CommonOpt,
+  notify: &Rc<Notify>,
+) -> WatchSet {
+  let stop = Rc::new(AbortSource::new());
+  let (dir_li, mut all_covered) = collect_watch_dir_li(root, subdir, single_file, common);
+  if dir_li.is_empty() {
+    return WatchSet {
+      stop,
+      all_covered: false,
+    };
+  }
+  let driver = current_driver();
+  let mut opened = 0usize;
+  for dir in dir_li {
+    match dir_watch_open(&dir, WatchFilter::ALL) {
+      Ok(watch) => {
+        opened += 1;
+        let drv = Rc::clone(&driver);
+        let stop_rc = Rc::clone(&stop);
+        let notify = Rc::clone(notify);
+        spawn_local(async move {
+          let mut ev_li: Vec<DirEvent> = Vec::new();
+          let mut abort_fut = pin!(stop_rc.aborted());
+          loop {
+            ev_li.clear();
+            let stop_now =
+              match select2(dir_watch_next(&drv, &watch, &mut ev_li), &mut abort_fut).await {
+                Either::Left(Ok(cnt)) => {
+                  if cnt > 0 {
+                    notify.notify_one();
+                  }
+                  false
+                }
+                Either::Left(Err(_)) | Either::Right(()) => true,
+              };
+            if stop_now {
+              break;
+            }
+          }
+          let _ = dir_watch_close(watch);
+        })
+        .detach();
+      }
+      Err(_) => all_covered = false,
     }
   }
+  WatchSet {
+    stop,
+    all_covered: all_covered && opened > 0,
+  }
+}
+
+fn collect_watch_dir_li(
+  root: &FsPath,
+  subdir: Option<&WillowPath>,
+  single_file: Option<&FsPath>,
+  common: &CommonOpt,
+) -> (Vec<PathBuf>, bool) {
+  if let Some(file_path) = single_file {
+    let dir = file_path
+      .parent()
+      .filter(|p| !p.as_os_str().is_empty())
+      .unwrap_or(root)
+      .to_path_buf();
+    return (vec![dir], true);
+  }
+  let base = match subdir {
+    Some(sub) => {
+      let rel = willow_to_rel_path(sub);
+      if rel.is_empty() {
+        root.to_path_buf()
+      } else {
+        rel_to_fs_path(root, &rel).unwrap_or_else(|_| root.to_path_buf())
+      }
+    }
+    None => root.to_path_buf(),
+  };
+  let Ok(filter) = IgnoreFilter::new(
+    root,
+    IgnoreConfig {
+      respect_gitignore: common.respect_gitignore,
+      ignore_file: common.ignore_file.clone(),
+      ignore_rule_li: common.exclude_li.clone(),
+    },
+  ) else {
+    return (vec![base], false);
+  };
+  let mut out = Vec::new();
+  let mut queue = VecDeque::new();
+  if base.is_dir() {
+    queue.push_back(base);
+  }
+  let mut all_covered = true;
+  while let Some(dir) = queue.pop_front() {
+    if out.len() >= WATCH_DIR_MAX {
+      all_covered = false;
+      break;
+    }
+    out.push(dir.clone());
+    let Ok(rd) = fs::read_dir(&dir) else {
+      continue;
+    };
+    for entry in rd.flatten() {
+      let path = entry.path();
+      if !path.is_dir() || is_reserved_os(&entry.file_name()) {
+        continue;
+      }
+      if let Ok(rel) = path.strip_prefix(root)
+        && let Some(rel_str) = rel_path_string(rel)
+        && filter.is_ignored(&rel_str, true)
+      {
+        continue;
+      }
+      queue.push_back(path);
+    }
+  }
+  (out, all_covered)
 }
 
 fn emit_watch_stat(stat: &SyncStats, json: bool) {

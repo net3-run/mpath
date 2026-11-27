@@ -1,9 +1,15 @@
-use std::time::{Duration, Instant};
+use std::{
+  mem,
+  time::{Duration, Instant},
+};
 
 use ihash::HashMap;
 
-use super::SentPacket;
-use crate::wire::{PacketKind, seq_ahead};
+use super::{SentBody, SentPacket};
+use crate::{
+  class::StreamClass,
+  wire::{PacketKind, seq_ahead},
+};
 
 /// Initial slot count allocated lazily once packets enter flight.
 const INIT_CAP: usize = 64;
@@ -280,7 +286,7 @@ impl FlightRing {
     now: Instant,
     pto_high: Duration,
     pto_smooth: Duration,
-    out: &mut [u32; 8],
+    out: &mut [u32],
   ) -> (usize, bool) {
     let min_pto = pto_high.min(pto_smooth);
     let mut cnt = 0usize;
@@ -318,7 +324,7 @@ impl FlightRing {
     }
 
     if !self.overflow.is_empty() {
-      let mut ov_victims: [(Instant, u32); 8] = [(now, 0); 8];
+      let mut ov_victims: [(Instant, u32); 32] = [(now, 0); 32];
       let mut ov_cnt = 0usize;
       for (&seq, pkt) in &self.overflow {
         if pkt.is_handshake() {
@@ -349,6 +355,85 @@ impl FlightRing {
     }
 
     (cnt, expired_total >= 4)
+  }
+
+  /// Drains all non-handshake in-flight packets (used on fast path failure).
+  pub fn drain_non_handshake(&mut self, mut f: impl FnMut(u32, SentPacket)) {
+    if self.ring_len > 0 {
+      let mask = self.slot_li.len() - 1;
+      let mut seq = self.head_seq;
+      while seq_ahead(self.tail_seq, seq) {
+        let idx = (seq as usize) & mask;
+        if let Some((_, pkt)) = &self.slot_li[idx]
+          && !pkt.is_handshake()
+        {
+          let (stored, removed) = self.slot_li[idx].take().expect("checked");
+          self.ring_len -= 1;
+          self.dec_meta(&removed);
+          f(stored, removed);
+        }
+        seq = seq.wrapping_add(1);
+      }
+      self.advance_head();
+    }
+    if !self.overflow.is_empty() {
+      for (seq, pkt) in mem::take(&mut self.overflow) {
+        if pkt.is_handshake() {
+          self.overflow.insert(seq, pkt);
+        } else {
+          self.dec_meta(&pkt);
+          f(seq, pkt);
+        }
+      }
+    }
+  }
+
+  /// Marks and returns the oldest non-handshake data packet exceeding `threshold`
+  /// without removing it from flight (for non-destructive deadline reinjection).
+  pub fn take_deadline_victim(
+    &mut self,
+    now: Instant,
+    threshold: Duration,
+  ) -> Option<(u32, PacketKind, StreamClass, SentBody, u16)> {
+    if self.data_cnt == 0 {
+      return None;
+    }
+    if self.ring_len > 0 {
+      let mask = self.slot_li.len() - 1;
+      let mut seq = self.head_seq;
+      while seq_ahead(self.tail_seq, seq) {
+        let idx = (seq as usize) & mask;
+        if let Some((stored, pkt)) = &mut self.slot_li[idx] {
+          let elapsed = now.saturating_duration_since(pkt.at);
+          if elapsed < threshold {
+            break;
+          }
+          if pkt.kind == PacketKind::Data && !pkt.is_handshake() && !pkt.is_deadline_cloned() {
+            pkt.mark_deadline_cloned();
+            return Some((*stored, pkt.kind, pkt.class, pkt.body.clone(), pkt.size));
+          }
+        }
+        seq = seq.wrapping_add(1);
+      }
+    }
+    let mut oldest_seq: Option<(Instant, u32)> = None;
+    for (&seq, pkt) in &self.overflow {
+      if pkt.kind == PacketKind::Data
+        && !pkt.is_handshake()
+        && !pkt.is_deadline_cloned()
+        && now.saturating_duration_since(pkt.at) >= threshold
+        && oldest_seq.is_none_or(|(best_at, _)| pkt.at < best_at)
+      {
+        oldest_seq = Some((pkt.at, seq));
+      }
+    }
+    if let Some((_, seq)) = oldest_seq
+      && let Some(pkt) = self.overflow.get_mut(&seq)
+    {
+      pkt.mark_deadline_cloned();
+      return Some((seq, pkt.kind, pkt.class, pkt.body.clone(), pkt.size));
+    }
+    None
   }
 
   /// Drops every handshake flight packet in O(1) when already cleared.

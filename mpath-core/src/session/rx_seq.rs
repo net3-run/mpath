@@ -94,6 +94,7 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
     }
     applied
   });
+  let mut full_lost = false;
   if let Some(Some(mut batch)) = applied {
     session.credit_wnd(batch.wnd_credit);
     let app_limited_high = session.app_limited(StreamClass::Highspeed);
@@ -147,10 +148,16 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
     // Cross-path repairs that got acked retire their original seq on the
     // home slot so the receiver's cumulative `una` closes over the hole.
     for skip in batch.retired {
-      session.queue_skip(skip);
+      session.queue_skip(skip, now);
     }
     // Locally proven holes go straight into the reinject queue.
     for (seq, sent) in batch.lost.drain(..) {
+      if sent.kind == PacketKind::Data {
+        full_lost |= session
+          .path_li
+          .get(acked_path_id)
+          .is_some_and(|p| p.is_full_size(sent.size));
+      }
       session.rtx_li.push_back(RtxJob {
         kind: sent.kind,
         class: sent.class,
@@ -170,37 +177,49 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
     .path_li
     .get(acked_path_id)
     .is_some_and(|p| p.reliable);
-  if reliable {
-    return;
+  if !reliable {
+    // Explicit 64-bit SNACK gap bitmap + trailing NACK list: fastest loss signal.
+    for seq in ack
+      .iter_gap()
+      .chain(ack.nack_li.iter().take(usize::from(ack.nack_cnt)).copied())
+    {
+      if session.rtx_li.len() >= RTX_CAP {
+        break;
+      }
+      let Some(sent) = session
+        .path_li
+        .get_mut(acked_path_id)
+        .and_then(|p| p.loss_take_if_eligible(seq, false, now))
+      else {
+        continue;
+      };
+      if sent.kind == PacketKind::Data {
+        session.credit_wnd(u64::from(sent.size));
+        full_lost |= session
+          .path_li
+          .get(acked_path_id)
+          .is_some_and(|p| p.is_full_size(sent.size));
+      }
+      session.rtx_li.push_back(RtxJob {
+        kind: sent.kind,
+        class: sent.class,
+        body: sent.body,
+        try_cnt: sent.reinject.saturating_add(1),
+        home: acked_path_id,
+        orig_seq: seq,
+        fresh_seq: false,
+        retire_orig: true,
+      });
+    }
   }
-  // Explicit 64-bit SNACK gap bitmap + trailing NACK list: fastest loss signal.
-  for seq in ack
-    .iter_gap()
-    .chain(ack.nack_li.iter().take(usize::from(ack.nack_cnt)).copied())
-  {
-    if session.rtx_li.len() >= RTX_CAP {
-      break;
+  if full_lost {
+    let ceiling = session
+      .cfg
+      .mtu_clamped(session.cfg.mtu_max)
+      .min(session.peer_mtu());
+    if let Some(path) = session.path_li.get_mut(acked_path_id) {
+      path.note_blackhole(now, ceiling);
     }
-    let Some(sent) = session
-      .path_li
-      .get_mut(acked_path_id)
-      .and_then(|p| p.loss_take_if_eligible(seq, false, now))
-    else {
-      continue;
-    };
-    if sent.kind == PacketKind::Data {
-      session.credit_wnd(u64::from(sent.size));
-    }
-    session.rtx_li.push_back(RtxJob {
-      kind: sent.kind,
-      class: sent.class,
-      body: sent.body,
-      try_cnt: sent.reinject.saturating_add(1),
-      home: acked_path_id,
-      orig_seq: seq,
-      fresh_seq: false,
-      retire_orig: true,
-    });
   }
 }
 

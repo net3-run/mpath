@@ -17,14 +17,14 @@ use ihash::{HashSet, HashSetExt, hash64};
 use mpath_core::{Chunk, MpConfig, Role, StreamClass};
 use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta,
-  Result as LinkResult,
+  Result as LinkResult, RxMeta,
 };
 use mpath_punch::PunchedPath;
 use mpath_qio::{
   LocalSlabPool, MpShardHandle, QioMpConn, QioMpListener, QioUdpLink, SLAB_CAP, SlabPage,
 };
 use qio::{
-  Runtime,
+  Runtime, RuntimeBuilder,
   buf::{IoBuf, IoBufMut, SetLen},
   time::{sleep, timeout},
   yield_now,
@@ -862,6 +862,261 @@ fn qio_udp_link_mtu_and_caps() -> Void {
     // A zero MTU keeps the previously advertised hint.
     let link = link.with_mtu(0);
     assert_eq!(link.meta().mtu, 1200);
+    OK
+  })
+}
+
+#[derive(Clone)]
+struct GroWireQueue {
+  cli_to_srv: Rc<RefCell<VecDeque<Vec<u8>>>>,
+  srv_to_cli: Rc<RefCell<VecDeque<Vec<u8>>>>,
+}
+
+struct MockGroLink {
+  meta: LinkMeta,
+  peer: LinkAddr,
+  rx: Rc<RefCell<VecDeque<Vec<u8>>>>,
+  tx: Rc<RefCell<VecDeque<Vec<u8>>>>,
+  coalesce_gro: bool,
+}
+
+impl MockGroLink {
+  fn pair(coalesce_srv_rx: bool) -> (Self, Self, GroWireQueue) {
+    let a = LinkAddr::from_socket_addr("127.0.0.1:41001".parse().unwrap());
+    let b = LinkAddr::from_socket_addr("127.0.0.1:41002".parse().unwrap());
+    let q = GroWireQueue {
+      cli_to_srv: Rc::new(RefCell::new(VecDeque::new())),
+      srv_to_cli: Rc::new(RefCell::new(VecDeque::new())),
+    };
+    let cli = Self {
+      meta: LinkMeta {
+        id: LinkId(1),
+        kind: LinkKind::UdpV4,
+        caps: LinkCaps::LOCAL_ONLY,
+        mtu: 1472,
+        gso_max_seg: 1,
+        local: a,
+      },
+      peer: b,
+      rx: Rc::clone(&q.srv_to_cli),
+      tx: Rc::clone(&q.cli_to_srv),
+      coalesce_gro: false,
+    };
+    let srv = Self {
+      meta: LinkMeta {
+        id: LinkId(2),
+        kind: LinkKind::UdpV4,
+        caps: LinkCaps::LOCAL_ONLY | LinkCaps::GRO,
+        mtu: 1472,
+        gso_max_seg: 1,
+        local: b,
+      },
+      peer: a,
+      rx: Rc::clone(&q.cli_to_srv),
+      tx: Rc::clone(&q.srv_to_cli),
+      coalesce_gro: coalesce_srv_rx,
+    };
+    (cli, srv, q)
+  }
+}
+
+impl AsyncLink<SlabPage> for MockGroLink {
+  fn meta(&self) -> &LinkMeta {
+    &self.meta
+  }
+
+  async fn send_to(&self, _dst: &LinkAddr, buf: SlabPage) -> (LinkResult<usize>, SlabPage) {
+    let len = buf.len();
+    self.tx.borrow_mut().push_back(buf.as_slice().to_vec());
+    (Ok(len), buf)
+  }
+
+  async fn recv_from(&self, buf: SlabPage) -> (LinkResult<(usize, LinkAddr)>, SlabPage) {
+    let (res, page) = self.recv_meta_from(buf).await;
+    (res.map(|meta| (meta.len, meta.src)), page)
+  }
+
+  async fn recv_meta_from(&self, mut buf: SlabPage) -> (LinkResult<RxMeta>, SlabPage) {
+    loop {
+      let popped = {
+        let mut q = self.rx.borrow_mut();
+        if let Some(first) = q.pop_front() {
+          if self.coalesce_gro
+            && let Some(second) = q.front()
+            && !first.is_empty()
+            && !second.is_empty()
+            && second.len() <= first.len()
+            && first.len() + second.len() <= buf.capacity()
+          {
+            let second = q.pop_front().expect("checked");
+            let gso_seg = u16::try_from(first.len()).unwrap_or(u16::MAX);
+            let mut merged = first;
+            merged.extend_from_slice(&second);
+            Some((merged, gso_seg))
+          } else {
+            Some((first, 0))
+          }
+        } else {
+          None
+        }
+      };
+      if let Some((data, gso_seg)) = popped {
+        buf.copy_from(&data);
+        return (
+          Ok(RxMeta {
+            len: data.len(),
+            src: self.peer,
+            gso_seg,
+            ecn: 0,
+          }),
+          buf,
+        );
+      }
+      sleep(Duration::from_micros(200)).await;
+    }
+  }
+}
+
+/// (i) `UDP_GRO` coalesced frames are split by `gso_seg` inside `drain_inbox`,
+/// and `RuntimeBuilder::tick_ns(125_000)` drives sub-millisecond transfers cleanly.
+#[test]
+fn qio_gro_split_and_subms_runtime() -> Void {
+  RuntimeBuilder::new()
+    .tick_ns(125_000)
+    .build()?
+    .block_on(async {
+      let lo: SocketAddr = "127.0.0.1:0".parse()?;
+      let mut udp_li = QioUdpLink::bind_pool(lo, 2)?;
+      let a = udp_li.pop().unwrap();
+      let b = udp_li.pop().unwrap();
+      let addr_a = *a.local();
+      let addr_b = *b.local();
+
+      let cfg = MpConfig::default();
+      let srv = QioMpConn::from_punched(
+        Role::Server,
+        vec![PunchedPath {
+          link: a,
+          remote: addr_b,
+          rtt: Duration::from_micros(500),
+        }],
+        cfg.clone(),
+      )?;
+      let cli = QioMpConn::from_punched(
+        Role::Client,
+        vec![PunchedPath {
+          link: b,
+          remote: addr_a,
+          rtt: Duration::from_micros(500),
+        }],
+        cfg.clone(),
+      )?;
+      cli.wait_established(IO_TIMEOUT).await?;
+      srv.wait_established(IO_TIMEOUT).await?;
+
+      let payload = make_payload(128 * 1024, 0x05_00_99_11);
+      let s = cli
+        .handle()
+        .open_stream(StreamClass::Highspeed, true)
+        .await?;
+      cli
+        .handle()
+        .send(s, Bytes::copy_from_slice(&payload), true)
+        .await?;
+      let got = recv_single_stream(srv.handle(), payload.len()).await?;
+      assert_eq!(got, payload);
+      let _ = cli.handle().close().await;
+      srv.handle().close().await?;
+
+      // End-to-end GRO coalesced RX split through `QioMpConn::drain_inbox`.
+      let (cli_gro, srv_gro, _wire) = MockGroLink::pair(true);
+      let peer_cli = cli_gro.meta().local;
+      let peer_srv = srv_gro.meta().local;
+      let srv_conn = QioMpConn::from_punched(
+        Role::Server,
+        vec![PunchedPath {
+          link: srv_gro,
+          remote: peer_cli,
+          rtt: Duration::from_millis(1),
+        }],
+        cfg.clone(),
+      )?;
+      let cli_conn = QioMpConn::from_punched(
+        Role::Client,
+        vec![PunchedPath {
+          link: cli_gro,
+          remote: peer_srv,
+          rtt: Duration::from_millis(1),
+        }],
+        cfg,
+      )?;
+      cli_conn.wait_established(IO_TIMEOUT).await?;
+      srv_conn.wait_established(IO_TIMEOUT).await?;
+
+      let gro_payload = make_payload(64 * 1024, 0xA1_B2_C3_D4);
+      let sg = cli_conn
+        .handle()
+        .open_stream(StreamClass::Highspeed, true)
+        .await?;
+      cli_conn
+        .handle()
+        .send(sg, Bytes::copy_from_slice(&gro_payload), true)
+        .await?;
+      let got_gro = recv_single_stream(srv_conn.handle(), gro_payload.len()).await?;
+      assert_eq!(got_gro, gro_payload);
+      let _ = cli_conn.handle().close().await;
+      let _ = srv_conn.handle().close().await;
+      OK
+    })
+}
+
+/// Safe `Core::route` rejects forged `conv_id` datagrams before allocating path state,
+/// and migrates same-IP NAT port changes in place on the existing path index.
+#[test]
+fn qio_route_rejects_forged_conv_and_rebinds_nat() -> Void {
+  Runtime::new()?.block_on(async {
+    let (cli_link, srv_link, srv_addr, bus) = pipe_pair();
+    let cfg = MpConfig {
+      keepalive: Duration::from_secs(60),
+      idle_timeout: Duration::from_secs(60),
+      ..Default::default()
+    };
+    let srv = QioMpConn::listen(vec![srv_link], cfg.clone())?;
+    let cli = QioMpConn::connect(vec![cli_link], vec![srv_addr], cfg)?;
+
+    cli.wait_established(IO_TIMEOUT).await?;
+    srv.wait_established(IO_TIMEOUT).await?;
+    assert_eq!(srv.stats().path_cnt, 1);
+
+    // Inject a forged datagram with an unknown conv_id from a rogue port.
+    let mut forged = [0u8; 21];
+    forged[0] = 0x91;
+    forged[1] = 8; // PacketKind::Ping
+    forged[4..8].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+    bus.borrow_mut().side[1]
+      .inbox
+      .push_back((pipe_addr(59999), forged.to_vec(), Instant::now()));
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(srv.stats().path_cnt, 1);
+
+    // Rebind client source port on the same IPv4 address mid-connection.
+    bus.borrow_mut().side[0].addr = pipe_addr(49999);
+    let expected = make_payload(32 * 1024, 0xCAFE_BABE_1234_5678);
+    let sid = cli
+      .handle()
+      .open_stream(StreamClass::Highspeed, true)
+      .await?;
+    cli
+      .handle()
+      .send(sid, Bytes::copy_from_slice(&expected), true)
+      .await?;
+    let got = recv_single_stream(srv.handle(), expected.len()).await?;
+    assert_eq!(got, expected);
+    assert_eq!(srv.stats().path_cnt, 1);
+
+    bus.borrow_mut().closed = true;
+    let _ = cli.handle().close().await;
+    let _ = srv.handle().close().await;
     OK
   })
 }

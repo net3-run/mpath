@@ -5,10 +5,11 @@ use mpath_cc::MSS_BYTE;
 use super::{
   rx_seq::{RTX_CAP, build_ack_into},
   tx::{LaneBudget, TxOut, TxSink},
-  tx_sched::{ReinjectReq, best_path, reinject_path},
+  tx_sched::{ReinjectReq, RtxTier, best_path, reinject_path, rtx_tier},
 };
 use crate::{
   class::StreamClass,
+  config::MTU_MIN,
   path::{INLINE_SKIP_LEN, PathState, SentBody, SentPacket},
   session::{MpSession, RtxJob},
   wire::{AckFrame, DATA_HEAD_LEN, FLAG_FIN, HEADER_LEN, Header, PacketKind, SkipSeq},
@@ -21,12 +22,11 @@ pub(crate) const RTX_CTL_ESCAPE_MAX: usize = 2;
 /// Window-bypassing data reinjections allowed per transmit call when close to `cwnd`.
 pub(crate) const RTX_DATA_ESCAPE_MAX: usize = 1;
 /// Max PTO-expired victims moved into `rtx_li` per path and transmit call.
-const PTO_COLLECT_PER_PATH: usize = 8;
-/// Floor PTO so zero-RTT handshakes still retransmit.
-const PTO_MIN: Duration = Duration::from_millis(20);
-/// Ceiling PTO so srtt pollution from a queue collapse never stalls repair
-/// for tens of seconds.
-const PTO_MAX: Duration = Duration::from_secs(3);
+const PTO_COLLECT_PER_PATH: usize = 32;
+/// Max non-destructive deadline clones enqueued per transmit call.
+const DEADLINE_CLONE_MAX: usize = 2;
+/// Max front jobs inspected in `flush_rtx` to avoid single-job MTU/path HoL blocking.
+const RTX_PEEK_MAX: usize = 8;
 /// Budget headroom reserved in the datagram for a piggybacked ack.
 const ACK_RESERVE: usize = 72;
 
@@ -36,24 +36,29 @@ pub(crate) fn collect_pto(session: &mut MpSession, now: Instant) {
     if session.rtx_li.len() >= RTX_CAP {
       return;
     }
-    let mut victim_li = [0u32; PTO_COLLECT_PER_PATH];
-    let (cnt, persistent) = {
+    let (pto_high, pto_smooth) = {
       let Some(path) = session.path_li.get(path_id) else {
         continue;
       };
       if path.reliable || path.flight.is_empty() {
         continue;
       }
-      let pto_high = path.lane[0].pto().clamp(PTO_MIN, PTO_MAX);
-      let pto_smooth = path.lane[1].pto().clamp(PTO_MIN, PTO_MAX);
-      path
-        .flight
-        .collect_pto_victims(now, pto_high, pto_smooth, &mut victim_li)
+      (
+        path.effective_pto(StreamClass::Highspeed),
+        path.effective_pto(StreamClass::Smooth),
+      )
     };
+    let mut victim_li = [0u32; PTO_COLLECT_PER_PATH];
+    let (cnt, persistent) = session.path_li[path_id].flight.collect_pto_victims(
+      now,
+      pto_high,
+      pto_smooth,
+      &mut victim_li,
+    );
     let mut full_lost = false;
     for &victim in &victim_li[..cnt] {
       if session.rtx_li.len() >= RTX_CAP {
-        return;
+        break;
       }
       let Some(sent) = session
         .path_li
@@ -89,17 +94,90 @@ pub(crate) fn collect_pto(session: &mut MpSession, now: Instant) {
         path.note_blackhole(now, ceiling);
       }
     }
+    if cnt > 0 {
+      let other_live = session.has_other_live_path(path_id);
+      let (backoff_timeout, demote_probe) = if let Some(path) = session.path_li.get_mut(path_id) {
+        path.pto_backoff = path.pto_backoff.saturating_add(1);
+        (
+          path.pto_backoff >= 4,
+          path.pto_backoff >= 6 && path.mtu <= MTU_MIN && other_live,
+        )
+      } else {
+        (false, false)
+      };
+      if demote_probe {
+        session.demote_path_to_probe(path_id, now);
+      } else if backoff_timeout && let Some(path) = session.path_li.get_mut(path_id) {
+        path.lane[0].on_timeout(now);
+        path.lane[1].on_timeout(now);
+      }
+    }
   }
 }
 
-/// Splits an oversized retained data body into two fragments that fit the
-/// largest active path budget.
-///
-/// A PMTUD blackhole step-down can shrink every path below the size of a packet
-/// already in flight. Re-fragmenting the retained body (zero-copy slices of the
-/// same `Bytes`) lets the receiver reassemble the original block instead of the
-/// reinjection queue wedging on a body no path can carry.
-fn split_job(session: &MpSession, job: &RtxJob) -> Option<(RtxJob, RtxJob)> {
+/// Enqueues up to two non-destructive cross-path clones for aged in-flight Data
+/// packets on genuinely slower active UDP paths when a healthy fast path has
+/// spare congestion window, without penalizing congestion windows.
+pub(crate) fn collect_deadline_reinject(session: &mut MpSession, now: Instant) {
+  if session.active_path_cnt() < 2 || session.rtx_li.len() >= RTX_CAP {
+    return;
+  }
+  let fast_srtt = session
+    .path_li
+    .iter()
+    .filter(|p| {
+      if p.state != PathState::Active || p.reliable || p.sensor.srtt().is_zero() {
+        return false;
+      }
+      let lane = &p.lane[0];
+      let d = lane.decision(now);
+      lane.snapshot().loss_ppm < 50_000 && d.cwnd > d.inflight.saturating_add(2 * MSS_BYTE)
+    })
+    .map(|p| p.sensor.srtt())
+    .min()
+    .unwrap_or(Duration::ZERO);
+  if fast_srtt.is_zero() {
+    return;
+  }
+  let mut pushed = 0usize;
+  for path_id in 0..session.path_li.len() {
+    if pushed >= DEADLINE_CLONE_MAX || session.rtx_li.len() >= RTX_CAP {
+      return;
+    }
+    let Some(path) = session.path_li.get_mut(path_id) else {
+      continue;
+    };
+    if path.state != PathState::Active || path.reliable || path.flight.is_empty() {
+      continue;
+    }
+    let path_srtt = path.sensor.srtt();
+    if path_srtt.is_zero() || path_srtt <= fast_srtt.saturating_mul(2) {
+      continue;
+    }
+    let threshold = fast_srtt
+      .saturating_mul(3)
+      .max(path_srtt.saturating_mul(3) / 2)
+      .clamp(Duration::from_millis(40), Duration::from_millis(500));
+    if let Some((orig_seq, kind, class, body, _size)) =
+      path.flight.take_deadline_victim(now, threshold)
+    {
+      session.rtx_li.push_back(RtxJob {
+        kind,
+        class,
+        body,
+        try_cnt: 1,
+        home: path_id,
+        orig_seq,
+        fresh_seq: true,
+        retire_orig: true,
+      });
+      pushed += 1;
+    }
+  }
+}
+
+/// Splits an oversized retained data body into two fragments that fit `max_wire`.
+fn split_job(job: &RtxJob, max_wire: usize) -> Option<(RtxJob, RtxJob)> {
   let SentBody::Data {
     stream_id,
     msg_seq,
@@ -114,13 +192,6 @@ fn split_job(session: &MpSession, job: &RtxJob) -> Option<(RtxJob, RtxJob)> {
   else {
     return None;
   };
-  let peer_mtu = usize::from(session.peer_mtu());
-  let max_wire = session
-    .path_li
-    .iter()
-    .filter(|p| p.state == PathState::Active)
-    .map(|p| usize::from(p.mtu).min(peer_mtu))
-    .max()?;
   // Worst-case overhead keeps both halves inside the budget even when the
   // first one still carries an inline `SkipSeq`.
   let overhead = HEADER_LEN + 1 + DATA_HEAD_LEN + if *has_skip { INLINE_SKIP_LEN } else { 0 };
@@ -188,43 +259,89 @@ pub(crate) fn flush_rtx<S: TxSink>(
 ) {
   let mut ctl_escape = 0usize;
   let mut data_escape = 0usize;
-  while !txo.blocked() {
-    let Some(job) = session.rtx_li.pop_front() else {
-      return;
-    };
-    let is_ctl = job.class == StreamClass::Control;
-    let esc = if is_ctl { ctl_escape } else { data_escape };
-    let need = HEADER_LEN + job.body.wire_len();
-    let picked = reinject_path(
-      session,
-      ReinjectReq {
-        class: job.class,
-        need,
-        home: job.home,
-        try_cnt: job.try_cnt,
-        escape: esc,
-      },
-      now,
-      budget,
-    );
-    let Some(path_id) = picked else {
-      // A PMTUD step-down can leave a retained body larger than every path's
-      // budget. Splitting it keeps the hole repairable instead of stalling the
-      // reinjection queue forever; a body that still fits somewhere is simply
-      // waiting for window or pacing room and must not be fragmented.
-      let peer_mtu = usize::from(session.peer_mtu());
-      let fits_any = session
-        .path_li
-        .iter()
-        .any(|p| p.state == PathState::Active && usize::from(p.mtu).min(peer_mtu) >= need);
-      if !fits_any && let Some((head, tail)) = split_job(session, &job) {
+  while !txo.blocked() && !session.rtx_li.is_empty() {
+    let scan = session.rtx_li.len().min(RTX_PEEK_MAX);
+    let mut found: Option<(usize, usize)> = None;
+    let mut split_target: Option<(usize, usize)> = None;
+    for pos in 0..scan {
+      let Some(job) = session.rtx_li.get(pos) else {
+        break;
+      };
+      let esc = if job.class == StreamClass::Control {
+        ctl_escape
+      } else {
+        data_escape
+      };
+      let need = HEADER_LEN + job.body.wire_len();
+      if let Some(path_id) = reinject_path(
+        session,
+        ReinjectReq {
+          class: job.class,
+          need,
+          home: job.home,
+          try_cnt: job.try_cnt,
+          escape: esc,
+        },
+        now,
+        budget,
+      ) {
+        found = Some((pos, path_id));
+        break;
+      }
+      if split_target.is_none() {
+        let peer_mtu = usize::from(session.peer_mtu());
+        let need_u64 = u64::try_from(need).unwrap_or(u64::MAX);
+        let mut fits_any = false;
+        let mut best_smaller_unblocked = 0usize;
+        for i in 0..session.path_li.len() {
+          let p = &session.path_li[i];
+          if !p.state.is_live() {
+            continue;
+          }
+          let wire_mtu = usize::from(p.mtu).min(peer_mtu);
+          if wire_mtu >= need {
+            fits_any = true;
+          } else if wire_mtu > HEADER_LEN + 1 + DATA_HEAD_LEN
+            && rtx_tier(session, i, job.class, need_u64, esc, now, budget) != RtxTier::Blocked
+          {
+            best_smaller_unblocked = best_smaller_unblocked.max(wire_mtu);
+          }
+        }
+        if best_smaller_unblocked > 0 {
+          split_target = Some((pos, best_smaller_unblocked));
+        } else if !fits_any {
+          let max_live = session
+            .path_li
+            .iter()
+            .filter(|p| p.state.is_live())
+            .map(|p| usize::from(p.mtu).min(peer_mtu))
+            .max()
+            .unwrap_or(0);
+          if max_live > 0 {
+            split_target = Some((pos, max_live));
+          }
+        }
+      }
+    }
+    let Some((pos, path_id)) = found else {
+      if let Some((spos, max_wire)) = split_target
+        && let Some((head, tail)) = session
+          .rtx_li
+          .get(spos)
+          .and_then(|job| split_job(job, max_wire))
+      {
+        let _ = session.rtx_li.remove(spos);
         session.rtx_li.push_front(tail);
         session.rtx_li.push_front(head);
         continue;
       }
-      session.rtx_li.push_front(job);
       return;
     };
+    let Some(job) = session.rtx_li.remove(pos) else {
+      return;
+    };
+    let is_ctl = job.class == StreamClass::Control;
+    let need = HEADER_LEN + job.body.wire_len();
     let need_u64 = u64::try_from(need).unwrap_or(u64::MAX);
     let Some(p) = session.path_li.get(path_id) else {
       session.rtx_li.push_front(job);
@@ -302,7 +419,10 @@ pub(crate) fn flush_rtx<S: TxSink>(
       }
     }
     if let Some(skip) = immediate_skip {
-      session.queue_skip(skip);
+      session.queue_skip(skip, now);
+    }
+    if reuse_seq && let Some(hp) = session.path_li.get_mut(job.home) {
+      hp.mark_lost_retired(job.orig_seq, now);
     }
     budget.spend(path_id, job.class, u64::from(size));
     session.retransmit_pkt_cnt = session.retransmit_pkt_cnt.saturating_add(1);
@@ -310,6 +430,7 @@ pub(crate) fn flush_rtx<S: TxSink>(
       session.charge_wnd(u64::from(size));
     }
     let tail_clone = if job.kind == PacketKind::Data
+      && job.try_cnt == 0
       && session.rtx_li.is_empty()
       && !session.has_pending(job.class)
       && !txo.blocked()
@@ -379,14 +500,6 @@ pub(crate) fn flush_data<S: TxSink>(
   }
 }
 
-/// Per-path payload budget: datagram minus header, frame tag, data head, and inline SkipSeq slack.
-fn payload_floor(session: &MpSession, path_id: usize) -> usize {
-  session.path_li.get(path_id).map_or(0, |_| {
-    usize::from(session.min_active_mtu())
-      .saturating_sub(HEADER_LEN + DATA_HEAD_LEN + 1 + INLINE_SKIP_LEN)
-  })
-}
-
 /// Sends one datagram from any stream of `class` with single-pass zero-copy encoding.
 fn send_lane<S: TxSink>(
   session: &mut MpSession,
@@ -398,16 +511,18 @@ fn send_lane<S: TxSink>(
   if session.peer_wnd_used >= session.peer_wnd || !session.has_pending(class) {
     return false;
   }
-  let Some(path_id) = best_path(
-    session,
-    class,
-    HEADER_LEN + DATA_HEAD_LEN + ACK_RESERVE,
-    now,
-    budget,
-  ) else {
-    return false;
+  let need = HEADER_LEN + DATA_HEAD_LEN + ACK_RESERVE;
+  let (path_id, unordered_only) = match best_path(session, class, need, now, budget, false) {
+    Some(id) => (id, false),
+    None if class != StreamClass::Control && session.has_unordered_pending(class) => {
+      let Some(id) = best_path(session, class, need, now, budget, true) else {
+        return false;
+      };
+      (id, true)
+    }
+    None => return false,
   };
-  let payload_budget = payload_floor(session, path_id);
+  let payload_budget = session.path_payload_budget(path_id);
   let mss_floor = u64::try_from(payload_budget).unwrap_or(u64::MAX);
   if budget.avail(session, path_id, class, now) < mss_floor {
     return false;
@@ -418,9 +533,12 @@ fn send_lane<S: TxSink>(
       return false;
     }
   }
-  let Some((stream_id, msg_seq, offset, msg_len, payload, flag)) =
+  let frag = if unordered_only {
+    session.poll_unordered_stream_frag(class, payload_budget)
+  } else {
     session.poll_stream_frag(class, payload_budget)
-  else {
+  };
+  let Some((stream_id, msg_seq, offset, msg_len, payload, flag)) = frag else {
     return false;
   };
   let ts = session.ts_us(now);
@@ -571,10 +689,17 @@ fn emit_tail_clone<S: TxSink>(
     return;
   }
   let alt_size = alt_wire_cap.min(u16::MAX as usize) as u16;
-  let alt_fits = session.path_li.get(alt_id).is_some_and(|alt| {
-    let d = alt.lane_of(class).decision(now);
-    d.cwnd.saturating_sub(d.inflight) >= u64::from(alt_size)
-  });
+  let alt_fits = match (session.path_li.get(path_id), session.path_li.get(alt_id)) {
+    (Some(home), Some(alt)) if alt.state == PathState::Active && !alt.reliable => {
+      let home_srtt = home.sensor.srtt();
+      let alt_srtt = alt.sensor.srtt();
+      let srtt_ok =
+        home_srtt.is_zero() || alt_srtt.is_zero() || alt_srtt <= home_srtt.saturating_mul(2);
+      let d = alt.lane_of(class).decision(now);
+      srtt_ok && d.cwnd.saturating_sub(d.inflight) >= u64::from(alt_size)
+    }
+    _ => false,
+  };
   if !alt_fits {
     return;
   }
@@ -592,6 +717,7 @@ fn emit_tail_clone<S: TxSink>(
     })
     .is_some()
   {
+    budget.spend(alt_id, class, u64::from(alt_size));
     session.charge_wnd(u64::from(alt_size));
     if let Some(alt_path) = session.path_li.get_mut(alt_id) {
       let _ = alt_path.next_seq();

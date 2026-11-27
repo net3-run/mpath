@@ -1,7 +1,10 @@
 use std::time::{Duration, Instant};
 
 use aok::{OK, Void};
-use mpath_cc::{AckSample, Congestion, CongestionConfig, CongestionMode, LossSample};
+use mpath_cc::{
+  AckSample, Congestion, CongestionConfig, CongestionMode, CongestionState, CoreState, LossSample,
+  MSS_BYTE,
+};
 
 #[ctor::ctor(unsafe)]
 fn _log_init() {
@@ -189,5 +192,75 @@ fn highspeed_from_core_preserves_first_min_rtt() -> Void {
     delivered_time: ack_now,
   });
   assert_eq!(hs.snapshot().min_rtt, rtt);
+  OK
+}
+
+#[test]
+fn bucket_cap_tiers_ecn_ce_and_spurious_refund_work() -> Void {
+  let t0 = Instant::now();
+  let cfg = CongestionConfig::default();
+  let mut core = CoreState::new(cfg, t0, CongestionState::SlowStart);
+  core.pacing_rate = 100_000;
+  assert_eq!(core.bucket_cap(), 2 * MSS_BYTE);
+  core.pacing_rate = 300_000;
+  assert_eq!(core.bucket_cap(), 4 * MSS_BYTE);
+  core.pacing_rate = 10_000_000;
+  assert_eq!(core.bucket_cap(), 20_000);
+  core.pacing_rate = 100_000_000;
+  assert_eq!(core.bucket_cap(), u64::from(cfg.burst_byte_max));
+
+  for mode in [
+    CongestionMode::Highspeed,
+    CongestionMode::Balanced,
+    CongestionMode::Smooth,
+  ] {
+    let mut cc = Congestion::new(mode, cfg, t0);
+    let rtt = Duration::from_millis(20);
+    cc.on_sent_at(2_400, t0);
+    cc.on_ack(AckSample {
+      now: t0 + rtt,
+      pkt_num: 1,
+      acked_byte: 2_400,
+      rtt,
+      ack_delay: Duration::ZERO,
+      delivered: 2_400,
+      delivered_time: t0 + rtt,
+    });
+    let before = cc.cwnd();
+    let ecn_at = t0 + Duration::from_millis(40);
+    cc.on_ecn_ce(ecn_at);
+    let after = cc.cwnd();
+    assert!(
+      after < before,
+      "{mode:?} ECN CE did not trim cwnd: before={before} after={after}"
+    );
+    assert_eq!(cc.snapshot().loss_ppm, 0);
+    // Cooldown prevents double cut within 1 RTT.
+    cc.on_ecn_ce(ecn_at + Duration::from_millis(5));
+    assert_eq!(cc.cwnd(), after);
+  }
+
+  let mut hs = Congestion::new(CongestionMode::Highspeed, cfg, t0);
+  hs.on_sent_at(2_400, t0);
+  hs.on_ack(AckSample {
+    now: t0 + Duration::from_millis(20),
+    pkt_num: 1,
+    acked_byte: 2_400,
+    rtt: Duration::from_millis(20),
+    ack_delay: Duration::ZERO,
+    delivered: 2_400,
+    delivered_time: t0 + Duration::from_millis(20),
+  });
+  hs.on_loss(LossSample {
+    now: t0 + Duration::from_millis(25),
+    pkt_num: 2,
+    lost_byte: 1_200,
+    persistent: false,
+  });
+  let inflight_after_loss = hs.inflight();
+  assert!(hs.snapshot().loss_ppm > 0);
+  hs.refund_spurious_loss(1_200);
+  assert_eq!(hs.inflight(), inflight_after_loss);
+  assert_eq!(hs.snapshot().loss_ppm, 0);
   OK
 }

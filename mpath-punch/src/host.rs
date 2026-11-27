@@ -69,6 +69,11 @@ pub trait PunchHost {
   fn reflected_addr(&self, _link: &Self::Link) -> Option<LinkAddr> {
     None
   }
+
+  /// Sets the outbound IPv4 TTL / IPv6 hop limit (`1..=255`) for a UDP link.
+  fn set_ttl(&self, _link: &Self::Link, _ttl: u32) -> Result<()> {
+    Ok(())
+  }
 }
 
 /// Binary outcome of [`select2`].

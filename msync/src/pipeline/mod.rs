@@ -29,6 +29,8 @@ use crate::{
 
 pub(crate) const JOB_QUEUE_CAP: usize = 256;
 
+const PACING_TICK_NS: u64 = 125_000;
+
 /// Builds a `qio` I/O reactor pinned to CPU core 0 when `pin_cpu` is enabled.
 ///
 /// Topology probing or the pinned build may fail on restricted hosts, so both
@@ -37,11 +39,14 @@ pub fn build_io_runtime(pin_cpu: bool) -> Result<Runtime> {
   if pin_cpu
     && let Ok(topo) = PlatPlatform::probe_topo()
     && let Some(core0) = topo.allowed_cpu_li().first()
-    && let Ok(rt) = RuntimeBuilder::new().pin_cpu(core0.id).build()
+    && let Ok(rt) = RuntimeBuilder::new()
+      .pin_cpu(core0.id)
+      .tick_ns(PACING_TICK_NS)
+      .build()
   {
     return Ok(rt);
   }
-  Ok(Runtime::new()?)
+  Ok(RuntimeBuilder::new().tick_ns(PACING_TICK_NS).build()?)
 }
 
 /// One locally indexed entry produced by tree walk + chunk fan-out.

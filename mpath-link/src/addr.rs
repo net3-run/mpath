@@ -89,9 +89,11 @@ impl LinkCaps {
   pub const RELIABLE_STREAM: Self = Self(1 << 6);
   /// Identity-free multiplexed relay framing (`ChannelData`).
   pub const MULTIPLEX_RELAY: Self = Self(1 << 7);
+  /// Kernel UDP Generic Receive Offload (`UDP_GRO`) enabled on socket.
+  pub const GRO: Self = Self(1 << 8);
 
   /// Mask of all named flags; `Debug` renders the rest as hex.
-  const KNOWN_MASK: u16 = (1 << 8) - 1;
+  const KNOWN_MASK: u16 = (1 << 9) - 1;
 
   #[must_use]
   pub const fn bits(self) -> u16 {
@@ -118,7 +120,7 @@ impl LinkCaps {
   }
 }
 
-const CAP_NAMES: [(LinkCaps, &str); 8] = [
+const CAP_NAMES: [(LinkCaps, &str); 9] = [
   (LinkCaps::BATCH_SEND, "BATCH_SEND"),
   (LinkCaps::BATCH_RECV, "BATCH_RECV"),
   (LinkCaps::GSO, "GSO"),
@@ -127,6 +129,7 @@ const CAP_NAMES: [(LinkCaps, &str); 8] = [
   (LinkCaps::LOCAL_ONLY, "LOCAL_ONLY"),
   (LinkCaps::RELIABLE_STREAM, "RELIABLE_STREAM"),
   (LinkCaps::MULTIPLEX_RELAY, "MULTIPLEX_RELAY"),
+  (LinkCaps::GRO, "GRO"),
 ];
 
 impl Debug for LinkCaps {
@@ -318,4 +321,13 @@ pub struct LinkMeta {
   /// Max segments per GSO send; 1 when GSO is unavailable.
   pub gso_max_seg: u16,
   pub local: LinkAddr,
+}
+
+/// Receive completion metadata including offload segment size and ECN bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RxMeta {
+  pub len: usize,
+  pub src: LinkAddr,
+  pub gso_seg: u16,
+  pub ecn: u8,
 }

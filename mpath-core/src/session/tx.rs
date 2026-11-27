@@ -1,7 +1,7 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{
-  tx_data::{collect_pto, flush_data, flush_rtx},
+  tx_data::{collect_deadline_reinject, collect_pto, flush_data, flush_rtx},
   tx_sched::{ACTIVATE_TRY_MAX, ack_ready_now, activate_backoff, best_ack_path, best_path},
 };
 use crate::{
@@ -150,6 +150,7 @@ pub(crate) fn poll_transmit<S: TxSink>(
   let mut budget = LaneBudget::new(session.path_li.len());
   flush_keepalive(session, &mut txo, now, &mut budget);
   collect_pto(session, now);
+  collect_deadline_reinject(session, now);
   flush_rtx(session, &mut txo, now, &mut budget);
   flush_data(session, &mut txo, now, &mut budget);
   txo.cnt
@@ -239,7 +240,9 @@ fn flush_ack_li<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Ins
     build_ack_into(session, path_id, now, &mut ack);
     let has_holes = ack.gap_bitmap != 0 || ack.nack_cnt > 0;
     let multi_hole = ack.gap_bitmap.count_ones() >= 2 || ack.nack_cnt >= 2;
-    let high_loss = p.lane[0].snapshot().loss_ppm > 50_000;
+    let loss_ppm = p.lane[0].snapshot().loss_ppm;
+    let high_loss = loss_ppm > 50_000;
+    let severe_loss = loss_ppm > 150_000;
     let fresh_snack =
       p.rcv.snack_una != Some(ack.una) || p.rcv.bm.hole_epoch() != p.rcv.snack_hole_epoch;
     if has_holes {
@@ -256,8 +259,32 @@ fn flush_ack_li<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Ins
         let _ = session.send_ack_packet(sec, &ack, &[], now, txo);
       }
     } else {
-      if !session.send_ack_packet(path_id, &ack, &[], now, txo) {
+      let src_srtt = p.sensor.srtt();
+      let maybe_cross = session.path_li.len() > 1
+        && (p.state != PathState::Active
+          || (!src_srtt.is_zero()
+            && (severe_loss || src_srtt >= Duration::from_millis(20))
+            && !p.rcv.clean_ack_cnt.is_multiple_of(4)));
+      let send_id = if maybe_cross {
+        let (best_id, _) = best_ack_path(session, path_id, now);
+        let best_srtt = session.path_li[best_id].sensor.srtt();
+        let slow_reverse = !best_srtt.is_zero() && src_srtt > best_srtt.saturating_mul(2);
+        if best_id != path_id
+          && (p.state != PathState::Active
+            || (!best_srtt.is_zero() && (severe_loss || slow_reverse)))
+        {
+          best_id
+        } else {
+          path_id
+        }
+      } else {
+        path_id
+      };
+      if !session.send_ack_packet(send_id, &ack, &[], now, txo) {
         return;
+      }
+      if let Some(sp) = session.path_li.get_mut(path_id) {
+        sp.rcv.clean_ack_cnt = sp.rcv.clean_ack_cnt.wrapping_add(1);
       }
       session.note_ack_sent(path_id, has_holes, now);
     }
@@ -265,7 +292,8 @@ fn flush_ack_li<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Ins
 }
 
 /// Reactivates `Probe` paths with lightweight token-0 probes so initial
-/// handshake packet loss never permanently disables a secondary UDP socket.
+/// handshake packet loss never permanently disables a secondary UDP socket,
+/// closing exhausted probe paths when another live path exists.
 fn flush_activate<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Instant) {
   if !session.is_active() {
     return;
@@ -274,13 +302,23 @@ fn flush_activate<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: I
     if txo.blocked() {
       return;
     }
-    let due = session.path_li.get(path_id).is_some_and(|p| {
-      p.state == PathState::Probe
-        && p.activate_try_cnt < ACTIVATE_TRY_MAX
-        && p
-          .activate_at
-          .is_none_or(|at| now >= at + activate_backoff(p.activate_try_cnt))
+    let (due, exhausted) = session.path_li.get(path_id).map_or((false, false), |p| {
+      if p.state != PathState::Probe {
+        return (false, false);
+      }
+      let elapsed = p
+        .activate_at
+        .is_none_or(|at| now >= at + activate_backoff(p.activate_try_cnt));
+      if p.activate_try_cnt < ACTIVATE_TRY_MAX {
+        (elapsed, false)
+      } else {
+        (false, elapsed)
+      }
     });
+    if exhausted && session.has_other_live_path(path_id) {
+      session.on_path_lost(path_id, now);
+      continue;
+    }
     if !due {
       continue;
     }
@@ -298,7 +336,7 @@ fn flush_activate<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: I
   }
 }
 
-/// One padded `PathProbe` climb step per active path, driven by the per-path
+/// One padded `PathProbe` climb step per active UDP path, driven by the per-path
 /// PMTUD binary search.
 fn flush_probe<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Instant) {
   if !session.is_active() {
@@ -318,11 +356,14 @@ fn flush_probe<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Inst
     // on the clock rather than only when another large loss is reported.
     if let Some(path) = session.path_li.get_mut(path_id)
       && path.state == PathState::Active
+      && !path.reliable
     {
       path.poll_blackhole(now, ceiling);
     }
     let target = match session.path_li.get_mut(path_id) {
-      Some(path) if path.state == PathState::Active => path.pmtud.poll(now, ceiling),
+      Some(path) if path.state == PathState::Active && !path.reliable => {
+        path.pmtud.poll(now, ceiling)
+      }
       _ => None,
     };
     let Some(size) = target else {
@@ -376,7 +417,14 @@ fn flush_keepalive<S: TxSink>(
   if idle < session.cfg.keepalive {
     return;
   }
-  let Some(path_id) = best_path(session, StreamClass::Control, HEADER_LEN + 8, now, budget) else {
+  let Some(path_id) = best_path(
+    session,
+    StreamClass::Control,
+    HEADER_LEN + 8,
+    now,
+    budget,
+    false,
+  ) else {
     return;
   };
   let ts = session.ts_us(now);

@@ -137,4 +137,12 @@ impl CoreState {
     self.win_lost = self.win_lost.saturating_add(lost);
     self.refresh_loss_ppm();
   }
+
+  /// Reverses an earlier loss accounting charge when a late ACK proves the
+  /// packet was only reordered; `inflight` was already deducted once on loss.
+  #[inline]
+  pub fn refund_spurious_loss(&mut self, byte: u32) {
+    self.win_lost = self.win_lost.saturating_sub(u64::from(byte));
+    self.refresh_loss_ppm();
+  }
 }

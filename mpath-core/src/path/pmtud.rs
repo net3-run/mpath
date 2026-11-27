@@ -181,7 +181,7 @@ impl PmtudState {
   /// reported. A blackhole at the verified size proves the link changed, not
   /// that this exact size is permanently unusable, so a fallback from the
   /// ceiling reopens the whole window and retries the ceiling first.
-  pub fn poll_blackhole(&mut self, now: Instant, ceiling: u16) -> bool {
+  pub fn poll_blackhole(&mut self, now: Instant, _ceiling: u16) -> bool {
     if self.lo <= MTU_MIN {
       self.blackhole_since = None;
       return false;
@@ -193,9 +193,8 @@ impl PmtudState {
       return false;
     }
     self.blackhole_since = None;
-    let failed = self.lo;
     self.reset_probe();
-    self.hi = if failed >= ceiling { u16::MAX } else { failed };
+    self.hi = u16::MAX;
     self.lo = MTU_MIN;
     self.ready_at = Some(after(now, BLACKHOLE_RETRY));
     self.recheck_at = None;
@@ -222,7 +221,7 @@ impl PmtudState {
 
   fn settle(&mut self, now: Instant, ceiling: u16) {
     self.ready_at = None;
-    if self.lo < ceiling {
+    if self.lo < ceiling && self.recheck_at.is_none() {
       self.recheck_at = Some(after(now, RECHECK_SPAN));
     }
   }

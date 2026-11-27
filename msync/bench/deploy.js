@@ -10,8 +10,10 @@ const ERR_CONF = 3,
       target_set = new Set(host_li.map((h) => h.target))
     for (const target of target_set) {
       const cmd = target
-        ? 'cargo +nightly zigbuild --release --target ' + target + ' -p msync --bin msync'
-        : 'cargo +nightly build --release -p msync --bin msync'
+        ? 'env -u RUSTC_WRAPPER cargo +nightly zigbuild --release --target ' +
+          target +
+          ' -p msync --bin msync'
+        : 'env -u RUSTC_WRAPPER cargo +nightly build --release -p msync --bin msync'
       console.log('[build] ' + (target || 'host'))
       await hostMust(local_host, 'cd ' + shQuote(repo_root) + ' && ' + cmd, 300000)
     }

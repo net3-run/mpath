@@ -168,6 +168,11 @@ impl MpSession {
         self.state = SessionState::Active;
         let frame_li = vec![wrap_hello_ack(&hello_ack_frame(self, &intro))];
         self.queue_ctl(path_id, PacketKind::HelloAck, frame_li);
+        if let Some(remote) = self.path_li.get(path_id).map(|p| p.remote)
+          && remote.port_hint != 0
+        {
+          self.announce_observed_addr(path_id, remote);
+        }
       }
       SessionState::Active => {
         // Duplicate hello of a lost ack: re-ack with the same conv id.
@@ -207,6 +212,11 @@ impl MpSession {
         self.cfg.max_wnd_clamped(),
       );
       self.state = SessionState::Active;
+      if let Some(path) = self.path_li.get_mut(path_id) {
+        // Trigger an immediate conv-carrying ACK to validate the server's path in 1 RTT.
+        path.rcv.ack_due = true;
+        path.rcv.ack_immediate = true;
+      }
     }
     Ok(established)
   }
@@ -243,10 +253,25 @@ impl MpSession {
       txo.sink.abort(path_id);
       return None;
     }
+    if self.role == Role::Server {
+      let path = &self.path_li[path_id];
+      if !path.validated
+        && path.tx_unverified.saturating_add(len as u64) > path.rx_unverified.saturating_mul(3)
+      {
+        txo.sink.abort(path_id);
+        return None;
+      }
+    }
     let raw = copy_raw.then(|| Bytes::copy_from_slice(&dst[HEADER_LEN..len]));
     if txo.sink.commit(path_id, len) {
       txo.cnt += 1;
       self.last_xmit = now;
+      if self.role == Role::Server {
+        let path = &mut self.path_li[path_id];
+        if !path.validated {
+          path.tx_unverified = path.tx_unverified.saturating_add(len as u64);
+        }
+      }
       Some((len, raw))
     } else {
       txo.mark_blocked();

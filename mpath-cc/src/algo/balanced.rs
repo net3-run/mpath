@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use super::ECN_BETA_PPM;
 use crate::{AckSample, CongestionState, CoreState, LossSample, MSS_BYTE, deadline, mul_div};
 
 /// CUBIC scaling constant: converts segment-based `0.4` into byte units.
@@ -117,6 +118,23 @@ impl BalancedState {
     self.epoch_start = None;
     self.epoch_cwnd = floor;
     self.w_max = prior;
+    let span = core.srtt.max(MIN_COOLDOWN);
+    self.loss_until = Some(deadline(now, span));
+    core.pace_from_cwnd(core.cfg.pacing_gain_ppm);
+  }
+
+  pub(crate) fn on_ecn_ce(&mut self, core: &mut CoreState, now: Instant) {
+    if self.loss_until.is_some_and(|until| now < until) {
+      return;
+    }
+    let floor = core.cfg.min_cwnd.max(1);
+    let trimmed = mul_div(core.cwnd, ECN_BETA_PPM, 1_000_000).max(floor);
+    self.w_max = core.cwnd;
+    core.ssthresh = trimmed;
+    core.cwnd = trimmed;
+    core.state = CongestionState::Recovery;
+    self.epoch_start = None;
+    self.epoch_cwnd = trimmed;
     let span = core.srtt.max(MIN_COOLDOWN);
     self.loss_until = Some(deadline(now, span));
     core.pace_from_cwnd(core.cfg.pacing_gain_ppm);

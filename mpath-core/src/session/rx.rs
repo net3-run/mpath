@@ -52,6 +52,17 @@ pub(crate) fn on_datagram(
       }
     }
   }
+  let validated_hit = session.role() == Role::Server
+    && matches!(session.state(), SessionState::Active)
+    && header.conv_id == session.conv()
+    && header.kind != PacketKind::Hello;
+  {
+    let path = &mut session.path_li[path_id];
+    path.rx_unverified = path.rx_unverified.saturating_add(data.len() as u64);
+    if validated_hit {
+      path.validated = true;
+    }
+  }
 
   match header.kind {
     PacketKind::Data => on_data_pkt(session, path_id, header, data, raw_bytes, &mut reader, now),
@@ -118,7 +129,13 @@ fn apply_rx_seq(
   session.note_recv(now);
   let fresh_seq = {
     let path = &mut session.path_li[path_id];
-    path.state = PathState::Active;
+    if path.state == PathState::Probe {
+      path.state = if path.reliable {
+        PathState::Standby
+      } else {
+        PathState::Active
+      };
+    }
     path.activate_at = None;
     path.activate_try_cnt = 0;
     if is_unreliable_ctl {
@@ -228,11 +245,15 @@ fn on_ctl_pkt(
   decode_frames(header.kind, reader, &mut frame_li)?;
   let is_unreliable_ctl = matches!(
     header.kind,
-    PacketKind::PathProbe | PacketKind::PathProbeAck
+    PacketKind::PathProbe | PacketKind::PathProbeAck | PacketKind::ObservedAddr
   );
   let ack_eliciting = !matches!(
     header.kind,
-    PacketKind::Hello | PacketKind::HelloAck | PacketKind::PathProbe | PacketKind::PathProbeAck
+    PacketKind::Hello
+      | PacketKind::HelloAck
+      | PacketKind::PathProbe
+      | PacketKind::PathProbeAck
+      | PacketKind::ObservedAddr
   );
   apply_rx_seq(
     session,
@@ -289,6 +310,9 @@ fn dispatch(session: &mut MpSession, path_id: usize, frame: Frame, now: Instant)
         path.rcv.ack_immediate = true;
       }
     }
+    Frame::ObservedAddr(addr) => {
+      session.set_observed_addr(addr);
+    }
   }
   Ok(())
 }
@@ -342,6 +366,10 @@ fn on_probe_ack(session: &mut MpSession, path_id: usize, token: u64, now: Instan
   let Some(path) = session.path_li.get_mut(path_id) else {
     return;
   };
+  if token != 0 && path.probe_token == token {
+    path.probe_token = 0;
+    path.validated = true;
+  }
   if let Some(size) = path.pmtud.on_ack(token, now) {
     path.mtu = size;
   }

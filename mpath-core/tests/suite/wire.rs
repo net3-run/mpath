@@ -9,6 +9,7 @@ use mpath_core::wire::{
   PathProbe, SACK_MAX, SLOT_SELF, SkipSeq, VER_MASK, VER_VALUE, decode_frames, decode_one,
   encode_packet, seq_ahead,
 };
+use mpath_link::{LinkAddr, LinkKind};
 
 fn round_header() -> Void {
   let header = Header {
@@ -80,6 +81,12 @@ fn round_frames() -> Void {
     Frame::WindowUpdate(8 << 20),
     Frame::Ping(0x00ca_fe00),
     Frame::Close(CloseReason::Conv),
+    Frame::ObservedAddr({
+      let mut addr = LinkAddr::unspec(LinkKind::UdpV4);
+      addr.ip[12..16].copy_from_slice(&[203, 0, 113, 9]);
+      addr.port_hint = 54321;
+      addr
+    }),
   ];
   for frame in &frame_li {
     let mut buf = [0u8; 512];
@@ -335,4 +342,24 @@ fn wire_ack_extremes() -> Void {
 #[test]
 fn wire_hello_bounds() -> Void {
   hello_codec_bounds()
+}
+
+#[test]
+fn wire_header_decode_slice_works() -> Void {
+  let header = Header {
+    flags: 0x1,
+    kind: PacketKind::ObservedAddr,
+    path_slot: 5,
+    reserved: 0,
+    conv_id: 0x4242_4242,
+    pkt_seq: 9,
+    ts_us: 123,
+  };
+  let mut buf = [0u8; HEADER_LEN + 4];
+  let mut w = Writer::new(&mut buf);
+  header.encode(&mut w)?;
+  assert_eq!(Header::decode_slice(&buf)?, header);
+  buf[0] = 0x10;
+  assert!(Header::decode_slice(&buf).is_err());
+  OK
 }

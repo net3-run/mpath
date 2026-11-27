@@ -5,7 +5,9 @@ use std::{
 };
 
 use mpath_core::Error as CoreError;
-use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkId, LinkMeta, Result as LinkResult};
+use mpath_link::{
+  AsyncLink, Error as LinkError, LinkAddr, LinkId, LinkMeta, Result as LinkResult, RxMeta,
+};
 use mpath_punch::{Error as PunchError, PunchHost, Result as PunchResult};
 use qio::time::{sleep, timeout};
 
@@ -40,6 +42,13 @@ impl AsyncLink<SlabPage> for QioLink {
     match self {
       Self::Udp(link) => link.recv_from(buf).await,
       Self::Tcp(link) => link.recv_from(buf).await,
+    }
+  }
+
+  async fn recv_meta_from(&self, buf: SlabPage) -> (LinkResult<RxMeta>, SlabPage) {
+    match self {
+      Self::Udp(link) => link.recv_meta_from(buf).await,
+      Self::Tcp(link) => link.recv_meta_from(buf).await,
     }
   }
 
@@ -79,7 +88,7 @@ impl AsyncLink<SlabPage> for QioLink {
   fn try_recv_mmsg(
     &self,
     buf_li: &mut [&mut [u8]],
-    out_li: &mut [(usize, LinkAddr)],
+    out_li: &mut [RxMeta],
   ) -> Option<LinkResult<usize>> {
     match self {
       Self::Udp(link) => link.try_recv_mmsg(buf_li, out_li),
@@ -185,5 +194,12 @@ impl PunchHost for QioPunchHost {
 
   fn now(&self) -> Instant {
     Instant::now()
+  }
+
+  fn set_ttl(&self, link: &Self::Link, ttl: u32) -> PunchResult<()> {
+    match link {
+      QioLink::Udp(udp) => udp.set_ttl(ttl).map_err(map_core_err),
+      QioLink::Tcp(_) => Ok(()),
+    }
   }
 }

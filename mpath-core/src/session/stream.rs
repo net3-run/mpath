@@ -81,9 +81,9 @@ impl MpSession {
       self.cfg.mtu_clamped(self.cfg.mtu_base)
     };
     self.register_peer_addr(remote);
-    self.path_li.push(LinkPath::new(
-      link_idx, remote, slot, mtu, caps, &self.cfg, now,
-    ));
+    let mut path = LinkPath::new(link_idx, remote, slot, mtu, caps, &self.cfg, now);
+    path.validated = self.role == super::Role::Client;
+    self.path_li.push(path);
     Ok(self.path_li.len() - 1)
   }
 
@@ -128,6 +128,39 @@ impl MpSession {
     self.path_li.get(path_id).map_or(0, |p| p.rcv.recv_pkt)
   }
 
+  fn take_frag_from_stream(
+    &mut self,
+    id: u32,
+    class: StreamClass,
+    cidx: usize,
+    budget: usize,
+  ) -> Option<(u32, u32, u32, u32, Bytes, u8)> {
+    let stream = self.stream_of.get_mut(&id)?;
+    if stream.class != class {
+      return None;
+    }
+    let before_pending = stream.pending_byte();
+    let before_queued = stream.tx_queued_byte;
+    let out = stream.poll_frag(budget);
+    let after_pending = stream.pending_byte();
+    let after_queued = stream.tx_queued_byte;
+    self.pending_tx_byte_by_class[cidx] = self.pending_tx_byte_by_class[cidx]
+      .saturating_sub(before_pending.saturating_sub(after_pending));
+    self.total_tx_queued_byte = self
+      .total_tx_queued_byte
+      .saturating_sub(before_queued.saturating_sub(after_queued));
+    if stream.frag.is_some() {
+      self.ready_tx_stream[cidx].push_front(id);
+    } else if stream.has_tx_work() {
+      self.ready_tx_stream[cidx].push_back(id);
+    } else {
+      stream.in_ready_tx = false;
+    }
+    out.map(|(msg_seq, offset, msg_len, payload, flag)| {
+      (id, msg_seq, offset, msg_len, payload, flag)
+    })
+  }
+
   /// Pops the next fragment from the active stream queue of `class` in O(1).
   pub(crate) fn poll_stream_frag(
     &mut self,
@@ -136,34 +169,38 @@ impl MpSession {
   ) -> Option<(u32, u32, u32, u32, Bytes, u8)> {
     let cidx = class as usize;
     while let Some(id) = self.ready_tx_stream[cidx].pop_front() {
-      let Some(stream) = self.stream_of.get_mut(&id) else {
-        continue;
-      };
-      if stream.class != class {
-        continue;
-      }
-      let before_pending = stream.pending_byte();
-      let before_queued = stream.tx_queued_byte;
-      let out = stream.poll_frag(budget);
-      let after_pending = stream.pending_byte();
-      let after_queued = stream.tx_queued_byte;
-      self.pending_tx_byte_by_class[cidx] = self.pending_tx_byte_by_class[cidx]
-        .saturating_sub(before_pending.saturating_sub(after_pending));
-      self.total_tx_queued_byte = self
-        .total_tx_queued_byte
-        .saturating_sub(before_queued.saturating_sub(after_queued));
-      if stream.frag.is_some() {
-        self.ready_tx_stream[cidx].push_front(id);
-      } else if stream.has_tx_work() {
-        self.ready_tx_stream[cidx].push_back(id);
-      } else {
-        stream.in_ready_tx = false;
-      }
-      if let Some((msg_seq, offset, msg_len, payload, flag)) = out {
-        return Some((id, msg_seq, offset, msg_len, payload, flag));
+      if let Some(res) = self.take_frag_from_stream(id, class, cidx, budget) {
+        return Some(res);
       }
     }
     None
+  }
+
+  /// Pops the first unordered fragment from `class`, bypassing HoL-blocked ordered streams.
+  pub(crate) fn poll_unordered_stream_frag(
+    &mut self,
+    class: StreamClass,
+    budget: usize,
+  ) -> Option<(u32, u32, u32, u32, Bytes, u8)> {
+    let cidx = class as usize;
+    let pos = self.ready_tx_stream[cidx].iter().position(|id| {
+      self
+        .stream_of
+        .get(id)
+        .is_some_and(|s| s.class == class && !s.ordered)
+    })?;
+    let id = self.ready_tx_stream[cidx].remove(pos)?;
+    self.take_frag_from_stream(id, class, cidx, budget)
+  }
+
+  /// True when `class` holds at least one queued unordered stream (O(ready_len)).
+  pub(crate) fn has_unordered_pending(&self, class: StreamClass) -> bool {
+    self.ready_tx_stream[class as usize].iter().any(|id| {
+      self
+        .stream_of
+        .get(id)
+        .is_some_and(|s| s.class == class && !s.ordered)
+    })
   }
 
   /// True when any stream of `class` holds transmit work (O(1)).

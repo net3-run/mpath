@@ -1,5 +1,3 @@
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
 use std::{
   cell::Cell,
   io::{self, ErrorKind},
@@ -10,11 +8,11 @@ use ihash::{HashSet, HashSetExt};
 use mpath_core::{Error, Result};
 use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta,
-  Result as LinkResult,
+  Result as LinkResult, RxMeta,
 };
 use qio::{
   net::{NetCore, SockOpt, current_net_core},
-  udp::{BATCH_CAP, UdpPktMeta, UdpSock},
+  udp::{BATCH_CAP, UdpPktMeta, UdpRecvBatch, UdpSock},
 };
 
 use super::slab::SlabPage;
@@ -34,19 +32,20 @@ pub struct QioUdpLink {
   meta: LinkMeta,
   /// GSO was probed once at construction and latched off after a hard failure.
   gso_ok: Cell<bool>,
+  /// Linux `UDP_GRO` was enabled at construction; RX allocates 64 KiB batches.
+  gro_ok: bool,
 }
 
 impl QioUdpLink {
-  /// Wraps a bound socket, probing GSO availability exactly once.
+  /// Wraps a bound socket, probing GSO and enabling Linux `UDP_GRO` when supported.
   fn from_sock(sock: UdpSock, id: LinkId) -> Result<Self> {
     let local = sock.local_addr().map_err(io::Error::from)?;
     let local_link = LinkAddr::from_socket_addr(local);
     let gso_ok = sock.gso_max_seg() > 1;
-    // `qio` exposes `set_gro`, but kernel coalescing folds several datagrams
-    // into one buffer while `AsyncLink` publishes only `(len, src)` and drops
-    // `UdpPktMeta::gso_seg`; the RX path could neither split nor size the
-    // aggregate, so GRO must stay off until the link surface carries segment
-    // metadata (or the driver migrates to `UdpRecvBatch`).
+    #[cfg(target_os = "linux")]
+    let gro_ok = sock.set_gro(true).is_ok();
+    #[cfg(not(target_os = "linux"))]
+    let gro_ok = false;
     let mut caps = LinkCaps::NONE;
     if cfg!(unix) {
       // `recvmmsg` / `sendmmsg` back the `try_recv_mmsg` / `try_send_mmsg` paths.
@@ -62,6 +61,9 @@ impl QioUdpLink {
     if gso_ok {
       caps |= LinkCaps::GSO;
     }
+    if gro_ok {
+      caps |= LinkCaps::GRO;
+    }
     let meta = LinkMeta {
       id,
       kind: local_link.kind,
@@ -74,6 +76,7 @@ impl QioUdpLink {
       sock,
       meta,
       gso_ok: Cell::new(gso_ok),
+      gro_ok,
     })
   }
 
@@ -173,62 +176,17 @@ impl QioUdpLink {
   /// Wraps an already-bound `std::net::UdpSocket` (e.g. handed off from hole
   /// punching) into a [`QioUdpLink`] without reopening its file descriptor.
   pub fn from_std_with_id(std_sock: StdUdp, id: LinkId) -> Result<Self> {
-    tune_std_udp(&std_sock);
-    let sock = UdpSock::from_std(current_net_core(), std_sock).map_err(io::Error::from)?;
+    let sock = UdpSock::from_std_with_cfg(current_net_core(), std_sock, &tuned_opt())
+      .map_err(io::Error::from)?;
     Self::from_sock(sock, id)
   }
-}
 
-/// Applies best-effort buffer sizing and PMTUD don't-fragment options to an
-/// already-opened standard UDP socket adopted from hole punching.
-#[cfg(unix)]
-fn tune_std_udp(sock: &StdUdp) {
-  let fd = sock.as_raw_fd();
-  let set_i32 = |level: libc::c_int, name: libc::c_int, val: libc::c_int| {
-    // SAFETY: `fd` is an open socket owned by `sock`, and `&val` points to a
-    // valid stack `c_int` for the duration of `setsockopt`.
-    unsafe {
-      libc::setsockopt(
-        fd,
-        level,
-        name,
-        (&raw const val).cast::<libc::c_void>(),
-        size_of::<libc::c_int>() as libc::socklen_t,
-      );
-    }
-  };
-  let snd = i32::try_from(SNDBUF_TARGET).unwrap_or(i32::MAX);
-  let rcv = i32::try_from(RCVBUF_TARGET).unwrap_or(i32::MAX);
-  set_i32(libc::SOL_SOCKET, libc::SO_SNDBUF, snd);
-  set_i32(libc::SOL_SOCKET, libc::SO_RCVBUF, rcv);
-  #[cfg(any(target_os = "linux", target_os = "macos"))]
-  let is_v6 = sock.local_addr().is_ok_and(|sa| sa.is_ipv6());
-  #[cfg(target_os = "linux")]
-  {
-    set_i32(
-      libc::IPPROTO_IP,
-      libc::IP_MTU_DISCOVER,
-      libc::IP_PMTUDISC_PROBE,
-    );
-    if is_v6 {
-      set_i32(
-        libc::IPPROTO_IPV6,
-        libc::IPV6_MTU_DISCOVER,
-        libc::IPV6_PMTUDISC_PROBE,
-      );
-    }
-  }
-  #[cfg(target_os = "macos")]
-  {
-    set_i32(libc::IPPROTO_IP, libc::IP_DONTFRAG, 1);
-    if is_v6 {
-      set_i32(libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 1);
-    }
+  /// Sets the IPv4 TTL or IPv6 unicast hop limit for outbound datagrams (`1..=255`).
+  pub fn set_ttl(&self, ttl: u32) -> Result<()> {
+    self.sock.set_ttl(ttl).map_err(io::Error::from)?;
+    Ok(())
   }
 }
-
-#[cfg(not(unix))]
-fn tune_std_udp(_sock: &StdUdp) {}
 
 /// True when `bind_with_cfg` failed because the OS rejected large socket
 /// buffers or an optional tuning flag (not address-in-use or permission errors).
@@ -317,6 +275,43 @@ impl AsyncLink<SlabPage> for QioUdpLink {
     (out, buf)
   }
 
+  async fn recv_meta_from(&self, mut buf: SlabPage) -> (LinkResult<RxMeta>, SlabPage) {
+    if !self.gro_ok {
+      let (res, ret) = self.recv_from(buf).await;
+      return (
+        res.map(|(len, src)| RxMeta {
+          len,
+          src,
+          gso_seg: 0,
+          ecn: 0,
+        }),
+        ret,
+      );
+    }
+    buf.prepare_for_rx();
+    let batch = UdpRecvBatch::with_buf_li(vec![buf]);
+    let (res, batch) = self.sock.recv_batch(batch).await;
+    let pkt_meta = batch.pkt(0).map(|(_, meta)| *meta);
+    let page = batch
+      .into_buf_li()
+      .pop()
+      .expect("single-slot batch preserves buffer");
+    let out = match res {
+      Ok(cnt) if cnt > 0 => match pkt_meta {
+        Some(meta) => Ok(RxMeta {
+          len: meta.len,
+          src: LinkAddr::from_socket_addr(meta.addr),
+          gso_seg: meta.gso_seg,
+          ecn: meta.ecn,
+        }),
+        None => Err(LinkError::Io(io::Error::from(ErrorKind::UnexpectedEof))),
+      },
+      Ok(_) => Err(LinkError::Io(io::Error::from(ErrorKind::WouldBlock))),
+      Err(err) => Err(link_io(err)),
+    };
+    (out, page)
+  }
+
   fn try_send_to(&self, dst: &LinkAddr, buf: &[u8]) -> Option<LinkResult<usize>> {
     let Ok(sa) = dst.to_socket_addr() else {
       return Some(Err(LinkError::Addr));
@@ -391,7 +386,7 @@ impl AsyncLink<SlabPage> for QioUdpLink {
   fn try_recv_mmsg(
     &self,
     buf_li: &mut [&mut [u8]],
-    out_li: &mut [(usize, LinkAddr)],
+    out_li: &mut [RxMeta],
   ) -> Option<LinkResult<usize>> {
     let cnt = buf_li.len().min(out_li.len()).min(BATCH_CAP);
     if cnt == 0 {
@@ -410,7 +405,12 @@ impl AsyncLink<SlabPage> for QioUdpLink {
       {
         Some(Ok(n)) => {
           for (slot, meta) in out_li.iter_mut().zip(meta_li.iter()).take(n) {
-            *slot = (meta.len, LinkAddr::from_socket_addr(meta.addr));
+            *slot = RxMeta {
+              len: meta.len,
+              src: LinkAddr::from_socket_addr(meta.addr),
+              gso_seg: meta.gso_seg,
+              ecn: meta.ecn,
+            };
           }
           Some(Ok(n))
         }

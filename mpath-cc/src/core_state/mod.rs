@@ -106,7 +106,12 @@ impl CoreState {
     if self.pacing_rate == 0 {
       return hard;
     }
-    let paced_2ms = (self.pacing_rate / 500).max(4 * MSS_BYTE);
+    let floor = if self.pacing_rate < 150_000 {
+      2 * MSS_BYTE
+    } else {
+      4 * MSS_BYTE
+    };
+    let paced_2ms = (self.pacing_rate / 500).max(floor);
     hard.min(paced_2ms)
   }
 

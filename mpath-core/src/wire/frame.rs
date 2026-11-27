@@ -1,4 +1,5 @@
-use mpath_codec::{Reader, Writer};
+use mpath_codec::{Decode, Encode, Reader, Writer};
+use mpath_link::LinkAddr;
 
 use crate::{
   error::{Error, Result},
@@ -12,7 +13,7 @@ use crate::{
 };
 
 /// Largest frame tag; guards against accidental protocol drift.
-pub const FRAME_TAG_MAX: u8 = 10;
+pub const FRAME_TAG_MAX: u8 = 11;
 
 /// One protocol frame. Frames combine freely inside a single datagram:
 /// control and data piggyback to cut per-packet overhead.
@@ -33,6 +34,8 @@ pub enum Frame {
   /// arrive in that path's seq space; the receiver's `una` jumps over it.
   SkipSeq(SkipSeq),
   Close(CloseReason),
+  /// Server-observed reflexive client address for direct external-IP discovery.
+  ObservedAddr(LinkAddr),
 }
 
 impl Frame {
@@ -49,12 +52,16 @@ impl Frame {
       Self::Ping(_) => 8,
       Self::SkipSeq(_) => 10,
       Self::Close(_) => 9,
+      Self::ObservedAddr(_) => 11,
     }
   }
 
   #[must_use]
   pub const fn ack_eliciting(&self) -> bool {
-    !matches!(self, Self::Ack(_) | Self::PathProbeAck(_))
+    !matches!(
+      self,
+      Self::Ack(_) | Self::PathProbeAck(_) | Self::ObservedAddr(_)
+    )
   }
 
   pub fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
@@ -80,6 +87,10 @@ impl Frame {
       Self::SkipSeq(skip) => skip.encode(w),
       Self::Close(reason) => {
         w.u8(reason.to_u8())?;
+        Ok(())
+      }
+      Self::ObservedAddr(addr) => {
+        addr.encode(w)?;
         Ok(())
       }
     }
@@ -119,6 +130,7 @@ impl Frame {
         Self::Close(reason)
       }
       10 => Self::SkipSeq(SkipSeq::decode(r)?),
+      11 => Self::ObservedAddr(LinkAddr::decode(r)?),
       _ => return Err(Error::Frame),
     })
   }

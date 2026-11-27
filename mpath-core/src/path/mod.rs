@@ -29,6 +29,10 @@ use crate::{
 
 /// Wire length of one inline `SkipSeq` frame (`tag + slot + seq`).
 pub(crate) const INLINE_SKIP_LEN: usize = 6;
+/// Fixed ring capacity for recent lost-packet tracking (spurious loss detection).
+const LOST_RING_LEN: usize = 32;
+/// Max age of lost-ring entries before expiry.
+const LOST_ENTRY_TTL: Duration = Duration::from_secs(5);
 
 // Compile-time hot-path footprint guards preventing accidental struct bloat.
 // In-flight packets and receiver scoreboards stay cache-line sized on 64-bit
@@ -45,14 +49,30 @@ const _: () = {
 const PKT_TAIL_CLONE: u8 = 1 << 0;
 const PKT_HANDSHAKE: u8 = 1 << 1;
 const PKT_SEQ_REUSED: u8 = 1 << 2;
+const PKT_DEADLINE_CLONED: u8 = 1 << 3;
 
 /// Lifecycle of one `(link, remote)` pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathState {
   /// Awaiting probe or handshake confirmation.
   Probe,
-  /// Handshake or probe ack observed; data may be scheduled.
+  /// Handshake or probe ack observed; primary data path.
   Active,
+  /// Standby fallback path (e.g. reliable TCP), enabled when no healthy Active path fits.
+  Standby,
+  /// Draining remaining packets prior to permanent closure.
+  Draining,
+  /// Permanently closed or lost path; never resurrected.
+  Closed,
+}
+
+impl PathState {
+  /// True when the path can still carry session traffic (`Active` or `Standby`).
+  #[must_use]
+  #[inline]
+  pub const fn is_live(self) -> bool {
+    matches!(self, Self::Active | Self::Standby)
+  }
 }
 
 /// Zero-copy representation of an in-flight packet body, avoiding per-packet heap
@@ -247,6 +267,17 @@ impl SentPacket {
   pub const fn is_seq_reused(&self) -> bool {
     (self.flags & PKT_SEQ_REUSED) != 0
   }
+
+  #[must_use]
+  #[inline]
+  pub const fn is_deadline_cloned(&self) -> bool {
+    (self.flags & PKT_DEADLINE_CLONED) != 0
+  }
+
+  #[inline]
+  pub const fn mark_deadline_cloned(&mut self) {
+    self.flags |= PKT_DEADLINE_CLONED;
+  }
 }
 
 /// Per-path receiver bookkeeping.
@@ -278,6 +309,8 @@ pub struct PathRecv {
   pub recv_pkt: u64,
   /// Total accepted data payload bytes received on this path.
   pub rx_byte: u64,
+  /// Counter used to keep periodic RTT-measuring clean ACKs on slow active paths.
+  pub clean_ack_cnt: u32,
   pub last_recv: Option<Instant>,
 }
 
@@ -313,6 +346,22 @@ pub struct LinkPath {
   pub activate_at: Option<Instant>,
   /// Count of lightweight reactivation pings issued while still in `Probe`.
   pub activate_try_cnt: u8,
+  /// Consecutive PTO expirations without any intervening valid ACK.
+  pub pto_backoff: u8,
+  /// Peer address validation state (Client paths validated locally; Server requires
+  /// non-Hello conv-matching packet or matching `PathProbeAck`).
+  pub validated: bool,
+  /// Total inbound bytes accounted toward the 3x anti-amplification allowance.
+  pub rx_unverified: u64,
+  /// Total outbound bytes emitted while `!validated`.
+  pub tx_unverified: u64,
+  /// Non-zero address-validation probe token (used on NAT rebinding).
+  pub(crate) probe_token: u64,
+  /// Bitmask of occupied slots inside `lost_ring`.
+  pub(crate) lost_active: u32,
+  /// Circular tracker of recently lost Data seqs `(seq, size, lane_high, marked_at, retired_at)`.
+  pub(crate) lost_ring: [(u32, u16, bool, Instant, Option<Instant>); LOST_RING_LEN],
+  pub(crate) lost_head: u8,
   /// Sender-side RACK reorder count and freshest confirmed transmission metadata.
   pub(crate) reordered_cnt: u8,
   /// When the RACK reorder count last grew, so a healed path re-tightens its guard.
@@ -375,10 +424,65 @@ impl LinkPath {
       pmtud: PmtudState::new(mtu, now),
       activate_at: None,
       activate_try_cnt: 0,
+      pto_backoff: 0,
+      validated: false,
+      rx_unverified: 0,
+      tx_unverified: 0,
+      probe_token: 0,
+      lost_active: 0,
+      lost_ring: [(0, 0, false, now, None); LOST_RING_LEN],
+      lost_head: 0,
       reordered_cnt: 0,
       reorder_at: None,
       highest_acked_seq: None,
       latest_acked_at: None,
+    }
+  }
+
+  /// Exponentially backed-off PTO for `class` (`20ms..=3s << backoff.min(2)`, capped at 3s).
+  #[must_use]
+  #[inline]
+  pub fn effective_pto(&self, class: StreamClass) -> Duration {
+    let base = self
+      .lane_of(class)
+      .pto()
+      .clamp(Duration::from_millis(20), Duration::from_secs(3));
+    let shift = u32::from(self.pto_backoff.min(2));
+    base
+      .saturating_mul(1u32 << shift)
+      .min(Duration::from_secs(3))
+  }
+
+  /// True when a non-reliable path has missed a PTO without ACK progress or holds
+  /// a flight entry older than twice its backed-off PTO.
+  #[must_use]
+  #[inline]
+  pub fn is_stale(&self, class: StreamClass, now: Instant) -> bool {
+    !self.reliable
+      && (self.pto_backoff > 0
+        || self.oldest_entry().is_some_and(|(_, s)| {
+          now.saturating_duration_since(s.at) >= self.effective_pto(class).saturating_mul(2)
+        }))
+  }
+
+  #[inline]
+  pub(crate) fn record_lost(&mut self, seq: u32, size: u16, lane_high: bool, now: Instant) {
+    let idx = usize::from(self.lost_head) & (LOST_RING_LEN - 1);
+    self.lost_ring[idx] = (seq, size, lane_high, now, None);
+    self.lost_active |= 1u32 << idx;
+    self.lost_head = self.lost_head.wrapping_add(1);
+  }
+
+  #[inline]
+  pub(crate) fn mark_lost_retired(&mut self, seq: u32, now: Instant) {
+    let mut mask = self.lost_active;
+    while mask != 0 {
+      let idx = mask.trailing_zeros() as usize;
+      mask &= mask - 1;
+      let slot = &mut self.lost_ring[idx];
+      if slot.0 == seq && slot.4.is_none() {
+        slot.4 = Some(now);
+      }
     }
   }
 
@@ -552,28 +656,34 @@ impl LinkPath {
   /// Lower is better; lossy paths pay a `1 / (1 - loss)` expected-retransmission factor.
   #[must_use]
   pub fn eta_us(&self, class: StreamClass, payload_byte: usize, now: Instant) -> u64 {
-    const UNMEASURED_OWD_US: u128 = 250_000;
+    const UNMEASURED_OWD_US: u64 = 250_000;
     let cc = self.lane_of(class);
     let decision = cc.decision(now);
-    let pacing_wait_us = decision.pacing_delay.as_micros();
+    let pacing_wait_us = u64::try_from(decision.pacing_delay.as_micros()).unwrap_or(u64::MAX);
     let bw_bps = if self.reliable {
       self.sensor.bw_bps().max(1_000_000)
     } else {
       self.sensor.bw_bps().max(cc.pacing_rate()).max(64_000)
     };
     let queue_byte = decision.inflight.saturating_add(payload_byte as u64);
-    let queue_tx_us = u128::from(queue_byte).saturating_mul(1_000_000) / u128::from(bw_bps);
+    let queue_tx_us = queue_byte.checked_mul(1_000_000).map_or_else(
+      || (u128::from(queue_byte) * 1_000_000 / u128::from(bw_bps)) as u64,
+      |num| num / bw_bps,
+    );
     let srtt = self.sensor.srtt();
     let one_way_us = if srtt.is_zero() {
       UNMEASURED_OWD_US
     } else {
-      u128::from(srtt.as_micros() as u64) / 2
+      u64::try_from(srtt.as_micros() / 2).unwrap_or(u64::MAX)
     };
-    let loss_ppm = u128::from(cc.snapshot().loss_ppm.min(850_000));
+    let loss_ppm = u64::from(cc.snapshot().loss_ppm.min(850_000));
     let raw = pacing_wait_us
       .saturating_add(queue_tx_us)
       .saturating_add(one_way_us);
-    let penalized = raw.saturating_mul(1_000_000) / (1_000_000 - loss_ppm);
-    u64::try_from(penalized).unwrap_or(u64::MAX)
+    let den = 1_000_000 - loss_ppm;
+    raw.checked_mul(1_000_000).map_or_else(
+      || u64::try_from(u128::from(raw) * 1_000_000 / u128::from(den)).unwrap_or(u64::MAX),
+      |num| num / den,
+    )
   }
 }

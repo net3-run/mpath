@@ -16,6 +16,8 @@ use balanced::BalancedState;
 use highspeed::HighspeedState;
 use smooth::SmoothState;
 
+pub(super) const ECN_BETA_PPM: u64 = 850_000;
+
 #[derive(Clone, Debug)]
 enum AlgoState {
   Highspeed(HighspeedState),
@@ -183,6 +185,24 @@ impl Congestion {
       AlgoState::Balanced(algo) => algo.on_timeout(&mut self.core, now),
       AlgoState::Fixed => self.core.inflight = 0,
     }
+  }
+
+  /// Gentle ECN-CE multiplicative backoff (0.85x, 1-RTT cooldown) without
+  /// inflating loss counters.
+  #[inline]
+  pub fn on_ecn_ce(&mut self, now: Instant) {
+    match &mut self.algo {
+      AlgoState::Highspeed(algo) => algo.on_ecn_ce(&mut self.core, now),
+      AlgoState::Smooth(algo) => algo.on_ecn_ce(&mut self.core, now),
+      AlgoState::Balanced(algo) => algo.on_ecn_ce(&mut self.core, now),
+      AlgoState::Fixed => {}
+    }
+  }
+
+  /// Reverses spurious loss byte accounting after a late ACK confirms reordering.
+  #[inline]
+  pub fn refund_spurious_loss(&mut self, byte: u32) {
+    self.core.refund_spurious_loss(byte);
   }
 
   #[inline]
