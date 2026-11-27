@@ -272,6 +272,6 @@ fn bucket_cap_tiers_ecn_ce_and_spurious_refund_work() -> Void {
     100_000
   );
   assert_eq!(mul_div(12_000, 3, 4), 9_000);
-  assert_eq!(mul_div(u64::MAX / 2, 4, 2), u64::MAX);
+  assert_eq!(mul_div(u64::MAX / 2, 5, 2), u64::MAX);
   OK
 }

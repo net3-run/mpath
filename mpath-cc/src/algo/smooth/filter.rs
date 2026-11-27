@@ -4,7 +4,7 @@ use crate::mul_dur;
 
 pub(super) const BASE_SLOT: Duration = Duration::from_secs(60);
 const BASE_SLOT_CNT: usize = 10;
-const BASE_SLOT_TTL: Duration = Duration::from_secs(BASE_SLOT_CNT as u64 * 60);
+const BASE_SLOT_TTL: Duration = Duration::from_secs(120);
 const CURRENT_FILTER_CNT: usize = 4;
 const CUR_SAMPLE_TTL: Duration = Duration::from_secs(60);
 

@@ -1,0 +1,28 @@
+# Issue 030: 控制面安全加固、`qio` 深度复用与跨 Crate 死代码清理
+
+状态：Todo
+优先级：P1
+依赖：`026`
+
+## 审计发现与整合方案
+
+1. **`mpath-ssh` 安全加固、Rekey 与零回环 ProxyJump（P0/P1）**
+   - **现状**：`bridge_direct_tcpip` 在 `127.0.0.1:0` 开启无鉴权 TCP 监听器存在本地劫持漏洞且多 2 次拷贝；全链路未使用 `Error::Timeout`；收到服务端 `SSH_MSG_KEXINIT` 时未响应 Rekey（1 GiB/1h 断连）；`known_hosts.rs` / `auth.rs` / `config.rs` / Windows `agent.rs` 在 reactor Core 0 上做同步阻塞磁盘与锁操作；`connect_with_depth` 使用 `Pin<Box<dyn Future>>` 递归；`StdioControlChannel` 泄漏 2 条无回收 OS 线程；`config.rs` `split_kv`/`strip_comment` 处理值内 `=` 或引号内 `#` 出错；`cipher.rs` 每包调用 `getrandom` 且 `poly_key` 未 zeroize。
+   - **目标**：将 `SshTransport` 抽象为 `enum SshByteStream { Tcp(TcpStream), Direct(SshExecChannel) }` 彻底移除回环端口桥；补齐超时与 Rekey；迭代改写 `connect_with_depth`；移出 Core-0 阻塞文件 I/O 并缓存 `Resolver` 与已解析 `SshConfigRule`；修 `split_kv`/`strip_comment` 与 `Zeroizing` 密钥清理。
+
+2. **`mpath-pubip`、`mpath-doh` 与 `mpath-nat` 精简去重与状态机完善（P1/P2）**
+   - **现状**：`mpath-pubip` 与 `mpath-doh` 重复实现几乎完全一致的 Hedged EWMA Racer、`webpki-root-certs` 构建器（10× 克隆 147 份证书）、公网 IP CIDR 过滤与 `sha1`（`bencode.rs` 手写）；`PubIpService::start` 未接入生产使 `netmon.rs`（443 行）与 `mirror.rs`（360 行）成为重度死链接并把 `qio/{req,tls,dns}` 无条件编入 `bbb`/`msync`；`classify_nat` 等待 `seen_srv_li.len()` 提前退出误将 FullCone 判为 PortRestricted；`fanout_find_node` 缺失源地址去重易受 DHT 伪造投票；`dht/mirror.rs` 先全量读入响应体再截断；`RTM_DELLINK` `veth*` 误触发重探；`mpath-doh::resolve_dual` 与 `mpath-pubip` 残留 `poll_fn`；`mpath-pubip`（53/67）与 `mpath-doh`（9/12）暴露面过大。
+   - **目标**：抽取共用 Hedged EWMA Racer、TLS Root Store 单例与 CIDR 过滤；为 `mpath-pubip` 的 `dht`/`mirror`/`netmon`/`doh` 增加 feature gate 并接入或按需启用 `msync` `cli` optional 依赖；修复 `classify_nat` 等待窗口与 `fanout_find_node` 去重；用 `sha1` crate 替代手写 SHA-1；收窄对外 `pub` API。
+
+3. **`mpath-punch` 死策略清理与 $O(K^2) \to O(K)$ 改造（P1/P2）**
+   - **现状**：`ConePuncher`/`SymPuncher`/`PunchCoordinator`/`PunchBlacklist`/`PunchBackoff` 在生产代码中完全被 `mpath-boot::race` 绕过；`sym.rs`/`dual.rs`/`boot/session.rs` 用 `Vec::contains` 做 ~800 端口去重（$O(K^2)$）；`probe.rs::drive_rx` 预分配 84 个 `Box::pin(dyn Future)` 并在每包重新堆分配、`drive_tx` 串行 await 700 包；`PunchCoordinator` `backoff_of`/`blacklist` 无界增长。
+   - **目标**：评估合入或移除未使用的打洞编排层，用 `[u64; 1024]` 位图实现 $O(K)$ 端口去重，消除 `probe.rs` `Box::pin(dyn Future)` 每包分配并批量 `try_send_mmsg` 喷射。
+
+4. **跨仓库 `qio` 对齐与全工作区规范打磨（P2）**
+   - 在 `/home/winix/rs/io/qio`（确认空闲时）为 `qio/src/signal.rs` 补齐 `qio_trait::SignalKind` 导出，随后彻底移除 `bbb/Cargo.toml` 的 `qio_trait` 直接依赖；
+   - 按 `./skill/rust.md` 清理残余英文复数文件名/函数名/字段名（`known_hosts.rs`、`SyncStats`、`encode_frames` 等），将 `msync/src/json.rs` 与 `runner/mod.rs` 手写 JSON 迁移至 `sonic-rs` / `itoa` / `zmij`，清理 `mpath-ctl` 死变体，修正 `mpath-nat/Cargo.toml` 与 `mpath-core/src/lib.rs` 失真文档注释。
+
+## 正确性与性能验收
+
+- **正确性测试**：`ProxyJump` 无回环端口直通测试、SSH 1 GiB Rekey 测试、`classify_nat` FullCone/Restricted 完整等待测试、DHT 同源重放投票去重测试。
+- **工程验收**：全工作区二进制体积与编译耗时显著下降、`cargo check --workspace --examples && ./sh/clippy.sh && ./test.sh && cargo shear` 零警告通过。

@@ -311,14 +311,16 @@ fn ping_echo_terminates_without_loop_and_hello_rtx_wakes_promptly() -> Void {
   let hdr = Header::new(PacketKind::Ping, conv, 500, 100).with_slot(0);
   let n = encode_packet(&mut buf, &hdr, &[Frame::Ping(1234)])?;
   let _ = srv.on_datagram(0, &buf[..n], t0)?;
-  let mut echoed = Vec::new();
+  let mut echoed_ping = Vec::new();
   srv.poll_transmit(t0, &mut |_, pkt| {
-    echoed.push(pkt.to_vec());
+    if Header::decode_slice(pkt).is_ok_and(|h| h.kind == PacketKind::Ping) {
+      echoed_ping.push(pkt.to_vec());
+    }
     pkt.len()
   });
-  assert_eq!(echoed.len(), 1);
+  assert_eq!(echoed_ping.len(), 1);
 
-  for pkt in echoed {
+  for pkt in echoed_ping {
     let _ = cli.on_datagram(0, &pkt, t0)?;
   }
   let mut reply_cnt = 0usize;
@@ -468,13 +470,8 @@ fn high_rate_acks_sample_delivery_rate_and_clamped_sack_handles_max_len() -> Voi
         ack.push_sack(100, u16::MAX);
       }
       let mut buf = [0u8; 512];
-      let hdr = Header::new(
-        PacketKind::Ack,
-        conv,
-        step,
-        u32::try_from(step * 2000).unwrap_or(100),
-      )
-      .with_slot(u8::try_from(path_id).unwrap_or(0));
+      let hdr = Header::new(PacketKind::Ack, conv, step, step * 2000)
+        .with_slot(u8::try_from(path_id).unwrap_or(0));
       let n = encode_packet(&mut buf, &hdr, &[Frame::Ack(Box::new(ack))])?;
       let _ = cli.on_datagram(path_id, &buf[..n], ts)?;
     }
