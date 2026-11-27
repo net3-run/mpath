@@ -14,8 +14,7 @@ use bytes::Bytes;
 pub use flight::FlightRing;
 use mpath_cc::{Congestion, CongestionMode, MSS_BYTE};
 use mpath_codec::Writer;
-use mpath_link::{LinkAddr, LinkCaps};
-use pmtud::FULL_SIZE_SLACK;
+use mpath_link::{LinkAddr, LinkCaps, LinkKind};
 pub use pmtud::PmtudState;
 pub use recv::RecvBitmap;
 
@@ -327,6 +326,10 @@ pub struct LinkPath {
   /// Underlying link delivers ordered reliable frames (`LinkCaps::RELIABLE_STREAM`),
   /// so packet-level PTO/SNACK retransmissions and user-space CC throttling bypass it.
   pub reliable: bool,
+  /// Socket could not enforce Don't Fragment, so upward MTU probes are disabled.
+  pub may_fragment: bool,
+  /// Remote peer / local carrier uses IPv6 (`1452` default payload ceiling vs `1472`).
+  pub ipv6: bool,
   pub sensor: PathDelaySensor,
   /// `[0]` = `Highspeed` foreground lane, `[1]` = `Smooth` background lane.
   pub lane: [Congestion; 2],
@@ -383,6 +386,9 @@ impl LinkPath {
     now: Instant,
   ) -> Self {
     let reliable = caps.contains(LinkCaps::RELIABLE_STREAM);
+    let may_fragment = caps.contains(LinkCaps::MAY_FRAGMENT);
+    let ipv6 =
+      caps.contains(LinkCaps::IPV6) || matches!(remote.kind, LinkKind::UdpV6 | LinkKind::TcpV6);
     let mut cc = cfg.cc;
     cc.max_cwnd = cc.max_cwnd.min(cfg.max_wnd_clamped());
     let lane = if reliable {
@@ -412,6 +418,8 @@ impl LinkPath {
       mtu,
       seq: 0,
       reliable,
+      may_fragment,
+      ipv6,
       sensor: PathDelaySensor::new(),
       lane,
       // Start with a full burst so control streams never starve at t0.
@@ -551,32 +559,30 @@ impl LinkPath {
     self.flight.remove(seq)
   }
 
-  /// True when `size` is close enough to the current path budget to count as a
-  /// full-size datagram, the only datagrams an MTU blackhole can swallow.
-  #[must_use]
+  /// Records one lost Data packet on PMTUD without immediately collapsing, so
+  /// the caller evaluates [`Self::poll_blackhole`] after draining the full batch.
   #[inline]
-  pub fn is_full_size(&self, size: u16) -> bool {
-    size >= self.mtu.saturating_sub(FULL_SIZE_SLACK)
-  }
-
-  /// Applies one full-size loss event to PMTUD; `true` when the path shed to
-  /// the overlay floor ([`crate::config::MTU_MIN`]).
-  pub fn note_blackhole(&mut self, now: Instant, ceiling: u16) -> bool {
-    if !self.pmtud.on_blackhole(now, ceiling) {
-      return false;
-    }
-    self.mtu = self.pmtud.lo();
-    true
+  pub fn record_data_loss(&mut self, size: u16, sent_at: Instant, now: Instant) {
+    self.pmtud.record_data_loss(size, sent_at, now);
   }
 
   /// Clock-driven blackhole check for a path that went quiet after large
   /// datagrams started dying; `true` when the path shed to the overlay floor.
-  pub fn poll_blackhole(&mut self, now: Instant, ceiling: u16) -> bool {
-    if !self.pmtud.poll_blackhole(now, ceiling) {
+  pub fn poll_blackhole(&mut self, now: Instant) -> bool {
+    if !self.pmtud.poll_blackhole(now) {
       return false;
     }
     self.mtu = self.pmtud.lo();
     true
+  }
+
+  /// Feeds a kernel `EMSGSIZE` failure into PMTUD, syncing `mtu` if lowered.
+  pub fn note_emsgsize(&mut self, size: u16, now: Instant) -> bool {
+    let lowered = self.pmtud.on_emsgsize(size, now);
+    if lowered {
+      self.mtu = self.pmtud.lo();
+    }
+    lowered
   }
 
   /// RACK reorder window: grows with the observed reorder count so a genuinely

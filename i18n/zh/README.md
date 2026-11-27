@@ -78,7 +78,7 @@ sequenceDiagram
 
 - 完成式所有权传递：`AsyncLink<B: OwnedBuf>` 通过 `send_to(dst, buf)` 与 `recv_from(buf)` 原路归还缓冲所有权，配合 `SlabPage` 与 `LocalSlabPool` 实现稳态零堆分配，在 Linux 自动启用 `UDP_SEGMENT` 批发，在 Windows 与 macOS 无缝运行。
 - 控制面与数据面解耦：`ControlBootstrap` 与 `ControlChannel` 仅负责初始信令建联与无耦合消息分发，适配 Yggdrasil、Mycelium、Veilid、中继或直连引导。
-- 对称可插拔打洞：`PunchStrategy<B, H>` 统一封装主动端 `initiate` 与被动端 `respond`，Cone、Sym（含 EasyTier 84/25 socket 阵列与全周期 LCG 端口喷射）与 TCP 同时打开策略均合入 `mpath-punch`；`DualStackProfile` 同时并发竞争公网 IPv4、公网 IPv6、覆盖网/内网 IPv4（Tailscale / LAN）与覆盖网 IPv6 四条独立通道，首条命中即建立会话，其余通道通过 `QioMpPathAdder` 在线热聚合，覆盖网隧道自动启用 `1200 B` 安全初始 MTU 并随 PMTUD 按需上探或黑洞降档。
+- 对称可插拔打洞：`PunchStrategy<B, H>` 统一封装主动端 `initiate` 与被动端 `respond`，Cone、Sym（含 EasyTier 84/25 socket 阵列与全周期 LCG 端口喷射）与 TCP 同时打开策略均合入 `mpath-punch`；`DualStackProfile` 同时并发竞争公网 IPv4、公网 IPv6、覆盖网/内网 IPv4（Tailscale / LAN）与覆盖网 IPv6 四条独立通道，首条命中即建立会话，其余通道通过 `QioMpPathAdder` 在线热聚合；路径 MTU 采用 IPv4 `1340->1472 B` 与 IPv6/覆盖网 `1200->1452 B` 族区分探测，结合 `dont_frag_ok` 防护、`EMSGSIZE` 零 RTT 缩窄上界与混合流黑洞检测按需降档重探。
 - 异步无阻塞多路径与按流拥塞调度：每条阻塞路径由独立 TX 任务异步排空，消除慢路径队头阻塞；`StreamClass` 为高吞吐与点播流分配 `Highspeed`（延迟梯度与随机丢包解耦、trTCM 限速自适应解锁重探），为后台同步流分配 `Smooth`，并配合 ECF/BLEST 异构 RTT 调度避免公网与低延迟隧道混跑触发重排阻塞；声明 `RELIABLE_STREAM` 的 TCP 子路径跳过包级重传与二次拥塞控制。
 
 ## 网络仿真选型与内置框架

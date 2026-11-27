@@ -2,12 +2,18 @@ use std::time::Duration;
 
 use mpath_cc::CongestionConfig;
 
-/// Base datagram payload budget per path before MTU probing confirms more.
+/// Standard IPv4 initial datagram payload budget per path before DPLPMTUD probes upward.
 pub const MTU_BASE: u16 = 1340;
 /// Smallest usable datagram; below this the path is unusable.
 pub const MTU_MIN: u16 = 1200;
-/// MTU probed ceiling (`1500 - IP/UDP - header slack`).
-pub const MTU_MAX: u16 = 1452;
+/// IPv4 Ethernet UDP payload ceiling (`1500 - 20 IP - 8 UDP`).
+pub const MTU_MAX_V4: u16 = 1472;
+/// IPv6 Ethernet UDP payload ceiling (`1500 - 40 IPv6 - 8 UDP`).
+pub const MTU_MAX_V6: u16 = 1452;
+/// Default MTU probe ceiling (IPv4 standard Ethernet).
+pub const MTU_MAX: u16 = MTU_MAX_V4;
+/// Upper jumbo-frame MTU ceiling accepted when explicitly configured.
+pub const MTU_HARD_MAX: u16 = 8972;
 /// Hard session-wide send window ceiling.
 pub const WND_MAX: u64 = 64 * 1024 * 1024;
 
@@ -86,16 +92,27 @@ impl Default for MpConfig {
 }
 
 impl MpConfig {
-  /// Effective datagram payload budget of a path: the current probed MTU
-  /// clamped into the `1200..=1452` probe window.
+  /// Effective datagram payload budget clamped into [`MTU_MIN`]..=[`MTU_HARD_MAX`].
   #[must_use]
   pub const fn mtu_clamped(&self, mtu: u16) -> u16 {
     if mtu < MTU_MIN {
       MTU_MIN
-    } else if mtu > MTU_MAX {
-      MTU_MAX
+    } else if mtu > MTU_HARD_MAX {
+      MTU_HARD_MAX
     } else {
       mtu
+    }
+  }
+
+  /// Probe ceiling for a path's address family (`1472` IPv4 / `1452` IPv6 by default),
+  /// preserving explicit lower overrides and explicit jumbo ceilings above `1472`.
+  #[must_use]
+  pub const fn mtu_ceiling(&self, is_ipv6: bool) -> u16 {
+    let max = self.mtu_clamped(self.mtu_max);
+    if is_ipv6 && max <= MTU_MAX_V4 && max > MTU_MAX_V6 {
+      MTU_MAX_V6
+    } else {
+      max
     }
   }
 

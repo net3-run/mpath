@@ -96,7 +96,10 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
     const by_id = await hostRegistryLoad(),
       only = argGet('--hosts'),
       want_li = only
-        ? only.split(',').map((id) => id.trim()).filter(Boolean)
+        ? only
+            .split(',')
+            .map((id) => id.trim())
+            .filter(Boolean)
         : DEFAULT_HOST_ID_LI,
       out_li = []
     for (const id of want_li) {
@@ -177,11 +180,7 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
     }
   },
   probeHost = async (host) => {
-    const out = await hostMust(
-      host,
-      shQuote(binPath(host)) + ' probe --json',
-      PROBE_TIMEOUT_MS
-    )
+    const out = await hostMust(host, shQuote(binPath(host)) + ' probe --json', PROBE_TIMEOUT_MS)
     return jsonLastParse(out)
   },
   ipOrDash = (ip) => ip || '-',
@@ -232,12 +231,16 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
     const prof = prof_of[host.id] ?? {}
     return prof.pub_v4 || prof.pub_v6 || (await hostIpGet(host))
   },
+  // Keep ssh stdin attached to the spawned binary rather than piping the script
+  // into `| sh` (which would close the stdio MPCTL1 stream immediately).
   remoteShell = (cmd) =>
-    'printf %s ' + Buffer.from(cmd, 'utf8').toString('base64') + ' | base64 -d | sh',
+    'sh -c \'eval "$(printf %s ' +
+    Buffer.from('exec ' + cmd, 'utf8').toString('base64') +
+    ' | base64 -d)"\'',
   spawnHost = (host, cmd) => {
     const argv = host.ssh
       ? ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', host.ssh, remoteShell(cmd)]
-      : ['bash', '-c', cmd]
+      : ['bash', '-c', 'exec ' + cmd]
     return Bun.spawn(argv, { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
   },
   collectText = async (stream) => {
@@ -276,6 +279,7 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
         }
         if (buf.length) {
           dst.write(buf)
+          await dst.flush?.()
         }
       }
     } finally {
@@ -306,8 +310,7 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..'),
         CC_MODE +
         ' --no-gitignore --json' +
         (tcp_only ? ' --tcp-only' : ''),
-      server_cmd =
-        shQuote(binPath(dst_host)) + ' --server --no-gitignore --cc ' + CC_MODE
+      server_cmd = shQuote(binPath(dst_host)) + ' --server --no-gitignore --cc ' + CC_MODE
     await hostMust(
       src_host,
       'rm -rf ' +

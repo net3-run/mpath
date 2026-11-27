@@ -477,7 +477,7 @@ pub(crate) fn next_timer(session: &MpSession, now: Instant) -> Option<Instant> {
     }
     if path.state == PathState::Active
       && !path.reliable
-      && let Some(at) = path.pmtud.next_at()
+      && let Some(at) = path.pmtud.next_at(!path.may_fragment)
     {
       push!(at);
     }

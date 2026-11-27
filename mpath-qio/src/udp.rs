@@ -17,8 +17,10 @@ use qio::{
 
 use super::slab::SlabPage;
 
-/// Default MTU hint advertised for unbound/loopback UDP sockets.
-const UDP_MTU_HINT: u16 = 1472;
+/// Default MTU hint advertised for IPv4 UDP sockets (`1500 - 20 IP - 8 UDP`).
+const UDP_MTU_HINT_V4: u16 = 1472;
+/// Default MTU hint advertised for IPv6 UDP sockets (`1500 - 40 IPv6 - 8 UDP`).
+const UDP_MTU_HINT_V6: u16 = 1452;
 /// Max GSO segments packed per send; mirrors the `LinkMeta` contract.
 const GSO_MAX_SEG: u16 = 64;
 /// Best-effort `SO_SNDBUF` target (4 MiB, clamped by the OS).
@@ -64,11 +66,18 @@ impl QioUdpLink {
     if gro_ok {
       caps |= LinkCaps::GRO;
     }
+    if !sock.dont_frag_ok() {
+      caps |= LinkCaps::MAY_FRAGMENT;
+    }
     let meta = LinkMeta {
       id,
       kind: local_link.kind,
       caps,
-      mtu: UDP_MTU_HINT,
+      mtu: if local.is_ipv6() {
+        UDP_MTU_HINT_V6
+      } else {
+        UDP_MTU_HINT_V4
+      },
       gso_max_seg: if gso_ok { GSO_MAX_SEG } else { 1 },
       local: local_link,
     };

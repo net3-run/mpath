@@ -1136,15 +1136,14 @@ fn qio_rx_backpressure_drains_without_tick_stall() -> Void {
       sleep(Duration::from_millis(1)).await;
     }
     // Drain the already-buffered chunks; only the shard-channel refill path is
-    // exercised, so a 50 ms-tick ratchet shows up immediately. The pre-fix
-    // 256-chunk channel costs roughly 600 ms for this volume; the bound below
-    // stays well under it while tolerating a debug build under CPU load.
+    // exercised, so a wedged wakeup stalls until `IO_TIMEOUT` (20s). Bound with
+    // enough margin for unoptimized debug execution under parallel `nextest`.
     let start = Instant::now();
     let received = recv_single_stream(srv.handle(), total_byte).await?;
     let elapsed = start.elapsed();
     assert_eq!(received, expected);
     assert!(
-      elapsed < Duration::from_millis(500),
+      elapsed < Duration::from_millis(1500),
       "backpressure drain stalled for {elapsed:?} (50 ms tick ratchet regression)"
     );
 

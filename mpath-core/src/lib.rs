@@ -24,7 +24,9 @@ mod stream;
 pub mod wire;
 
 pub use class::StreamClass;
-pub use config::{MTU_BASE, MTU_MAX, MTU_MIN, MpConfig, WND_MAX};
+pub use config::{
+  MTU_BASE, MTU_HARD_MAX, MTU_MAX, MTU_MAX_V4, MTU_MAX_V6, MTU_MIN, MpConfig, WND_MAX,
+};
 pub use delay::PathDelaySensor;
 pub use error::{Error, Result};
 pub use stats::SessionStats;

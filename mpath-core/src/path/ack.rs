@@ -2,9 +2,10 @@ use std::time::{Duration, Instant};
 
 use mpath_cc::{AckSample, LossSample};
 
-use super::{LOST_ENTRY_TTL, LinkPath, PathState, SentPacket, pmtud::FULL_SIZE_SLACK};
+use super::{LOST_ENTRY_TTL, LinkPath, PathState, SentPacket};
 use crate::{
   class::StreamClass,
+  config::MTU_MIN,
   wire::{PacketKind, SACK_MAX, SackRange, SkipSeq, seq_ahead},
 };
 
@@ -31,8 +32,10 @@ pub struct AckBatch {
   pub smooth_at: Option<Instant>,
   /// Peer-window bytes freed by confirmed or loss-taken data packets.
   pub wnd_credit: u64,
-  /// Largest confirmed datagram size, feeding PMTUD blackhole recovery.
+  /// Largest confirmed data datagram size, feeding PMTUD blackhole recovery.
   pub max_size: u16,
+  /// Newest send instant of an acknowledged small (`<= MTU_MIN`) data datagram.
+  pub small_sent_at: Option<Instant>,
   /// Packets the ack proves lost: holes below the highest sacked seq.
   pub lost: Vec<(u32, SentPacket)>,
   /// Original seqs to retire on the receiver (cross-path repairs acked).
@@ -56,6 +59,9 @@ impl AckBatch {
     if sent.kind == PacketKind::Data {
       self.wnd_credit += u64::from(sent.size);
       self.max_size = self.max_size.max(sent.size);
+      if sent.size <= MTU_MIN && self.small_sent_at.is_none_or(|t| sent.at > t) {
+        self.small_sent_at = Some(sent.at);
+      }
     }
     if let Some(skip) = sent.retire_skip {
       self.retired.push(skip);
@@ -210,9 +216,10 @@ impl LinkPath {
       None
     } else {
       self.delivered += u64::from(batch.high_byte + batch.smooth_byte);
-      if batch.max_size >= self.mtu.saturating_sub(FULL_SIZE_SLACK) {
-        // Any full-size delivered datagram proves the path is not MTU-blackholed.
-        self.pmtud.on_progress(now);
+      if batch.max_size > 0 {
+        self
+          .pmtud
+          .on_data_ack(batch.max_size, batch.small_sent_at, now);
       }
       self.mark_local_loss_li(una, sack_li, rtx_avail, now, &mut batch);
       Some(batch)

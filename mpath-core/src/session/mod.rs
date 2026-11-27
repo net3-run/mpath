@@ -635,6 +635,25 @@ impl MpSession {
     path.lane[1].on_ecn_ce(now);
   }
 
+  /// Effective upward probe ceiling for `path` respecting address family and peer cap.
+  #[must_use]
+  pub(crate) fn path_mtu_ceiling(&self, path: &LinkPath) -> u16 {
+    self.cfg.mtu_ceiling(path.ipv6).min(self.peer_mtu())
+  }
+
+  /// Feeds a kernel `EMSGSIZE` rejection for `pkt_len` on `path_id` so PMTUD
+  /// shrinks `hi` in 0 RTT without waiting for the probe retry timer.
+  pub fn on_path_emsgsize(&mut self, path_id: usize, pkt_len: usize, now: Instant) {
+    let Some(path) = self.path_li.get_mut(path_id) else {
+      return;
+    };
+    if path.reliable || !path.state.is_live() {
+      return;
+    }
+    let failed = u16::try_from(pkt_len).unwrap_or(u16::MAX);
+    path.note_emsgsize(failed, now);
+  }
+
   /// True when `stream_id` has no remaining queued or half-fragmented messages.
   #[must_use]
   pub(crate) fn stream_queue_empty(&self, stream_id: u32) -> bool {

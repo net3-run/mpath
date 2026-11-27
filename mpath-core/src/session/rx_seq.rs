@@ -94,7 +94,6 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
     }
     applied
   });
-  let mut full_lost = false;
   if let Some(Some(mut batch)) = applied {
     session.credit_wnd(batch.wnd_credit);
     let app_limited_high = session.app_limited(StreamClass::Highspeed);
@@ -151,12 +150,13 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
       session.queue_skip(skip, now);
     }
     // Locally proven holes go straight into the reinject queue.
+    let mut data_lost = false;
     for (seq, sent) in batch.lost.drain(..) {
-      if sent.kind == PacketKind::Data {
-        full_lost |= session
-          .path_li
-          .get(acked_path_id)
-          .is_some_and(|p| p.is_full_size(sent.size));
+      if sent.kind == PacketKind::Data
+        && let Some(path) = session.path_li.get_mut(acked_path_id)
+      {
+        path.record_data_loss(sent.size, sent.at, now);
+        data_lost = true;
       }
       session.rtx_li.push_back(RtxJob {
         kind: sent.kind,
@@ -169,6 +169,9 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
         retire_orig: true,
       });
     }
+    if data_lost && let Some(path) = session.path_li.get_mut(acked_path_id) {
+      path.poll_blackhole(now);
+    }
   }
   if ack.wnd_bytes > 0 {
     session.set_peer_wnd(ack.wnd_bytes);
@@ -179,6 +182,7 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
     .is_some_and(|p| p.reliable);
   if !reliable {
     // Explicit 64-bit SNACK gap bitmap + trailing NACK list: fastest loss signal.
+    let mut nack_data_lost = false;
     for seq in ack
       .iter_gap()
       .chain(ack.nack_li.iter().take(usize::from(ack.nack_cnt)).copied())
@@ -195,10 +199,10 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
       };
       if sent.kind == PacketKind::Data {
         session.credit_wnd(u64::from(sent.size));
-        full_lost |= session
-          .path_li
-          .get(acked_path_id)
-          .is_some_and(|p| p.is_full_size(sent.size));
+        if let Some(path) = session.path_li.get_mut(acked_path_id) {
+          path.record_data_loss(sent.size, sent.at, now);
+          nack_data_lost = true;
+        }
       }
       session.rtx_li.push_back(RtxJob {
         kind: sent.kind,
@@ -211,14 +215,8 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
         retire_orig: true,
       });
     }
-  }
-  if full_lost {
-    let ceiling = session
-      .cfg
-      .mtu_clamped(session.cfg.mtu_max)
-      .min(session.peer_mtu());
-    if let Some(path) = session.path_li.get_mut(acked_path_id) {
-      path.note_blackhole(now, ceiling);
+    if nack_data_lost && let Some(path) = session.path_li.get_mut(acked_path_id) {
+      path.poll_blackhole(now);
     }
   }
 }

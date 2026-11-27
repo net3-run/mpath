@@ -4,11 +4,12 @@ use std::{
 };
 
 use bytes::Bytes;
-use mpath_link::{LinkAddr, LinkCaps};
+use mpath_link::{LinkAddr, LinkCaps, LinkKind};
 
 use super::MpSession;
 use crate::{
   class::StreamClass,
+  config::MTU_MIN,
   error::{Error, Result},
   path::LinkPath,
   stream::{Chunk, Stream},
@@ -75,10 +76,23 @@ impl MpSession {
       return Err(Error::NoPath);
     }
     let slot = self.path_li.len().min(254) as u8;
-    let mtu = if mtu_hint > 0 {
-      self.cfg.mtu_clamped(self.cfg.mtu_base.min(mtu_hint))
+    let is_ipv6 =
+      caps.contains(LinkCaps::IPV6) || matches!(remote.kind, LinkKind::UdpV6 | LinkKind::TcpV6);
+    let ceiling = self.cfg.mtu_ceiling(is_ipv6);
+    let mtu = if caps.contains(LinkCaps::RELIABLE_STREAM) {
+      if mtu_hint > 0 {
+        self.cfg.mtu_clamped(mtu_hint).min(ceiling)
+      } else {
+        ceiling
+      }
     } else {
-      self.cfg.mtu_clamped(self.cfg.mtu_base)
+      let family_base = if is_ipv6 { MTU_MIN } else { self.cfg.mtu_base };
+      let base = self.cfg.mtu_clamped(family_base).min(ceiling);
+      if mtu_hint > 0 {
+        self.cfg.mtu_clamped(base.min(mtu_hint))
+      } else {
+        base
+      }
     };
     self.register_peer_addr(remote);
     let mut path = LinkPath::new(link_idx, remote, slot, mtu, caps, &self.cfg, now);

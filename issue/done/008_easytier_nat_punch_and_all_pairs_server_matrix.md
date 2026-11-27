@@ -1,6 +1,6 @@
 # 008 移植 EasyTier 打洞策略与 `~/.config/action` 全服务器两两实测矩阵
 
-状态：In Progress（代码与四通道公网+覆盖网并发打洞已完成；待运行 `~/.config/action/host.js` 实机矩阵收集数据）
+状态：Done（已合入 `b2aaf74` 与 `natMatrix.js` 优化，完成 5 节点 20 组有向实测与前后置清场校验）
 
 ## 已完成部分
 
@@ -38,3 +38,10 @@
   3. 新增 `msync probe --json` 与受控 `msync --client-stdio` 入口，使 `msync/bench/natMatrix.js` 可在 `local,c1,c2,n1,sea` 间通过 SSH stdio 管道桥接控制面 `MPCTL1`，实测 **点对点 UDP 四通道打洞与 `--tcp-only` / TCP 同时打开回退** 的真实端到端 20 组有向矩阵（`local` 使用 `/var/tmp/msync-bench-nat` 规避 `/tmp` 配额；`m2`/`6t`/`winyx`/`warm` 因交互式 Tailscale 登录/超时/Windows 在无值守矩阵中记录原因跳过）。
 - **强制固化清理逻辑到 SSH 执行框架**：每次测试开始前与结束（含异常超时）均无条件清理远端临时文件与残余测试进程，并二次校验 `CLEAN_OK`。
 - 输出详尽的**节点 NAT 类型画像 + 两两打洞成功率矩阵表**（UDP 打洞 / TCP 回退 / 端口与耗时）。
+
+## 5 节点画像与 20 组有向实测矩阵
+
+- **节点 NAT 画像**：`local` v4=`PortRestricted` / v6=`OpenInternet`；`c1` v4=`PortRestricted` / v6=`OpenInternet`；`c2` v4=`PortRestricted` / v6=`OpenInternet`；`n1` v4=`FullCone` / v6=`OpenInternet`；`sea` v4=`FullCone` / v6=`OpenInternet`。
+- **20 组有向两两打洞结果**（全数前后置 `CLEAN_OK`）：
+  - UDP 4 端口并发打洞：**`20/20 (100%)`**，耗时 `2,272–7,042 ms`（含双方 `PortRestricted` 的 `c1<->c2`）。
+  - TCP 同时打开回退：**`16/20 (80%)`**，耗时 `743–10,122 ms`（仅 `local<->c1` 与 `local<->c2` 因住宅宽带运营商 NAT 丢弃公网入向 SYN 未通）。

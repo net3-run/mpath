@@ -55,7 +55,7 @@ pub(crate) fn collect_pto(session: &mut MpSession, now: Instant) {
       pto_smooth,
       &mut victim_li,
     );
-    let mut full_lost = false;
+    let mut data_lost = false;
     for &victim in &victim_li[..cnt] {
       if session.rtx_li.len() >= RTX_CAP {
         break;
@@ -69,10 +69,10 @@ pub(crate) fn collect_pto(session: &mut MpSession, now: Instant) {
       };
       if sent.kind == PacketKind::Data {
         session.credit_wnd(u64::from(sent.size));
-        full_lost |= session
-          .path_li
-          .get(path_id)
-          .is_some_and(|p| p.is_full_size(sent.size));
+        if let Some(path) = session.path_li.get_mut(path_id) {
+          path.record_data_loss(sent.size, sent.at, now);
+          data_lost = true;
+        }
       }
       session.rtx_li.push_back(RtxJob {
         kind: sent.kind,
@@ -85,14 +85,8 @@ pub(crate) fn collect_pto(session: &mut MpSession, now: Instant) {
         retire_orig: true,
       });
     }
-    if full_lost {
-      let ceiling = session
-        .cfg
-        .mtu_clamped(session.cfg.mtu_max)
-        .min(session.peer_mtu());
-      if let Some(path) = session.path_li.get_mut(path_id) {
-        path.note_blackhole(now, ceiling);
-      }
+    if data_lost && let Some(path) = session.path_li.get_mut(path_id) {
+      path.poll_blackhole(now);
     }
     if cnt > 0 {
       let other_live = session.has_other_live_path(path_id);
@@ -292,22 +286,25 @@ pub(crate) fn flush_rtx<S: TxSink>(
         let peer_mtu = usize::from(session.peer_mtu());
         let need_u64 = u64::try_from(need).unwrap_or(u64::MAX);
         let mut fits_any = false;
+        let mut has_fitting_fresh = false;
         let mut best_smaller_unblocked = 0usize;
-        for i in 0..session.path_li.len() {
-          let p = &session.path_li[i];
+        for (i, p) in session.path_li.iter().enumerate() {
           if !p.state.is_live() {
             continue;
           }
           let wire_mtu = usize::from(p.mtu).min(peer_mtu);
           if wire_mtu >= need {
             fits_any = true;
+            if !p.is_stale(job.class, now) {
+              has_fitting_fresh = true;
+            }
           } else if wire_mtu > HEADER_LEN + 1 + DATA_HEAD_LEN
             && rtx_tier(session, i, job.class, need_u64, esc, now, budget) != RtxTier::Blocked
           {
             best_smaller_unblocked = best_smaller_unblocked.max(wire_mtu);
           }
         }
-        if best_smaller_unblocked > 0 {
+        if best_smaller_unblocked > 0 && !has_fitting_fresh {
           split_target = Some((pos, best_smaller_unblocked));
         } else if !fits_any {
           let max_live = session

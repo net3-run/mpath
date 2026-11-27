@@ -337,53 +337,46 @@ fn flush_activate<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: I
 }
 
 /// One padded `PathProbe` climb step per active UDP path, driven by the per-path
-/// PMTUD binary search.
+/// DPLPMTUD state machine.
 fn flush_probe<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Instant) {
   if !session.is_active() {
     return;
   }
-  let ceiling = session
-    .cfg
-    .mtu_clamped(session.cfg.mtu_max)
-    .min(session.peer_mtu());
+  let peer_mtu = session.peer_mtu();
   // tag + token + pad_len = 11 bytes on top of the fixed header.
   let head = HEADER_LEN + 11;
   for path_id in 0..session.path_li.len() {
     if txo.blocked() {
       return;
     }
-    // A blackholed path eventually goes quiet, so the fallback is also checked
-    // on the clock rather than only when another large loss is reported.
-    if let Some(path) = session.path_li.get_mut(path_id)
-      && path.state == PathState::Active
-      && !path.reliable
-    {
-      path.poll_blackhole(now, ceiling);
-    }
-    let target = match session.path_li.get_mut(path_id) {
-      Some(path) if path.state == PathState::Active && !path.reliable => {
-        path.pmtud.poll(now, ceiling)
+    let target = {
+      let cfg = &session.cfg;
+      let Some(path) = session.path_li.get_mut(path_id) else {
+        continue;
+      };
+      if path.state != PathState::Active || path.reliable {
+        continue;
       }
-      _ => None,
+      path.poll_blackhole(now);
+      if path.may_fragment {
+        None
+      } else {
+        let ceiling = cfg.mtu_ceiling(path.ipv6).min(peer_mtu);
+        let srtt = path.sensor.srtt();
+        path.pmtud.poll(now, ceiling, srtt)
+      }
     };
     let Some(size) = target else {
       continue;
     };
     // A target below the probe frame cannot prove anything about the path.
     if usize::from(size) <= head {
-      if let Some(path) = session.path_li.get_mut(path_id) {
-        path.pmtud.abort();
-      }
+      session.path_li[path_id].pmtud.abort();
       continue;
     }
-    let token = match fresh_token() {
-      Ok(token) => token,
-      Err(_) => {
-        if let Some(path) = session.path_li.get_mut(path_id) {
-          path.pmtud.abort();
-        }
-        continue;
-      }
+    let Ok(token) = fresh_token() else {
+      session.path_li[path_id].pmtud.abort();
+      continue;
     };
     let pad = usize::from(size) - head;
     let frame_li = [Frame::PathProbe(PathProbe {
@@ -391,15 +384,11 @@ fn flush_probe<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Inst
       pad_len: u16::try_from(pad).unwrap_or(u16::MAX),
     })];
     if !session.send_control_packet(path_id, PacketKind::PathProbe, &frame_li, now, Some(txo)) {
-      if let Some(path) = session.path_li.get_mut(path_id) {
-        // Backpressure must not spend a probe attempt.
-        path.pmtud.abort();
-      }
+      // Backpressure must not spend a probe attempt.
+      session.path_li[path_id].pmtud.abort();
       return;
     }
-    if let Some(path) = session.path_li.get_mut(path_id) {
-      path.pmtud.on_sent(size, token, now);
-    }
+    session.path_li[path_id].pmtud.on_sent(size, token, now);
   }
 }
 

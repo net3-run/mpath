@@ -106,7 +106,7 @@ fn caps_bitflags_semantics() -> Void {
   assert_eq!(format!("{caps:?}"), "LinkCaps(BATCH_SEND|GSO|ECN)");
   assert_eq!(
     format!("{:?}", LinkCaps::from_bits_retain(0xffff)),
-    "LinkCaps(BATCH_SEND|BATCH_RECV|GSO|ECN|IPV6|LOCAL_ONLY|RELIABLE_STREAM|MULTIPLEX_RELAY|GRO|0xfe00)"
+    "LinkCaps(BATCH_SEND|BATCH_RECV|GSO|ECN|IPV6|LOCAL_ONLY|RELIABLE_STREAM|MULTIPLEX_RELAY|GRO|MAY_FRAGMENT|0xfc00)"
   );
   let tcp = LinkAddr::from_tcp_addr("127.0.0.1:4040".parse()?);
   assert_eq!(tcp.kind, LinkKind::TcpV4);

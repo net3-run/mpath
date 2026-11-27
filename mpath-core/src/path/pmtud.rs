@@ -2,20 +2,30 @@ use std::time::{Duration, Instant};
 
 use crate::config::MTU_MIN;
 
-/// Spacing between retries of one probe size.
-const PROBE_RETRY: Duration = Duration::from_millis(500);
+/// Default spacing between retries before an RTT sample is available.
+const PROBE_RETRY_DEFAULT: Duration = Duration::from_millis(500);
+/// Lower and upper bounds on RTT-adaptive probe retries (`3 * srtt`).
+const PROBE_RETRY_MIN: Duration = Duration::from_millis(100);
+const PROBE_RETRY_MAX: Duration = Duration::from_millis(1000);
 /// Attempts per probe size before it is marked unusable.
-const PROBE_TRY_MAX: u8 = 3;
-/// Settle time after a blackhole fallback before probing upward again.
-const BLACKHOLE_RETRY: Duration = Duration::from_secs(2);
-/// Span without a single delivered data datagram before a path is treated as
-/// blackholed. Policer and random loss always let some datagrams through inside
-/// this window, so only a real MTU cliff sheds the path.
+const PROBE_TRY_MAX: u8 = 2;
+/// Minimum search granularity; avoids wasting RTTs climbing by tiny increments.
+const MIN_STEP: u16 = 16;
+/// Common link MTU plateaus tested before binary bisecting (`IPv6/tunnel`, `WireGuard/IPsec`, `min IPv6`).
+const PLATEAU_LI: [u16; 3] = [1452, 1380, 1280];
+/// Consecutive large-only data losses (with small traffic succeeding) required for fast blackhole trigger.
+const BLACKHOLE_LOSS_THRESH: u8 = 3;
+/// Fallback span without any large-datagram progress before blackhole shedding fires on the clock.
 const BLACKHOLE_SPAN: Duration = Duration::from_secs(2);
+/// Escalating settle intervals after a blackhole fallback before probing upward again.
+const BLACKHOLE_RETRY_LI: [Duration; 4] = [
+  Duration::from_secs(3),
+  Duration::from_secs(8),
+  Duration::from_secs(15),
+  Duration::from_secs(30),
+];
 /// Idle re-check interval once the climb settled below the ceiling.
 const RECHECK_SPAN: Duration = Duration::from_secs(15);
-/// Datagram-size tolerance when deciding a packet counts as full size.
-pub(crate) const FULL_SIZE_SLACK: u16 = 64;
 
 /// `now + span`, saturating instead of panicking on an absurd span.
 #[inline]
@@ -23,15 +33,14 @@ fn after(now: Instant, span: Duration) -> Instant {
   now.checked_add(span).unwrap_or(now)
 }
 
-/// Per-path path-MTU discovery state.
+/// Per-path RFC 8899 DPLPMTUD state machine.
 ///
-/// The climb is a binary search between the largest verified datagram
-/// [`Self::lo`] and the smallest rejected one [`Self::hi`]: the first probe
-/// jumps straight to the ceiling (one round trip on a clean link), and every
-/// rejection halves the remaining window. A blackhole (full-size losses with no
-/// data delivery at all for two seconds) resets the search from [`MTU_MIN`], so
-/// an overlay link that shrank from a physical 1452 to a 1280 tunnel keeps
-/// carrying traffic at 1200 and still re-learns any later growth.
+/// The climb searches between confirmed `lo` and smallest failed `hi`:
+/// the first probe jumps directly to the family/config ceiling (1 RTT on clean
+/// Ethernet), failed probes walk [`PLATEAU_LI`] before bisecting down to
+/// [`MIN_STEP`], and local `EMSGSIZE` notifications collapse `hi` in 0 RTT.
+/// Blackhole detection tracks large (`> MTU_MIN`) vs small (`<= MTU_MIN`) data
+/// packets separately so general congestion never mimics an MTU cliff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PmtudState {
   /// Largest datagram size confirmed delivered.
@@ -43,11 +52,21 @@ pub struct PmtudState {
   /// Token of that probe; a stale ack never confirms a newer size.
   token: u64,
   sent_at: Option<Instant>,
+  /// RTT-adaptive timeout active for the in-flight probe.
+  retry_span: Duration,
   try_cnt: u8,
-  /// When the current full-size loss streak began.
+  /// When the current large-only loss streak began.
   blackhole_since: Option<Instant>,
-  /// Last instant any data datagram was delivered on this path.
-  last_delivery: Instant,
+  /// Last instant any data datagram larger than `MTU_MIN` was ACKed.
+  last_large_ack: Instant,
+  /// Last instant a small (`<= MTU_MIN`) data datagram was ACKed without any large ACK.
+  last_small_ack: Option<Instant>,
+  /// Count of large data losses accumulated since `blackhole_since`.
+  large_loss_cnt: u8,
+  /// Escalating backoff exponent for repeated blackholes on a stubborn cliff.
+  blackhole_backoff: u8,
+  /// Instant when the current `lo` took effect; ignores packets sent earlier.
+  lo_since: Instant,
   ready_at: Option<Instant>,
   recheck_at: Option<Instant>,
 }
@@ -62,9 +81,14 @@ impl PmtudState {
       probe_size: 0,
       token: 0,
       sent_at: None,
+      retry_span: PROBE_RETRY_DEFAULT,
       try_cnt: 0,
       blackhole_since: None,
-      last_delivery: now,
+      last_large_ack: now,
+      last_small_ack: None,
+      large_loss_cnt: 0,
+      blackhole_backoff: 0,
+      lo_since: now,
       ready_at: None,
       recheck_at: None,
     }
@@ -76,22 +100,59 @@ impl PmtudState {
     self.lo
   }
 
+  /// RTT-adaptive probe timeout: `clamp(3 * srtt, 100ms..=1000ms)` (or `500ms` before first RTT).
+  #[inline]
+  fn probe_retry(srtt: Duration) -> Duration {
+    if srtt.is_zero() {
+      PROBE_RETRY_DEFAULT
+    } else {
+      srtt
+        .saturating_mul(3)
+        .clamp(PROBE_RETRY_MIN, PROBE_RETRY_MAX)
+    }
+  }
+
+  /// Selects the next upward probe size strictly above `self.lo + MIN_STEP - 1`
+  /// and strictly below `self.hi`, walking common plateaus before bisecting.
+  #[must_use]
+  fn next_probe_size(&self, ceiling: u16) -> Option<u16> {
+    if self.lo >= ceiling {
+      return None;
+    }
+    if self.hi == u16::MAX {
+      return (ceiling.saturating_sub(self.lo) >= MIN_STEP).then_some(ceiling);
+    }
+    let hi = self.hi.min(ceiling.saturating_add(1));
+    if hi.saturating_sub(self.lo) < MIN_STEP {
+      return None;
+    }
+    for &plateau in &PLATEAU_LI {
+      if plateau <= ceiling && plateau < self.hi && plateau >= self.lo.saturating_add(MIN_STEP) {
+        return Some(plateau);
+      }
+    }
+    let mid = self.lo.saturating_add(hi.saturating_sub(self.lo) / 2);
+    (mid > self.lo && mid < self.hi && mid <= ceiling).then_some(mid)
+  }
+
   /// Next probe size the caller should emit now, if any.
   #[must_use]
-  pub fn poll(&mut self, now: Instant, ceiling: u16) -> Option<u16> {
+  pub fn poll(&mut self, now: Instant, ceiling: u16, srtt: Duration) -> Option<u16> {
+    let retry = Self::probe_retry(srtt);
     if self.probe_size != 0 {
-      let retry_at = after(self.sent_at.unwrap_or(now), PROBE_RETRY);
+      let retry_at = after(self.sent_at.unwrap_or(now), self.retry_span);
       if now < retry_at {
         return None;
       }
       self.try_cnt = self.try_cnt.saturating_add(1);
       if self.try_cnt < PROBE_TRY_MAX {
+        self.retry_span = retry;
         return Some(self.probe_size);
       }
       let failed = self.probe_size;
       self.reset_probe();
       self.hi = self.hi.min(failed);
-      self.ready_at = Some(after(now, PROBE_RETRY));
+      self.ready_at = Some(now);
     }
     if let Some(at) = self.recheck_at
       && now >= at
@@ -108,16 +169,12 @@ impl PmtudState {
     if self.ready_at.is_some_and(|at| now < at) {
       return None;
     }
-    let next = if self.hi == u16::MAX {
-      ceiling
-    } else {
-      self.lo.saturating_add(self.hi.saturating_sub(self.lo) / 2)
-    };
-    if next <= self.lo {
+    let Some(next) = self.next_probe_size(ceiling) else {
       self.settle(now, ceiling);
       return None;
-    }
+    };
     self.probe_size = next;
+    self.retry_span = retry;
     Some(next)
   }
 
@@ -143,72 +200,148 @@ impl PmtudState {
     let prev = self.lo;
     self.reset_probe();
     self.lo = self.lo.max(size);
-    self.on_progress(now);
+    if self.lo > prev {
+      self.lo_since = now;
+    }
+    self.last_large_ack = now;
+    self.reset_blackhole();
+    self.blackhole_backoff = 0;
     self.ready_at = Some(now);
     self.recheck_at = None;
     (self.lo > prev).then_some(self.lo)
   }
 
-  /// Clears the blackhole streak after any data datagram was delivered.
-  #[inline]
-  pub fn on_progress(&mut self, now: Instant) {
-    self.last_delivery = now;
-    self.blackhole_since = None;
-  }
-
-  /// Records one full-size loss event and evaluates the blackhole streak.
-  pub fn on_blackhole(&mut self, now: Instant, ceiling: u16) -> bool {
-    if self.lo <= MTU_MIN {
-      // Already at the overlay floor: nothing larger can be in flight.
-      self.blackhole_since = None;
+  /// Applies a synchronous/local `EMSGSIZE` rejection to shrink `hi` in 0 RTT;
+  /// returns `true` if `lo` itself had to drop below `failed_size`.
+  pub fn on_emsgsize(&mut self, failed_size: u16, now: Instant) -> bool {
+    if failed_size <= MTU_MIN {
       return false;
     }
-    match self.blackhole_since {
-      None => self.blackhole_since = Some(now),
-      Some(since) if self.last_delivery >= since => {
-        // Something still gets through, so this is random or policer loss.
-        self.blackhole_since = Some(now);
-      }
-      Some(_) => {}
+    let tightened = failed_size < self.hi;
+    if tightened {
+      self.hi = failed_size;
+      self.recheck_at = None;
+      self.ready_at = Some(now);
     }
-    self.poll_blackhole(now, ceiling)
+    if self.probe_size >= failed_size {
+      self.reset_probe();
+      self.ready_at = Some(now);
+    }
+    if self.lo >= failed_size {
+      self.lo = MTU_MIN;
+      self.lo_since = now;
+      self.reset_blackhole();
+      self.recheck_at = None;
+      self.ready_at = Some(now);
+      return true;
+    }
+    false
   }
 
-  /// Time-driven half of the blackhole check.
-  ///
-  /// A real MTU cliff silences the path (every large datagram is dropped), so
-  /// the fallback must fire on the clock even when no further loss events are
-  /// reported. A blackhole at the verified size proves the link changed, not
-  /// that this exact size is permanently unusable, so a fallback from the
-  /// ceiling reopens the whole window and retries the ceiling first.
-  pub fn poll_blackhole(&mut self, now: Instant, _ceiling: u16) -> bool {
+  /// Updates large vs small data confirmation tracking for blackhole disambiguation.
+  #[inline]
+  pub fn on_data_ack(&mut self, max_size: u16, small_sent_at: Option<Instant>, now: Instant) {
+    if max_size > MTU_MIN {
+      self.last_large_ack = now;
+      self.reset_blackhole();
+      self.blackhole_backoff = 0;
+    } else if let Some(sent_at) = small_sent_at
+      && sent_at >= self.lo_since
+    {
+      self.last_small_ack = Some(now);
+    }
+  }
+
+  /// Records one lost Data packet without immediately triggering blackhole
+  /// collapse, so a same-batch small-packet loss cancels false suspicion first.
+  pub fn record_data_loss(&mut self, size: u16, sent_at: Instant, now: Instant) {
+    if self.lo <= MTU_MIN || sent_at < self.lo_since {
+      return;
+    }
+    if size <= MTU_MIN {
+      self.reset_blackhole();
+      return;
+    }
+    match self.blackhole_since {
+      None => {
+        self.blackhole_since = Some(now);
+        self.large_loss_cnt = 1;
+      }
+      Some(since) if self.last_large_ack >= since => {
+        // Large datagrams still get through, so this was transient loss.
+        self.blackhole_since = Some(now);
+        self.large_loss_cnt = 1;
+      }
+      Some(_) => {
+        self.large_loss_cnt = self.large_loss_cnt.saturating_add(1);
+      }
+    }
+  }
+
+  /// Evaluates both the fast mixed-traffic trigger (`>= 3` large losses while
+  /// small packets are still ACKed) and the 2s clock-driven bulk-traffic fallback.
+  pub fn poll_blackhole(&mut self, now: Instant) -> bool {
     if self.lo <= MTU_MIN {
-      self.blackhole_since = None;
+      self.reset_blackhole();
       return false;
     }
     let Some(since) = self.blackhole_since else {
       return false;
     };
-    if self.last_delivery >= since || now.saturating_duration_since(since) < BLACKHOLE_SPAN {
+    if self.last_large_ack >= since {
+      self.reset_blackhole();
       return false;
     }
-    self.blackhole_since = None;
+    let mixed_proven = self.large_loss_cnt >= BLACKHOLE_LOSS_THRESH
+      && self.last_small_ack.is_some_and(|t| {
+        t >= since
+          || (t > self.last_large_ack && now.saturating_duration_since(t) <= BLACKHOLE_SPAN)
+      });
+    let timed_out = now.saturating_duration_since(since) >= BLACKHOLE_SPAN;
+    if !mixed_proven && !timed_out {
+      return false;
+    }
+    let failed_lo = self.lo;
+    self.reset_blackhole();
     self.reset_probe();
-    self.hi = u16::MAX;
+    self.hi = self.hi.min(failed_lo);
     self.lo = MTU_MIN;
-    self.ready_at = Some(after(now, BLACKHOLE_RETRY));
+    self.lo_since = now;
+    let idx = usize::from(self.blackhole_backoff).min(BLACKHOLE_RETRY_LI.len() - 1);
+    self.blackhole_backoff = self.blackhole_backoff.saturating_add(1);
+    self.ready_at = Some(after(now, BLACKHOLE_RETRY_LI[idx]));
     self.recheck_at = None;
     true
   }
 
   /// Next instant this state wants a wake-up, or `None` when settled.
   #[must_use]
-  pub fn next_at(&self) -> Option<Instant> {
-    if self.probe_size != 0 {
-      self.sent_at.map(|at| after(at, PROBE_RETRY))
+  pub fn next_at(&self, allow_probe: bool) -> Option<Instant> {
+    let probe_at = if allow_probe {
+      if self.probe_size != 0 {
+        self.sent_at.map(|at| after(at, self.retry_span))
+      } else {
+        self.ready_at.or(self.recheck_at)
+      }
     } else {
-      self.ready_at.or(self.recheck_at)
+      None
+    };
+    let bh_at = (self.lo > MTU_MIN)
+      .then_some(self.blackhole_since)
+      .flatten()
+      .map(|since| after(since, BLACKHOLE_SPAN));
+    match (probe_at, bh_at) {
+      (Some(a), Some(b)) => Some(a.min(b)),
+      (Some(a), None) | (None, Some(a)) => Some(a),
+      (None, None) => None,
     }
+  }
+
+  #[inline]
+  fn reset_blackhole(&mut self) {
+    self.blackhole_since = None;
+    self.last_small_ack = None;
+    self.large_loss_cnt = 0;
   }
 
   #[inline]

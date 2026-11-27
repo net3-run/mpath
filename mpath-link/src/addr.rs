@@ -91,9 +91,11 @@ impl LinkCaps {
   pub const MULTIPLEX_RELAY: Self = Self(1 << 7);
   /// Kernel UDP Generic Receive Offload (`UDP_GRO`) enabled on socket.
   pub const GRO: Self = Self(1 << 8);
+  /// Socket could not enforce Don't Fragment; MTU upward probing should be skipped.
+  pub const MAY_FRAGMENT: Self = Self(1 << 9);
 
   /// Mask of all named flags; `Debug` renders the rest as hex.
-  const KNOWN_MASK: u16 = (1 << 9) - 1;
+  const KNOWN_MASK: u16 = (1 << 10) - 1;
 
   #[must_use]
   pub const fn bits(self) -> u16 {
@@ -120,7 +122,7 @@ impl LinkCaps {
   }
 }
 
-const CAP_NAMES: [(LinkCaps, &str); 9] = [
+const CAP_NAMES: [(LinkCaps, &str); 10] = [
   (LinkCaps::BATCH_SEND, "BATCH_SEND"),
   (LinkCaps::BATCH_RECV, "BATCH_RECV"),
   (LinkCaps::GSO, "GSO"),
@@ -130,6 +132,7 @@ const CAP_NAMES: [(LinkCaps, &str); 9] = [
   (LinkCaps::RELIABLE_STREAM, "RELIABLE_STREAM"),
   (LinkCaps::MULTIPLEX_RELAY, "MULTIPLEX_RELAY"),
   (LinkCaps::GRO, "GRO"),
+  (LinkCaps::MAY_FRAGMENT, "MAY_FRAGMENT"),
 ];
 
 impl Debug for LinkCaps {

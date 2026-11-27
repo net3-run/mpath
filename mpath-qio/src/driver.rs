@@ -15,12 +15,14 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use ihash::HashMap;
 #[cfg(unix)]
-use libc::EBADF;
+use libc::{EBADF, EMSGSIZE};
 use mpath_core::{
   Chunk, Error, MpSession, Role, SessionState, SessionStats, TxSink,
   wire::{CloseReason, Header, PacketKind},
 };
-use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkKind, RxMeta};
+use mpath_link::{
+  AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkKind, Result as LinkResult, RxMeta,
+};
 use mpath_punch::{PunchedPath, select2};
 use qio::{
   chan::{OneshotTx, TryRecvErr, TrySendErr},
@@ -43,6 +45,10 @@ const SPIN_FLOOR: Duration = Duration::from_micros(150);
 const BURST_ROUND_MAX: u16 = 4;
 /// Pages preallocated per reactor `LocalSlabPool`.
 pub(super) const SLAB_PREALLOC: usize = 64;
+/// Payload buffer cap for `UDP_GRO` batched socket receives (64 KiB).
+const GRO_RX_CAP: usize = 65_536;
+#[cfg(windows)]
+const WSAEMSGSIZE: i32 = 10040;
 /// Contiguous arena chunk capacity for zero-copy inbound `PacketKind::Data` slicing.
 pub(super) const RX_ARENA_CAP: usize = 256 * 1024;
 /// Max non-blocking UDP datagrams drained per RX completion wakeup.
@@ -127,6 +133,29 @@ fn is_fatal_rx_err(err: &LinkError) -> bool {
   }
 }
 
+#[inline]
+fn is_emsgsize_err(err: &LinkError) -> bool {
+  match err {
+    LinkError::MsgTooLarge { .. } => true,
+    LinkError::Io(io_err) => {
+      #[cfg(unix)]
+      {
+        io_err.raw_os_error() == Some(EMSGSIZE)
+      }
+      #[cfg(windows)]
+      {
+        io_err.raw_os_error() == Some(WSAEMSGSIZE)
+      }
+      #[cfg(not(any(unix, windows)))]
+      {
+        let _ = io_err;
+        false
+      }
+    }
+    _ => false,
+  }
+}
+
 fn is_fatal_tx_err(err: &LinkError) -> bool {
   matches!(
     err,
@@ -134,7 +163,6 @@ fn is_fatal_tx_err(err: &LinkError) -> bool {
       | LinkError::Unsupported
       | LinkError::Addr
       | LinkError::SegLen
-      | LinkError::MsgTooLarge { .. }
       | LinkError::Config
   )
 }
@@ -563,10 +591,28 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
     }
   }
 
+  /// Handles one TX outcome: feeds `EMSGSIZE` back into PMTUD in 0 RTT and
+  /// returns `true` when the error is permanently fatal for this link.
+  fn handle_tx_outcome(&self, path_id: usize, pkt_len: usize, res: &LinkResult<usize>) -> bool {
+    let Err(err) = res else {
+      return false;
+    };
+    if is_emsgsize_err(err) {
+      self
+        .session
+        .borrow_mut()
+        .on_path_emsgsize(path_id, pkt_len, Instant::now());
+      self.local_notify.notify_one();
+      return false;
+    }
+    is_fatal_tx_err(err)
+  }
+
   /// Drains whatever `(link, remote)` accepts without awaiting, using GSO
   /// batches, `sendmmsg`, and synchronous non-blocking `sendto` in that order.
   fn flush_path_queue_now(
     &self,
+    path_id: usize,
     link: &L,
     remote: LinkAddr,
     queue: &mut VecDeque<SlabPage>,
@@ -581,15 +627,14 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
       let Some(page) = queue.front() else {
         return TxProgress::Drained;
       };
+      let pkt_len = page.len();
       let Some(res) = link.try_send_to(&remote, page.as_slice()) else {
         return TxProgress::Blocked;
       };
       if let Some(page) = queue.pop_front() {
         self.pool.put(page);
       }
-      if let Err(ref err) = res
-        && is_fatal_tx_err(err)
-      {
+      if self.handle_tx_outcome(path_id, pkt_len, &res) {
         return TxProgress::Fatal;
       }
     }
@@ -598,9 +643,15 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
   /// Drains `queue` over `(link, remote)` without blocking while possible and
   /// only awaits `send_to` for the head page that the kernel could not take,
   /// recycling every page.
-  async fn flush_path_queue(&self, link: &L, remote: LinkAddr, queue: &mut VecDeque<SlabPage>) {
+  async fn flush_path_queue(
+    &self,
+    path_id: usize,
+    link: &L,
+    remote: LinkAddr,
+    queue: &mut VecDeque<SlabPage>,
+  ) {
     loop {
-      match self.flush_path_queue_now(link, remote, queue) {
+      match self.flush_path_queue_now(path_id, link, remote, queue) {
         TxProgress::Drained => return,
         TxProgress::Fatal => {
           queue.clear();
@@ -611,11 +662,10 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
       let Some(page) = queue.pop_front() else {
         return;
       };
+      let pkt_len = page.len();
       let (res, returned) = link.send_to(&remote, page).await;
       self.pool.put(returned);
-      if let Err(ref err) = res
-        && is_fatal_tx_err(err)
-      {
+      if self.handle_tx_outcome(path_id, pkt_len, &res) {
         queue.clear();
         return;
       }
@@ -666,7 +716,7 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
         }
         let progress = {
           let mut bucket_li = self.tx_bucket_li.borrow_mut();
-          self.flush_path_queue_now(link.as_ref(), remote, &mut bucket_li[path_id])
+          self.flush_path_queue_now(path_id, link.as_ref(), remote, &mut bucket_li[path_id])
         };
         match progress {
           TxProgress::Drained => {}
@@ -705,7 +755,7 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
         }
         let stopped = {
           let wait = core.stop.aborted();
-          let mut fut = pin!(core.flush_path_queue(link.as_ref(), remote, &mut queue));
+          let mut fut = pin!(core.flush_path_queue(path_id, link.as_ref(), remote, &mut queue));
           OrStop {
             wait,
             fut: fut.as_mut(),
@@ -874,11 +924,17 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       return;
     };
     let use_gro = link.meta().caps.contains(LinkCaps::GRO);
+    let rx_mtu_cap = usize::from(link.meta().mtu).saturating_add(64);
     let alloc_rx_page = || {
       if use_gro {
         core
           .pool
-          .take_for(65_536)
+          .take_for(GRO_RX_CAP)
+          .unwrap_or_else(|| core.pool.take())
+      } else if rx_mtu_cap > super::slab::SLAB_CAP {
+        core
+          .pool
+          .take_for(rx_mtu_cap)
           .unwrap_or_else(|| core.pool.take())
       } else {
         core.pool.take()
@@ -1053,9 +1109,12 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       if did_tx {
         now = Instant::now();
       }
-      // A held backpressure chunk must be retried before the next 50 ms tick so
-      // a full shard channel cannot ratchet the whole session to a crawl.
-      let horizon = if core.pending_chunk.borrow().is_some() {
+      if core.pending_chunk.borrow().is_some() && !core.chunk_tx.is_full() {
+        core.deliver_chunk_li();
+      }
+      // Retry immediately if the shard channel opened a slot after `drive()`; when
+      // full, `MpShardHandle::{recv, try_recv}` wakes `sig_tx` on consumer drain.
+      let horizon = if core.pending_chunk.borrow().is_some() && !core.chunk_tx.is_full() {
         now + SPIN_FLOOR
       } else {
         now + TICK_MAX

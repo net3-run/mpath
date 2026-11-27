@@ -113,6 +113,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
   // Pack frames may overtake their manifest on unordered multipath streams.
   let mut deferred_pack_li: Vec<DeferredPack> = Vec::new();
   let mut deferred_pack_byte_cnt = 0usize;
+  let mut ports_used = 1usize;
   let peer = ServerPeer {
     conn: &conn,
     ctrl_tx,
@@ -123,6 +124,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
   // 3. Main server loop.
   'session: loop {
     ctx.sync_net_speed(&conn);
+    ports_used = ports_used.max(super::active_port_cnt(&conn));
 
     // Prefer already-buffered wire frames; when the wire is idle but compute
     // jobs are still running, retire one completion and re-poll instead of
@@ -427,6 +429,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
         )
         .await?;
       // Wait for client to receive Done and close, avoiding premature local close.
+      ports_used = ports_used.max(super::active_port_cnt(&conn));
       let close_wait = cfg.io_timeout.min(Duration::from_secs(10));
       loop {
         match ctx.recv_frame_batch(handle, close_wait).await {
@@ -443,7 +446,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
   let (total_files, logical_bytes) = ctx.catalog.logical_total(&scope.area.path_prefix);
   let root_digest = ctx.catalog.directory_root_digest(&scope.area.path_prefix);
   let mp_stat = conn.stats();
-  let ports_used = super::active_port_cnt(&conn);
+  ports_used = ports_used.max(super::active_port_cnt(&conn));
   let secs = (elapsed_ms as f64 / 1000.0).max(0.001);
   let throughput_mbps = (ctx.counter.wire_byte_cnt as f64 * 8.0) / (secs * 1_000_000.0);
 

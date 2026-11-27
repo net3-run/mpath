@@ -1,7 +1,7 @@
 # 014 修复 `mpath-qio` 接收通道 50 ms 假死、NAT 重绑定劫持与单入口 7 路径膨胀
 
-状态：Todo（已完整复现并定位根因，待修复与回归验证）
-优先级：P0（前置阻塞 `010` 广域网基准实测）
+状态：Done（已合入 `d3c6255` 及后续驱动/服务端收敛优化，通过单测、环回与公网实测验证）
+优先级：P0（已解除对 `010` 广域网基准实测的阻塞）
 
 ## 复现现象（环回实测）
 
@@ -38,3 +38,9 @@
 - **回归测试与性能门禁**：
   - `mpath-qio/tests/qio.rs` 新增反压排空无 50 ms 停顿测试、单入口 4 端口展开（双向 `ports_used == 4`、无 NAT 重绑定劫持）测试，且保留通过 `qio_route_rejects_forged_conv_and_rebinds_nat`。
   - 实测环回 8 MiB × 6 次（`--ports 1` 与 `--ports 4`）与 17 MiB 随机不可压缩传输均稳定 `< 0.20 s`（`> 700 Mbps`），零双峰坍塌，CLI/SRV 均报告 `ports_used: 4`。
+
+## 最终实测与验收结果
+
+- `mpath-qio` 回归与全工作区测试（`./test.sh`）：`216 passed, 2 skipped`，`./sh/clippy.sh` 零警告。
+- 最新 Release 环回实测（8 MiB 随机不可压缩，`--ports 4 --compress off`）：客户端 `elapsed_ms=15`（`4478.846 Mbps`，`loss_retransmits=0`）、服务端 `loss_retransmits=0`，双端 `ports_used=4`，`cmp` 与 `sha256sum` 一致。
+- 跨 7 组真实公网链路基准（`msync/bench/result.json`）均稳定报告 `ports_used=4`。

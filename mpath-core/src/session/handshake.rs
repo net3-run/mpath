@@ -353,27 +353,23 @@ impl MpSession {
     };
     let ts = self.ts_us(now);
     let conv = self.conv();
-    let peer_mtu = self.peer_mtu();
     let eliciting = kind != PacketKind::PathProbe
       && kind != PacketKind::PathProbeAck
       && frame_li.iter().any(Frame::ack_eliciting);
-    let (seq, slot, mtu) = {
+    let (seq, slot, wire_cap) = {
       let Some(path) = self.path_li.get(path_id) else {
         return false;
       };
       let seq = if eliciting { path.seq } else { 0 };
-      // A probe datagram is padded up to the discovery ceiling, so its buffer
-      // must cover that ceiling rather than the verified path budget.
-      let mtu = if kind == PacketKind::PathProbe {
-        self.cfg.mtu_clamped(self.cfg.mtu_max).min(peer_mtu)
+      let wire_cap = if kind == PacketKind::PathProbe {
+        usize::from(self.path_mtu_ceiling(path))
       } else {
-        path.mtu
+        HEADER_LEN + usize::from(path.mtu)
       };
-      (seq, path.slot, mtu)
+      (seq, path.slot, wire_cap)
     };
     let header = Header::new(kind, conv, seq, ts).with_slot(slot);
     let handshake = matches!(kind, PacketKind::Hello | PacketKind::HelloAck);
-    let wire_cap = HEADER_LEN + usize::from(mtu);
     let Some((total_len, raw_opt)) =
       self.emit_encoded(path_id, wire_cap, eliciting, now, txo, |w| {
         header.encode(w)?;
