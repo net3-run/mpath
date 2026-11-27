@@ -303,27 +303,10 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
       return None;
     }
     if matches!(session_state, SessionState::Active) && !known_peer && header.conv_id == conv {
-      let matched = {
-        let bind_li = self.bind_li.borrow();
-        let same_ip = |&(lidx, old_remote): &(usize, LinkAddr)| {
-          lidx == link_idx
-            && old_remote.kind == src.kind
-            && old_remote.ip == src.ip
-            && old_remote.scope_id == src.scope_id
-            && old_remote.port_hint != src.port_hint
-        };
-        bind_li
-          .get(usize::from(header.path_slot))
-          .filter(|e| same_ip(e))
-          .map(|&(_, old_remote)| (usize::from(header.path_slot), old_remote))
-          .or_else(|| {
-            bind_li
-              .iter()
-              .enumerate()
-              .find(|&(_, entry)| same_ip(entry))
-              .map(|(id, &(_, old_remote))| (id, old_remote))
-          })
-      };
+      let matched = self
+        .session
+        .borrow()
+        .find_rebind_path(link_idx, src, header.path_slot);
       if let Some((old_id, old_remote)) = matched {
         if let Some(entry) = self.bind_li.borrow_mut().get_mut(old_id) {
           *entry = (link_idx, src);
@@ -1070,7 +1053,13 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       if did_tx {
         now = Instant::now();
       }
-      let horizon = now + TICK_MAX;
+      // A held backpressure chunk must be retried before the next 50 ms tick so
+      // a full shard channel cannot ratchet the whole session to a crawl.
+      let horizon = if core.pending_chunk.borrow().is_some() {
+        now + SPIN_FLOOR
+      } else {
+        now + TICK_MAX
+      };
       let deadline = core
         .session
         .borrow()

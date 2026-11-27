@@ -726,6 +726,19 @@ fn qio_ephemeral_pool_single_entry_expansion_and_rebind_fixed() -> Void {
     let got = recv_single_stream(srv.handle(), expected.len()).await?;
     assert_eq!(got, expected);
 
+    // Single-entry connect expands to exactly one diagonal path per port on both
+    // ends; the old same-IP fallback collapsed the server onto path 0.
+    let cli_delivered_li = cli.path_delivered_li();
+    assert!(
+      cli_delivered_li.len() == port_cnt && cli_delivered_li.iter().all(|&d| d > 0),
+      "client should use exactly {port_cnt} diagonal paths, got {cli_delivered_li:?}"
+    );
+    let srv_delivered_li = srv.path_delivered_li();
+    assert!(
+      srv_delivered_li.len() == port_cnt,
+      "server should register exactly {port_cnt} diagonal paths, got {srv_delivered_li:?}"
+    );
+
     let _ = cli.handle().close().await;
     srv.handle().close().await?;
     drop(cli);
@@ -1068,6 +1081,77 @@ fn qio_gro_split_and_subms_runtime() -> Void {
       let _ = srv_conn.handle().close().await;
       OK
     })
+}
+
+/// (j) A starved receive handle fills `chunk_tx`, parks `pending_chunk`, and
+/// must resume at full speed once draining starts instead of ratcheting on the
+/// 50 ms driver tick.
+#[test]
+fn qio_rx_backpressure_drains_without_tick_stall() -> Void {
+  Runtime::new()?.block_on(async {
+    let block_len = 64 * 1024;
+    let total_byte = 4 * 1024 * 1024;
+    let expected = make_payload(total_byte, 0x0BAD_F00D_1234_5678);
+
+    let listen_addr: SocketAddr = "127.0.0.1:0".parse()?;
+    let port_cnt = 4usize;
+    let srv = QioMpListener::plan(listen_addr, port_cnt, MpConfig::default())
+      .accept()
+      .await?;
+    let cli = QioMpConn::connect(
+      QioUdpLink::bind_pool(listen_addr, port_cnt)?,
+      srv.local_addr_li(),
+      MpConfig::default(),
+    )?;
+    cli.wait_established(IO_TIMEOUT).await?;
+    srv.wait_established(IO_TIMEOUT).await?;
+
+    let stream = cli
+      .handle()
+      .open_stream(StreamClass::Highspeed, true)
+      .await?;
+    for chunk in expected.chunks(block_len) {
+      cli
+        .handle()
+        .send(stream, Bytes::copy_from_slice(chunk), false)
+        .await?;
+    }
+    cli.handle().send(stream, Bytes::new(), true).await?;
+
+    // Intentionally starve the receiver, then withhold reads until the whole
+    // transfer is acked: the session keeps ACKing from its own receive path, so
+    // this saturates `chunk_tx` and parks `pending_chunk` while the sender still
+    // reports no backlog.
+    sleep(Duration::from_millis(25)).await;
+    let deadline = Instant::now() + IO_TIMEOUT;
+    loop {
+      let stats = cli.stats();
+      if stats.send_queue == 0 && stats.inflight == 0 {
+        break;
+      }
+      assert!(
+        Instant::now() < deadline,
+        "client backlog never drained: {stats:?}"
+      );
+      sleep(Duration::from_millis(1)).await;
+    }
+    // Drain the already-buffered chunks; only the shard-channel refill path is
+    // exercised, so a 50 ms-tick ratchet shows up immediately. The pre-fix
+    // 256-chunk channel costs roughly 600 ms for this volume; the bound below
+    // stays well under it while tolerating a debug build under CPU load.
+    let start = Instant::now();
+    let received = recv_single_stream(srv.handle(), total_byte).await?;
+    let elapsed = start.elapsed();
+    assert_eq!(received, expected);
+    assert!(
+      elapsed < Duration::from_millis(500),
+      "backpressure drain stalled for {elapsed:?} (50 ms tick ratchet regression)"
+    );
+
+    let _ = cli.handle().close().await;
+    srv.handle().close().await?;
+    OK
+  })
 }
 
 /// Safe `Core::route` rejects forged `conv_id` datagrams before allocating path state,

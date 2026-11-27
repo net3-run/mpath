@@ -312,7 +312,14 @@ fn build<L: AsyncLink<SlabPage> + 'static>(
   if !peer_addr_li.is_empty() {
     // Pair symmetric diagonal paths `(i % link_cnt, peer_addr_li[i % peer_cnt])`
     // so N x N forms N balanced 5-tuple UDP flows without wasting slots.
-    let pair_cnt = link_li.len().max(peer_addr_li.len());
+    // A client that knows only one server address starts with a single path and
+    // lets `plan_peer_port_expansion` add the exact `(i, peer_port_i)` diagonal.
+    let single_entry = role == Role::Client && peer_addr_li.len() == 1 && link_li.len() > 1;
+    let pair_cnt = if single_entry {
+      1
+    } else {
+      link_li.len().max(peer_addr_li.len())
+    };
     for (link_idx, &peer_addr) in (0..link_li.len())
       .cycle()
       .zip(peer_addr_li.iter().cycle())

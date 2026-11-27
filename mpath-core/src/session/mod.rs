@@ -554,6 +554,43 @@ impl MpSession {
     self.drain_flight_to_rtx(path_id);
   }
 
+  /// Finds an existing path to migrate onto `src` when the peer's NAT mapping
+  /// changed port but kept the same IP. The path must share `link_idx` and the
+  /// wire slot carried by the datagram, so a new peer port on another path
+  /// slot registers as a fresh path instead of hijacking `path 0`.
+  #[must_use]
+  pub fn find_rebind_path(
+    &self,
+    link_idx: usize,
+    src: LinkAddr,
+    peer_slot: u8,
+  ) -> Option<(usize, LinkAddr)> {
+    let same_peer = |path: &LinkPath| {
+      usize::from(path.link_idx) == link_idx
+        && path.remote.kind == src.kind
+        && path.remote.ip == src.ip
+        && path.remote.scope_id == src.scope_id
+        && path.remote.port_hint != src.port_hint
+    };
+    for (path_id, path) in self.path_li.iter().enumerate() {
+      if same_peer(path)
+        && (path.rcv.peer_slot == Some(peer_slot)
+          || (self.role != Role::Server && path.rcv.peer_slot.is_none() && path.slot == peer_slot))
+      {
+        return Some((path_id, path.remote));
+      }
+    }
+    // Single-path client: before the peer's first datagram records `peer_slot`,
+    // accept the sole path so a pre-data NAT rebind still migrates in place.
+    if self.role != Role::Server && self.path_li.len() == 1 {
+      let path = &self.path_li[0];
+      if path.rcv.peer_slot.is_none() && same_peer(path) {
+        return Some((0, path.remote));
+      }
+    }
+    None
+  }
+
   /// Migrates an existing path in place to `new_remote` (NAT rebinding), resetting
   /// validation state and emitting a `PathProbe` + `ObservedAddr`.
   pub fn rebind_path(&mut self, path_id: usize, new_remote: LinkAddr, now: Instant) {

@@ -37,8 +37,10 @@ pub struct MpShardHandle {
   sig_tx: SigTx,
 }
 
-const SHARD_CMD_CAP: usize = 128;
-const SHARD_CHUNK_CAP: usize = 256;
+const SHARD_CMD_CAP: usize = 256;
+const SHARD_CHUNK_CAP: usize = 2048;
+/// Refill watermark that wakes the driver after the application drains half.
+const SHARD_CHUNK_WAKE_LOW: usize = SHARD_CHUNK_CAP / 2;
 
 pub(crate) fn shard_pair_full() -> (CmdTx, CmdRx, ChunkTx, ChunkRx, SigTx, SigRx) {
   let (cmd_tx, cmd_rx) = mpsc::bounded_async_block(SHARD_CMD_CAP);
@@ -62,6 +64,16 @@ impl MpShardHandle {
     let _ = self.sig_tx.try_send(());
   }
 
+  /// Wakes the driver once the application has drained enough chunks to let a
+  /// backpressured `pending_chunk` make progress, so delivery never waits for
+  /// the 50 ms driver tick.
+  fn maybe_wake_rx(&self) {
+    let len = self.chunk_rx.len();
+    if len == SHARD_CHUNK_CAP - 1 || len == SHARD_CHUNK_WAKE_LOW || len == 0 {
+      self.wake();
+    }
+  }
+
   /// Queues one message; blocks the worker until the reactor has capacity.
   pub async fn send(&self, stream: u32, data: Bytes, fin: bool) -> Result<()> {
     self
@@ -75,7 +87,11 @@ impl MpShardHandle {
 
   /// Receives one delivered chunk; `None` once the session closed.
   pub async fn recv(&self) -> Option<Chunk> {
-    self.chunk_rx.recv().await.ok()
+    let chunk = self.chunk_rx.recv().await.ok();
+    if chunk.is_some() {
+      self.maybe_wake_rx();
+    }
+    chunk
   }
 
   /// Hot-switches the stream's lane on the live session.
@@ -141,6 +157,10 @@ impl MpShardHandle {
 
   /// Non-blocking receive.
   pub fn try_recv(&self) -> Option<Chunk> {
-    self.chunk_rx.try_recv().ok()
+    let chunk = self.chunk_rx.try_recv().ok();
+    if chunk.is_some() {
+      self.maybe_wake_rx();
+    }
+    chunk
   }
 }
