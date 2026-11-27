@@ -12,7 +12,8 @@ use mpath_codec::{
 };
 
 use crate::{
-  diff::{decode_apply_diff, diff_is_full_screen, encode_diff_into},
+  bufencode::encode_buf_with,
+  diff::{decode_apply_diff, diff_is_full_screen, encode_diff_to_vec},
   error::{Error, Result},
   grid::{Screen, term_mode},
   parser::VtParser,
@@ -27,6 +28,8 @@ const MAX_HOST_SNAPSHOT_CNT: usize = 32;
 const MAX_USER_EVENT_CNT: usize = 256;
 const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const FRAG_HDR_LEN: usize = 12;
+/// Initial capacity for the reusable frame buffer.
+const FRAME_BUF_MIN: usize = 4096;
 /// Upper bound for fragments in one frame. The header is attacker-controlled, so this caps the
 /// reassembly buffer a single forged datagram can allocate (512 fragments of ~1 KiB datagrams).
 const MAX_FRAG_CNT: u16 = 512;
@@ -493,9 +496,7 @@ impl SspHost {
     };
     let throwaway_num = self.sent_li.front().map_or(0, |s| s.num);
 
-    encode_buf_with(&mut self.diff_buf, |w| {
-      encode_diff_into(base_screen, &self.current, w)
-    });
+    encode_diff_to_vec(base_screen, &self.current, &mut self.diff_buf);
     let env_opt = if self.diff_buf.len() >= COMPRESS_MIN_BYTES {
       let eff_bw = if bw_bps == 0 {
         DEFAULT_SSP_BW_BPS
@@ -528,7 +529,9 @@ impl SspHost {
       compressed,
       diff_payload,
     };
-    encode_buf_with(&mut self.frame_buf, |w| write_host_frame(w, &frame_ref));
+    encode_buf_with(&mut self.frame_buf, FRAME_BUF_MIN, |w| {
+      write_host_frame(w, &frame_ref)
+    });
 
     if self.sent_li.back().is_none_or(|s| s.num < new_num) {
       if self.sent_li.len() >= MAX_HOST_SNAPSHOT_CNT {
@@ -870,36 +873,6 @@ impl SspClient {
       echo_ack: self.echo_ack,
       exit_code: frame.exit_code,
     }))
-  }
-}
-
-fn encode_buf_with<F>(buf: &mut Vec<u8>, mut f: F)
-where
-  F: FnMut(&mut Writer<'_>) -> CodecResult<()>,
-{
-  buf.clear();
-  if buf.capacity() < 4096 {
-    buf.reserve(4096);
-  }
-  loop {
-    let mut w = Writer::from_uninit(buf.spare_capacity_mut());
-    match f(&mut w) {
-      Ok(()) => {
-        let len = w.position();
-        // SAFETY: `Writer` initializes every byte in `0..len` within `buf.spare_capacity_mut()`.
-        unsafe { buf.set_len(len) };
-        return;
-      }
-      Err(CodecError::BufferFull) => {
-        buf.clear();
-        let next_cap = buf.capacity().saturating_mul(2).max(4096);
-        buf.reserve(next_cap);
-      }
-      Err(_) => {
-        buf.clear();
-        return;
-      }
-    }
   }
 }
 

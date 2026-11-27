@@ -2,6 +2,7 @@
 
 //! Pure sans-I/O VT500 terminal emulator, SSP state synchronization, and adaptive input prediction.
 
+mod bufencode;
 mod cell;
 mod diff;
 mod error;
