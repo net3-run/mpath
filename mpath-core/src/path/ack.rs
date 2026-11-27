@@ -137,33 +137,31 @@ impl LinkPath {
       batch.feed(sent, seq, rtt_eligible);
     });
     if !self.flight.is_empty() {
-      if let Some((head, tail)) = self.flight.ring_span() {
-        for range in sack_li {
-          if self.flight.ring_span().is_none() {
-            break;
-          }
-          let len = u32::from(range.len);
-          if len == 0 {
-            continue;
-          }
-          let r_end = range.start.wrapping_add(len);
-          if !seq_ahead(r_end, head) || !seq_ahead(tail, range.start) {
-            continue;
-          }
-          let start = if seq_ahead(range.start, head) {
-            range.start
-          } else {
-            head
-          };
-          let end = if seq_ahead(tail, r_end) { r_end } else { tail };
-          let clamped_len = end.wrapping_sub(start);
-          for off in 0..clamped_len {
-            let seq = start.wrapping_add(off);
-            if let Some(sent) = self.flight.remove_ring(seq) {
-              let rtt_eligible = prev_highest.is_none_or(|prev| seq_ahead(seq, prev));
-              note(seq, &sent);
-              batch.feed(&sent, seq, rtt_eligible);
-            }
+      for range in sack_li {
+        let Some((head, tail)) = self.flight.ring_span() else {
+          break;
+        };
+        let len = u32::from(range.len);
+        if len == 0 {
+          continue;
+        }
+        let r_end = range.start.wrapping_add(len);
+        if !seq_ahead(r_end, head) || !seq_ahead(tail, range.start) {
+          continue;
+        }
+        let start = if seq_ahead(range.start, head) {
+          range.start
+        } else {
+          head
+        };
+        let end = if seq_ahead(tail, r_end) { r_end } else { tail };
+        let clamped_len = end.wrapping_sub(start);
+        for off in 0..clamped_len {
+          let seq = start.wrapping_add(off);
+          if let Some(sent) = self.flight.remove_ring(seq) {
+            let rtt_eligible = prev_highest.is_none_or(|prev| seq_ahead(seq, prev));
+            note(seq, &sent);
+            batch.feed(&sent, seq, rtt_eligible);
           }
         }
       }

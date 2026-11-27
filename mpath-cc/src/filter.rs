@@ -33,7 +33,7 @@ impl<const N: usize> WindowedMax<N> {
       return 0;
     }
     let elapsed = now.saturating_duration_since(self.stamp);
-    if elapsed >= slot_span {
+    if !slot_span.is_zero() && elapsed >= slot_span {
       let steps = (elapsed.as_nanos() / slot_span.as_nanos().max(1)).min(N as u128) as usize;
       for offset in 1..steps {
         self.ring[(self.pos + offset) % N] = 0;

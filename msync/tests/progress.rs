@@ -64,8 +64,13 @@ fn format_progress_line_active_and_stalled() {
 
 #[test]
 fn decode_vec_rejects_inflated_length_without_oom() {
-  // Tag 4 (Subscribe) -> Area -> SyncMode -> u64 epoch -> rule_li varint length exceeding payload.
+  // Tag 6 (RbsrRangeResp) -> req_id + matched + subslice_li varint length exceeding payload.
   let raw = [6u8, 0, 0, 0, 1, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
   let mut r = Reader::new(&raw);
   assert!(SyncFrame::decode(&mut r).is_err());
+
+  // Tag 15 (NotifyDelta) -> u64 epoch + upsert_li varint length exceeding payload.
+  let raw_delta = [15u8, 0, 0, 0, 0, 0, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
+  let mut r2 = Reader::new(&raw_delta);
+  assert!(SyncFrame::decode(&mut r2).is_err());
 }

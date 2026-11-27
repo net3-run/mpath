@@ -20,7 +20,7 @@ use crate::{
 
 /// Retransmission interval of un-acked handshake packets.
 pub(crate) const HELLO_RTX: Duration = Duration::from_millis(300);
-const HELLO_RTX_MAX: u8 = 10;
+pub(crate) const HELLO_RTX_MAX: u8 = 10;
 
 /// Peer facts learned from the handshake.
 pub(crate) struct PeerIntro {

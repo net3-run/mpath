@@ -536,7 +536,7 @@ impl DohResolver {
       cursor = wave_end;
 
       // Wait until either a winner arrives, this wave's hedge timer fires, or everything finishes.
-      let mut hedge_deadline = Instant::now() + hedge_delay;
+      let hedge_deadline = Instant::now() + hedge_delay;
       loop {
         let (done, in_flight) = {
           let mut st = state.borrow_mut();
@@ -556,7 +556,6 @@ impl DohResolver {
           );
         }
         if cursor < order_li.len() && in_flight == 0 {
-          hedge_deadline = Instant::now();
           break;
         }
         let now = Instant::now();
@@ -577,7 +576,6 @@ impl DohResolver {
         let _ = timeout(step_dur, notified).await;
         if cursor < order_li.len() && state.borrow().in_flight == 0 {
           // Current wave already failed fast; launch next wave immediately without waiting full hedge.
-          hedge_deadline = Instant::now();
           break;
         }
       }

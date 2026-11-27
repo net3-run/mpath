@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use mpath_cc::MSS_BYTE;
 
 use super::{
-  handshake::HELLO_RTX,
+  handshake::{HELLO_RTX, HELLO_RTX_MAX},
   rx::early_nack,
   tx::LaneBudget,
   tx_data::{RTX_CTL_ESCAPE_MAX, RTX_DATA_ESCAPE_MAX},
@@ -446,6 +446,7 @@ pub(crate) fn next_timer(session: &MpSession, now: Instant) -> Option<Instant> {
       if !path.reliable
         && let Some((_, sent)) = path.oldest_entry()
         && sent.is_handshake()
+        && sent.nack_cnt < HELLO_RTX_MAX
       {
         push!(sent.at + HELLO_RTX);
       }

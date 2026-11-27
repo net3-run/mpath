@@ -28,18 +28,6 @@ fn decode_area(r: &mut Reader<'_>) -> CodecResult<Area> {
   .map_err(|_| CodecError::Enum)
 }
 
-fn decode_subslice_li(r: &mut Reader<'_>) -> CodecResult<Vec<(AreaSlice, Summary)>> {
-  let len = usize::try_from(r.varint()?).map_err(|_| CodecError::Truncated)?;
-  if len > r.remaining() {
-    return Err(CodecError::Truncated);
-  }
-  let mut out = Vec::with_capacity(len.min(4096));
-  for _ in 0..len {
-    out.push((AreaSlice::decode(r)?, Summary::decode(r)?));
-  }
-  Ok(out)
-}
-
 impl<'de> Decode<'de> for SyncFrame {
   fn decode(r: &mut Reader<'de>) -> CodecResult<Self> {
     match r.u8()? {
@@ -78,7 +66,7 @@ impl<'de> Decode<'de> for SyncFrame {
       6 => Ok(Self::RbsrRangeResp {
         req_id: r.u32_be()?,
         matched: r.bool()?,
-        subslice_li: decode_subslice_li(r)?,
+        subslice_li: decode_vec(r)?,
       }),
       7 => Ok(Self::ManifestBatch {
         batch_id: r.u32_be()?,

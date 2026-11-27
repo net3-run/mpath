@@ -509,7 +509,20 @@ impl SshExecReader {
       if eof || closed {
         return Ok(None);
       }
-      let pkt = recv_non_conn_packet(&self.rx, &self.tx).await?;
+      let pkt = {
+        let mut rx_guard = self.rx.lock().await;
+        if !self.state.borrow().rx_buf.is_empty() {
+          continue;
+        }
+        let (eof, closed) = {
+          let st = self.state.borrow();
+          (st.eof, st.closed)
+        };
+        if eof || closed {
+          return Ok(None);
+        }
+        recv_non_conn_packet_locked(&mut rx_guard, &self.tx).await?
+      };
       if let Some(data) =
         dispatch_channel_pkt(&pkt, self.local_id, self.remote_id, &self.tx, &self.state).await?
       {
@@ -532,8 +545,19 @@ impl SshExecReader {
       if closed || exit_status.is_some() {
         return exit_status;
       }
-      let Ok(pkt) = recv_non_conn_packet(&self.rx, &self.tx).await else {
-        break;
+      let pkt = {
+        let mut rx_guard = self.rx.lock().await;
+        let (closed, exit_status) = {
+          let st = self.state.borrow();
+          (st.closed, st.exit_status)
+        };
+        if closed || exit_status.is_some() {
+          return exit_status;
+        }
+        let Ok(pkt) = recv_non_conn_packet_locked(&mut rx_guard, &self.tx).await else {
+          break;
+        };
+        pkt
       };
       if dispatch_channel_pkt(&pkt, self.local_id, self.remote_id, &self.tx, &self.state)
         .await

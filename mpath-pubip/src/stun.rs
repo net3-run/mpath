@@ -9,7 +9,7 @@ use log::debug;
 use mpath_nat::{NatClassifier, NatProbeInput, NatType, StunReq, StunResp};
 use qio::{
   buf::{LocalBuf, LocalBufMut, ReadRentExt, WriteRentExt},
-  net::{Domain, NetCore, SockOpt, current_net_core, try_current_net_core},
+  net::{Domain, NetCore, SockOpt, try_current_net_core},
   spawn_local,
   sync::{AbortSource, Notify},
   tcp::TcpSock,
@@ -208,7 +208,7 @@ pub async fn reflect_tcp_socket(
     return Err(Error::NoPublicIp);
   }
 
-  let core = current_net_core();
+  let core = try_current_net_core().ok_or(Error::NoRuntime)?;
   let opt = SockOpt::new().with_reuse_addr_port().with_nodelay(true);
   let deadline = Instant::now() + wait_dur;
   let cand_cnt = cand_li.len();
@@ -332,16 +332,18 @@ pub async fn classify_nat(
   let mut sample_li: Vec<StunSample> = Vec::new();
   let mut seen_srv_li: Vec<SocketAddr> = Vec::with_capacity(cand_li.len());
   let collect_fut = async {
+    let mut buf = LocalBufMut::with_cap(STUN_MAX_PKT);
     let deadline = Instant::now() + wait_dur;
     while seen_srv_li.len() < cand_li.len() && !pending_li.is_empty() {
       let rem = deadline.saturating_duration_since(Instant::now());
       if rem.is_zero() {
         break;
       }
-      let buf = LocalBufMut::with_cap(STUN_MAX_PKT);
-      let Ok((res, buf)) = timeout(rem, sock.recv_from(buf)).await else {
+      buf.clear();
+      let Ok((res, returned)) = timeout(rem, sock.recv_from(buf)).await else {
         break;
       };
+      buf = returned;
       let Ok((n, from)) = res else {
         break;
       };
