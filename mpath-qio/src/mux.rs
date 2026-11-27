@@ -1018,7 +1018,14 @@ impl QioMpMux {
 
   /// Number of currently active registered sessions.
   #[must_use]
-  pub fn session_cnt(&self) -> usize {    self.inner.entry_map.borrow().len()
+  pub fn session_cnt(&self) -> usize {
+    self.inner.entry_map.borrow().len()
+  }
+
+  /// True while a session with `session_id` is registered (handshaking or established).
+  #[must_use]
+  pub fn has_session(&self, session_id: u64) -> bool {
+    self.inner.entry_map.borrow().contains_key(&session_id)
   }
 
   /// Returns `true` while `session_id` is registered and still completing handshake.
@@ -1033,7 +1040,6 @@ impl QioMpMux {
   }
 
   /// Registers a new server-side session keyed by `key.session_id()`.
-  /// Registers a fresh session; fails with [`Error::Conv`] when `session_id` is already live.
   pub fn register(&self, key: ObfsKey, cfg: MpConfig) -> Result<MuxSessionHandle> {
     let sid = key.session_id();
     if self.inner.entry_map.borrow().contains_key(&sid) {
