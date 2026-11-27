@@ -67,6 +67,27 @@
 5. **宽字符半格撕裂**：新增 `Row::repair_wide_pair()`，在 `erase_row_range`、`delete_chars`、
    `insert_chars`、`Row::resize` 后修复孤立的前导/续格。测试 `wide_glyph_boundaries_never_leave_half_cells`。
 
+### 已完成（代码审查回合，子代理审查后修复）
+
+- **帧末光标精确**：一帧可能在“写满最后一列”处结束，真实终端停在 pending-wrap，而下一帧继承的却是
+  “已换行到 (0, r+1)” 的假位置（串行化错行）。现在帧末一律精确：未消费的 wrap 用 `forget_wrap()`
+  统一丢弃信念（原先 5 段重复代码），`cursor_moved` 在位置未知时强制绝对 `CUP`；
+  `cursor.wrap_pending` 分支删除（该位从不上线，属死代码）。新增 `wrapped_row_frame_ends_with_exact_cursor`。
+- **sync output 三处收紧**：重传不再被 hold 拖延（重传不是新重绘）；一次超时后本回合不再 hold
+  （修复“卡死的 `?2026h` 被永久压到 ~8fps”）；`next_flush_at` 返回 hold 窗口截止时刻，会话循环
+  不再以 1ms 空转。
+- **密码框**：cell 已 mismatch 时光标恰好对上也不再确认 epoch（回显机密）。
+- **分片上限自洽**：`MAX_FRAG_CNT` 由 `MAX_PAYLOAD_BYTES / MIN_FRAG_BODY` 推导，合法大帧不再被拒。
+- **编码失败不再静默**：`encode_buf_with`/`encode_diff_to_vec` 返回 `CodecResult`，失败时不发帧并保留
+  `dirty_since` 等下一拍重试（原先会发出空 diff 导致客户端解不出帧）。
+- **PTY**：slave 持有改为仅 BSD/macOS + `O_CLOEXEC`；持有期间退出 drain 读到空即止，不再白等 50ms。
+- **本地 resize** 使 `prev_view` 失效，下一帧全量重绘，避免在途旧尺寸帧做增量写。
+- **`repair_wide_pair`**：无宽字符行直接跳过（O(1) 快路径），修复后不再跳过下一格。
+- **`mpath-ssh`**：`split_kv` 不再提前去掉引号，`Include "带空格 # 的路径"` 才不会被拆成三个模式
+  （此前被静默忽略；这也是工作区测试门禁的红灯之一）。
+- 测试加强：光标继承测试改为整屏回放比对；resize 测试补 `queue_key → queue_resize → queue_key` 与
+  host 侧 `on_user_msg` 往返，验证两次按键各一次且只保留一个绝对尺寸。
+
 ### 已完成（§4 的清理与 ANSI/SSP 极简部分，已完成项）
 
 - **删除死代码约 500 行**：`CellRun`/`RowPatch`/`FrameDiff`/`diff_screen`/`apply_diff` 及其专属辅助已移除
