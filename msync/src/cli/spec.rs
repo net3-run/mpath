@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use clap_args::clap::{Arg, ArgAction, Command, value_parser};
 
 use super::{
-  DEFAULT_LISTEN, DEFAULT_PORT_STR, DEFAULT_REMOTE_BIN, DEFAULT_TCP_CONN_STR, DEFAULT_WORKER_STR,
+  DEFAULT_LISTEN, DEFAULT_PORT_STR, DEFAULT_REMOTE_BIN, DEFAULT_STALL_TIMEOUT_STR,
+  DEFAULT_TCP_CONN_STR, DEFAULT_WORKER_STR,
 };
 use crate::engine::{MAX_TCP_CONN_CNT, MAX_UDP_PORT_CNT};
 
@@ -183,6 +184,17 @@ fn add_shared_arg(cmd: Command) -> Command {
         .global(true)
         .action(ArgAction::SetTrue)
         .help("Show transfer progress telemetry"),
+    )
+    .arg(
+      Arg::new("stall-timeout")
+        .long("stall-timeout")
+        .global(true)
+        .value_name("SECS")
+        .default_value(DEFAULT_STALL_TIMEOUT_STR)
+        .value_parser(value_parser!(u64))
+        .help(
+          "Abort transfer if no incremental bytes arrive or flush within SECS seconds (0 disables)",
+        ),
     )
     .arg(
       Arg::new("dry-run")

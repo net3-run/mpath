@@ -29,6 +29,16 @@ use crate::{
   space::{SyncScope, willow_to_rel_path},
 };
 
+pub(crate) fn transfer_io_timeout(cfg: &SyncConfig) -> Duration {
+  if cfg.stall_timeout.is_zero() {
+    cfg.io_timeout
+  } else {
+    cfg
+      .io_timeout
+      .max(cfg.stall_timeout.saturating_add(Duration::from_secs(2)))
+  }
+}
+
 pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
   ctx: &mut TransferCtx,
   conn: &QioMpConn<L>,
@@ -142,7 +152,7 @@ pub(crate) async fn execute_pull<L: AsyncLink<SlabPage> + 'static>(
     let mut frame_li = ctx.try_recv_frame_batch(handle)?;
     if frame_li.is_empty() {
       if decompress_inflight.is_empty() {
-        frame_li = ctx.recv_frame_batch(handle, cfg.io_timeout).await?;
+        frame_li = ctx.recv_frame_batch(handle, transfer_io_timeout(cfg)).await?;
       } else {
         let keep_cnt = decompress_inflight.len() - 1;
         let _ = ctx
@@ -368,7 +378,8 @@ pub(crate) async fn execute_push<L: AsyncLink<SlabPage> + 'static>(
     .await?;
 
   const PROGRESS_STEP_BYTE: u64 = 32 * 1024;
-  let wait_slice = cfg.io_timeout.min(Duration::from_secs(2));
+  let io_wait = transfer_io_timeout(cfg);
+  let wait_slice = io_wait.min(Duration::from_secs(2));
   let mut last_progress = Instant::now();
   let mut min_backlog = u64::MAX;
 
@@ -389,7 +400,7 @@ pub(crate) async fn execute_push<L: AsyncLink<SlabPage> + 'static>(
           last_progress = Instant::now();
           continue;
         }
-        if last_progress.elapsed() >= cfg.io_timeout {
+        if last_progress.elapsed() >= io_wait {
           return Err(Error::Timeout);
         }
         continue;

@@ -62,6 +62,25 @@ impl SyncPlan {
       &mut self.push_large_map,
     );
   }
+
+  /// Sums the logical payload bytes scheduled across pull and push entries.
+  #[must_use]
+  pub(crate) fn planned_byte_cnt(&self) -> u64 {
+    let sum_entries = |li: &[CatalogEntry]| -> u64 {
+      li.iter()
+        .map(|entry| entry.lengthy.entry.payload_len)
+        .fold(0u64, u64::saturating_add)
+    };
+    let push_large: u64 = self
+      .push_large_map
+      .values()
+      .map(|entry| entry.lengthy.entry.payload_len)
+      .fold(0u64, u64::saturating_add);
+    sum_entries(&self.pull_small_li)
+      .saturating_add(sum_entries(&self.pull_large_li))
+      .saturating_add(sum_entries(&self.push_small_li))
+      .saturating_add(push_large)
+  }
 }
 
 pub(crate) async fn plan_sync(

@@ -1,4 +1,5 @@
 mod ctx;
+mod progress;
 mod rx_chunk;
 mod transfer;
 
@@ -14,6 +15,7 @@ pub use ctx::TransferCtx;
 use getrandom::fill as rand_fill;
 use ihash::HashSet;
 use mpath_core::StreamClass;
+pub(crate) use progress::{ProgressHandle, run_opt_stall};
 use qio::{fs::File, time::sleep};
 pub(crate) use transfer::PackApply;
 

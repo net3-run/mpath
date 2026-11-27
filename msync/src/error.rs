@@ -104,6 +104,14 @@ pub enum Error {
   #[error("operation timed out")]
   Timeout,
 
+  #[error(
+    "transfer stalled after {idle_secs}s with no incremental data (transferred {transferred_bytes} bytes)"
+  )]
+  Stalled {
+    idle_secs: u64,
+    transferred_bytes: u64,
+  },
+
   #[error("pack batch overflow")]
   PackBatchOverflow,
 
@@ -141,7 +149,7 @@ impl Error {
       Self::Auth | Self::Permission(_) | Self::SeedDenied => 3,
       #[cfg(feature = "cli")]
       Self::Ssh(SshError::AuthFailed | SshError::HostKeyMismatch { .. }) => 3,
-      Self::Timeout => 4,
+      Self::Timeout | Self::Stalled { .. } => 4,
       #[cfg(feature = "cli")]
       Self::Ssh(SshError::Timeout) => 4,
       Self::RemoteBinMissing { .. } => 127,

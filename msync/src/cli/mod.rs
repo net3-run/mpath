@@ -67,6 +67,7 @@ pub(super) const DEFAULT_LISTEN: &str = "0.0.0.0:60000";
 pub(super) const DEFAULT_PORT_STR: &str = "4";
 pub(super) const DEFAULT_TCP_CONN_STR: &str = "3";
 pub(super) const DEFAULT_WORKER_STR: &str = "0";
+pub(super) const DEFAULT_STALL_TIMEOUT_STR: &str = "60";
 pub(super) const DEFAULT_REMOTE_BIN: &str = "msync";
 
 /// Compression strategy selected on the CLI.
@@ -132,6 +133,7 @@ pub struct CommonOpt {
   pub verbose: bool,
   pub quiet: bool,
   pub progress: bool,
+  pub stall_timeout_secs: u64,
   pub conflict: ConflictPolicy,
   pub watch: bool,
   pub secret: Option<String>,
@@ -158,6 +160,7 @@ impl fmt::Debug for CommonOpt {
       .field("verbose", &self.verbose)
       .field("quiet", &self.quiet)
       .field("progress", &self.progress)
+      .field("stall_timeout_secs", &self.stall_timeout_secs)
       .field("conflict", &self.conflict)
       .field("watch", &self.watch)
       .field("has_secret", &self.secret.is_some())

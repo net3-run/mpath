@@ -12,7 +12,10 @@ use super::{
   ProbeOpt, PullOpt, PushOpt, ServeOpt, ServerOpt, SshTransferOpt, SyncOpt,
 };
 use crate::{
-  engine::{DEFAULT_TCP_CONN_CNT, DEFAULT_UDP_PORT_CNT, MAX_TCP_CONN_CNT, MAX_UDP_PORT_CNT},
+  engine::{
+    DEFAULT_STALL_TIMEOUT_SECS, DEFAULT_TCP_CONN_CNT, DEFAULT_UDP_PORT_CNT, MAX_TCP_CONN_CNT,
+    MAX_UDP_PORT_CNT,
+  },
   error::{Error, Result},
   proto::ConflictPolicy,
 };
@@ -222,6 +225,10 @@ fn parse_common(sub: &ArgMatches, positional_subdir: Option<String>) -> Result<C
     verbose: sub.get_flag("verbose"),
     quiet: sub.get_flag("quiet"),
     progress: sub.get_flag("progress"),
+    stall_timeout_secs: sub
+      .get_one::<u64>("stall-timeout")
+      .copied()
+      .unwrap_or(DEFAULT_STALL_TIMEOUT_SECS),
     conflict,
     watch: sub.get_flag("watch"),
     secret: sub.get_one::<String>("secret").cloned(),

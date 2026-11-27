@@ -4,7 +4,7 @@ mod watch;
 use std::{
   fmt::{Display, Write as FmtWrite},
   fs,
-  io::{self, Write},
+  io::{self, IsTerminal, Write},
   net::{IpAddr, SocketAddr, ToSocketAddrs},
   path::{Path as FsPath, PathBuf},
   sync::mpsc::Sender,
@@ -213,6 +213,8 @@ pub fn run_serve_notify(
 
   loop {
     let mut cfg = build_sync_config(&opt.dir, subdir.clone(), &opt.common);
+    // Keep server stderr quiet for readiness parsing unless `-P/--progress` is explicit.
+    cfg.progress = !opt.common.quiet && opt.common.progress;
     if cfg.mp.handshake_timeout < MIN_SERVE_HANDSHAKE_TIMEOUT {
       cfg.mp.handshake_timeout = MIN_SERVE_HANDSHAKE_TIMEOUT;
     }
@@ -419,6 +421,8 @@ pub fn build_sync_config(
   cfg.compress_disabled = common.compress.is_disabled();
   cfg.delete = common.delete;
   cfg.dry_run = common.dry_run;
+  cfg.progress = !common.quiet && (common.progress || !io::stderr().is_terminal());
+  cfg.stall_timeout = Duration::from_secs(common.stall_timeout_secs);
   cfg
 }
 

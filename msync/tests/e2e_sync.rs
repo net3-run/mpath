@@ -185,6 +185,7 @@ fn default_common() -> CommonOpt {
     verbose: false,
     quiet: false,
     progress: false,
+    stall_timeout_secs: 60,
     conflict: ConflictPolicy::Newest,
     watch: false,
     secret: Some("e2e-test-secret".to_owned()),

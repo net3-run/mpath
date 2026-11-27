@@ -36,6 +36,8 @@ pub const MAX_UDP_PORT_CNT: usize = 8;
 pub const DEFAULT_TCP_CONN_CNT: usize = 3;
 /// Upper bound on parallel TCP fallback connections (INFOCOM '06: ~95% ceiling).
 pub const MAX_TCP_CONN_CNT: usize = 6;
+/// Default stall watchdog timeout when no incremental bytes flow.
+pub const DEFAULT_STALL_TIMEOUT_SECS: u64 = 60;
 
 /// Configuration for a `msync` server, client, or subscription session.
 #[derive(Clone, Debug)]
@@ -60,8 +62,10 @@ pub struct SyncConfig {
   pub compress_disabled: bool,
   pub delete: bool,
   pub dry_run: bool,
+  pub progress: bool,
   pub watch_debounce_ms: u64,
   pub io_timeout: Duration,
+  pub stall_timeout: Duration,
 }
 
 impl SyncConfig {
@@ -89,8 +93,10 @@ impl SyncConfig {
       compress_disabled: false,
       delete: false,
       dry_run: false,
+      progress: false,
       watch_debounce_ms: 100,
       io_timeout: Duration::from_secs(30),
+      stall_timeout: Duration::from_secs(DEFAULT_STALL_TIMEOUT_SECS),
     }
   }
 }

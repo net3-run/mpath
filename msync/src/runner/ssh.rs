@@ -200,6 +200,8 @@ pub fn run_stdio_server(opt: ServerOpt) -> Result<SyncStats> {
   // Empty root indicates unconfined `--server` unless `--dir` is explicitly given.
   let root = opt.dir.unwrap_or_default();
   let mut base_cfg = build_sync_config(&root, None, &opt.common);
+  // Keep remote `--server` stderr quiet unless `-P/--progress` is explicit.
+  base_cfg.progress = !opt.common.quiet && opt.common.progress;
   if base_cfg.mp.handshake_timeout < SERVE_HANDSHAKE_TIMEOUT {
     base_cfg.mp.handshake_timeout = SERVE_HANDSHAKE_TIMEOUT;
   }
