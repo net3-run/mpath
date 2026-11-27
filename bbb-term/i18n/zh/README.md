@@ -12,8 +12,10 @@
 use std::time::{Duration, Instant};
 
 use bbb_term::{
-  PredictMode, PredictionEngine, Screen, SspClient, SspHost, apply_diff, diff_screen, render_ansi,
+  PredictMode, PredictionEngine, Screen, SspClient, SspHost, decode_apply_diff,
+  encode_diff_to_vec, render_ansi,
 };
+use mpath_codec::Reader;
 
 fn main() -> aok::Result<()> {
   let start = Instant::now();
@@ -41,10 +43,11 @@ fn main() -> aok::Result<()> {
   }
   pred.cull(client.screen(), latest_ack, start + Duration::from_millis(30));
 
-  // 生成增量 ANSI 控制序列用于刷新本地终端
-  let diff = diff_screen(Some(&prev), client.screen());
+  // 编码增量状态帧并在本地回放，再生成 ANSI 控制序列刷新终端
+  let mut wire = Vec::new();
+  encode_diff_to_vec(Some(&prev), client.screen(), &mut wire)?;
   let mut synced = prev.clone();
-  apply_diff(&mut synced, &diff)?;
+  decode_apply_diff(&mut synced, &mut Reader::new(&wire))?;
 
   let mut ansi = Vec::new();
   render_ansi(Some(&prev), &synced, &mut ansi);
@@ -55,15 +58,16 @@ fn main() -> aok::Result<()> {
 
 ### 终端解析与屏幕网格
 
-- `VtParser::feed`：扫描 ASCII 连续可打印段与 CSI / OSC / SGR / DECRQM / Kitty 键盘协议 / `DECSCUSR` 光标样式序列并更新 `Screen`。
-- `Screen`：维护主备缓冲区、滚动区域、24 位真彩色属性、光标样式与待回传终端标题 OSC 队列。
+- `VtParser::feed`：扫描 ASCII 连续可打印段与 CSI / OSC / SGR / DECRQM / Kitty 键盘协议 / `DECSCUSR` 光标样式序列并更新 `Screen`；同时处理 DEC 制表符字符集、`IRM` 插入模式与自定义制表位。
+- `Screen`：维护主备缓冲与滚动区域；每格 `Cell` 固定 8 字节，颜色存入按屏共享的 `StyleTable`，200×60 屏幕约 96 KiB。
+- 字素簇：组合音标、`U+200D` 零宽连接符序列、`U+FE0F` 变体选择符与区域旗帜在解析、差分量与 ANSI 渲染中保持完整，纯文本行不分配额外内存。
 
 ### 状态差异与终端序列渲染
 
-- `diff_screen`：计算行级脏区与最小行滚动提示，生成紧凑 `FrameDiff`。
-- `render_ansi`：直接写入 `Vec<u8>`，仅输出最小游标定位、颜色切换与局部擦除序列。
+- `encode_diff_to_vec` / `decode_apply_diff`：行级脏区与最小滚动提示的增量帧编解码。
+- `render_ansi`：直接写入 `Vec<u8>`，仅输出最小游标定位、颜色切换、局部擦除与重复字符 `REP` 序列。
 
 ### 状态同步协议与输入预测
 
-- `SspHost` / `SspClient`：提供带 `8 ms` 合并窗口与线速退让重传的帧分片、确认收敛及终端大小同步。
+- `SspHost` / `SspClient`：提供带 `8 ms` 合并窗口与线速退让重传的帧分片、确认收敛及终端大小同步；`DEC 2026` 同步输出期间聚合整帧，丢帧后优先从已确认快照重发以减少等待。
 - `PredictionEngine`：支持 `Adaptive`、`Always`、`Never`、`Experimental` 四种模式，在 RTT 偏高或丢包时预测普通输入与退格，并在服务端确认后零闪烁消隐；`StatusBanner` 可渲染重连与弱网提示条。

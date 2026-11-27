@@ -1,11 +1,12 @@
 use std::{
+  mem::size_of,
   rc::Rc,
   time::{Duration, Instant},
 };
 
 use aok::{OK, Result};
 use bbb_term::{
-  Color, HostFrame, PredictMode, PredictionEngine, Screen, SspClient, SspHost, StatusBanner,
+  Cell, Color, HostFrame, PredictMode, PredictionEngine, Screen, SspClient, SspHost, StatusBanner,
   UserAction, UserEvent, UserMsg, VtParser, attr, decode_apply_diff, encode_diff_into,
   encode_diff_to_vec, render_ansi, shared_blank_row, term_mode,
 };
@@ -43,9 +44,9 @@ fn vt_parser_cjk_sgr_scroll_alt_and_dsr() -> Result<()> {
   );
   assert_eq!(row_text(&screen, 0), "Hi中文");
   let row0 = screen.row(0);
-  assert_eq!(row0.cell_li[0].fg, Color::rgb(255, 128, 0).0);
+  assert_eq!(screen.cell_style(0, 0).fg, Color::rgb(255, 128, 0).0);
   assert_ne!(row0.cell_li[0].attr & attr::BOLD, 0);
-  assert_eq!(row0.cell_li[2].width, 2);
+  assert_eq!(row0.cell_li[2].width(), 2);
   assert!(row0.cell_li[3].is_wide_cont());
   assert_eq!(reply, b"\x1b[1;7R");
 
@@ -316,7 +317,7 @@ fn vt_decscusr_colon_sgr_decrqm_kitty_osc_and_predict_csi() -> Result<()> {
   }
   let row0 = cli.screen().row(0);
   assert_eq!(row0.cell_li[0].ch, 'H');
-  assert_eq!(row0.cell_li[0].fg, Color::rgb(255, 128, 0).0);
+  assert_eq!(cli.screen().cell_style(0, 0).fg, Color::rgb(255, 128, 0).0);
   assert_eq!(attr::underline_style(row0.cell_li[0].attr), attr::UL_CURLY);
   assert_eq!(row0.cell_li[0].attr & (attr::DIM | attr::BLINK), 0);
   assert_eq!(attr::underline_style(row0.cell_li[2].attr), attr::UL_DOUBLE);
@@ -383,7 +384,7 @@ fn vt_decscusr_colon_sgr_decrqm_kitty_osc_and_predict_csi() -> Result<()> {
   assert!(q_str.contains("\x1b[?2026;1$y"));
   assert!(q_str.contains("\x1b[?5u"));
   assert!(q_str.contains("\x1b[>4;2m"));
-  assert!(q_str.contains("\x1bP>|bbb 0.1\x1b\\"));
+  assert!(q_str.contains(&format!("\x1bP>|bbb {}\x1b\\", env!("CARGO_PKG_VERSION"))));
   assert!(q_str.contains("\x1b[8;6;20t"));
 
   // Focus, keypad, mouse mode reset guard (`1002h` + `1000l` keeps `1002`).
@@ -514,18 +515,20 @@ fn ssp_client_drops_diff_when_base_missing_without_garble() -> Result<()> {
   host.push_pty_bytes(b"SECOND-LINE\r\n", t1);
   let _f2_lost = host.poll_frame_li(t1 + Duration::from_millis(20), 1024, false);
 
-  // Frame 3 is built optimistically against unacked Frame 2 (`old_num == 2`).
-  // Client does NOT hold snapshot 2, so it MUST drop Frame 3 without garbling into a blank screen.
+  // Frame 3 may be built optimistically against unacked Frame 2 (`old_num == 2`), which the client
+  // must drop cleanly, or from the acked base thanks to prospective resend. Either way the visible
+  // screen must never garble.
   let t2 = t1 + Duration::from_millis(25);
   host.push_pty_bytes(b"THIRD-LINE\r\n", t2);
   let f3_li = host.poll_frame_li(t2 + Duration::from_millis(20), 1024, false);
   for f in &f3_li {
-    assert!(
-      cli.on_wire_fragment(f)?.is_none(),
-      "optimistic diff referencing unseen base frame must be dropped cleanly"
-    );
+    let _ = cli.on_wire_fragment(f)?;
   }
-  assert_eq!(row_text(cli.screen(), 0), "HEADER-LINE");
+  assert_eq!(
+    row_text(cli.screen(), 0),
+    "HEADER-LINE",
+    "a missing base must never garble the visible screen"
+  );
 
   // Once ack timeout elapses (>40ms at default RTT), host falls back to acked/safe base and recovers.
   let t3 = t2 + Duration::from_millis(80);
@@ -584,10 +587,10 @@ fn vt_parser_trailing_semicolon_sgr_and_dcs_ignore_osc_esc() -> Result<()> {
   let row0 = screen.row(0);
   assert_eq!(row0.cell_li[0].ch, 'A');
   assert_ne!(row0.cell_li[0].attr & attr::BOLD, 0);
-  assert_eq!(row0.cell_li[0].fg, Color::indexed(1).0);
+  assert_eq!(screen.cell_style(0, 0).fg, Color::indexed(1).0);
   assert_eq!(row0.cell_li[1].ch, 'B');
   assert_eq!(row0.cell_li[1].attr, 0);
-  assert_eq!(row0.cell_li[1].fg, Color::DEFAULT.0);
+  assert_eq!(screen.cell_style(0, 1).fg, Color::DEFAULT.0);
 
   // DcsIgnore ending on BEL must clear `osc_esc` so a subsequent `\` in OscString works cleanly.
   let mut screen2 = Screen::new(40, 6);
@@ -1000,7 +1003,7 @@ fn wide_glyph_boundaries_never_leave_half_cells() -> Result<()> {
   // DCH at the continuation cell of the glyph: the lead must go too.
   parser.feed(b"\x1b[1;4H\x1b[1P", &mut screen, &mut reply);
   let row = screen.row(0);
-  let orphan_lead = row.cell_li.iter().any(|c| c.width == 2);
+  let orphan_lead = row.cell_li.iter().any(|c| c.width() == 2);
   let orphan_tail = row.cell_li.iter().any(|c| c.is_wide_cont());
   assert!(
     !orphan_lead || orphan_tail,
@@ -1017,7 +1020,7 @@ fn wide_glyph_boundaries_never_leave_half_cells() -> Result<()> {
   parser.feed(b"\x1b[1;4H\x1b[1@", &mut screen2, &mut reply);
   let row2 = screen2.row(0);
   assert!(
-    !row2.cell_li.iter().any(|c| c.is_wide_cont()) || row2.cell_li.iter().any(|c| c.width == 2)
+    !row2.cell_li.iter().any(|c| c.is_wide_cont()) || row2.cell_li.iter().any(|c| c.width() == 2)
   );
 
   let mut screen3 = Screen::new(10, 3);
@@ -1025,7 +1028,7 @@ fn wide_glyph_boundaries_never_leave_half_cells() -> Result<()> {
   parser.feed(b"\x1b[1;4H\x1b[1K", &mut screen3, &mut reply);
   let row3 = screen3.row(0);
   assert!(
-    !row3.cell_li.iter().any(|c| c.width == 2) || row3.cell_li.iter().any(|c| c.is_wide_cont())
+    !row3.cell_li.iter().any(|c| c.width() == 2) || row3.cell_li.iter().any(|c| c.is_wide_cont())
   );
 
   // Narrowing the screen so the truncation lands inside the glyph.
@@ -1038,7 +1041,7 @@ fn wide_glyph_boundaries_never_leave_half_cells() -> Result<()> {
     row4
       .cell_li
       .iter()
-      .all(|c| c.width != 2 && !c.is_wide_cont()),
+      .all(|c| c.width() != 2 && !c.is_wide_cont()),
     "resize kept half a wide glyph: {row4:?}"
   );
   assert_eq!(row_text(&screen4, 0), "ab");
@@ -1212,5 +1215,228 @@ fn scroll_recycles_rows_instead_of_cloning_blank_template() -> Result<()> {
     ["", "r61", "r62", "r63"],
     "insert-line pushes the visible rows down"
   );
+  OK
+}
+
+#[test]
+fn cell_is_eight_bytes_and_styles_share_ids() -> Result<()> {
+  assert_eq!(size_of::<Cell>(), 8);
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(12, 2);
+  let mut reply = Vec::new();
+  parser.feed(
+    b"\x1b[38;5;9mA\x1b[58;5;3mB\x1b[0m\x1b[38;5;9mC\x1b[0mD",
+    &mut screen,
+    &mut reply,
+  );
+  let red = screen.cell_style(0, 0).fg;
+  let ul = screen.cell_style(0, 1).ul;
+  assert_eq!(red, Color::indexed(9).0);
+  assert_eq!(ul, Color::indexed(3).0);
+  assert_eq!(screen.cell_style(0, 2).fg, Color::indexed(9).0);
+  assert_eq!(screen.cell_style(0, 3).fg, Color::DEFAULT.0);
+  // The same rendition must intern to the same id, or the whole point of the table is lost.
+  let row = screen.row(0);
+  assert_eq!(row.cell_li[0].style_id, row.cell_li[2].style_id);
+  assert!(row.extra.is_none(), "plain text must not allocate a cluster map");
+
+  // Underline colour survives render_ansi + reparse.
+  let mut ansi = Vec::new();
+  parser.feed(b"", &mut screen, &mut reply);
+  let before = screen.clone();
+  render_ansi(None, &before, &mut ansi);
+  let mut replayed = Screen::new(12, 2);
+  let mut p2 = VtParser::new();
+  let mut reply2 = Vec::new();
+  p2.feed(&ansi, &mut replayed, &mut reply2);
+  assert_eq!(replayed.cell_style(0, 1).ul, ul);
+  assert_eq!(replayed.cell_style(0, 0).fg, red);
+  OK
+}
+
+#[test]
+fn grapheme_clusters_survive_parse_wire_and_ansi() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(24, 3);
+  let mut reply = Vec::new();
+  let text = "e\u{0301}👨\u{200D}👩\u{200D}👧\u{200D}👦⚠\u{FE0F}🇨🇳x";
+  parser.feed(text.as_bytes(), &mut screen, &mut reply);
+  let row = screen.row(0);
+  let heads: String = row
+    .cell_li
+    .iter()
+    .filter(|c| !c.is_wide_cont())
+    .map(|c| c.ch)
+    .collect::<String>()
+    .trim_end()
+    .to_string();
+  assert_eq!(heads, "e👨⚠🇨x");
+  assert_eq!(row.gr_at(0), Some("\u{0301}"), "combining acute attaches");
+  assert_eq!(
+    row.gr_at(1),
+    Some("\u{200D}👩\u{200D}👧\u{200D}👦"),
+    "ZWJ family stays in one cell"
+  );
+  assert_eq!(row.gr_at(3), Some("\u{FE0F}"), "VS16 attaches");
+  assert_eq!(row.cell_li[3].width(), 2, "VS16 upgrades the warning sign");
+  assert_eq!(row.gr_at(5), Some("🇳"), "second flag half attaches");
+  assert!(row.cell_li[0].has_grapheme());
+  assert_eq!(row.cell_li[5].width(), 2, "flag base is two columns wide");
+  assert_eq!(row.cell_li[7].ch, 'x');
+  assert!(!row.cell_li[7].has_grapheme());
+
+  // Wire: encode/decode must rebuild the same clusters.
+  let mut wire = Vec::new();
+  encode_diff_to_vec(None, &screen, &mut wire)?;
+  let mut applied = Screen::new(24, 3);
+  decode_apply_diff(&mut applied, &mut Reader::new(&wire))?;
+  let decoded = applied.row(0);
+  assert_eq!(decoded.gr_at(0), row.gr_at(0));
+  assert_eq!(decoded.gr_at(1), row.gr_at(1));
+  assert_eq!(decoded.gr_at(3), row.gr_at(3));
+  assert_eq!(decoded.gr_at(5), row.gr_at(5));
+  assert_eq!(decoded.cell_li[3].width(), 2);
+
+  // ANSI: render + reparse keeps the clusters and the emoji width.
+  let mut ansi = Vec::new();
+  render_ansi(None, &screen, &mut ansi);
+  let mut replayed = Screen::new(24, 3);
+  let mut p2 = VtParser::new();
+  p2.feed(&ansi, &mut replayed, &mut reply);
+  let r2 = replayed.row(0);
+  assert_eq!(r2.gr_at(0), Some("\u{0301}"));
+  assert_eq!(r2.gr_at(1), Some("\u{200D}👩\u{200D}👧\u{200D}👦"));
+  assert_eq!(r2.cell_li[3].width(), 2);
+  OK
+}
+
+#[test]
+fn grapheme_cluster_cap_bounds_hostile_input() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(8, 2);
+  let mut reply = Vec::new();
+  let mut hostile = String::from("a");
+  for _ in 0..64 {
+    hostile.push('\u{0301}');
+  }
+  parser.feed(hostile.as_bytes(), &mut screen, &mut reply);
+  let gr = screen.row(0).gr_at(0).unwrap_or("");
+  assert_eq!(gr.chars().count(), 15, "cluster cap keeps 16 scalars incl. base");
+  OK
+}
+
+#[test]
+fn vt500_decspecial_irm_tabs_and_queries() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(20, 4);
+  let mut reply = Vec::new();
+
+  // DEC Special Graphics: `ESC ( 0` makes GL draw the line-drawing set, `ESC ( B` restores ASCII.
+  parser.feed(b"\x1b(0lqk\x1b(Bq", &mut screen, &mut reply);
+  assert_eq!(row_text(&screen, 0), "┌─┐q");
+
+  // G1 graphics designated with `ESC ) 0`, invoked with SO and dropped by SI.
+  let mut s2 = Screen::new(20, 2);
+  parser.feed(b"\x1b)0\x0eq\x0fq", &mut s2, &mut reply);
+  assert_eq!(row_text(&s2, 0), "─q");
+
+  // IRM: inserting at column 1 shifts the tail right instead of overwriting it.
+  let mut ir = Screen::new(10, 2);
+  parser.feed(b"abc\x1b[1;2H\x1b[4hX\x1b[4l", &mut ir, &mut reply);
+  assert_eq!(row_text(&ir, 0), "aXbc");
+  assert!(!ir.has_mode(term_mode::INSERT));
+
+  // Tab stops: default is every 8 columns, HTS adds one, TBC 0 removes it, TBC 3 clears all.
+  let mut tab = Screen::new(24, 2);
+  parser.feed(b"\tX", &mut tab, &mut reply);
+  assert_eq!(tab.row(0).cell_li[8].ch, 'X');
+  parser.feed(b"\x1b[1;3H\x1bH\r\tY", &mut tab, &mut reply);
+  assert_eq!(tab.row(0).cell_li[2].ch, 'Y', "custom stop at column 2");
+  parser.feed(b"\x1b[1;3H\x1b[0g\r\tZ", &mut tab, &mut reply);
+  assert_eq!(tab.row(0).cell_li[8].ch, 'Z', "stop cleared, next is 8");
+  parser.feed(b"\x1b[3g\r\t\x1b[K", &mut tab, &mut reply);
+  assert_eq!(tab.cursor.col, 23, "no stops left parks on the last column");
+
+  // XTVERSION carries the crate version.
+  let mut ver = Vec::new();
+  parser.feed(b"\x1b[>0q", &mut screen, &mut ver);
+  let ver = String::from_utf8(ver)?;
+  assert!(ver.contains(env!("CARGO_PKG_VERSION")), "{ver}");
+
+  // OSC 10/11 default colour queries.
+  let mut col = Vec::new();
+  parser.feed(b"\x1b]10;?\x07\x1b]11;?\x1b\\", &mut screen, &mut col);
+  assert!(col.windows(3).any(|w| w == b"10;"));
+  assert!(col.windows(3).any(|w| w == b"11;"));
+
+  // DECSCNM / ?1007 / ?1048 are accepted and reported by DECRQM.
+  let mut m = Screen::new(10, 2);
+  parser.feed(b"\x1b[?5h\x1b[?1007h\x1b[1;3H\x1b[?1048h", &mut m, &mut reply);
+  assert!(m.has_mode(term_mode::REVERSE_VIDEO));
+  assert!(m.has_mode(term_mode::ALT_SCROLL));
+  parser.feed(b"\x1b[1;1H\x1b[?1048l", &mut m, &mut reply);
+  assert_eq!(m.cursor.col, 2, "1048l restores the saved cursor");
+  let mut rq = Vec::new();
+  parser.feed(b"\x1b[?5$p\x1b[?1007$p\x1b[4$p", &mut m, &mut rq);
+  let rq = String::from_utf8(rq)?;
+  assert!(rq.contains("\x1b[?5;1$y"), "{rq}");
+  assert!(rq.contains("\x1b[?1007;1$y"), "{rq}");
+  assert!(rq.contains("\x1b[4;2$y"), "{rq}");
+  OK
+}
+
+#[test]
+fn render_uses_rep_for_long_runs_and_replays_exactly() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(40, 2);
+  let mut reply = Vec::new();
+  let line = format!("\x1b[1;31m{}\x1b[0m", "=".repeat(30));
+  parser.feed(line.as_bytes(), &mut screen, &mut reply);
+  let mut ansi = Vec::new();
+  render_ansi(None, &screen, &mut ansi);
+  let text = String::from_utf8(ansi.clone())?;
+  assert!(text.contains("\x1b[29b"), "expected a REP run, got {text:?}");
+  let mut replayed = Screen::new(40, 2);
+  let mut p2 = VtParser::new();
+  p2.feed(&ansi, &mut replayed, &mut reply);
+  assert_eq!(replayed.row(0).cell_li, screen.row(0).cell_li);
+  assert_eq!(replayed.cell_style(0, 0).fg, Color::indexed(1).0);
+  OK
+}
+
+#[test]
+fn prospective_resend_recovers_after_a_lost_frame() -> Result<()> {
+  let t0 = Instant::now();
+  let mut host = SspHost::new(20, 3);
+  let mut cli = SspClient::new(20, 3);
+
+  host.push_pty_bytes(b"A", t0);
+  let mut acked = 0;
+  for f in host.poll_frame_li(t0, 1024, true) {
+    if let Some(upd) = cli.on_wire_fragment(&f)? {
+      acked = upd.frame_num;
+    }
+  }
+  assert_eq!(row_text(cli.screen(), 0), "A");
+  host.on_user_msg(
+    &UserMsg {
+      base_seq: 0,
+      ack_host_num: acked,
+      event_li: Vec::new(),
+    },
+    t0 + Duration::from_millis(1),
+  );
+
+  // Frame 2 is emitted but lost in transit.
+  host.push_pty_bytes(b"B", t0 + Duration::from_millis(2));
+  let _lost = host.poll_frame_li(t0 + Duration::from_millis(3), 1024, true);
+
+  // Frame 3 is diffed from the acked base (frame 1) because that difference is tiny, so the client
+  // can apply it even though it never saw frame 2.
+  host.push_pty_bytes(b"C", t0 + Duration::from_millis(4));
+  for f in host.poll_frame_li(t0 + Duration::from_millis(5), 1024, true) {
+    let _ = cli.on_wire_fragment(&f)?;
+  }
+  assert_eq!(row_text(cli.screen(), 0), "ABC");
   OK
 }
