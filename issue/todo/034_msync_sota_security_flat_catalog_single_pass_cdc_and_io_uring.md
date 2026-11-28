@@ -87,3 +87,10 @@
 - 扁平有序索引加前缀和，`from_entry_li` 去重，修复换序 `put/remove` 后前缀和失步与空索引越界。
 - 内联 FastCDC 单遍读盘完成分块、`ihash128` 与整文件 BLAKE3；长度变化返回错误。
 - 64/64 测试通过。剩余：`io_uring` 零拷贝 TX/RX 与 qio fs 集成、全 fd 相对 IO 消除 TOCTOU。
+
+## loop round 1（子代理 opt-msync，2026-11-28）
+
+- 停滞下载重试抽为 `StalledRetry`：Client 补齐 `retry_stalled_pulls` 与 Server 对等；Server 改为按文件计时，去掉 `!decompress_inflight.is_empty()` 全局门控。
+- `FullStream` 停滞先发 `GetSig` 精准补缺，不再整文件重传；`ActiveFileDownload` 记录每文件解压在飞数。
+- `PackNeed` 命中已长大文件时返回显式 stale 列表并回 `ErrorMsg 409`（`Error::PackNeedStale`），不再静默跳过导致 Client 永久挂起；空 `IndexList`/全零 bitmask 不再退化成整文件重传。
+- `build_io_runtime` 移出 `run_serve_notify` 循环复用；补充 `.msync.part.*` 清理与恢复回归测试（69/69 通过）。

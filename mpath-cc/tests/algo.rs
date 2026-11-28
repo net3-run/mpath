@@ -419,11 +419,14 @@ fn edt_reciprocal_matches_exact_division() -> Void {
   let cap = core.bucket_cap();
   core.on_sent_at(cap, t0);
   for byte in [1u64, 64, 1_337, 9_999, 65_535] {
+    // `pacing_wait_for` paces at most one bucket worth of bytes per call; larger
+    // packets are allowed to burst the remainder, so compare against the same cap.
+    let want = byte.min(cap);
     let wait_ns = u64::try_from(core.pacing_wait_for(byte, t0).as_nanos())?;
-    let exact_ns = mul_div(byte, 1_000_000_000, rate);
+    let exact_ns = mul_div(want, 1_000_000_000, rate);
     assert!(
       wait_ns.abs_diff(exact_ns) <= 1,
-      "reciprocal drift for {byte} B: got {wait_ns} ns, exact {exact_ns} ns"
+      "reciprocal drift for {byte} B (want {want}): got {wait_ns} ns, exact {exact_ns} ns"
     );
   }
   OK

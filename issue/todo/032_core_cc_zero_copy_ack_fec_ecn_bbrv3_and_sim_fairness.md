@@ -90,3 +90,10 @@
 - `mpath-core` 队头阻塞预算、队列时延与 pacing 唤醒改用共享 `mul_div`。
 - 新增 `cc_hotpath` 基准与 `edt_accumulates_burst_debt` 回归测试。
 - 剩余：零拷贝 ACK/FEC、端到端 ECN、BBRv3 完整模型与多流公平仿真。
+
+## loop round 1（子代理 opt-core，2026-11-28）
+
+- `tx_sched::next_timer`：`pending_ctl`/`pending_skip` 仅在存在未被 3× 抗放大阻塞的路径时压 `now`；`dgram_wake` 在窗口满时不再安排定时器，改为控制令牌补充截止时间，消除阻塞态 100% 自旋。
+- `CoreState` 预计算 `ns_per_byte_q32` 定点倒数，`on_sent_at`/`on_sent`/`pacing_wait_for`/`burst_ns` 全部乘法+移位，去除每包变除数除法；`pacing_rate` 收敛为 `set_pacing_rate`/`pacing_rate()`。
+- 回归测试：`blocked_control_queue_does_not_spin_next_timer`、`window_blocked_datagram_does_not_spin_next_timer`、`edt_reciprocal_matches_exact_division`、`smooth_many_acks_in_one_rtt_do_not_collapse_window`（均已验证旧实现会失败）。
+- 剩余：零拷贝 ACK 迁移收尾、端到端 ECN（另一会话进行中）、FEC 序列号死锁与 GFNI、多流公平仿真。

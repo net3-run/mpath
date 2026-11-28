@@ -57,3 +57,11 @@
 - `mpath-punch` `PortSet` 位图 O(K) 去重、非阻塞 `try_send_to`、mux 喷射按 socket 轮转全覆盖；`mpath-ctl` 死端点变体删除。
 - `msync` JSON 迁移 `sonic-rs`，公共文档同步更新。
 - 剩余：`StdioControlChannel` 阻塞读取、`drive_rx` 逐包装箱 future、`pubip` feature gate 收敛（转 037）。
+
+## loop round 1（子代理 opt-ssh，2026-11-28）
+
+- `mpath-ssh/config.rs`：`strip_comment`/`split_kv` 改为引号/转义感知单遍扫描；引号内 `=`/`#` 保留，`key#1` 不再误判注释；新增 15 组表驱动用例。
+- 异步 `resolve`：配置校验进 blocking pool，identity 列表 thread-local 缓存，异步缓存失败回退旧规则。
+- `Poly1305` 打开 `zeroize`，`Debug for SshAuthConfig` 全量脱敏；ProxyJump 增加总跳数预算。
+- 管道控制通道 `Drop` 不再 join 卡死写线程。
+- 剩余：`mpath-pubip` feature gate、`drive_rx` 逐包 future 改造（本轮仅补 `try_send_to` 快路径）。

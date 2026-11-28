@@ -78,3 +78,11 @@
 ## 本轮说明（2026-11-28）
 
 `qio` 仓库同时被另一会话持续编辑（工作区存在未提交改动、编译状态不稳定），本轮不修改外部 `qio`，`mpath-qio` 只保留上游 API 变更的适配修复（`UdpError`/`TcpError` 映射）。待外部改动收敛后再执行本单。
+
+## loop round 1（子代理 feat/loop-qio，2026-11-28）
+
+- `OwnedBuf::prepend` 改为返回 `bool`：`SlabPage` headroom 不足拒绝前缀且不改缓冲，`copy_from` 超长截断不再 abort（`panic = immediate-abort` 下的静默崩溃消除）；`mpath-obfs` seal 与 `mpath-sim` RelayLink 映射为 `MsgTooLarge`；新增 `slab_page_prepend_overflow_is_rejected`。
+- `QioMpMux` 新增 `UdpRx`/`UdpSegRx`：一次 `entry_map` 借用 + 一次 `udp_path_map` 解析覆盖整段 44 段 GRO，`_bytes` 与 `SlabPage` 两条路径同改，保持零拷贝。
+- TCP mux RX 页容量由 `obfs_rx_cap(mtu) = mtu + OBFS_HDR_LEN`（下限 attach 帧）推导，移除硬编码 2048。
+- `pending_chunk` 在通道可写时立即 `deliver_chunk_li()`，仅仍阻塞才回退 spin 定时器。
+- 未完成：`PATH_MAX` 路径淘汰需要先给 `mpath-core` 增加路径槽位替换/移除 API（下一轮 core 车道）。
