@@ -116,15 +116,17 @@ impl MpSession {
         }
         seq
       };
-      let (sent, seq, slot, wire_cap) = {
+      let (sent, slot, wire_cap) = {
         let path = &mut self.path_li[path_id];
         let Some(sent) = path.take_sent(due) else {
           continue;
         };
-        let wire_cap = usize::from(path.mtu).max(usize::from(self.peer_mtu)) + HEADER_LEN + 8;
-        (sent, path.seq, path.slot, wire_cap)
+        let wire_cap = usize::from(path.mtu).min(usize::from(self.peer_mtu)) + HEADER_LEN + 8;
+        (sent, path.slot, wire_cap)
       };
-      let header = Header::new(PacketKind::Hello, 0, seq).with_slot(slot);
+      // Reuse the original wire seq: a lost first Hello must not leave a hole
+      // below the receiver's cumulative `una`.
+      let header = Header::new(PacketKind::Hello, 0, due).with_slot(slot);
       if self
         .emit_encoded(path_id, wire_cap, false, now, txo, |w| {
           header.encode(w)?;
@@ -132,13 +134,13 @@ impl MpSession {
         })
         .is_some()
       {
-        let mut next_sent = sent;
-        next_sent.nack_cnt = next_sent.nack_cnt.saturating_add(1);
-        next_sent.reinject = next_sent.reinject.saturating_add(1);
+        let nack_cnt = sent.nack_cnt.saturating_add(1);
+        let reinject = sent.reinject.saturating_add(1);
+        let mut next_sent = sent.with_reinject(reinject, true);
+        next_sent.nack_cnt = nack_cnt;
         next_sent.sent_ns = now_ns;
         if let Some(path) = self.path_li.get_mut(path_id) {
-          let _ = path.next_seq();
-          path.track_sent(seq, next_sent);
+          path.track_sent(due, next_sent);
         }
       } else if let Some(path) = self.path_li.get_mut(path_id) {
         path.track_sent(due, sent);
@@ -197,6 +199,7 @@ impl MpSession {
     &mut self,
     path_id: usize,
     hello_ack: HelloAck,
+    pkt_seq: u32,
     _now: Instant,
   ) -> Result<bool> {
     if self.role != Role::Client || matches!(self.state, SessionState::Closed(_)) {
@@ -226,6 +229,9 @@ impl MpSession {
         }
       }
       if let Some(path) = self.path_li.get_mut(path_id) {
+        // A retransmitted HelloAck may use a fresh wire seq; skip the
+        // control-only gap so the first data packet can advance `una`.
+        path.rcv.bm.skip_through(pkt_seq);
         path.rcv.ack_due = true;
         path.rcv.ack_immediate = true;
       }

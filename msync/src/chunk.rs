@@ -1,5 +1,5 @@
 use std::{
-  fs::File,
+  fs::{self, File},
   io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom},
   path::{Path as FsPath, PathBuf},
   rc::Rc,
@@ -29,9 +29,6 @@ pub const SMALL_FILE_MAX: usize = 32 * 1024;
 
 /// Sliding scan window reused across large-file CDC passes (2 MiB).
 const CDC_WINDOW: usize = 2 * 1024 * 1024;
-/// Read chunk for standalone whole-file BLAKE3 hashing.
-const BLAKE3_READ_BUF: usize = 256 * 1024;
-
 const CACHE_MAGIC: [u8; 4] = *b"MPSC";
 const CACHE_VERSION: u8 = 3;
 const CACHE_FILE_NAME: &str = "chunk_cache.bin";
@@ -400,35 +397,25 @@ impl StreamingCutter {
   }
 }
 
-fn hash_file_blake3_serial(mut file: &File, expected_len: u64) -> Result<PayloadDigest> {
-  file.seek(SeekFrom::Start(0))?;
-  let mut hasher = Hasher::new();
-  let mut buf = vec![0u8; BLAKE3_READ_BUF];
-  let mut seen = 0u64;
-  loop {
-    let n = match Read::read(&mut file, &mut buf) {
-      Ok(0) => break,
-      Ok(n) => n,
-      Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-      Err(err) => return Err(err.into()),
-    };
-    seen = seen.saturating_add(n as u64);
-    hasher.update(&buf[..n]);
-  }
-  if expected_len > 0 && seen != expected_len {
+fn hash_file_blake3_path(path: &FsPath, expected_len: u64) -> Result<PayloadDigest> {
+  let len = fs::metadata(path)?.len();
+  if expected_len > 0 && len != expected_len {
     return Err(Error::UnexpectedEof);
   }
+  let mut hasher = Hasher::new();
+  hasher
+    .update_mmap_rayon(path)
+    .map_err(|err| IoError::new(err.kind(), err))?;
   Ok(PayloadDigest::from(*hasher.finalize().as_bytes()))
 }
 
 /// Computes the exact BLAKE3 digest of a file on disk in one streaming pass.
 pub fn hash_file_blake3(path: &FsPath) -> Result<PayloadDigest> {
-  let file = File::open(path)?;
-  let len = file.metadata()?.len();
+  let len = fs::metadata(path)?.len();
   if len == 0 {
     return Ok(payload_root(&[]));
   }
-  hash_file_blake3_serial(&file, 0)
+  hash_file_blake3_path(path, 0)
 }
 
 /// Verifies a file on disk against its expected whole-file BLAKE3 root digest.

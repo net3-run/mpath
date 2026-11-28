@@ -407,12 +407,18 @@ fn on_ctl_pkt(
   );
   let cnt = frame_li.len();
   for frame in frame_li {
-    dispatch(session, path_id, frame, now)?;
+    dispatch(session, path_id, header.pkt_seq, frame, now)?;
   }
   Ok(cnt)
 }
 
-fn dispatch(session: &mut MpSession, path_id: usize, frame: Frame, now: Instant) -> Result<()> {
+fn dispatch(
+  session: &mut MpSession,
+  path_id: usize,
+  pkt_seq: u32,
+  frame: Frame,
+  now: Instant,
+) -> Result<()> {
   match frame {
     Frame::Hello(hello) => {
       if session.role() == Role::Server {
@@ -420,7 +426,7 @@ fn dispatch(session: &mut MpSession, path_id: usize, frame: Frame, now: Instant)
       }
     }
     Frame::HelloAck(hello_ack) => {
-      if session.handle_hello_ack(path_id, hello_ack, now)? {
+      if session.handle_hello_ack(path_id, hello_ack, pkt_seq, now)? {
         session.drop_handshake_flight();
       }
     }

@@ -27,6 +27,11 @@ use crate::{
   security::{SecureLink, SessionKey},
 };
 
+/// Peak send/receive window for one sync session. A 100 ms, 1 Gbps path needs
+/// about 12 MiB of BDP; 16 MiB keeps that covered while avoiding the 64 MiB
+/// library ceiling that dominates RSS on loopback and LAN syncs.
+const WND_MAX_SYNC: u64 = 16 * 1024 * 1024;
+
 /// Default concurrent UDP ports (balanced for ECMP diversity, ISP policer
 /// bypass, and GSO/`recvmmsg` batching per SIGCOMM '11 / '16).
 pub const DEFAULT_UDP_PORT_CNT: usize = 4;
@@ -112,6 +117,12 @@ impl SyncConfig {
     // start wastes an RTT per 12 KiB. Start at 16 MSS; 24 MSS leaves a small
     // 128 KiB transfer on one path instead of spreading it across all four.
     mp.cc.initial_cwnd = 16 * MSS_BYTE;
+    mp.max_wnd = WND_MAX_SYNC;
+    // Sixteen active large files each queue up to this before segmentation;
+    // keeping it below the full network window bounds client RSS without
+    // reducing in-flight bytes on high-BDP paths.
+    mp.tx_buf_max = 4 * 1024 * 1024;
+    mp.recv_wnd_max = WND_MAX_SYNC;
     Self {
       root,
       subdir: None,

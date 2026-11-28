@@ -272,6 +272,7 @@ impl TransferCtx {
     };
 
     let digest = finished.entry.payload_digest;
+    let mut part_guard = finished._part_guard;
     self
       .finalize_part(FinalizeReq {
         part_file: finished.part_file,
@@ -283,6 +284,7 @@ impl TransferCtx {
         verify_root: !finished.root_trusted,
       })
       .await?;
+    part_guard.disarm();
 
     let done_path = finished.willow_path.clone();
     self.catalog.put(CatalogEntry::live_with_avg(

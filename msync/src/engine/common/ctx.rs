@@ -32,7 +32,7 @@ use crate::{
     async_sync_part, is_valid_sync_rel, set_open_file_mtime,
   },
   proto::{StreamFrameMux, SyncEntryMeta, SyncFrame, encode_manifest_list, encode_wire_frame},
-  space::{BaselineMap, make_part_path, rel_to_fs_path_cached},
+  space::{BaselineMap, part_path_for_target, rel_to_fs_path_cached},
 };
 
 const NET_SPEED_WARM_WIRE_MIN: u64 = 256 * 1024;
@@ -403,8 +403,6 @@ impl TransferCtx {
     if let Some(err) = first_err {
       return Err(err);
     }
-
-    out.sort_by(|a, b| a.entry.lengthy.entry.path.cmp(&b.entry.lengthy.entry.path));
     filter.set_gi_cache(gi_map);
     self.ignore_filter = Some(filter.clone());
     Ok((out, filter))
@@ -555,7 +553,7 @@ impl TransferCtx {
       return Err(Error::PathEscape);
     }
     let target_path = rel_to_fs_path_cached(&self.root, &rel_path, &mut self.verified_dir_set)?;
-    let part_path = make_part_path(&self.root, &rel_path, random_nonce()?)?;
+    let part_path = part_path_for_target(&target_path, random_nonce()?)?;
     let src_path = if fs_metadata(&target_path).await.is_ok() {
       Some(target_path.as_path())
     } else {
@@ -627,7 +625,7 @@ impl TransferCtx {
       return Err(Error::PathEscape);
     }
     let target_path = rel_to_fs_path_cached(&self.root, &rel_path, &mut self.verified_dir_set)?;
-    let part_path = make_part_path(&self.root, &rel_path, random_nonce()?)?;
+    let part_path = part_path_for_target(&target_path, random_nonce()?)?;
     let part_file =
       async_prepare_part_with_reuse(None, &part_path, remote.lengthy.entry.payload_len, &[])
         .await?;

@@ -70,7 +70,7 @@ impl SmoothState {
     let now_us = core.rel_us(sample.now);
     core.note_ack(sample);
     let probing = self.check_probe(core, now_us);
-    let value = owd.unwrap_or_else(|| sample.rtt.saturating_sub(sample.ack_delay));
+    let value = owd.unwrap_or(sample.rtt);
     let value_us = u32::try_from(micro(value)).unwrap_or(u32::MAX - 1);
     let (current_us, base_us) = self.filter.note(now_us, value_us);
     self.filter.sample_stamp_us = now_us;

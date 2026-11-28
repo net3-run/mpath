@@ -74,3 +74,10 @@
 - 真实公网 A/B（同一 15.13 MiB 文件，新旧客户端交替 5 轮，取 `elapsed_ms` 中位）：c1→sea 3783 → 3550 ms（配对几何 1.08x，4/5 胜），c2→n1 1142 → 1091 ms（1.035x，4/5 胜）；实测丢包 9–27% / 5–12%，16 MSS 仍为 4/5 轮更快。
 - FEC 1/2 奇偶包在 1% 丢包下把线上字节放大 1.8/3.0 倍，完成时间 3.50/2.50 s，无稳定收益；不纳入 `--fec-parity` 参数，避免误用。
 - 门禁：`cargo +nightly fmt --check`、`cargo clippy -p msync -p mpath-cc -p mpath-core --all-targets -- -D warnings`、`./test.sh` 全通过。
+
+### 2026-11-28 拉取方向实测与长稳修复
+
+- 新增 n1→c1 拉取方向 A/B（`msync pull` 对 `rsync --daemon`，各 3 轮取中位）：132 MiB 全量 4846 对 14611 ms（3.02x）；1000 个 4 KiB 小文件 953 对 9381 ms（9.84x）；已有副本上远端改 1 MiB 1078 对 9860 ms（9.15x），线上仅 1.86 MB、复用 132.4 MB。完整口径见 `msync/i18n/zh/bench/pairwise.md`。
+- `mpath-core` 修复重传 `HelloAck` 使用新 wire seq 造成的控制帧空洞：握手完成时用 `RecvBitmap::skip_through` 丢弃握手期空洞，首个 DATA 不再卡在 `una` 之后；新增 `retransmitted_hello_ack_with_fresh_seq_does_not_wedge_una` 回归测试。
+- `mpath-cc` 的 Highspeed 毫秒时基由 `u32` 改为 `u64`，去掉 49.7 天封顶；相关 `_MS` 常量同步改宽，`lt_verify_stamp_us` 改由毫秒饱和乘 1000，避免同字段混用两种时基。
+- `msync` 读取本地 ChunkCache/BaselineMap 失败时不再 `unwrap_or_default` 静默清空，改为 `log::warn!` 后重建，损坏状态可在日志中定位。

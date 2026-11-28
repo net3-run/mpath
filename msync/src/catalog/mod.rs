@@ -238,12 +238,6 @@ impl SyncCatalog {
     self.entries.is_empty()
   }
 
-  /// Number of live (non-tombstone) files.
-  #[must_use]
-  pub fn live_cnt(&self) -> usize {
-    self.entries.iter().filter(|e| !e.tombstone).count()
-  }
-
   /// Looks up an entry by path.
   #[must_use]
   pub fn get(&self, path: &Path) -> Option<&CatalogEntry> {
@@ -622,13 +616,5 @@ impl SyncCatalog {
       }
     }
     (file_cnt, byte_cnt)
-  }
-
-  /// Checks whether any local entry matches `subspace` and `path`.
-  #[must_use]
-  pub fn contains_subspace(&self, subspace: SubspaceId, path: &Path) -> bool {
-    self
-      .get(path)
-      .is_some_and(|item| item.lengthy.entry.subspace == subspace)
   }
 }

@@ -228,6 +228,25 @@ impl RecvBitmap {
     }
   }
 
+  /// Discards every scoreboard entry at or below `seq` and resumes at `seq + 1`.
+  ///
+  /// Used only when a handshake completes: retransmitted `HelloAck` frames may
+  /// carry a fresh wire sequence, and those control-only gaps must not wedge
+  /// the cumulative `una` below the first data packet.
+  pub(crate) fn skip_through(&mut self, seq: u32) {
+    if !seq_ahead(seq, self.una) {
+      return;
+    }
+    self.una = seq.wrapping_add(1);
+    self.words = [0u64; WORDS];
+    self.ooo_cnt = 0;
+    self.overflow.clear();
+    if seq_ahead(self.una, self.highest_end) {
+      self.highest_end = self.una;
+    }
+    self.hole_epoch = self.hole_epoch.wrapping_add(1);
+  }
+
   /// O(1) 64-bit SNACK gap bitmap relative to `una` respecting `reorder_pkt`.
   #[must_use]
   #[inline]

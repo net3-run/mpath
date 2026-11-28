@@ -416,13 +416,12 @@ fn openat2_beneath(dir_fd: RawFd, rel: &str) -> Option<Result<()>> {
   }
 }
 
-/// Generates a same-directory staging temporary path `.msync.part.<nonce>.<name>`.
-pub fn make_part_path(root: &FsPath, rel: &str, nonce: u64) -> Result<PathBuf> {
-  let target = rel_to_fs_path(root, rel)?;
+/// Generates the staging path for an already validated `target`.
+pub(crate) fn part_path_for_target(target: &FsPath, nonce: u64) -> Result<PathBuf> {
   let file_name = target
     .file_name()
     .and_then(|n| n.to_str())
     .ok_or(Error::PathEscape)?;
-  let parent = target.parent().unwrap_or(root);
+  let parent = target.parent().ok_or(Error::PathEscape)?;
   Ok(parent.join(format!("{PART_PREFIX}{nonce:016x}.{file_name}")))
 }

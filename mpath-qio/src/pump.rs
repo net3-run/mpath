@@ -129,22 +129,26 @@ fn try_flush_gso<L: AsyncLink<SlabPage>>(
   for (slot, page) in seg_arr.iter_mut().zip(queue.iter()).take(run) {
     *slot = page.as_slice();
   }
-  let ok = matches!(
-    link.try_send_prepared_gso(
-      &remote,
-      &seg_arr[..run],
-      u16::try_from(seg_len).unwrap_or(u16::MAX),
-    ),
-    Some(Ok(_))
-  );
-  if ok {
-    for _ in 0..run {
-      if let Some(page) = queue.pop_front() {
-        pool.put(page);
-      }
+  let Some(Ok(sent_byte)) = link.try_send_prepared_gso(
+    &remote,
+    &seg_arr[..run],
+    u16::try_from(seg_len).unwrap_or(u16::MAX),
+  ) else {
+    return false;
+  };
+  // Backends may accept only a prefix of the vector; consume exactly the
+  // segments fully or partially written and keep the rest queued.
+  let sent_seg = sent_byte
+    .saturating_add(seg_len.saturating_sub(1))
+    .checked_div(seg_len)
+    .unwrap_or(0)
+    .min(run);
+  for _ in 0..sent_seg {
+    if let Some(page) = queue.pop_front() {
+      pool.put(page);
     }
   }
-  ok
+  sent_seg == run
 }
 
 fn try_flush_mmsg<L: AsyncLink<SlabPage>>(

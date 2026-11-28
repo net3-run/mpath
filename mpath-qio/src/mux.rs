@@ -530,6 +530,8 @@ impl MuxInner {
             for page in entry.tx_bucket_li[path_id].drain(..) {
               inner.pool.put(page);
             }
+            entry.session.on_path_lost(path_id, Instant::now());
+            Self::enqueue_dirty_locked(sid, entry, &inner.dirty_q);
             continue;
           }
           TxProgress::Blocked => {}
@@ -583,6 +585,11 @@ impl MuxInner {
                 }
                 Either::Right(Either::Right(fatal)) => {
                   if fatal {
+                    if let Some(e) = inner_c.entry_map.borrow_mut().get_mut(&sid) {
+                      e.session.on_path_lost(path_id, Instant::now());
+                      MuxInner::enqueue_dirty_locked(sid, e, &inner_c.dirty_q);
+                    }
+                    inner_c.wake();
                     break 'tx_loop;
                   }
                 }
@@ -1445,13 +1452,25 @@ async fn handle_mux_tcp_conn(inner: Rc<MuxInner>, link: TcpLink) {
     return;
   };
   ack_page.truncate(sealed_len);
+  let has_capacity = {
+    let map = inner.entry_map.borrow();
+    map
+      .get(&sid)
+      .is_some_and(|entry| entry.session.path_li_len() < entry.session.path_max())
+  };
+  if !has_capacity {
+    inner.pool.put(ack_page);
+    return;
+  }
+  // The peer requires the ACK to be the first frame on this TCP stream, so it
+  // must precede attach/enqueue; the capacity precheck above ensures attach
+  // cannot fail after the ACK is committed.
   let remote = link.remote_addr();
   let (send_res, returned) = link.send_to(remote, ack_page).await;
   inner.pool.put(returned);
   if send_res.is_err() {
     return;
   }
-
   let link_rc = Rc::new(link);
   let attached_opt = {
     let mut map = inner.entry_map.borrow_mut();

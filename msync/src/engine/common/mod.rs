@@ -32,7 +32,7 @@ use crate::{
   space::BaselineMap,
 };
 
-pub(crate) const MAX_RX_PIPELINE: usize = 32;
+pub(crate) const MAX_RX_PIPELINE: usize = 16;
 pub(crate) const MAX_EAGER_PUSH_BYTES: usize = 24 * 1024 * 1024;
 pub(crate) const MAX_ACTIVE_LARGE_FILES: usize = 16;
 
@@ -208,6 +208,11 @@ impl PartGuard {
   pub fn new(path: PathBuf) -> Self {
     Self { path }
   }
+
+  /// Disarms cleanup after the staging file was renamed onto its target.
+  pub fn disarm(&mut self) {
+    self.path = PathBuf::new();
+  }
 }
 
 impl Drop for PartGuard {
@@ -232,12 +237,24 @@ pub struct EarlyDataFrame {
 pub async fn load_local_state(root: &FsPath) -> Result<(ChunkCache, BaselineMap)> {
   let cache_path = ChunkCache::cache_path(root);
   let cache = match async_read_optional(&cache_path).await? {
-    Some(raw) => ChunkCache::from_bytes(&raw).unwrap_or_default(),
+    Some(raw) => ChunkCache::from_bytes(&raw).unwrap_or_else(|err| {
+      log::warn!(
+        "discarding unreadable chunk cache {}: {err}",
+        cache_path.display()
+      );
+      ChunkCache::new()
+    }),
     None => ChunkCache::new(),
   };
   let base_path = BaselineMap::file_path(root);
   let baseline = match async_read_optional(&base_path).await? {
-    Some(raw) => BaselineMap::from_bytes(&raw).unwrap_or_default(),
+    Some(raw) => BaselineMap::from_bytes(&raw).unwrap_or_else(|err| {
+      log::warn!(
+        "discarding unreadable baseline map {}: {err}",
+        base_path.display()
+      );
+      BaselineMap::new()
+    }),
     None => BaselineMap::new(),
   };
   Ok((cache, baseline))

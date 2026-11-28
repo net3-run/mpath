@@ -195,6 +195,26 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
     self.path_map.borrow().get(&(link_idx, remote)).copied()
   }
 
+  /// Marks every session path riding a dead carrier as lost.
+  fn mark_link_paths_lost(&self, link_idx: usize) {
+    let path_id_li: Vec<usize> = self
+      .bind_li
+      .borrow()
+      .iter()
+      .enumerate()
+      .filter_map(|(path_id, &(idx, _))| (idx == link_idx).then_some(path_id))
+      .collect();
+    if path_id_li.is_empty() {
+      return;
+    }
+    let now = Instant::now();
+    let mut session = self.session.borrow_mut();
+    for path_id in path_id_li {
+      session.on_path_lost(path_id, now);
+    }
+    self.local_notify.notify_one();
+  }
+
   fn register_path(&self, link_idx: usize, remote: LinkAddr, now: Instant) -> Option<usize> {
     let idx16 = u16::try_from(link_idx).ok()?;
     let (caps, mtu) = self
@@ -506,6 +526,11 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
             for page in self.tx_bucket_li.borrow_mut()[path_id].drain(..) {
               self.pool.put(page);
             }
+            self
+              .session
+              .borrow_mut()
+              .on_path_lost(path_id, Instant::now());
+            self.local_notify.notify_one();
           }
           TxProgress::Blocked => Self::spawn_tx_flush(core, path_id, link, remote),
         }
@@ -559,7 +584,17 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
             }
             break;
           }
-          Either::Right(true) => break,
+          Either::Right(true) => {
+            for page in queue.drain(..) {
+              core.pool.put(page);
+            }
+            core
+              .session
+              .borrow_mut()
+              .on_path_lost(path_id, Instant::now());
+            core.local_notify.notify_one();
+            break;
+          }
           Either::Right(false) => {}
         }
       }
@@ -739,6 +774,7 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         Err(err) => {
           core.pool.put(page);
           if core.stop.is_aborted() || is_fatal_rx_err(&err, is_reliable) {
+            core.mark_link_paths_lost(link_idx);
             break;
           }
           let retry_now = matches!(

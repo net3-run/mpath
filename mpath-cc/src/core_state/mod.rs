@@ -317,11 +317,15 @@ impl CoreState {
     self.srtt.saturating_sub(self.min_rtt())
   }
 
-  /// Path queueing delay with the peer-reported ACK delay removed.
+  /// Path queueing delay.
+  ///
+  /// `AckSample::rtt` already excludes receiver ACK dwell, so `srtt - min_rtt`
+  /// is pure queueing delay; subtracting `ack_delay` again would bias every
+  /// loss/queue classification by the peer's delayed-ACK interval.
   #[must_use]
   #[inline]
   pub fn queue_delay(&self) -> Duration {
-    self.rtt_prop().saturating_sub(self.ack_delay)
+    self.rtt_prop()
   }
 
   #[must_use]

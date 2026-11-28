@@ -15,9 +15,9 @@ use super::{
 };
 use crate::{AckSample, CoreState, MSS_BYTE, byte_per_sec, micro, mul_div, mul_div_ppm};
 
-const LT_SETTLE_FLOOR_MS: u32 = 30;
-const LT_LOCK_MIN_SPAN_MS: u32 = 3_000;
-const LT_COOLDOWN_SPAN_MS: u32 = 4_000;
+const LT_SETTLE_FLOOR_MS: u64 = 30;
+const LT_LOCK_MIN_SPAN_MS: u64 = 3_000;
+const LT_COOLDOWN_SPAN_MS: u64 = 4_000;
 
 impl HighspeedState {
   #[inline]
@@ -157,7 +157,7 @@ impl HighspeedState {
     }
   }
 
-  pub(super) fn tighten_inflight_lo(&mut self, core: &mut CoreState, now_ms: u32) {
+  pub(super) fn tighten_inflight_lo(&mut self, core: &mut CoreState, now_ms: u64) {
     let span_ms = us_to_ms(micro(core.srtt)).max(10);
     if now_ms.saturating_sub(self.lo_stamp_ms) < span_ms {
       return;
@@ -172,7 +172,7 @@ impl HighspeedState {
     core.cwnd = core.cwnd.min(self.inflight_lo);
   }
 
-  pub(super) fn advance_loss_round(&mut self, core: &CoreState, now_ms: u32) {
+  pub(super) fn advance_loss_round(&mut self, core: &CoreState, now_ms: u64) {
     let span_ms = us_to_ms(micro(core.srtt)).max(10);
     if now_ms.saturating_sub(self.loss_round_stamp_ms) < span_ms {
       return;
@@ -185,7 +185,7 @@ impl HighspeedState {
     }
   }
 
-  pub(super) fn back_down_inflight_hi(&mut self, core: &mut CoreState, now_ms: u32) {
+  pub(super) fn back_down_inflight_hi(&mut self, core: &mut CoreState, now_ms: u64) {
     self.loss_streak = 0;
     let floor = core.cfg.min_cwnd.max(1);
     let base = core.cwnd.min(self.inflight_hi);

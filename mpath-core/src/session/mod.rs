@@ -104,7 +104,7 @@ pub struct MpSession {
   peer_mtu: u16,
   peer_wnd: u64,
   path_li: Vec<LinkPath>,
-  known_peer_li: Vec<LinkAddr>,
+  known_peer_li: HashSet<LinkAddr>,
   observed_addr: Option<LinkAddr>,
   stream_of: HashMap<u32, Stream>,
   /// Dual-queue active streams partitioned by `StreamClass as usize` for O(1) HoL-free lookup.
@@ -229,7 +229,7 @@ impl MpSession {
       peer_port_li: Vec::new(),
       peer_mtu: cfg.mtu_clamped(cfg.mtu_max),
       path_li: Vec::new(),
-      known_peer_li: Vec::new(),
+      known_peer_li: HashSet::new(),
       observed_addr: None,
       stream_of: HashMap::new(),
       ready_tx_ordered: [VecDeque::new(), VecDeque::new(), VecDeque::new()],

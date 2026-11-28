@@ -841,10 +841,7 @@ impl LinkPath {
       self.sensor.bw_bps().max(cc.pacing_rate()).max(64_000)
     };
     let queue_byte = decision.inflight.saturating_add(payload_byte as u64);
-    let queue_tx_us = queue_byte.checked_mul(1_000_000).map_or_else(
-      || mul_div(queue_byte, 1_000_000, bw_bps),
-      |num| num / bw_bps,
-    );
+    let queue_tx_us = mul_div(queue_byte, 1_000_000, bw_bps);
     let srtt_us = u64::from(self.sensor.srtt_us());
     let one_way_us = if srtt_us == 0 {
       UNMEASURED_OWD_US
