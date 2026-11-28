@@ -370,6 +370,22 @@ impl SyncCatalog {
     self.track_path(&path);
   }
 
+  /// Inserts or replaces a batch. Large batches rebuild the sorted table in
+  /// `O((N + K) log(N + K))` instead of paying `O(N)` per insertion.
+  pub fn put_li(&mut self, item_li: impl IntoIterator<Item = CatalogEntry>) {
+    let item_li: Vec<CatalogEntry> = item_li.into_iter().collect();
+    if item_li.len() < 32 {
+      for item in item_li {
+        self.put(item);
+      }
+      return;
+    }
+    let mut all = Vec::with_capacity(self.entries.len() + item_li.len());
+    all.extend(self.entries.iter().cloned());
+    all.extend(item_li);
+    *self = Self::from_entry_li(all);
+  }
+
   /// Inserts `item` into its reconciliation slot and returns the slot.
   fn insert_at(&mut self, item: CatalogEntry) -> usize {
     let order = item.order();

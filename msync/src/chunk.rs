@@ -402,10 +402,16 @@ fn hash_file_blake3_path(path: &FsPath, expected_len: u64) -> Result<PayloadDige
   if expected_len > 0 && len != expected_len {
     return Err(Error::UnexpectedEof);
   }
+  let mut file = File::open(path)?.take(len);
+  let mut buf = vec![0u8; 256 * 1024];
   let mut hasher = Hasher::new();
-  hasher
-    .update_mmap_rayon(path)
-    .map_err(|err| IoError::new(err.kind(), err))?;
+  loop {
+    let n = file.read(&mut buf)?;
+    if n == 0 {
+      break;
+    }
+    hasher.update(&buf[..n]);
+  }
   Ok(PayloadDigest::from(*hasher.finalize().as_bytes()))
 }
 

@@ -33,14 +33,13 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
       .await?;
     self.ignore_filter = updated_filter;
 
-    let mut fresh_catalog = SyncCatalog::new();
-    for item in indexed_li {
-      fresh_catalog.put(item.entry);
-    }
+    let fresh_catalog =
+      SyncCatalog::from_entry_li(indexed_li.into_iter().map(|item| item.entry).collect());
 
     let mut upsert_meta_li: Vec<SyncEntryMeta> = Vec::new();
     let mut small_push_li: Vec<CatalogEntry> = Vec::new();
     let mut large_push_map: HashMap<WillowPath, CatalogEntry> = HashMap::new();
+    let mut changed_li: Vec<CatalogEntry> = Vec::new();
 
     for (path, fresh) in fresh_catalog.iter() {
       let changed = match self.ctx.catalog.get(path) {
@@ -66,7 +65,7 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
           .ctx
           .baseline
           .set(rel, fresh.lengthy.entry.payload_digest);
-        self.ctx.catalog.put(fresh.clone());
+        changed_li.push(fresh.clone());
       }
     }
 
@@ -83,13 +82,15 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
       let rel = del.lengthy.entry.path.as_rel();
       self.ctx.baseline.remove(rel);
       self.ctx.cache.remove(rel);
-      self.ctx.catalog.put(del.clone());
       tombstone_li.push(TombstoneMeta {
         subspace: local_subspace,
-        path: del.lengthy.entry.path,
+        path: del.lengthy.entry.path.clone(),
         timestamp: del.lengthy.entry.timestamp,
       });
+      changed_li.push(del);
     }
+
+    self.ctx.catalog.put_li(changed_li);
 
     let change_cnt = upsert_meta_li.len() + tombstone_li.len();
     if change_cnt == 0 {

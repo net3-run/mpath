@@ -586,6 +586,7 @@ impl TransferCtx {
       missing_idx_set.insert(idx);
     }
     if missing_idx_set.is_empty() {
+      let mut part_guard = PartGuard::new(part_path.clone());
       self
         .finalize_part(FinalizeReq {
           part_file,
@@ -597,6 +598,7 @@ impl TransferCtx {
           verify_root: true,
         })
         .await?;
+      part_guard.disarm();
       return Ok(None);
     }
 

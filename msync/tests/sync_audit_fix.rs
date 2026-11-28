@@ -983,6 +983,50 @@ fn flat_path_ordering_and_rbsr_matches_linear_scan() -> Void {
 }
 
 #[test]
+fn batch_put_matches_sorted_from_entry_li() -> Void {
+  let sub = SubspaceId::from_bytes([0x22; 32]);
+  let mut entry_li = Vec::new();
+  for idx in 0..64u64 {
+    let path = WillowPath::parse(&format!("dir/f{idx:02}"))?;
+    entry_li.push(CatalogEntry::live(
+      Entry::new(
+        sub,
+        path,
+        Timestamp::new(idx),
+        8,
+        PayloadDigest::hash(&idx.to_be_bytes()),
+      ),
+      8,
+      empty_chunk_li(),
+    ));
+  }
+  let expect = SyncCatalog::from_entry_li(entry_li.clone());
+  let mut actual = SyncCatalog::new();
+  actual.put_li(entry_li);
+  let expect_path_li: Vec<_> = expect.iter().map(|(path, _)| path.clone()).collect();
+  let actual_path_li: Vec<_> = actual.iter().map(|(path, _)| path.clone()).collect();
+  assert_eq!(actual_path_li, expect_path_li);
+  assert_eq!(actual.len(), expect.len());
+  let slice = AreaSlice {
+    subspace: None,
+    path_prefix: WillowPath::root(),
+    range: ReconciliationRange {
+      start: ReconciliationIndex {
+        timestamp: Timestamp::ZERO,
+        path: WillowPath::root(),
+        subspace: SubspaceId::MIN,
+      },
+      end: None,
+    },
+  };
+  assert_eq!(
+    actual.summarise_slice(&slice),
+    expect.summarise_slice(&slice)
+  );
+  OK
+}
+
+#[test]
 fn exclude_dir_pruning_and_gitignore_negation_precedence() -> Void {
   Runtime::new()?.block_on(async {
     let srv_dir = TempDir::new("neg-srv")?;
