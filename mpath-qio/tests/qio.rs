@@ -913,6 +913,99 @@ fn qio_udp_link_mtu_and_caps() -> Void {
   })
 }
 
+/// An oversized datagram in a `recvmmsg` batch must not discard the valid
+/// datagrams the kernel already consumed with it.
+///
+/// The probe first proves the backend reports batch truncation at all; Darwin
+/// `recvmsg_x` never raises `MSG_TRUNC`, so the case is skipped there instead of
+/// passing vacuously.
+#[test]
+fn qio_udp_mmsg_truncation_keeps_valid_batch() -> Void {
+  if !cfg!(unix) {
+    return OK;
+  }
+  Runtime::new()?.block_on(async {
+    const PAGE: usize = 32;
+    let recv = QioUdpLink::bind("127.0.0.1:0".parse()?)?;
+    let send = QioUdpLink::bind("127.0.0.1:0".parse()?)?;
+    let peer = recv.meta().local;
+    let valid = b"keep-me";
+    let placeholder = RxMeta {
+      len: 0,
+      src: peer,
+      gso_seg: 0,
+      ecn: 0,
+    };
+    let deadline = Instant::now() + IO_TIMEOUT;
+
+    // Capability probe: a lone oversized datagram must surface as `MsgTooLarge`.
+    send
+      .try_send_to(&peer, &[0xAAu8; 64])
+      .expect("UDP send is non-blocking")?;
+    let mut observable = false;
+    let mut seen = false;
+    while Instant::now() < deadline && !seen {
+      let mut page = [0u8; PAGE];
+      let mut meta = [placeholder; 1];
+      let res = {
+        let mut buf_li: [&mut [u8]; 1] = [&mut page];
+        recv.try_recv_mmsg(&mut buf_li, &mut meta)
+      };
+      match res {
+        Some(Ok(0)) | None => {}
+        Some(Err(LinkError::MsgTooLarge { .. })) => {
+          observable = true;
+          seen = true;
+        }
+        Some(_) => seen = true,
+      }
+      if !seen {
+        sleep(Duration::from_millis(1)).await;
+      }
+    }
+    assert!(seen, "probe datagram never arrived");
+    if !observable {
+      return OK;
+    }
+
+    // The oversized datagram is queued first so the batch starts truncated.
+    send
+      .try_send_to(&peer, &[0xAAu8; 64])
+      .expect("UDP send is non-blocking")?;
+    send
+      .try_send_to(&peer, valid)
+      .expect("UDP send is non-blocking")?;
+
+    let mut got = None;
+    while Instant::now() < deadline && got.is_none() {
+      let mut page_li = [0u8; PAGE * 2];
+      let mut meta_li = [placeholder; 2];
+      let mmsg = {
+        let (lo, hi) = page_li.split_at_mut(PAGE);
+        let mut buf_li: [&mut [u8]; 2] = [lo, hi];
+        recv.try_recv_mmsg(&mut buf_li, &mut meta_li)
+      };
+      if let Some(Ok(n)) = mmsg {
+        for (idx, meta) in meta_li.iter().enumerate().take(n) {
+          let start = idx * PAGE;
+          if &page_li[start..start + meta.len] == valid {
+            got = Some(valid.to_vec());
+          }
+        }
+      }
+      if got.is_none() {
+        sleep(Duration::from_millis(1)).await;
+      }
+    }
+    assert_eq!(
+      got.as_deref(),
+      Some(&valid[..]),
+      "valid datagram lost with truncated peer"
+    );
+    OK
+  })
+}
+
 /// `QioLink::Udp` must forward `recv_meta_bytes` so punched paths keep the
 /// zero-copy and batch receive pipeline.
 #[test]

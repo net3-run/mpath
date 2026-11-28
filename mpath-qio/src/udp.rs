@@ -441,21 +441,41 @@ impl AsyncLink<SlabPage> for QioUdpLink {
         .try_recv_slice_batch(&mut buf_li[..cnt], &mut meta_li[..cnt])
       {
         Some(Ok(n)) => {
-          if let Some(meta) = meta_li[..n].iter().find(|meta| meta.truncated) {
-            return Some(Err(LinkError::MsgTooLarge {
-              max: meta.len,
-              got: meta.len.saturating_add(1),
-            }));
-          }
-          for (slot, meta) in out_li.iter_mut().zip(meta_li.iter()).take(n) {
-            *slot = RxMeta {
-              len: meta.len,
+          // The kernel already consumed the whole batch, so dropping it for one
+          // truncated datagram would silently lose up to `n - 1` valid packets.
+          // Compact the survivors down and report only truncated datagrams that
+          // left nothing usable.
+          let mut kept = 0usize;
+          let mut cut = None;
+          for idx in 0..n {
+            let meta = meta_li[idx];
+            if meta.truncated {
+              cut.get_or_insert(meta);
+              continue;
+            }
+            let len = meta.len.min(buf_li[idx].len());
+            if kept != idx {
+              let (head, tail) = buf_li.split_at_mut(idx);
+              if head[kept].len() < len {
+                continue;
+              }
+              head[kept][..len].copy_from_slice(&tail[0][..len]);
+            }
+            out_li[kept] = RxMeta {
+              len,
               src: LinkAddr::from_socket_addr(meta.addr),
               gso_seg: meta.gso_seg,
               ecn: meta.ecn,
             };
+            kept += 1;
           }
-          Some(Ok(n))
+          match cut {
+            Some(meta) if kept == 0 => Some(Err(LinkError::MsgTooLarge {
+              max: meta.len,
+              got: meta.len.saturating_add(1),
+            })),
+            _ => Some(Ok(kept)),
+          }
         }
         Some(Err(err)) => Some(Err(link_io(err))),
         // `qio` reports an empty socket as `None`, while the `AsyncLink`
