@@ -5,7 +5,7 @@ use std::{rc::Rc, time::Instant};
 
 use getrandom::fill as rand_fill;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
-use log::debug;
+use log::{Level, debug};
 use mpath_core::StreamClass;
 use mpath_link::AsyncLink;
 use mpath_qio::{QioMpConn, SlabPage};
@@ -347,6 +347,14 @@ pub async fn run_client_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
       prog.finish().await;
     }
     let totals = totals?;
+    if log::log_enabled!(Level::Debug) {
+      let mut path_li = Vec::new();
+      conn.path_stat_into(&mut path_li);
+      debug!(
+        "client: negotiated path mtu={:?}",
+        path_li.iter().map(|path| path.mtu).collect::<Vec<_>>()
+      );
+    }
     ctx.save_local_state().await?;
     totals
   };

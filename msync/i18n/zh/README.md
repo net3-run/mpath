@@ -14,6 +14,8 @@ ${ ./bench/overview.md }
 
 > 单机 Criterion 微基准（macOS arm64）：64 MiB 混合负载单遍 FastCDC + BLAKE3 约 966 MiB/s；10 万条扁平索引插入约 21.1 ms（4.7 M 条/s）。
 
+${ ./bench/local.md }
+
 ## 安装
 
 客户端与远端接收机需同时安装 `msync`（远端未安装时命令行会返回退出码 `127` 与安装提示）：

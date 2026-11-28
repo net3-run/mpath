@@ -8,7 +8,7 @@ use crate::{
   catalog::CatalogEntry,
   chunk::{ChunkMeta, FileChunkIndex, rc_chunk_li},
   engine::common::{
-    DownloadChunks, EarlyDataFrame, MAX_EAGER_PUSH_BYTES, MAX_RX_PIPELINE, TransferCtx,
+    DownloadChunks, EarlyDataFrame, FinalizeReq, MAX_EAGER_PUSH_BYTES, MAX_RX_PIPELINE, TransferCtx,
   },
   model::Path as WillowPath,
   pipeline::{ComputeOutput, ComputeTask, async_remove_optional, async_write_chunk},
@@ -273,14 +273,15 @@ impl TransferCtx {
 
     let digest = finished.entry.payload_digest;
     self
-      .finalize_part(
-        finished.part_file,
-        &finished.part_path,
-        &finished.target_path,
-        &finished.rel_path,
-        digest,
-        finished.mtime_ns,
-      )
+      .finalize_part(FinalizeReq {
+        part_file: finished.part_file,
+        part_path: &finished.part_path,
+        target_path: &finished.target_path,
+        rel_path: &finished.rel_path,
+        expected_root: digest,
+        mtime_ns: finished.mtime_ns,
+        verify_root: !finished.root_trusted,
+      })
       .await?;
 
     let done_path = finished.willow_path.clone();

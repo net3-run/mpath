@@ -18,6 +18,7 @@ use crate::{
     client::{decompress_manifest, map_remote_error},
     common::TransferCtx,
     session::{SubscriptionSession, insert_metadata_placeholder},
+    tune_link_mtu, tune_loopback_mtu,
   },
   ignore::IgnoreConfig,
   model::{AreaSlice, Path as WillowPath},
@@ -30,7 +31,13 @@ use crate::{
 impl<A: SyncAuth + 'static> SubscriptionSession<A> {
   /// Connects to `peer_addr_li`, authenticates, subscribes, and performs the
   /// initial metadata-first catalog sync (`available == 0` for unfetched files).
-  pub async fn connect(peer_addr_li: Vec<LinkAddr>, cfg: SyncConfig, auth: A) -> Result<Self> {
+  pub async fn connect(peer_addr_li: Vec<LinkAddr>, mut cfg: SyncConfig, auth: A) -> Result<Self> {
+    let peer_loopback = peer_addr_li
+      .first()
+      .and_then(|a| a.to_socket_addr().ok())
+      .is_some_and(|peer| peer.ip().is_loopback());
+    let jumbo = cfg.pin_cpu && peer_loopback;
+    tune_loopback_mtu(&mut cfg.mp, jumbo);
     let bind_addr: SocketAddr = if peer_addr_li
       .first()
       .and_then(|a| a.to_socket_addr().ok())
@@ -40,7 +47,10 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
     } else {
       SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
     };
-    let link_li = QioUdpLink::bind_pool(bind_addr, cfg.port_cnt.max(1))?;
+    let link_li: Vec<QioUdpLink> = QioUdpLink::bind_pool(bind_addr, cfg.port_cnt.max(1))?
+      .into_iter()
+      .map(|link| tune_link_mtu(link, jumbo))
+      .collect();
     let key = SessionKey::resolve(&cfg.session_key);
     let secure_li = link_li
       .into_iter()

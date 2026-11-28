@@ -53,3 +53,12 @@
 - 全工作区 `cargo clippy --all-targets --all-features -D warnings` 0 警告；`./test.sh` 323 通过、2 跳过。
 - `mpath-cc`、`mpath-core`、`mpath-obfs`、`bbb-term`、`msync` 增加 `action.js` 基准路由。
 - 剩余：`mpath-qio` 基准（依赖 033）、`msync`/`bbb` 大负载基准、多主机 `rs.bench` 与图表文档。
+
+### 2026-11-28 环回大负载与 `rsync` 对比
+
+- `msync` 拉取大文件先取认证分块摘要，按块校验后跳过整文件 BLAKE3 重读（`root_trusted`）；有本地基线时始终签名优先以支持分块复用，无基线时仅低 RTT 启用签名优先。1.15 GiB 混合负载首跑由约 3.55 s 降至 1.23 s。
+- 环回在 `pin_cpu` 下启用 8972 B 路径 MTU；1.15 GiB 大文件单次由关闭时的 2.85 s 降至 1.23 s，小文件收益有限，非回环与非绑核路径保持探测 MTU。
+- 新增 `msync/bench/rsync_bench.py`：合成 1.15 GiB、5000 小文件，以及真实 3009 文件源码仓库与 8227 文件 crate 源；交替运行、SHA-256 全量校验、中位耗时与峰值 RSS，支持 `--corpus label=path` 与 JSON 输出。服务端日志落盘避免管道写满阻塞；基准默认 `RUST_LOG=warn`。
+- `rsync` 增量补 `--modify-window=-1`：默认 1 秒 mtime 粒度会漏判同秒内的 4 KiB 改写，导致对照结果不可信。
+- 最终回环中位：1.15 GiB 全量 `msync` 1227 ms 对 `rsync` 1645 ms（1.34x）；5000 小文件 788 对 808 ms（1.03x）；源码仓库全量 632 对 683 ms（1.08x），4 KiB 增量 78 对 129 ms（1.65x）；crate 源全量 2682 对 2383 ms（0.89x），4 KiB 增量 72 对 199 ms（2.76x）；单文件 1 MiB 增量 1131 对 927 ms（0.82x，回环下本地重建成本占主导）。
+- 已知差距：1.15 GiB 全量时 `msync` 峰值 RSS 约 568 MiB，`rsync` 约 9.2 MiB，主要来自 `qio` 接收页池与 `mpath` 在途窗口，后续按 MTU 与在途字节收紧。

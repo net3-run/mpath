@@ -58,6 +58,19 @@ impl Drop for ScanJob {
   }
 }
 
+/// Parameters for promoting a fully written staging file to its final path.
+pub(crate) struct FinalizeReq<'a> {
+  pub part_file: File,
+  pub part_path: &'a FsPath,
+  pub target_path: &'a FsPath,
+  pub rel_path: &'a str,
+  pub expected_root: PayloadDigest,
+  pub mtime_ns: u64,
+  /// `false` skips the whole-file BLAKE3 re-read when every chunk digest was
+  /// already checked against the authenticated chunk list.
+  pub verify_root: bool,
+}
+
 /// Shared session state owning the pinned `ComputePool`, catalog, caches,
 /// counters, pacer, and active staging downloads.
 pub struct TransferCtx {
@@ -476,44 +489,49 @@ impl TransferCtx {
     Ok(out)
   }
 
-  /// Closes the staging file, verifies its whole-file BLAKE3 root on a
-  /// worker thread against `expected_root`, atomically promotes it to
-  /// `target_path`, and writes back the peer's mtime.
+  /// Closes the staging file, optionally verifies its whole-file BLAKE3 root on
+  /// a worker thread, atomically promotes it to the target, and writes back the
+  /// peer's mtime.
   ///
-  /// On BLAKE3 mismatch, removes the corrupt `.msync.part.*` staging file,
-  /// invalidates `rel_path` in `self.cache`, persists the cleaned cache, and
-  /// returns `Err(Error::DigestMismatch)` so tampered local baselines never slip
-  /// through `(mtime, size)` collisions.
-  pub(crate) async fn finalize_part(
-    &mut self,
-    part_file: File,
-    part_path: &FsPath,
-    target_path: &FsPath,
-    rel_path: &str,
-    expected_root: PayloadDigest,
-    mtime_ns: u64,
-  ) -> Result<()> {
+  /// `verify_root` is skipped only when every byte was individually checked
+  /// against the authenticated chunk list. On BLAKE3 mismatch the corrupt
+  /// `.msync.part.*` staging file is removed, `rel_path` is invalidated in
+  /// `self.cache`, the cleaned cache is persisted, and `DigestMismatch` is
+  /// returned so tampered local baselines never slip through `(mtime, size)`
+  /// collisions.
+  pub(crate) async fn finalize_part(&mut self, req: FinalizeReq<'_>) -> Result<()> {
+    let FinalizeReq {
+      part_file,
+      part_path,
+      target_path,
+      rel_path,
+      expected_root,
+      mtime_ns,
+      verify_root,
+    } = req;
     #[cfg(unix)]
     set_open_file_mtime(&part_file, mtime_ns)?;
     async_sync_part(part_file).await?;
-    let job_id = self.pool.next_id();
-    self
-      .pool
-      .submit(ComputeTask::VerifyFileBlake3 {
-        job_id,
-        path: part_path.to_path_buf(),
-        expected_root,
-      })
-      .await?;
-    let ComputeOutput::VerifyFileBlake3 { result, .. } = self.pool.recv_job(job_id).await? else {
-      let _ = async_remove_optional(part_path).await;
-      return Err(Error::Protocol);
-    };
-    if let Err(err) = result {
-      let _ = async_remove_optional(part_path).await;
-      self.cache.remove(rel_path);
-      let _ = save_local_state(&self.root, &self.cache, &self.baseline).await;
-      return Err(err);
+    if verify_root {
+      let job_id = self.pool.next_id();
+      self
+        .pool
+        .submit(ComputeTask::VerifyFileBlake3 {
+          job_id,
+          path: part_path.to_path_buf(),
+          expected_root,
+        })
+        .await?;
+      let ComputeOutput::VerifyFileBlake3 { result, .. } = self.pool.recv_job(job_id).await? else {
+        let _ = async_remove_optional(part_path).await;
+        return Err(Error::Protocol);
+      };
+      if let Err(err) = result {
+        let _ = async_remove_optional(part_path).await;
+        self.cache.remove(rel_path);
+        let _ = save_local_state(&self.root, &self.cache, &self.baseline).await;
+        return Err(err);
+      }
     }
     if let Err(err) = async_rename_part(part_path, target_path).await {
       let _ = async_remove_optional(part_path).await;
@@ -561,14 +579,15 @@ impl TransferCtx {
     }
     if missing_idx_set.is_empty() {
       self
-        .finalize_part(
+        .finalize_part(FinalizeReq {
           part_file,
-          &part_path,
-          &target_path,
-          &rel_path,
-          remote.lengthy.entry.payload_digest,
-          remote.lengthy.entry.timestamp.as_u64(),
-        )
+          part_path: &part_path,
+          target_path: &target_path,
+          rel_path: &rel_path,
+          expected_root: remote.lengthy.entry.payload_digest,
+          mtime_ns: remote.lengthy.entry.timestamp.as_u64(),
+          verify_root: true,
+        })
         .await?;
       return Ok(None);
     }
@@ -588,6 +607,7 @@ impl TransferCtx {
         offset_li,
         missing_idx_set,
       },
+      root_trusted: plan.reused_len == 0,
       mtime_ns: remote.lengthy.entry.timestamp.as_u64(),
       last_rx_at: Instant::now(),
       last_retry_at: None,
@@ -632,6 +652,7 @@ impl TransferCtx {
         received_byte_cnt: 0,
         received_meta_li: Vec::with_capacity(est_chunks.min(4096)),
       },
+      root_trusted: false,
       mtime_ns: remote.lengthy.entry.timestamp.as_u64(),
       last_rx_at: Instant::now(),
       last_retry_at: None,

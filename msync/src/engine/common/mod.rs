@@ -13,6 +13,7 @@ use std::{
 };
 
 use bytes::Bytes;
+pub(crate) use ctx::FinalizeReq;
 pub use ctx::TransferCtx;
 use getrandom::fill as rand_fill;
 use ihash::HashSet;
@@ -183,6 +184,11 @@ pub struct ActiveFileDownload {
   pub entry: Entry,
   pub chunk_avg_len: u32,
   pub(crate) chunks: DownloadChunks,
+  /// True when every byte was fetched (no local reuse) and each chunk digest
+  /// was checked against the authenticated `ChunkSig` list, so the assembled
+  /// file already implies the manifest root and the post-write BLAKE3 re-read
+  /// can be skipped.
+  pub(crate) root_trusted: bool,
   pub mtime_ns: u64,
   pub last_rx_at: Instant,
   pub last_retry_at: Option<Instant>,
