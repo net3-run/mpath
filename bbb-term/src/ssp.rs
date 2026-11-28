@@ -6,14 +6,14 @@ use std::{
 };
 
 use autozstd::{Level, Type, decode_limit};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, decode_vec_bounded,
-  encode_slice, encode_to_vec as codec_encode_to_vec,
+  encode_slice,
 };
 
 use crate::{
-  bufencode::{ENCODE_BUF_MIN, encode_buf_with},
+  bufencode::{ENCODE_BUF_MIN, encode_buf_with, encode_bytes_mut_with},
   diff::{decode_apply_diff, diff_is_full_screen, encode_diff_to_vec},
   error::{Error, Result},
   grid::{Screen, term_mode},
@@ -25,6 +25,8 @@ const SEND_INTERVAL_MIN: Duration = Duration::from_millis(20);
 const SEND_INTERVAL_MAX: Duration = Duration::from_millis(250);
 const ACK_TIMEOUT_MIN: Duration = Duration::from_millis(40);
 const ACK_TIMEOUT_MAX: Duration = Duration::from_millis(1000);
+/// Delayed-ACK budget added to the retransmission timer (matches the client's delayed ack).
+const ACK_DELAY: Duration = Duration::from_millis(25);
 const MAX_HOST_SNAPSHOT_CNT: usize = 32;
 const MAX_USER_EVENT_CNT: usize = 256;
 const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
@@ -44,8 +46,11 @@ const FRAG_SLOT_CNT: usize = 4;
 /// make a TUI redraw atomic, short enough that a missing `?2026l` cannot freeze the session.
 const SYNC_OUTPUT_HOLD_MAX: Duration = Duration::from_millis(120);
 const COMPRESS_MIN_BYTES: usize = 96;
+/// Only diffs below this size are worth comparing against the acked base: on large frames the
+/// extra encode costs more than the potential resend saving.
+const PROSPECTIVE_MAX_BYTES: usize = 1000;
 /// Extra bytes a diff from the acked base may cost before the cheaper optimistic base wins.
-const PROSPECTIVE_SLACK: usize = 256;
+const PROSPECTIVE_SLACK: usize = 100;
 const DEFAULT_SSP_BW_BPS: u64 = 16 * 1024 * 1024;
 const DEFAULT_SSP_RTT_US: u64 = 20_000;
 
@@ -55,8 +60,20 @@ fn send_interval(rtt_us: u64) -> Duration {
 }
 
 #[inline]
-fn ack_timeout(rtt_us: u64) -> Duration {
-  Duration::from_micros(rtt_us.saturating_mul(2)).clamp(ACK_TIMEOUT_MIN, ACK_TIMEOUT_MAX)
+fn ack_timeout(rtt_var_us: u64) -> Duration {
+  let micros = rtt_var_us
+    .saturating_mul(4)
+    .saturating_add(u64::try_from(ACK_DELAY.as_micros()).unwrap_or(u64::MAX));
+  Duration::from_micros(micros).clamp(ACK_TIMEOUT_MIN, ACK_TIMEOUT_MAX)
+}
+
+/// Mosh's prospective-resend choice: prefer the diff from the acked state when it is shorter, or
+/// when it only costs a bounded amount and still fits in a small datagram.
+#[inline]
+fn prospective_preferred(ack_len: usize, optimistic_len: usize) -> bool {
+  ack_len <= optimistic_len
+    || (ack_len < PROSPECTIVE_MAX_BYTES
+      && ack_len < optimistic_len.saturating_add(PROSPECTIVE_SLACK))
 }
 
 /// Client-to-host user input event.
@@ -255,10 +272,17 @@ pub struct SspHost {
   last_sent_at: Option<Instant>,
   last_sent_num: u64,
   last_rtt_us: u64,
+  /// Smoothed RTT variation used by the retransmission timer.
+  rtt_var_us: u64,
   diff_buf: Vec<u8>,
   /// Scratch buffer for the prospective (acked-base) diff.
   ack_diff_buf: Vec<u8>,
+  /// Reused zstd envelope for the compressed diff payload.
+  zstd_buf: Vec<u8>,
   frame_buf: Vec<u8>,
+  /// Single allocation holding every fragment of the current frame; each fragment is split off
+  /// zero-copy with its 12-byte header written in place.
+  frag_buf: BytesMut,
 }
 
 impl SspHost {
@@ -287,9 +311,12 @@ impl SspHost {
       last_sent_at: None,
       last_sent_num: 0,
       last_rtt_us: DEFAULT_SSP_RTT_US,
+      rtt_var_us: DEFAULT_SSP_RTT_US / 2,
       diff_buf: Vec::with_capacity(ENCODE_BUF_MIN),
       ack_diff_buf: Vec::with_capacity(ENCODE_BUF_MIN),
+      zstd_buf: Vec::with_capacity(ENCODE_BUF_MIN),
       frame_buf: Vec::with_capacity(ENCODE_BUF_MIN),
+      frag_buf: BytesMut::with_capacity(ENCODE_BUF_MIN),
     }
   }
 
@@ -370,10 +397,21 @@ impl SspHost {
           if self.dirty_since.is_none() {
             self.dirty_since = Some(now);
           }
-          action_li.push(UserAction::Resize {
-            col_cnt: *col_cnt,
-            row_cnt: *row_cnt,
-          });
+          // Collapse a run of resizes into one PTY notification: only the final absolute size
+          // matters, and a storm otherwise costs one ioctl per intermediate size.
+          match action_li.last_mut() {
+            Some(UserAction::Resize {
+              col_cnt: last_col,
+              row_cnt: last_row,
+            }) => {
+              *last_col = *col_cnt;
+              *last_row = *row_cnt;
+            }
+            _ => action_li.push(UserAction::Resize {
+              col_cnt: *col_cnt,
+              row_cnt: *row_cnt,
+            }),
+          }
         }
         _ => {}
       }
@@ -403,7 +441,7 @@ impl SspHost {
       return Some(coalesce_at.max(paced_at));
     }
     if self.acked_num < self.cur_num {
-      return self.last_sent_at.map(|t| t + ack_timeout(self.last_rtt_us));
+      return self.last_sent_at.map(|t| t + ack_timeout(self.rtt_var_us));
     }
     None
   }
@@ -412,14 +450,13 @@ impl SspHost {
     sent_li: &VecDeque<Snapshot>,
     acked_num: u64,
     now: Instant,
-    rtt_us: u64,
+    timeout: Duration,
   ) -> Option<&Snapshot> {
     let acked = sent_li
       .iter()
       .rev()
       .find(|s| s.num == acked_num)
       .or_else(|| sent_li.front())?;
-    let timeout = ack_timeout(rtt_us);
     let max_chain_age = timeout.saturating_mul(2);
     // Bound total unacked chain age so a dropped early frame falls back even under nonstop typing.
     let oldest_unacked_exceeded = sent_li
@@ -461,6 +498,24 @@ impl SspHost {
     bw_bps: u64,
     rtt_us: u64,
   ) -> Vec<Bytes> {
+    let mut out = Vec::new();
+    self.poll_frame_into(&mut out, now, max_dgram_payload, force_sync, bw_bps, rtt_us);
+    out
+  }
+
+  /// Emits fragmented state-sync datagrams into `out`, clearing it first. Callers that emit at a
+  /// high rate should keep one `Vec<Bytes>` and drain it, so the hot path allocates neither the
+  /// fragment vector nor the per-frame scratch buffers.
+  pub fn poll_frame_into(
+    &mut self,
+    out: &mut Vec<Bytes>,
+    now: Instant,
+    max_dgram_payload: usize,
+    force_sync: bool,
+    bw_bps: u64,
+    rtt_us: u64,
+  ) {
+    out.clear();
     // Kept for callers that still report link capacity; compression is now a fixed fast level.
     let _ = bw_bps;
     let eff_rtt = if rtt_us == 0 {
@@ -468,10 +523,10 @@ impl SspHost {
     } else {
       rtt_us
     };
-    self.last_rtt_us = eff_rtt;
+    self.observe_rtt(eff_rtt);
 
     let dirty = self.cur_num != self.last_sent_num || self.exit_code.is_some();
-    let timeout = ack_timeout(eff_rtt);
+    let timeout = ack_timeout(self.rtt_var_us);
     let resend_due = self.acked_num < self.cur_num
       && self
         .last_sent_at
@@ -488,10 +543,10 @@ impl SspHost {
       match self.sync_hold_since {
         None => {
           self.sync_hold_since = Some(now);
-          return Vec::new();
+          return;
         }
         Some(since) if now.saturating_duration_since(since) < SYNC_OUTPUT_HOLD_MAX => {
-          return Vec::new();
+          return;
         }
         Some(_) => self.sync_hold_expired = true,
       }
@@ -499,25 +554,25 @@ impl SspHost {
 
     if !force_sync {
       if !dirty && !resend_due {
-        return Vec::new();
+        return;
       }
       if dirty && !resend_due {
         if let Some(since) = self.dirty_since
           && now.saturating_duration_since(since) < COALESCE_DELAY
         {
-          return Vec::new();
+          return;
         }
         if self.acked_num < self.last_sent_num
           && self
             .last_sent_at
             .is_some_and(|t| now.saturating_duration_since(t) < send_interval(eff_rtt))
         {
-          return Vec::new();
+          return;
         }
       }
     }
 
-    let base_snap = Self::pick_assumed_base(&self.sent_li, self.acked_num, now, eff_rtt);
+    let base_snap = Self::pick_assumed_base(&self.sent_li, self.acked_num, now, timeout);
     let (mut old_num, base_screen) = match base_snap {
       Some(snap) => (snap.num, Some(&snap.screen)),
       None => (0, None),
@@ -528,12 +583,13 @@ impl SspHost {
       // Keep `dirty_since` so the next tick retries; shipping an empty diff would desynchronise
       // the client while the host already advanced its frame number.
       log::warn!("bbb-term: diff encode failed: {err}");
-      return Vec::new();
+      return;
     }
     // Mosh-style prospective resend: the client is guaranteed to hold the acked screen, so when a
     // diff from there is barely larger than the optimistic one, prefer it. A single lost frame
     // then no longer forces the client to drop the next incremental frame and wait a full RTO.
-    if old_num != self.acked_num
+    if self.diff_buf.len() < PROSPECTIVE_MAX_BYTES
+      && old_num != self.acked_num
       && let Some(acked_snap) = self.sent_li.iter().find(|s| s.num == self.acked_num)
       && encode_diff_to_vec(
         Some(&acked_snap.screen),
@@ -541,7 +597,7 @@ impl SspHost {
         &mut self.ack_diff_buf,
       )
       .is_ok()
-      && self.ack_diff_buf.len() <= self.diff_buf.len() + PROSPECTIVE_SLACK
+      && prospective_preferred(self.ack_diff_buf.len(), self.diff_buf.len())
     {
       old_num = self.acked_num;
       mem::swap(&mut self.diff_buf, &mut self.ack_diff_buf);
@@ -551,19 +607,15 @@ impl SspHost {
     // binary-tree match finder degrades catastrophically (minutes of CPU, no frame emitted) on
     // those runs. A fixed fastest level is linear, still compresses terminal diffs, and keeps
     // the session responsive.
-    let env_opt = if self.diff_buf.len() >= COMPRESS_MIN_BYTES {
-      let env = autozstd::encode(&self.diff_buf, Level::Fastest);
-      if env.first() == Some(&(Type::Zstd as u8)) && env.len() < self.diff_buf.len() {
-        Some(env)
+    let (compressed, diff_payload): (bool, &[u8]) = if self.diff_buf.len() >= COMPRESS_MIN_BYTES {
+      let kind = autozstd::encode_into(&self.diff_buf, Level::Fastest, &mut self.zstd_buf);
+      if kind == Type::Zstd && self.zstd_buf.len() < self.diff_buf.len() {
+        (true, self.zstd_buf.as_slice())
       } else {
-        None
+        (false, self.diff_buf.as_slice())
       }
     } else {
-      None
-    };
-    let (compressed, diff_payload): (bool, &[u8]) = match env_opt {
-      Some(ref env) => (true, env.as_slice()),
-      None => (false, self.diff_buf.as_slice()),
+      (false, self.diff_buf.as_slice())
     };
 
     let new_num = self.cur_num.max(self.last_sent_num + u64::from(force_sync));
@@ -581,7 +633,7 @@ impl SspHost {
       write_host_frame(w, &frame_ref)
     }) {
       log::warn!("bbb-term: frame encode failed: {err}");
-      return Vec::new();
+      return;
     }
 
     if self.sent_li.back().is_none_or(|s| s.num < new_num) {
@@ -605,7 +657,50 @@ impl SspHost {
     self.last_sent_at = Some(now);
     self.last_sent_num = new_num;
 
-    fragment_payload(new_num, &self.frame_buf, max_dgram_payload)
+    self.fragment_frame_into(out, new_num, max_dgram_payload);
+  }
+
+  /// Updates the smoothed RTT variation from a fresh RTT sample.
+  fn observe_rtt(&mut self, sample_us: u64) {
+    let sample = sample_us.max(1);
+    let diff = sample.abs_diff(self.last_rtt_us);
+    // RFC 6298-style EWMA: rttvar = 3/4 * rttvar + 1/4 * |sample - previous|.
+    self.rtt_var_us = self.rtt_var_us.saturating_mul(3).saturating_add(diff) / 4;
+    self.last_rtt_us = sample;
+  }
+
+  /// Splits `frame_buf` into wire fragments in one reusable allocation. Each fragment's 12-byte
+  /// header is written in place and the tail keeps a cushion, so consecutive small frames do not
+  /// allocate a packet buffer at all.
+  fn fragment_frame_into(&mut self, out: &mut Vec<Bytes>, frame_num: u64, max_dgram: usize) {
+    let body_cap = max_dgram.saturating_sub(FRAG_HDR_LEN).max(MIN_FRAG_BODY);
+    let data_len = self.frame_buf.len();
+    let frag_cnt_usize = data_len.div_ceil(body_cap).max(1);
+    let Ok(frag_cnt) = u16::try_from(frag_cnt_usize) else {
+      return;
+    };
+    let total = data_len.saturating_add(frag_cnt_usize.saturating_mul(FRAG_HDR_LEN));
+    let mut buf = mem::take(&mut self.frag_buf);
+    buf.clear();
+    // Split-off fragments own their bytes; keep a cushion in the tail so the next small frame is
+    // written into the same allocation instead of allocating again.
+    let needed = total.saturating_add(ENCODE_BUF_MIN);
+    if buf.capacity() < needed {
+      buf.reserve(needed);
+    }
+    out.reserve(frag_cnt_usize);
+    let mut off = 0;
+    for idx in 0..frag_cnt_usize {
+      let chunk_len = (data_len - off).min(body_cap);
+      buf.resize(FRAG_HDR_LEN + chunk_len, 0);
+      buf[..8].copy_from_slice(&frame_num.to_be_bytes());
+      buf[8..10].copy_from_slice(&(idx as u16).to_be_bytes());
+      buf[10..12].copy_from_slice(&frag_cnt.to_be_bytes());
+      buf[FRAG_HDR_LEN..].copy_from_slice(&self.frame_buf[off..off + chunk_len]);
+      off += chunk_len;
+      out.push(buf.split_to(FRAG_HDR_LEN + chunk_len).freeze());
+    }
+    self.frag_buf = buf;
   }
 
   #[must_use]
@@ -745,6 +840,10 @@ pub struct SspClient {
   assembler: FragAssembler,
   has_synced: bool,
   last_sent_at: Option<Instant>,
+  /// Reused client-to-host datagram buffer.
+  user_msg_buf: BytesMut,
+  /// Reused destination for a decompressed host diff.
+  decomp_buf: Vec<u8>,
 }
 
 impl SspClient {
@@ -768,6 +867,8 @@ impl SspClient {
       assembler: FragAssembler::default(),
       has_synced: false,
       last_sent_at: None,
+      user_msg_buf: BytesMut::with_capacity(ENCODE_BUF_MIN),
+      decomp_buf: Vec::with_capacity(ENCODE_BUF_MIN),
     }
   }
 
@@ -840,14 +941,28 @@ impl SspClient {
       return None;
     }
     let base_seq = self.pending_li.front().map_or(0, |(s, _)| *s);
-    let event_li: Vec<UserEvent> = self.pending_li.iter().map(|(_, ev)| ev.clone()).collect();
     self.last_sent_at = Some(now);
-    let msg = UserMsg {
-      base_seq,
-      ack_host_num: self.cur_host_num,
-      event_li,
-    };
-    codec_encode_to_vec(&msg, 256).ok().map(Bytes::from)
+    let ack_host_num = self.cur_host_num;
+    let pending = &self.pending_li;
+    encode_bytes_mut_with(&mut self.user_msg_buf, 256, |w| {
+      w.u64_be(base_seq)?;
+      w.u64_be(ack_host_num)?;
+      if pending.len() > MAX_USER_EVENT_CNT {
+        return Err(CodecError::BufferFull);
+      }
+      w.varint(u64::try_from(pending.len()).map_err(|_| CodecError::BufferFull)?)?;
+      for (_, ev) in pending {
+        ev.encode(w)?;
+      }
+      Ok(())
+    })
+    .ok()?;
+    let len = self.user_msg_buf.len();
+    let pkt = self.user_msg_buf.split_to(len).freeze();
+    if self.user_msg_buf.capacity() < 256 {
+      self.user_msg_buf.reserve(ENCODE_BUF_MIN);
+    }
+    Some(pkt)
   }
 
   /// Feeds one wire fragment from `MpSession::poll_datagram`; returns `Some` when a newer
@@ -866,10 +981,9 @@ impl SspClient {
       return Ok(None);
     }
 
-    let decompressed_owned;
     let raw: &[u8] = if frame.compressed {
-      decompressed_owned = decode_limit(frame.diff_payload, MAX_PAYLOAD_BYTES)?;
-      &decompressed_owned
+      self.decomp_buf = decode_limit(frame.diff_payload, MAX_PAYLOAD_BYTES)?;
+      &self.decomp_buf
     } else {
       frame.diff_payload
     };
@@ -932,20 +1046,122 @@ impl SspClient {
   }
 }
 
-fn fragment_payload(frame_num: u64, data: &[u8], max_dgram: usize) -> Vec<Bytes> {
-  let body_cap = max_dgram.saturating_sub(FRAG_HDR_LEN).max(MIN_FRAG_BODY);
-  let frag_cnt_usize = data.len().div_ceil(body_cap).max(1);
-  let Ok(frag_cnt) = u16::try_from(frag_cnt_usize) else {
-    return Vec::new();
-  };
-  let mut out = Vec::with_capacity(frag_cnt_usize);
-  for (idx, chunk) in data.chunks(body_cap).enumerate() {
-    let mut pkt = Vec::with_capacity(FRAG_HDR_LEN + chunk.len());
-    pkt.extend_from_slice(&frame_num.to_be_bytes());
-    pkt.extend_from_slice(&(idx as u16).to_be_bytes());
-    pkt.extend_from_slice(&frag_cnt.to_be_bytes());
-    pkt.extend_from_slice(chunk);
-    out.push(Bytes::from(pkt));
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  #[test]
+  fn prospective_prefers_shorter_or_slightly_longer_acked_diff() {
+    assert!(prospective_preferred(10, 20));
+    assert!(prospective_preferred(20, 20));
+    // A small datagram may cost up to the slack, but must stay under the compare gate.
+    assert!(prospective_preferred(500, 450));
+    assert!(!prospective_preferred(600, 450));
+    // Never trade a compact optimistic diff for a large acked one.
+    assert!(!prospective_preferred(999, 10));
+    assert!(!prospective_preferred(2_000, 1_900));
   }
-  out
+
+  #[test]
+  fn ack_timeout_tracks_rtt_variance_and_clamps() {
+    assert_eq!(ack_timeout(0), ACK_TIMEOUT_MIN);
+    assert_eq!(ack_timeout(10_000), Duration::from_millis(65));
+    assert_eq!(ack_timeout(1_000_000), ACK_TIMEOUT_MAX);
+  }
+
+  #[test]
+  fn observe_rtt_grows_variance_on_jitter() {
+    let mut host = SspHost::new(40, 8);
+    let quiet = host.rtt_var_us;
+    host.observe_rtt(DEFAULT_SSP_RTT_US);
+    assert!(host.rtt_var_us <= quiet);
+    host.observe_rtt(200_000);
+    assert!(host.rtt_var_us > quiet);
+  }
+
+  #[test]
+  fn fragment_headers_are_written_in_place() {
+    let mut host = SspHost::new(40, 8);
+    let payload: Vec<u8> = (0..600u32).map(|i| i as u8).collect();
+    host.frame_buf.clear();
+    host.frame_buf.extend_from_slice(&payload);
+    let mut frag_li = Vec::new();
+    host.fragment_frame_into(&mut frag_li, 42, 280);
+    assert!(frag_li.len() > 1);
+    let mut joined = Vec::new();
+    for (idx, pkt) in frag_li.iter().enumerate() {
+      assert_eq!(&pkt[..8], &42u64.to_be_bytes());
+      assert_eq!(u16::from_be_bytes([pkt[8], pkt[9]]), idx as u16);
+      assert_eq!(
+        u16::from_be_bytes([pkt[10], pkt[11]]),
+        u16::try_from(frag_li.len()).unwrap()
+      );
+      joined.extend_from_slice(&pkt[FRAG_HDR_LEN..]);
+    }
+    assert_eq!(joined, payload);
+  }
+
+  #[test]
+  fn fragment_allocation_is_reused_across_frames() {
+    let mut host = SspHost::new(40, 8);
+    host.frame_buf.clear();
+    host.frame_buf.resize(120, 7);
+    let mut first = Vec::new();
+    host.fragment_frame_into(&mut first, 1, 4096);
+    assert_eq!(first.len(), 1);
+    let tail = host.frag_buf.as_ptr();
+    assert!(
+      host.frag_buf.capacity() >= ENCODE_BUF_MIN,
+      "a cushion must stay in the tail for the next frame"
+    );
+    host.frame_buf.clear();
+    host.frame_buf.resize(120, 9);
+    let mut second = Vec::new();
+    host.fragment_frame_into(&mut second, 2, 4096);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].as_ptr(), tail, "second frame must reuse the tail");
+  }
+
+  #[test]
+  fn user_msg_buffer_is_reused_by_heartbeats() {
+    let mut cli = SspClient::new(40, 8);
+    let _ = cli.queue_key(b"a");
+    let t0 = Instant::now();
+    let first = cli.build_user_msg(false, t0).expect("first");
+    let tail = cli.user_msg_buf.as_ptr();
+    let second = cli
+      .build_user_msg(true, t0 + Duration::from_millis(1))
+      .expect("heartbeat");
+    assert_eq!(second.as_ptr(), tail, "heartbeat must reuse the same tail");
+    assert_ne!(first.as_ptr(), second.as_ptr());
+  }
+
+  #[test]
+  fn poll_frame_into_reuses_the_output_vec() {
+    let mut host = SspHost::new(40, 8);
+    let mut out = Vec::new();
+    let t0 = Instant::now();
+    host.push_pty_bytes(b"a", t0);
+    host.poll_frame_into(
+      &mut out,
+      t0 + Duration::from_millis(20),
+      1024,
+      true,
+      DEFAULT_SSP_BW_BPS,
+      DEFAULT_SSP_RTT_US,
+    );
+    assert_eq!(out.len(), 1);
+    let cap = out.capacity();
+    host.push_pty_bytes(b"b", t0 + Duration::from_millis(30));
+    host.poll_frame_into(
+      &mut out,
+      t0 + Duration::from_millis(50),
+      1024,
+      true,
+      DEFAULT_SSP_BW_BPS,
+      DEFAULT_SSP_RTT_US,
+    );
+    assert_eq!(out.len(), 1);
+    assert_eq!(out.capacity(), cap);
+  }
 }

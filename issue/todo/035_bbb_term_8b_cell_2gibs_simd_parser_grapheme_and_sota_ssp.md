@@ -249,3 +249,23 @@
 - **修复**：SSP 屏幕帧固定使用 `Level::Fastest`（线性压缩），不再让自适应选择高等级；`bw_bps` 参数保留给调用方但不再参与屏幕帧压缩。修复后同一慢速序列 CPU 降到约 1%，会话不再卡死。
 - **残留画面**：Tide 的瞬时提示符可能在 `clear` 后把旧 prompt 画回旧行（远端屏幕本身如此；plain ssh 因时序不同常看不到）。禁用 `set -U tide_prompt_transient_enabled false` 后 bbb 屏幕干净，属于 fish/Tide 环境行为，不是 bbb 的解析或差分错误。
 - **验证**：新增 `ssp_diff_roundtrip_fuzz`（5000 例）、`ssp_diff_roundtrip_after_clear`、`ssp_diff_roundtrip_slow_clear_residue`、`ssp_dense_clear_frame_applies_exactly`、`vt_parser_clear_split_across_feeds`；`bbb` + `bbb-term` 共 60/60 测试通过。
+
+### SSP 前瞻重传与零分配帧路径专项（2026-11-28，`feat/r2-bbb`）
+
+- **Mosh 式 `prospective_resend` 收紧**：仅当乐观差分 `< 1000 B` 时才补算 acked 基线差分，选择条件改为
+  `ack <= optimistic || (ack < 1000 && ack < optimistic + 100)`；大帧不再白付一次差分编码。
+- **帧路径复用缓冲**：`autozstd::encode_into` 写入常驻 `zstd_buf`；`frag_buf` 一次分配装下整帧所有分片，
+  12 B 分片头就地写入，分片 `Bytes` 用 `split_to().freeze()` 零拷贝切出，尾部保留 4 KiB 余量，
+  连续小帧不再分配；`user_msg_buf` 用 `BytesMut` 切分复用，且直接遍历 `pending_li` 编码，
+  不再为每条消息克隆 `event_li`。新增 `SspHost::poll_frame_into`，daemon 复用同一个
+  `Vec<Bytes>` 并 `drain` 发送，帧列表也不再逐帧分配。`decomp_buf` 常驻接收解压结果
+  （`autozstd` 暂无 decode-into API）。
+- **ACK 超时**：新增 RFC 6298 风格 RTT 方差 EWMA，`ack_timeout = 4 * rttvar + ACK_DELAY (25 ms)`，
+  夹在 40–1000 ms；抖动大的链路不再被固定超时误重传。
+- **Resize 风暴**：客户端已合并待发 Resize；`SspHost::on_user_msg` 现在也把一批内连续 Resize 合并为
+  一条 `UserAction::Resize`，PTY 只收一次 ioctl，键击会中断合并、保持顺序。
+- **测试**：新增 `prospective_preferred`/`ack_timeout`/`rttvar`/分片头就地写/分片分配复用/user-msg 复用/
+  帧列表复用 7 个单元测试，以及 `prospective_resend_heals_lost_frame_without_rto`、
+  `host_merges_consecutive_resize_actions` 2 个集成测试；`bbb-term` + `bbb` 86/86 通过。
+- **基准（`term_hotpath --quick`，同机）**：`diff_encode` 19.9 µs、`diff_decode` 30.9 µs、
+  `render_ansi` 26.5 µs、`mixed_ansi_utf8` 659 µs（428 MiB/s），较上一轮持平或略优。
