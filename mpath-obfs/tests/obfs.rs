@@ -11,7 +11,7 @@ use std::{
 use aok::{OK, Result};
 use bytes::BytesMut;
 use ctor::ctor;
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use mpath_link::{
   AsyncLink, Error, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta, OwnedBuf, RxMeta,
 };
@@ -714,7 +714,7 @@ fn obfs_replay_window_and_direction_guard() -> Result<()> {
 #[test]
 fn replay_window_matches_a_reference_set() {
   let mut rw = ReplayWindow::new();
-  let mut seen = std::collections::HashSet::new();
+  let mut seen = HashSet::new();
   let mut newest = None;
   let mut state = 0x9E37_79B9_7F4A_7C15u64;
   for _ in 0..20_000 {
