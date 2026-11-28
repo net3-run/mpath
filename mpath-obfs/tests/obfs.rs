@@ -541,7 +541,12 @@ fn obfs_bytes_recv_gro_splits_in_place() -> Result<()> {
   let seg_wire = OBFS_HDR_LEN + 16;
   let mut gro = vec![0u8; seg_wire * 3];
   key.seal_into(true, 1, p0, &mut gro[..seg_wire])?;
-  key.seal_into(true, 2, b"seg-ones-16bytes", &mut gro[seg_wire..seg_wire * 2])?;
+  key.seal_into(
+    true,
+    2,
+    b"seg-ones-16bytes",
+    &mut gro[seg_wire..seg_wire * 2],
+  )?;
   key.seal_into(true, 3, p2, &mut gro[seg_wire * 2..])?;
   gro[seg_wire + OBFS_HDR_LEN + 2] ^= 0x80;
   inner.rx_meta_q.borrow_mut().push_back((
