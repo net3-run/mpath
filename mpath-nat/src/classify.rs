@@ -88,6 +88,19 @@ impl NatClassifier {
       }
     }
 
+    // 1:1 NAT preserves the local port while rewriting the IP; that is no-PAT,
+    // not PAT, so it never needs hole punching or port prediction.
+    if let Some(local) = input.local_addr
+      && local.ip() != mapped.ip()
+      && obs_li.iter().all(|addr| addr.port() == local.port())
+    {
+      return NatReport {
+        nat: NatType::NoPat,
+        mapped: Some(mapped),
+        stride: 0,
+      };
+    }
+
     // Mapping differs across remote destination endpoints => Symmetric variants.
     if obs_li.iter().any(|&addr| addr != mapped) {
       return Self::classify_symmetric(mapped, &obs_li, &input.port_sample_li);
@@ -117,18 +130,20 @@ impl NatClassifier {
     let mut sorted_li = order_li.clone();
     sorted_li.sort_unstable();
     sorted_li.dedup();
-    let easy = same_ip && port_cyclic_span(&sorted_li) <= EASY_PORT_SPAN_MAX;
+    let span = port_cyclic_span(&sorted_li);
 
     // Prefer the dedicated sequential-bind probe; fall back to the multi-STUN
     // query order so classification works without RFC 5780 `OTHER-ADDRESS`.
-    let stride = if !easy {
+    let stride = if !same_ip {
       None
     } else if sample_li.len() >= 2 {
-      // The dedicated sequential-bind probe is authoritative; an inconsistent
-      // stride there means the allocator is not predictably easy.
+      // The sequential-bind probe is authoritative and tolerates CGNAT strides
+      // well above the multi-STUN span gate (e.g. +16..+100).
       infer_stride(sample_li)
-    } else {
+    } else if span <= EASY_PORT_SPAN_MAX {
       infer_stride(&order_li)
+    } else {
+      None
     };
 
     if let Some(stride) = stride {

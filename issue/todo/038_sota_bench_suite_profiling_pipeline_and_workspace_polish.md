@@ -49,6 +49,7 @@
 - 新增 `mpath-cc/benches/cc_hotpath.rs`：三种算法的 `on_ack` + `decision` + `on_sent_at` 稳态微基准。
 - `sh/profile.sh` 汇编门禁：按所属 crate 统计 `__udivti3`/`__divti3`，当前 `mpath-cc`、`mpath-core`、`mpath-obfs`、`bbb-term` 全部为零；同时校验 obfs 的 AES/PMULL 与 FEC 的 `pshufb`/`tbl`。
 - `sh/profile.sh bench` 用 `msync serve --insecure-dev-secret` 环回与 `rsync` 对同一 133 MiB 混合负载（含 200 个小文件）各跑三轮，校验内容指纹并输出中位耗时、吞吐与峰值 RSS。本机两次采样分别：rsync 172.5 / msync 337.3 MiB·s⁻¹；rsync 447.1 / msync 362.7 MiB·s⁻¹，msync 峰值 RSS 74 MiB、rsync 9.3 MiB。小文件与 AEAD 开销下 msync 不占优，需继续优化。
+- `msync` 基准补齐 64 MiB 单遍 FastCDC+BLAKE3（约 966 MiB/s）与 10 万条扁平索引插入（21.1 ms，4.7 M 条/s）。
 - 全工作区 `cargo clippy --all-targets --all-features -D warnings` 0 警告；`./test.sh` 323 通过、2 跳过。
 - `mpath-cc`、`mpath-core`、`mpath-obfs`、`bbb-term`、`msync` 增加 `action.js` 基准路由。
 - 剩余：`mpath-qio` 基准（依赖 033）、`msync`/`bbb` 大负载基准、多主机 `rs.bench` 与图表文档。

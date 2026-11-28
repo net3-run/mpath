@@ -233,3 +233,53 @@ fn nat_classifier_identifies_all_variants() -> Void {
   );
   OK
 }
+
+#[test]
+fn no_pat_preserves_local_port_across_ip_rewrite() -> Void {
+  let input = NatProbeInput {
+    local_addr: Some("192.0.2.10:5000".parse().expect("local")),
+    mapped_primary: Some("203.0.113.9:5000".parse().expect("mapped")),
+    ..Default::default()
+  };
+  let report = NatClassifier::classify(&input);
+  assert_eq!(report.nat, NatType::NoPat);
+
+  // A translated port stays PAT and never becomes no-PAT.
+  let pat = NatProbeInput {
+    local_addr: Some("192.0.2.10:5000".parse().expect("local")),
+    mapped_primary: Some("203.0.113.9:6000".parse().expect("mapped")),
+    ..Default::default()
+  };
+  assert_ne!(NatClassifier::classify(&pat).nat, NatType::NoPat);
+  OK
+}
+
+#[test]
+fn cgnat_stride_above_multi_stun_span_is_easy_symmetric() -> Void {
+  let input = NatProbeInput {
+    local_addr: Some("192.0.2.10:5000".parse().expect("local")),
+    mapped_primary: Some("203.0.113.9:40000".parse().expect("mapped")),
+    mapped_stun_li: vec!["203.0.113.9:40020".parse().expect("mapped")],
+    port_sample_li: vec![40000, 40020, 40040, 40060],
+    ..Default::default()
+  };
+  let report = NatClassifier::classify(&input);
+  assert_eq!(report.nat, NatType::SymmetricEasyInc);
+  assert_eq!(report.stride, 20);
+  OK
+}
+
+#[test]
+fn noisy_cgnat_stride_ignores_single_outlier() -> Void {
+  let input = NatProbeInput {
+    local_addr: Some("192.0.2.10:5000".parse().expect("local")),
+    mapped_primary: Some("203.0.113.9:40000".parse().expect("mapped")),
+    mapped_stun_li: vec!["203.0.113.9:41000".parse().expect("mapped")],
+    port_sample_li: vec![40000, 40040, 40080, 40500, 40120],
+    ..Default::default()
+  };
+  let report = NatClassifier::classify(&input);
+  assert_eq!(report.nat, NatType::SymmetricEasyInc);
+  assert_eq!(report.stride, 40);
+  OK
+}

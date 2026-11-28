@@ -1,14 +1,16 @@
 //! Criterion microbenchmarks for the `msync` hot path.
 //!
-//! Three measurements:
+//! Five measurements:
 //! - `pack_batch/encode_compress_decode_unpack_256k`: super-slab encode, compress,
 //!   decompress, and zero-copy unpack of 128 small files.
 //! - `mux/reassemble_256k_in_4k_chunks`: per-stream frame reassembly from 4 KiB
 //!   multipath chunks.
 //! - `catalog/rbsr_summarise_split_root_4096`: RBSR summary, split, and tree root
 //!   digest over 4096 catalog entries.
+//! - `cdc/single_pass_fastcdc_64mib`: one-pass FastCDC + BLAKE3 over mixed data.
+//! - `catalog/insert_100k_flat_catalog`: flat catalog insertion and prefix sums.
 
-use std::{hint::black_box, num::NonZeroU8};
+use std::{env, fs, hint::black_box, num::NonZeroU8, process};
 
 use autozstd::Type;
 use bytes::Bytes;
@@ -16,7 +18,7 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use msync::{
   AreaSlice, CatalogEntry, Compressor, Entry, PACK_BATCH_MAX, PackBatch, Path, PayloadDigest,
   ReconciliationIndex, ReconciliationRange, StreamFrameMux, SubspaceId, SyncCatalog, SyncFrame,
-  Timestamp, chunk_digest, empty_chunk_li, encode_wire_frame,
+  Timestamp, chunk_digest, chunk_file_streaming, empty_chunk_li, encode_wire_frame,
 };
 
 const ITEM_CNT: usize = 128;
@@ -24,6 +26,8 @@ const ITEM_BYTE: usize = 2 * 1024;
 const MUX_PAYLOAD_BYTE: usize = 256 * 1024;
 const MUX_CHUNK_BYTE: usize = 4 * 1024;
 const CATALOG_CNT: usize = 4_096;
+const CATALOG_INSERT_CNT: usize = 100_000;
+const CDC_FILE_BYTE: usize = 64 * 1024 * 1024;
 const CATALOG_FOLDER_CNT: usize = 64;
 const SPLIT_K: u8 = 8;
 
@@ -152,5 +156,82 @@ fn bench_catalog(c: &mut Criterion) {
   group.finish();
 }
 
-criterion_group!(hotpath, bench_pack_batch, bench_mux, bench_catalog);
+fn bench_cdc(c: &mut Criterion) {
+  let mut group = c.benchmark_group("cdc");
+  group.throughput(Throughput::Bytes(
+    u64::try_from(CDC_FILE_BYTE).expect("fits u64"),
+  ));
+  // Half compressible text, half incompressible pseudo-random data, so the
+  // gear hash sees both narrow and wide chunk boundaries.
+  let mut data = Vec::with_capacity(CDC_FILE_BYTE);
+  let unit = compressible_payload(1024 * 1024);
+  let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+  for block in 0..(CDC_FILE_BYTE / (1024 * 1024)) {
+    if block % 2 == 0 {
+      data.extend_from_slice(&unit);
+    } else {
+      for _ in 0..(1024 * 1024 / 8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        data.extend_from_slice(&state.to_le_bytes());
+      }
+    }
+  }
+  let path = env::temp_dir().join(format!(
+    "msync-bench-cdc-{}-{}.bin",
+    process::id(),
+    CDC_FILE_BYTE
+  ));
+  fs::write(&path, &data).expect("write cdc fixture");
+  group.bench_function("single_pass_fastcdc_64mib", |b| {
+    b.iter(|| {
+      let (root, chunk_li) = chunk_file_streaming(&path).expect("chunk 64 MiB file");
+      black_box((root, chunk_li.len()));
+    });
+  });
+  let _ = fs::remove_file(&path);
+  group.finish();
+}
+
+fn bench_catalog_insert(c: &mut Criterion) {
+  let mut group = c.benchmark_group("catalog");
+  group.throughput(Throughput::Elements(
+    u64::try_from(CATALOG_INSERT_CNT).expect("fits u64"),
+  ));
+  let subspace = SubspaceId::from_bytes([0x43; 32]);
+  let entry_li: Vec<CatalogEntry> = (0..CATALOG_INSERT_CNT)
+    .map(|idx| {
+      let path = Path::parse(&format!("bulk/{:03}/f{idx:06}.bin", idx % 997)).expect("valid path");
+      let len = u64::try_from(idx).expect("fits u64") + 1;
+      let entry = Entry::new(
+        subspace,
+        path,
+        Timestamp::new(1_700_000_000_000_000_000 + len),
+        len,
+        PayloadDigest::hash(&len.to_be_bytes()),
+      );
+      CatalogEntry::live(entry, len, empty_chunk_li())
+    })
+    .collect();
+  group.bench_function("insert_100k_flat_catalog", |b| {
+    b.iter(|| {
+      let mut catalog = SyncCatalog::new();
+      for entry in &entry_li {
+        catalog.put(entry.clone());
+      }
+      black_box(catalog.len());
+    });
+  });
+  group.finish();
+}
+
+criterion_group!(
+  hotpath,
+  bench_pack_batch,
+  bench_mux,
+  bench_catalog,
+  bench_cdc,
+  bench_catalog_insert
+);
 criterion_main!(hotpath);
