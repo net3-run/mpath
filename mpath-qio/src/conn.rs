@@ -399,6 +399,7 @@ fn spawn_built<L: AsyncLink<SlabPage> + 'static>(
     link_li: RefCell::new(link_li.into_iter().map(Rc::new).collect()),
     bind_li: RefCell::new(bind_li),
     path_map: RefCell::new(path_map),
+    dead_link_li: RefCell::new(Default::default()),
     pending_chunk: RefCell::new(None),
     chunk_tx,
     dgram_tx,

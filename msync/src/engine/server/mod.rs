@@ -464,6 +464,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
         }
         SyncFrame::ChunkSig {
           file_id,
+          root_digest,
           chunk_avg_len,
           comp_type,
           payload,
@@ -476,6 +477,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
               ctrl_tx,
               InboundChunkSig {
                 file_id,
+                root_digest,
                 chunk_avg_len,
                 comp_type,
                 payload,

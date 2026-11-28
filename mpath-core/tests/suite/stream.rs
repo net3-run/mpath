@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use aok::{OK, Void};
 use bytes::Bytes;
+use mpath_cc::CongestionMode;
+use mpath_codec::{Reader, Writer};
 use mpath_core::{
   MpConfig, MpSession, Role, StreamClass,
   wire::{
@@ -635,7 +637,7 @@ fn retransmitted_hello_ack_with_fresh_seq_does_not_wedge_una() -> Void {
   let mut hello = None;
   client.poll_transmit(now, &mut |_, pkt| {
     if let Ok(header) = Header::decode_slice(pkt) {
-      let mut rd = mpath_codec::Reader::new(&pkt[HEADER_LEN..]);
+      let mut rd = Reader::new(&pkt[HEADER_LEN..]);
       if let Ok(Frame::Hello(frame)) = Frame::decode(header.kind, &mut rd) {
         hello = Some(frame);
       }
@@ -653,11 +655,11 @@ fn retransmitted_hello_ack_with_fresh_seq_does_not_wedge_una() -> Void {
     caps: 0,
     mtu: 1400,
     init_wnd: 1 << 20,
-    cc_mode: mpath_cc::CongestionMode::Highspeed,
+    cc_mode: CongestionMode::Highspeed,
   };
   let mut wire = vec![0u8; 512];
   let len = {
-    let mut w = mpath_codec::Writer::new(&mut wire);
+    let mut w = Writer::new(&mut wire);
     Header::new(PacketKind::HelloAck, conv, 1).encode(&mut w)?;
     Frame::HelloAck(ack).encode(&mut w)?;
     w.position()

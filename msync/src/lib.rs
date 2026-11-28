@@ -33,7 +33,7 @@ pub use bootstrap::{
 };
 pub use catalog::{CatalogEntry, SyncCatalog};
 pub use chunk::{
-  ChunkMeta, adaptive_chunk_spec, chunk_bytes, chunk_bytes_with_avg, chunk_digest,
+  CHUNK_HARD_MAX, ChunkMeta, adaptive_chunk_spec, chunk_bytes, chunk_bytes_with_avg, chunk_digest,
   chunk_file_streaming, chunk_file_with_avg, chunk_offset_li, empty_chunk_li, hash_file_blake3,
   verify_file_blake3,
 };

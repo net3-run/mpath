@@ -420,3 +420,21 @@ fn seq_wraparound_u32_boundary_ack_and_fec() -> Void {
   assert_eq!(rec[1].1.as_ref(), src_li[2].1.as_slice());
   OK
 }
+
+#[test]
+fn ack_trim_keeps_frame_within_path_mtu() -> Void {
+  let mut ack = AckFrame::new(0, 0);
+  for idx in 0..250u32 {
+    ack.push_sack(idx * 100_000, 60_000);
+  }
+  let budget = 1351 - HEADER_LEN - 1;
+  assert!(
+    ack.encoded_len() > budget,
+    "test setup must overflow a 1351-byte path, got {} bytes",
+    ack.encoded_len()
+  );
+  assert!(ack.trim_sack_to_fit(budget));
+  assert!(ack.encoded_len() <= budget);
+  assert!(ack.sack_cnt > 0, "must keep at least one SACK range");
+  OK
+}

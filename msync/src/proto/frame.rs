@@ -64,6 +64,9 @@ pub enum SyncFrame {
   ChunkSig {
     req_id: u32,
     file_id: u32,
+    /// Manifest root the chunk list was derived from; binds the list to the
+    /// authenticated file digest so a full download may skip a re-hash.
+    root_digest: PayloadDigest,
     chunk_avg_len: u32,
     comp_type: u8,
     payload: Bytes,
@@ -238,6 +241,7 @@ impl Encode for SyncFrame {
       Self::ChunkSig {
         req_id,
         file_id,
+        root_digest,
         chunk_avg_len,
         comp_type,
         payload,
@@ -245,6 +249,7 @@ impl Encode for SyncFrame {
         w.u8(9)?;
         w.u32_be(*req_id)?;
         w.u32_be(*file_id)?;
+        root_digest.encode(w)?;
         w.u32_be(*chunk_avg_len)?;
         w.u8(*comp_type)?;
         encode_bytes(payload, w)

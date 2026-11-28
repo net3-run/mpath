@@ -397,6 +397,9 @@ fn rtx_next_deadline(session: &MpSession, now: Instant) -> Option<Instant> {
 }
 
 pub(crate) fn next_timer(session: &MpSession, now: Instant) -> Option<Instant> {
+  if session.is_closed() && !session.close_pending() {
+    return None;
+  }
   let mut best: Option<Instant> = None;
   let ack_delay_ns = u64::try_from(session.cfg.ack_delay.as_nanos()).unwrap_or(u64::MAX);
   let refresh_ns =

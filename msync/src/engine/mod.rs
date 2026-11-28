@@ -118,10 +118,11 @@ impl SyncConfig {
     // 128 KiB transfer on one path instead of spreading it across all four.
     mp.cc.initial_cwnd = 16 * MSS_BYTE;
     mp.max_wnd = WND_MAX_SYNC;
-    // Sixteen active large files each queue up to this before segmentation;
-    // keeping it below the full network window bounds client RSS without
-    // reducing in-flight bytes on high-BDP paths.
-    mp.tx_buf_max = 4 * 1024 * 1024;
+    // A single incompressible chunk can reach CHUNK_HARD_MAX (8 MiB), and the
+    // per-stream queue rejects a whole message larger than its cap, so this
+    // must stay above one legal frame. 16 MiB also matches the network window
+    // and covers BDP on a 100 ms, 1 Gbps path.
+    mp.tx_buf_max = WND_MAX_SYNC;
     mp.recv_wnd_max = WND_MAX_SYNC;
     Self {
       root,

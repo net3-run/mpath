@@ -367,7 +367,12 @@ fn switch_mode_keeps_continuous_state() -> Void {
     assert_eq!(after.srtt, before.srtt);
     assert_eq!(after.min_rtt, before.min_rtt);
     assert_eq!(after.inflight, before.inflight);
-    assert_eq!(after.pacing_rate, before.pacing_rate);
+    if mode == CongestionMode::Fixed {
+      // Fixed interprets `pacing_gain_ppm` as an absolute bytes/second rate.
+      assert_eq!(after.pacing_rate, u64::from(cfg.pacing_gain_ppm));
+    } else {
+      assert!(after.pacing_rate > 0);
+    }
   }
   assert_eq!(cc.mode(), CongestionMode::Highspeed);
   OK

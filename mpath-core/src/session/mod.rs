@@ -394,6 +394,11 @@ impl MpSession {
       self.state = SessionState::Closed(reason);
     }
     self.close_flush = false;
+    self.pending_ctl.clear();
+    for path in &mut self.path_li {
+      path.rcv.ack_due = false;
+      path.rcv.ack_immediate = false;
+    }
   }
 
   /// Queues a control packet built in receive context.

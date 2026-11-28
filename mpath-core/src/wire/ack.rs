@@ -4,7 +4,7 @@ use mpath_codec::{Decode, Encode, Reader, Writer};
 
 use crate::{
   error::{Error, Result},
-  wire::varint::{VARINT_MAX, decode_varint, encode_varint},
+  wire::varint::{VARINT_MAX, decode_varint, encode_varint, varint_len},
 };
 
 /// SACK ranges carried in one ack. Sized to keep a fully-sacked window
@@ -173,6 +173,45 @@ impl AckFrame {
       }
     }
     Ok(())
+  }
+
+  /// Exact encoded size excluding the packet header and frame tag.
+  #[must_use]
+  pub fn encoded_len(&self) -> usize {
+    let sack_cnt = usize::from(self.sack_cnt.min(SACK_MAX as u8));
+    let nack_cnt = usize::from(self.nack_cnt.min(NACK_MAX as u8));
+    let mut len = 1 + 4 + varint_len(u64::from(self.ack_delay_us));
+    if self.wnd_bytes != 0 {
+      len += varint_len(self.wnd_bytes.min(VARINT_MAX));
+    }
+    if self.target_slot != SLOT_SELF {
+      len += 1;
+    }
+    if self.gap_bitmap != 0 {
+      len += 8;
+    }
+    if sack_cnt > 0 {
+      len += 1;
+      let mut cursor = self.una;
+      for range in &self.sack_li[..sack_cnt] {
+        let gap = range.start.wrapping_sub(cursor);
+        len += varint_len(u64::from(gap)) + varint_len(u64::from(range.len));
+        cursor = range.start.wrapping_add(u32::from(range.len));
+      }
+    }
+    if nack_cnt > 0 {
+      len += 1 + nack_cnt * 4;
+    }
+    len
+  }
+
+  /// Drops trailing SACK ranges until the frame fits `budget` body bytes.
+  /// Returns false only when even a zero-SACK ACK cannot fit.
+  pub fn trim_sack_to_fit(&mut self, budget: usize) -> bool {
+    while self.sack_cnt > 0 && self.encoded_len() > budget {
+      self.sack_cnt -= 1;
+    }
+    self.encoded_len() <= budget
   }
 
   /// Decodes an ACK frame into an existing scratch instance without re-zeroing array storage.

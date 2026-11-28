@@ -7,6 +7,7 @@ use crate::{
   AckSample, CongestionConfig, CongestionMode, CongestionSnapshot, CongestionState, CoreState,
   HighspeedTuning, LossSample, RateSample, SendDecision,
 };
+use crate::config::gain_ppm_sane;
 
 mod balanced;
 mod highspeed;
@@ -20,6 +21,7 @@ pub(super) const ECN_BETA_PPM: u64 = 850_000;
 pub(super) const UNSET_US: u64 = u64::MAX;
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // Inline state avoids a per-path heap allocation.
 enum AlgoState {
   Highspeed(HighspeedState),
   Smooth(SmoothState),
@@ -60,10 +62,13 @@ impl Congestion {
   #[must_use]
   pub fn new_with_tuning(
     mode: CongestionMode,
-    cfg: CongestionConfig,
+    mut cfg: CongestionConfig,
     tuning: HighspeedTuning,
     now: Instant,
   ) -> Self {
+    if mode != CongestionMode::Fixed {
+      cfg.pacing_gain_ppm = gain_ppm_sane(cfg.pacing_gain_ppm);
+    }
     let mut core = CoreState::new(
       cfg,
       now,
@@ -78,7 +83,7 @@ impl Congestion {
       CongestionMode::Smooth => AlgoState::Smooth(SmoothState::new(&mut core, now)),
       CongestionMode::Balanced => AlgoState::Balanced(BalancedState::new()),
       CongestionMode::Fixed => {
-        core.pacing_rate = u64::from(cfg.pacing_gain_ppm).max(1);
+        core.pacing_rate = u64::from(core.cfg.pacing_gain_ppm).max(1);
         AlgoState::Fixed
       }
     };
@@ -88,6 +93,9 @@ impl Congestion {
   /// Rebuilds a controller in `mode` while preserving inherited [`CoreState`].
   #[must_use]
   pub fn from_core(mode: CongestionMode, mut core: CoreState, now: Instant) -> Self {
+    if mode != CongestionMode::Fixed {
+      core.cfg.pacing_gain_ppm = gain_ppm_sane(core.cfg.pacing_gain_ppm);
+    }
     let algo = match mode {
       CongestionMode::Highspeed => AlgoState::Highspeed(HighspeedState::from_core(&mut core, now)),
       CongestionMode::Smooth => AlgoState::Smooth(SmoothState::from_core(&mut core, now)),
@@ -95,6 +103,8 @@ impl Congestion {
       CongestionMode::Fixed => {
         core.state = CongestionState::Fixed;
         core.set_burst_cap(core.cfg.burst_byte_max);
+        core.pacing_rate = u64::from(core.cfg.pacing_gain_ppm).max(1);
+        core.restart_pacing(now);
         AlgoState::Fixed
       }
     };
@@ -334,6 +344,8 @@ impl Congestion {
         CongestionMode::Fixed => {
           self.core.state = CongestionState::Fixed;
           self.core.set_burst_cap(self.core.cfg.burst_byte_max);
+          self.core.pacing_rate = u64::from(self.core.cfg.pacing_gain_ppm).max(1);
+          self.core.restart_pacing(now);
           AlgoState::Fixed
         }
       };

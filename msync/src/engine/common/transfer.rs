@@ -200,6 +200,7 @@ impl TransferCtx {
         &SyncFrame::ChunkSig {
           req_id,
           file_id,
+          root_digest: entry.lengthy.entry.payload_digest,
           chunk_avg_len: entry.chunk_avg_len,
           comp_type,
           payload,
@@ -278,6 +279,7 @@ impl TransferCtx {
   ) -> Result<Option<WillowPath>> {
     let InboundChunkSig {
       file_id,
+      root_digest,
       chunk_avg_len,
       comp_type,
       payload,
@@ -286,6 +288,9 @@ impl TransferCtx {
       return Ok(None);
     };
     let mut remote = pending.remote;
+    if root_digest != remote.lengthy.entry.payload_digest {
+      return Err(Error::Protocol);
+    }
     let chunk_vec = self.decompress_chunk_sig(comp_type, payload).await?;
     let sum: u64 = chunk_vec.iter().map(|c| u64::from(c.len)).sum();
     if sum != remote.lengthy.entry.payload_len {

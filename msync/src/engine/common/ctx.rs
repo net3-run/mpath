@@ -508,18 +508,28 @@ impl TransferCtx {
       verify_root,
     } = req;
     #[cfg(unix)]
-    set_open_file_mtime(&part_file, mtime_ns)?;
-    async_sync_part(part_file).await?;
+    if let Err(err) = set_open_file_mtime(&part_file, mtime_ns) {
+      let _ = async_remove_optional(part_path).await;
+      return Err(err);
+    }
+    if let Err(err) = async_sync_part(part_file).await {
+      let _ = async_remove_optional(part_path).await;
+      return Err(err);
+    }
     if verify_root {
       let job_id = self.pool.next_id();
-      self
+      if let Err(err) = self
         .pool
         .submit(ComputeTask::VerifyFileBlake3 {
           job_id,
           path: part_path.to_path_buf(),
           expected_root,
         })
-        .await?;
+        .await
+      {
+        let _ = async_remove_optional(part_path).await;
+        return Err(err);
+      }
       let ComputeOutput::VerifyFileBlake3 { result, .. } = self.pool.recv_job(job_id).await? else {
         let _ = async_remove_optional(part_path).await;
         return Err(Error::Protocol);

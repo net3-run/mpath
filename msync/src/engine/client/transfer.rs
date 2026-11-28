@@ -656,6 +656,7 @@ pub(crate) async fn execute_sync<L: AsyncLink<SlabPage> + 'static>(
         }
         SyncFrame::ChunkSig {
           file_id,
+          root_digest,
           chunk_avg_len,
           comp_type,
           payload,
@@ -667,6 +668,7 @@ pub(crate) async fn execute_sync<L: AsyncLink<SlabPage> + 'static>(
               streams.ctrl_tx,
               InboundChunkSig {
                 file_id,
+                root_digest,
                 chunk_avg_len,
                 comp_type,
                 payload,

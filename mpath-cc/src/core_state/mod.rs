@@ -63,6 +63,7 @@ pub struct CoreState {
 
 impl CoreState {
   pub fn new(cfg: CongestionConfig, now: Instant, state: CongestionState) -> Self {
+    let cfg = cfg.sanitized();
     let min = cfg.min_cwnd.max(1);
     let max = cfg.max_cwnd.max(min);
     let burst_cap = cfg.burst_byte_max;

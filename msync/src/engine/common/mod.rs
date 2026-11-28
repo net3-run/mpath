@@ -169,6 +169,7 @@ pub(crate) struct PendingSig {
 /// Inbound `ChunkSig` wire parameters passed to [`TransferCtx::complete_pending_sig`].
 pub(crate) struct InboundChunkSig {
   pub file_id: u32,
+  pub root_digest: PayloadDigest,
   pub chunk_avg_len: u32,
   pub comp_type: u8,
   pub payload: Bytes,

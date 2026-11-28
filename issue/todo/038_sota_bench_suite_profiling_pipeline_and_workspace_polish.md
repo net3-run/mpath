@@ -81,3 +81,11 @@
 - `mpath-core` 修复重传 `HelloAck` 使用新 wire seq 造成的控制帧空洞：握手完成时用 `RecvBitmap::skip_through` 丢弃握手期空洞，首个 DATA 不再卡在 `una` 之后；新增 `retransmitted_hello_ack_with_fresh_seq_does_not_wedge_una` 回归测试。
 - `mpath-cc` 的 Highspeed 毫秒时基由 `u32` 改为 `u64`，去掉 49.7 天封顶；相关 `_MS` 常量同步改宽，`lt_verify_stamp_us` 改由毫秒饱和乘 1000，避免同字段混用两种时基。
 - `msync` 读取本地 ChunkCache/BaselineMap 失败时不再 `unwrap_or_default` 静默清空，改为 `log::warn!` 后重建，损坏状态可在日志中定位。
+
+### 2026-11-28 第三轮 per-crate 审查与高优先级修复
+
+- `mpath-core`：FEC parity 不再分配/消耗 wire seq（否则每个 parity 在对端 `una` 上永久凿洞）；`AckFrame` 新增精确 `encoded_len` 与 `trim_sack_to_fit`，发送前按路径 MTU 裁剪 SACK，250 区间的 ACK 不再因超长而完全发不出；关闭后清空 ACK 紧急标记与待发控制帧，`next_timer` 在 `Closed && !close_pending` 返回 `None`，消除自旋。
+- `mpath-cc`：Fixed 的绝对速率哨兵不再作为 ppm 增益泄漏到 Highspeed/Smooth/Balanced；切回 Fixed 时恢复 `cfg.pacing_gain_ppm` 绝对速率并重启 pacing；`CongestionConfig::decode` 与 `CoreState::new` 统一做窗口/目标延迟消毒；新增 Fixed→Highspeed 哨兵回归测试。
+- `mpath-qio`：致命链路新增 `dead_link_li`，`mark_link_paths_lost` 同时清 `path_map`、停用 `bind_li` 并丢弃队列页，`route`/`register_path`/`expand` 拒绝死链路；TCP RX/TX 补齐 `ConnectionReset`/`ConnectionAborted`/`NotConnected` 等致命分类。
+- `msync`：`tx_buf_max` 提升到 16 MiB，覆盖单个 8 MiB 硬上限块，修复大块永久 `WindowFull` 死锁；`ChunkSig` 携带 `root_digest` 并与 manifest root 比对，使全量下载跳过整文件重哈希的前提真正成立；`async_prepare_part_with_reuse` 与 `finalize_part` 早期失败会删除 staging，避免 `.msync.part.*` 泄漏。
+- 审查结论：core 12 项、cc 5 项、qio 8 项、msync 7 项；本轮修掉两处严重（FEC 空洞、SACK 超 MTU）与一处 msync 死锁，剩余项（AckFrame 拷贝、块元数据计费、catalog O(N²)、qio close 无界、TCP attach 竞态）留待下一轮。

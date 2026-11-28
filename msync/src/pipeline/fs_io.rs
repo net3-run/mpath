@@ -440,6 +440,19 @@ pub async fn async_prepare_part_with_reuse(
   total_len: u64,
   step_li: &[DeltaStep],
 ) -> Result<File> {
+  let res = prepare_part_inner(src_path, part_path, total_len, step_li).await;
+  if res.is_err() {
+    let _ = async_remove_optional(part_path).await;
+  }
+  res
+}
+
+async fn prepare_part_inner(
+  src_path: Option<&FsPath>,
+  part_path: &FsPath,
+  total_len: u64,
+  step_li: &[DeltaStep],
+) -> Result<File> {
   if let Some(parent) = part_path.parent() {
     create_dir_all(parent).await?;
   }

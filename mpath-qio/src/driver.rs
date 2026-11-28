@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use ihash::HashMap;
+use ihash::{HashMap, HashSet};
 use mpath_core::{
   Chunk, Error, MpSession, PathStat, Role, SessionState, SessionStats, TxSink,
   wire::{CloseReason, Header, PacketKind},
@@ -179,6 +179,8 @@ pub(crate) struct Core<L: AsyncLink<SlabPage>> {
   pub bind_li: RefCell<Vec<(usize, LinkAddr)>>,
   /// Reverse O(1) lookup `(link_idx, remote) -> path_id`.
   pub path_map: RefCell<HashMap<(usize, LinkAddr), usize>>,
+  /// Link indexes whose carrier reported a fatal error; never route or expand onto them.
+  pub dead_link_li: RefCell<HashSet<usize>>,
   /// Held `Chunk` when `chunk_tx` is temporarily full; retried next round.
   pub pending_chunk: RefCell<Option<Chunk>>,
   pub chunk_tx: super::shard::ChunkTx,
@@ -197,6 +199,7 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
 
   /// Marks every session path riding a dead carrier as lost.
   fn mark_link_paths_lost(&self, link_idx: usize) {
+    self.dead_link_li.borrow_mut().insert(link_idx);
     let path_id_li: Vec<usize> = self
       .bind_li
       .borrow()
@@ -207,6 +210,28 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
     if path_id_li.is_empty() {
       return;
     }
+    {
+      let mut bind_li = self.bind_li.borrow_mut();
+      for &path_id in &path_id_li {
+        if let Some(entry) = bind_li.get_mut(path_id) {
+          *entry = (usize::MAX, entry.1);
+        }
+      }
+    }
+    self
+      .path_map
+      .borrow_mut()
+      .retain(|&(idx, _), _| idx != link_idx);
+    {
+      let mut buckets = self.tx_bucket_li.borrow_mut();
+      for &path_id in &path_id_li {
+        if let Some(bucket) = buckets.get_mut(path_id) {
+          for page in bucket.drain(..) {
+            self.pool.put(page);
+          }
+        }
+      }
+    }
     let now = Instant::now();
     let mut session = self.session.borrow_mut();
     for path_id in path_id_li {
@@ -216,6 +241,9 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
   }
 
   fn register_path(&self, link_idx: usize, remote: LinkAddr, now: Instant) -> Option<usize> {
+    if self.dead_link_li.borrow().contains(&link_idx) {
+      return None;
+    }
     let idx16 = u16::try_from(link_idx).ok()?;
     let (caps, mtu) = self
       .link_li
@@ -244,6 +272,9 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
   /// Path id for `(link_idx, src)`; validates header/conv before path creation
   /// and migrates NAT-rebound peers in place.
   fn route(&self, link_idx: usize, src: LinkAddr, data: &[u8], now: Instant) -> Option<usize> {
+    if self.dead_link_li.borrow().contains(&link_idx) {
+      return None;
+    }
     if let Some(path_id) = self.find_path(link_idx, src) {
       return Some(path_id);
     }
@@ -311,7 +342,11 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
       .session
       .borrow_mut()
       .plan_peer_port_expansion(base, link_cnt);
+    let dead = self.dead_link_li.borrow();
     for (link_idx, remote) in pair_li {
+      if dead.contains(&link_idx) {
+        continue;
+      }
       self.try_add_path(link_idx, remote, now);
     }
   }

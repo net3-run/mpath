@@ -299,7 +299,7 @@ impl MpSession {
   pub(crate) fn send_ack_packet<S: TxSink>(
     &mut self,
     path_id: usize,
-    ack: &AckFrame,
+    ack: &mut AckFrame,
     skip_li: &[SkipSeq],
     now: Instant,
     txo: &mut TxOut<S>,
@@ -315,6 +315,11 @@ impl MpSession {
       let wire_cap = HEADER_LEN + usize::from(path.mtu);
       (seq, path.slot, wire_cap)
     };
+    // A full 250-range SACK can exceed a 1200-byte path once varints use
+    // multiple bytes. Trim before encoding so a cumulative ACK always goes out.
+    let skip_len = skip_li.len().saturating_mul(1 + 5);
+    let body_budget = wire_cap.saturating_sub(HEADER_LEN + 1 + skip_len);
+    let _ = ack.trim_sack_to_fit(body_budget);
     let header = Header::new(PacketKind::Ack, conv, seq).with_slot(slot);
     let Some((total_len, raw_opt)) =
       self.emit_encoded(path_id, wire_cap, eliciting, now, txo, |w| {
