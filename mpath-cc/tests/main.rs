@@ -6,7 +6,7 @@ use std::{
 use aok::{OK, Void};
 use mpath_cc::{
   AckSample, Congestion, CongestionConfig, CongestionMode, CongestionSnapshot, CongestionState,
-  HighspeedTuning, LossSample, SendDecision,
+  HighspeedTuning, LossSample, SendDecision, mul_div, mul_div_ppm,
 };
 use mpath_codec::{Decode, Encode, Reader, Writer};
 
@@ -367,7 +367,12 @@ fn switch_mode_keeps_continuous_state() -> Void {
     assert_eq!(after.srtt, before.srtt);
     assert_eq!(after.min_rtt, before.min_rtt);
     assert_eq!(after.inflight, before.inflight);
-    assert_eq!(after.pacing_rate, before.pacing_rate);
+    if mode == CongestionMode::Fixed {
+      // Fixed interprets `pacing_gain_ppm` as an absolute bytes/second rate.
+      assert_eq!(after.pacing_rate, u64::from(cfg.pacing_gain_ppm));
+    } else {
+      assert!(after.pacing_rate > 0);
+    }
   }
   assert_eq!(cc.mode(), CongestionMode::Highspeed);
   OK
@@ -1230,6 +1235,49 @@ fn highspeed_ladr_repeat_loss_trims_gently() -> Void {
 }
 
 #[test]
+fn edt_accumulates_burst_debt_instead_of_truncating_it() -> Void {
+  let t0 = Instant::now();
+  let cfg = CongestionConfig {
+    initial_cwnd: 1 << 20,
+    min_cwnd: 2_400,
+    burst_byte_max: 4_000,
+    ..Default::default()
+  };
+  let mut cc = Congestion::new(CongestionMode::Highspeed, cfg, t0);
+  cc.on_sent_at(1_200, t0);
+  let t1 = t0 + Duration::from_millis(10);
+  // 10 KiB / 10 ms sets a pacing rate; Startup doubles it.
+  cc.on_ack_with(
+    ack_of(
+      t1,
+      1,
+      Duration::from_millis(10),
+      Duration::ZERO,
+      10_000,
+      10_000,
+    ),
+    None,
+    false,
+  );
+  // The 10 ms gap repaid the first packet's debt and the token bucket is
+  // full, so spend the whole bucket first; only then is the next byte paced.
+  cc.on_sent_at(u64::from(cfg.burst_byte_max), t1);
+  let one_byte = cc.pacing_wait_for(1, t1);
+  assert!(one_byte > Duration::ZERO, "pacing rate must be active");
+  // A same-instant burst must leave behind real departure debt: the next byte
+  // waits for the whole burst, not only for its own transmission time.
+  for _ in 0..3_000 {
+    cc.on_sent_at(1, t1);
+  }
+  let after_burst = cc.pacing_wait_for(1, t1);
+  assert!(
+    after_burst > one_byte * 2,
+    "EDT truncated the burst debt: before={one_byte:?}, after={after_burst:?}"
+  );
+  OK
+}
+
+#[test]
 fn pacing_wait_for_tracks_tokens_even_when_cwnd_full() -> Void {
   let t0 = Instant::now();
   let cfg = CongestionConfig {
@@ -1265,8 +1313,10 @@ fn pacing_wait_for_tracks_tokens_even_when_cwnd_full() -> Void {
   assert!(cc.inflight() >= cc.cwnd(), "expected cwnd saturated");
 
   let wait = cc.pacing_wait_for(2_770, t1);
+  // EDT keeps up to two buckets of real departure debt, so the wait covers
+  // the capped debt plus this request, not a single 2 ms bucket.
   assert!(
-    wait > Duration::ZERO && wait <= Duration::from_millis(2),
+    wait > Duration::ZERO && wait <= Duration::from_millis(5),
     "expected bounded positive token-bucket wait even when cwnd is full, got {wait:?}"
   );
   assert_eq!(
@@ -1655,5 +1705,30 @@ fn highspeed_shallow_policer_exits_startup_and_guards_loss_spike_boost() -> Void
     "post-unlock rate failed to recover toward pre-lock baseline: {}",
     cc2.pacing_rate()
   );
+  OK
+}
+
+#[test]
+fn mul_div_matches_u128_reference_across_the_overflow_boundary() -> Void {
+  // Exercises the shift/subtract wide-division fallback: the fast `u64`
+  // product path never sees these inputs.
+  let mut seed = 0x1234_5678_9ABC_DEF0_u64;
+  let mut next = || {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    seed
+  };
+  for _ in 0..2_000 {
+    let a = next();
+    let b = next();
+    let den = next() | 1;
+    let want = u64::try_from((u128::from(a) * u128::from(b)) / u128::from(den)).unwrap_or(u64::MAX);
+    assert_eq!(mul_div(a, b, den), want, "a={a} b={b} den={den}");
+  }
+  assert_eq!(mul_div(u64::MAX, u64::MAX, u64::MAX), u64::MAX);
+  assert_eq!(mul_div(1 << 32, 1 << 32, 1 << 32), 1 << 32);
+  assert_eq!(mul_div(1 << 32, 1 << 32, 1), u64::MAX);
+  assert_eq!(mul_div_ppm(u64::MAX, 1_000_000), u64::MAX);
   OK
 }

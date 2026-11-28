@@ -9,7 +9,7 @@ use std::{
 
 use ihash::{HashMap, HashMapExt};
 use log::debug;
-use mpath_doh::DohResolver;
+use mpath_doh::{DohResolver, install_webpki_root_li};
 use qio::{
   buf::{AsyncReadRent, LocalBuf, LocalBufMut, WriteRentExt},
   dns::{AddrList, DnsCfg, Resolver},
@@ -21,7 +21,6 @@ use qio::{
   time::timeout,
   try_current_driver,
 };
-use webpki_root_certs::TLS_SERVER_ROOT_CERTS;
 
 use crate::{
   addr::{is_cn_ipv6, is_public_ipv6},
@@ -104,15 +103,12 @@ fn build_client(host: &str, addr_li: AddrList, req_timeout: Duration) -> Result<
       .with_host_map(host_map)
       .with_timeout(req_timeout),
   );
-  let mut builder = Client::builder(driver)
+  let builder = Client::builder(driver)
     .with_timeout(req_timeout)
     .with_max_redirect(2)
     .with_alpn(AlpnPolicy::Auto)
     .with_resolver(resolver);
-  for cert in TLS_SERVER_ROOT_CERTS {
-    builder = builder.with_root_cert(cert.as_ref().to_vec());
-  }
-  builder
+  install_webpki_root_li(builder)
     .build()
     .map_err(|e| Error::Io(IoError::other(e.to_string())))
 }
@@ -132,7 +128,7 @@ async fn fetch_bytes(
     return Err(Error::Timeout);
   }
   let client = build_client(host, addr_li, wait)?;
-  let resp = client
+  let mut resp = client
     .get(url)
     .header("user-agent", "mpath-dht/0.1")
     .timeout(wait)
@@ -142,9 +138,21 @@ async fn fetch_bytes(
   if !resp.status().is_success() {
     return Err(Error::DhtProtocol);
   }
-  let buf = resp.into_buf().await.map_err(|e| Error::Io(e.into()))?;
-  let raw = buf.as_slice();
-  Ok(raw[..raw.len().min(max_len)].to_vec())
+  // Stream the body and stop at `max_len` so a hostile mirror cannot force a
+  // multi-gigabyte allocation before the truncation.
+  let mut out = Vec::with_capacity(max_len.min(64 * 1024));
+  while let Some(chunk) = resp
+    .chunk_managed()
+    .await
+    .map_err(|e| Error::Io(e.into()))?
+  {
+    let take = (max_len - out.len()).min(chunk.len());
+    out.extend_from_slice(&chunk[..take]);
+    if out.len() >= max_len {
+      break;
+    }
+  }
+  Ok(out)
 }
 
 async fn fetch_any_ubuntu_torrent(

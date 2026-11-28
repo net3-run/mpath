@@ -18,7 +18,10 @@ use qio::{
   buf::{AsyncReadRent, IoBuf, IoBufMut, IoPair, LocalBufMut, WriteRentExt},
   net::{Domain, SockOpt, current_net_core},
   select,
-  tcp::{OwnedReadHalf, OwnedWriteHalf, TcpListener as QioTcpListener, TcpSock, TcpStream},
+  tcp::{
+    OwnedReadHalf, OwnedWriteHalf, TcpError as QioTcpError, TcpListener as QioTcpListener, TcpSock,
+    TcpStream,
+  },
   time::{sleep, timeout},
 };
 use thiserror::Error as ThisError;
@@ -47,6 +50,12 @@ pub enum TcpError {
 
 impl From<qio::IoError> for TcpError {
   fn from(err: qio::IoError) -> Self {
+    Self::Io(IoError::from(err))
+  }
+}
+
+impl From<QioTcpError> for TcpError {
+  fn from(err: QioTcpError) -> Self {
     Self::Io(IoError::from(err))
   }
 }

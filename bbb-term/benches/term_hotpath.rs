@@ -18,8 +18,38 @@ fn build_mixed_ansi_sample() -> Vec<u8> {
   out
 }
 
+fn build_plain_sample(line: &str) -> Vec<u8> {
+  let mut out = Vec::with_capacity(line.len() * 4000);
+  for _ in 0..4000 {
+    out.extend_from_slice(line.as_bytes());
+    out.extend_from_slice(b"\r\n");
+  }
+  out
+}
+
+fn bench_parse(c: &mut Criterion, name: &str, sample: &[u8]) {
+  let mut grp = c.benchmark_group("vt_parse");
+  grp.throughput(Throughput::Bytes(sample.len() as u64));
+  grp.bench_function(name, |b| {
+    let mut parser = VtParser::new();
+    let mut screen = Screen::new(200, 60);
+    let mut reply = Vec::new();
+    b.iter(|| {
+      reply.clear();
+      parser.feed(black_box(sample), &mut screen, &mut reply);
+      black_box(screen.gen_ctr);
+    });
+  });
+  grp.finish();
+}
+
 fn bench_term(c: &mut Criterion) {
   let sample = build_mixed_ansi_sample();
+  let ascii = build_plain_sample("abcdefghijklmnop");
+  let cjk = build_plain_sample("中文日志中文日志");
+
+  bench_parse(c, "pure_ascii_200x60", &ascii);
+  bench_parse(c, "pure_cjk_200x60", &cjk);
 
   let mut parse_grp = c.benchmark_group("vt_parse");
   parse_grp.throughput(Throughput::Bytes(sample.len() as u64));
@@ -30,6 +60,20 @@ fn bench_term(c: &mut Criterion) {
     b.iter(|| {
       reply.clear();
       parser.feed(black_box(&sample), &mut screen, &mut reply);
+      black_box(screen.gen_ctr);
+    });
+  });
+  // `SspHost` keeps the previously sent screen alive while a frame is in flight, and those row
+  // handles are exactly what the scroll recycling has to skip, so measure that state too.
+  parse_grp.bench_function("mixed_ansi_utf8_snapshot_held_200x60", |b| {
+    let mut parser = VtParser::new();
+    let mut screen = Screen::new(200, 60);
+    let mut reply = Vec::new();
+    b.iter(|| {
+      reply.clear();
+      let snapshot = screen.clone();
+      parser.feed(black_box(&sample), &mut screen, &mut reply);
+      black_box(&snapshot);
       black_box(screen.gen_ctr);
     });
   });

@@ -63,6 +63,7 @@ pub struct CoreState {
 
 impl CoreState {
   pub fn new(cfg: CongestionConfig, now: Instant, state: CongestionState) -> Self {
+    let cfg = cfg.sanitized();
     let min = cfg.min_cwnd.max(1);
     let max = cfg.max_cwnd.max(min);
     let burst_cap = cfg.burst_byte_max;
@@ -152,13 +153,13 @@ impl CoreState {
       let floor_ns = now_ns.saturating_sub(burst_ns);
       let send_ns =
         i64::try_from(mul_div(byte, NANO_PER_SEC, self.pacing_rate)).unwrap_or(i64::MAX);
-      // Cap debt at `now_ns` so oversized GSO/control bursts empty the window
-      // without inflating subsequent pacing waits beyond `bucket_cap / rate`.
-      self.next_send_ns = self
-        .next_send_ns
-        .max(floor_ns)
-        .saturating_add(send_ns)
-        .min(now_ns);
+      // Keep real departure debt instead of truncating it at `now`: a burst
+      // that exceeds the bucket must slow the next packets down, otherwise the
+      // wire rate pierces `pacing_rate` and a policer drops micro-bursts. The
+      // upper bound only catches pathological bursts that exceed two buckets.
+      let next = self.next_send_ns.max(floor_ns).saturating_add(send_ns);
+      let ceiling = now_ns.saturating_add(burst_ns.saturating_mul(2));
+      self.next_send_ns = next.min(ceiling);
     }
     self.inflight = self.inflight.saturating_add(byte);
   }
@@ -317,11 +318,15 @@ impl CoreState {
     self.srtt.saturating_sub(self.min_rtt())
   }
 
-  /// Path queueing delay with the peer-reported ACK delay removed.
+  /// Path queueing delay.
+  ///
+  /// `AckSample::rtt` already excludes receiver ACK dwell, so `srtt - min_rtt`
+  /// is pure queueing delay; subtracting `ack_delay` again would bias every
+  /// loss/queue classification by the peer's delayed-ACK interval.
   #[must_use]
   #[inline]
   pub fn queue_delay(&self) -> Duration {
-    self.rtt_prop().saturating_sub(self.ack_delay)
+    self.rtt_prop()
   }
 
   #[must_use]

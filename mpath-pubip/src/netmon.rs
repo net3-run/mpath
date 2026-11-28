@@ -235,6 +235,32 @@ mod linux {
     is_virtual_iface(&name)
   }
 
+  /// Checks `IFLA_IFNAME` carried by a `RTM_DELLINK` message.
+  ///
+  /// The kernel removes the index before the event is delivered, so
+  /// `if_indextoname` fails and the name must come from the message itself;
+  /// otherwise every removed `veth*` looks like a physical link loss.
+  fn dellink_is_virtual(payload: &[u8]) -> bool {
+    let mut off = size_of::<libc::ifinfomsg>();
+    while off + 4 <= payload.len() {
+      let len = usize::from(u16::from_ne_bytes([payload[off], payload[off + 1]]));
+      let kind = u16::from_ne_bytes([payload[off + 2], payload[off + 3]]);
+      if len < 4 || off + len > payload.len() {
+        break;
+      }
+      if kind == libc::IFLA_IFNAME as u16 {
+        let name_bytes = &payload[off + 4..off + len];
+        let end = name_bytes
+          .iter()
+          .position(|&byte| byte == 0)
+          .unwrap_or(name_bytes.len());
+        return is_virtual_iface(&String::from_utf8_lossy(&name_bytes[..end]));
+      }
+      off += (len + 3) & !3;
+    }
+    false
+  }
+
   fn parse_netlink_events(raw: &[u8]) -> Option<NetChangeEvent> {
     let hdr_sz = size_of::<libc::nlmsghdr>();
     let mut off = 0usize;
@@ -260,7 +286,9 @@ mod linux {
             // SAFETY: `payload` contains an aligned or unaligned `ifinfomsg` struct.
             let info = unsafe { payload.as_ptr().cast::<libc::ifinfomsg>().read_unaligned() };
             let idx = info.ifi_index as u32;
-            if !iface_is_virtual(idx) {
+            let virtual_iface = iface_is_virtual(idx)
+              || (hdr.nlmsg_type == libc::RTM_DELLINK && dellink_is_virtual(payload));
+            if !virtual_iface {
               let kind = if hdr.nlmsg_type == libc::RTM_DELLINK
                 || (info.ifi_flags & IFF_UP_RUNNING) != IFF_UP_RUNNING
               {

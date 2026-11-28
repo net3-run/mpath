@@ -67,11 +67,9 @@ fn codec_and_namespaces_roundtrip() -> Void {
   for ep in [
     PeerEndpoint::direct(b"1.2.3.4:5000"),
     PeerEndpoint::relay(b"relay-a"),
-    PeerEndpoint::yggdrasil(b"200:abcd::1"),
-    PeerEndpoint::mycelium(b"400:1234::1"),
-    PeerEndpoint::veilid(b"VLD0:xyz"),
     PeerEndpoint::ssh(b"root@198.51.100.1:22"),
     PeerEndpoint::new(EndpointKind::Custom(9), b"custom".to_vec()),
+    PeerEndpoint::new(EndpointKind::Custom(0), Vec::new()),
   ] {
     let mut buf = [0u8; 256];
     let len = {
@@ -108,14 +106,14 @@ fn codec_and_namespaces_roundtrip() -> Void {
 fn mem_channel_exchanges_control_msg() -> Void {
   let a_to_b = Rc::new(RefCell::new(VecDeque::new()));
   let b_to_a = Rc::new(RefCell::new(VecDeque::new()));
-  let peer = PeerEndpoint::veilid(b"peer-b");
+  let peer = PeerEndpoint::new(EndpointKind::Custom(7), b"peer-b".to_vec());
   let cli = MemChannel {
     remote: peer.clone(),
     tx: Rc::clone(&a_to_b),
     rx: Rc::clone(&b_to_a),
   };
   let srv = MemChannel {
-    remote: PeerEndpoint::yggdrasil(b"node-a"),
+    remote: PeerEndpoint::new(EndpointKind::Custom(8), b"node-a".to_vec()),
     tx: b_to_a,
     rx: a_to_b,
   };

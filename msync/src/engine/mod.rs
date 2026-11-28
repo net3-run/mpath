@@ -11,10 +11,10 @@ use std::{
 
 use autozstd::Level;
 pub use client::run_client_conn;
-use mpath_cc::CongestionMode;
-use mpath_core::MpConfig;
+use mpath_cc::{CongestionMode, MSS_BYTE};
+use mpath_core::{MTU_HARD_MAX, MpConfig};
 use mpath_link::{AsyncLink, LinkAddr};
-use mpath_qio::{QioMpConn, QioMpListener, QioUdpLink, SlabPage};
+use mpath_qio::{QioMpConn, QioUdpLink, SlabPage};
 pub use session::SubscriptionSession;
 
 use crate::{
@@ -24,7 +24,13 @@ use crate::{
   model::{Path as WillowPath, PayloadDigest},
   pipeline::build_io_runtime,
   proto::{ConflictPolicy, SyncMode, SyncPathRule},
+  security::{SecureLink, SessionKey},
 };
+
+/// Peak send/receive window for one sync session. A 100 ms, 1 Gbps path needs
+/// about 12 MiB of BDP; 16 MiB keeps that covered while avoiding the 64 MiB
+/// library ceiling that dominates RSS on loopback and LAN syncs.
+const WND_MAX_SYNC: u64 = 16 * 1024 * 1024;
 
 /// Default concurrent UDP ports (balanced for ECMP diversity, ISP policer
 /// bypass, and GSO/`recvmmsg` batching per SIGCOMM '11 / '16).
@@ -38,6 +44,38 @@ pub const DEFAULT_TCP_CONN_CNT: usize = 3;
 pub const MAX_TCP_CONN_CNT: usize = 6;
 /// Default stall watchdog timeout when no incremental bytes flow.
 pub const DEFAULT_STALL_TIMEOUT_SECS: u64 = 60;
+
+/// Raises the DPLPMTUD ceiling for loopback jumbo datagrams. Enabled only on
+/// the pinned production reactor, where a dedicated receive core drains the
+/// larger bursts; unpinned embedding (tests, shared runtimes) keeps the
+/// conservative Ethernet ceiling.
+pub(crate) fn tune_loopback_mtu(mp: &mut MpConfig, jumbo: bool) {
+  if jumbo {
+    mp.mtu_max = mp.mtu_max.max(MTU_HARD_MAX);
+  }
+}
+
+/// Raises the advertised link MTU so receive drain buffers can hold jumbo
+/// probes; non-jumbo links keep their detected MTU.
+pub(crate) fn tune_link_mtu(link: QioUdpLink, jumbo: bool) -> QioUdpLink {
+  if jumbo {
+    link.with_mtu(MTU_HARD_MAX)
+  } else {
+    link
+  }
+}
+
+/// Server-side link tuning: the bound local address decides loopback status.
+/// A wildcard bind cannot prove the peer is local, so it keeps the
+/// conservative MTU; jumbo requires an explicit loopback listen address.
+fn tune_server_link(link: QioUdpLink, pin_cpu: bool) -> QioUdpLink {
+  let loopback = link
+    .meta()
+    .local
+    .to_socket_addr()
+    .is_ok_and(|addr| addr.ip().is_loopback());
+  tune_link_mtu(link, pin_cpu && loopback)
+}
 
 /// Configuration for a `msync` server, client, or subscription session.
 #[derive(Clone, Debug)]
@@ -66,12 +104,26 @@ pub struct SyncConfig {
   pub watch_debounce_ms: u64,
   pub io_timeout: Duration,
   pub stall_timeout: Duration,
+  /// Directional AEAD key material for non-SSH transports.
+  pub session_key: Option<SessionKey>,
 }
 
 impl SyncConfig {
   /// Creates a default configuration rooted at `root`.
   #[must_use]
   pub fn new(root: PathBuf) -> Self {
+    let mut mp = MpConfig::default();
+    // A sync session moves a large backlog immediately, so 10 MSS of slow
+    // start wastes an RTT per 12 KiB. Start at 16 MSS; 24 MSS leaves a small
+    // 128 KiB transfer on one path instead of spreading it across all four.
+    mp.cc.initial_cwnd = 16 * MSS_BYTE;
+    mp.max_wnd = WND_MAX_SYNC;
+    // A single incompressible chunk can reach CHUNK_HARD_MAX (8 MiB), and the
+    // per-stream queue rejects a whole message larger than its cap, so this
+    // must stay above one legal frame. 16 MiB also matches the network window
+    // and covers BDP on a 100 ms, 1 Gbps path.
+    mp.tx_buf_max = WND_MAX_SYNC;
+    mp.recv_wnd_max = WND_MAX_SYNC;
     Self {
       root,
       subdir: None,
@@ -87,7 +139,7 @@ impl SyncConfig {
       worker_cnt: 0,
       port_cnt: DEFAULT_UDP_PORT_CNT,
       tcp_conn_cnt: DEFAULT_TCP_CONN_CNT,
-      mp: MpConfig::default(),
+      mp,
       cc_mode: CongestionMode::Highspeed,
       compression_level: None,
       compress_disabled: false,
@@ -97,6 +149,7 @@ impl SyncConfig {
       watch_debounce_ms: 100,
       io_timeout: Duration::from_secs(30),
       stall_timeout: Duration::from_secs(DEFAULT_STALL_TIMEOUT_SECS),
+      session_key: None,
     }
   }
 }
@@ -149,11 +202,12 @@ pub(crate) fn active_port_cnt<L: AsyncLink<SlabPage> + 'static>(conn: &QioMpConn
 pub async fn bind_listener(
   listen_addr: SocketAddr,
   cfg: &SyncConfig,
-) -> Result<QioMpConn<QioUdpLink>> {
-  let conn = QioMpListener::plan(listen_addr, cfg.port_cnt.max(1), cfg.mp.clone())
-    .accept()
-    .await?;
-  Ok(conn)
+) -> Result<QioMpConn<SecureLink>> {
+  let link_li = QioUdpLink::bind_pool(listen_addr, cfg.port_cnt.max(1))?
+    .into_iter()
+    .map(|link| tune_server_link(link, cfg.pin_cpu))
+    .collect();
+  wrap_server_links(link_li, cfg)
 }
 
 /// Binds a multi-port multipath listener on exact local addresses (preserving
@@ -161,11 +215,28 @@ pub async fn bind_listener(
 pub async fn bind_listener_addr_li(
   addr_li: &[SocketAddr],
   cfg: &SyncConfig,
-) -> Result<QioMpConn<QioUdpLink>> {
-  let conn = QioMpListener::plan_addr_li(addr_li.to_vec(), cfg.mp.clone())
-    .accept()
-    .await?;
-  Ok(conn)
+) -> Result<QioMpConn<SecureLink>> {
+  let link_li = QioUdpLink::bind_addr_li(addr_li)?
+    .into_iter()
+    .map(|link| tune_server_link(link, cfg.pin_cpu))
+    .collect();
+  wrap_server_links(link_li, cfg)
+}
+
+fn wrap_server_links(link_li: Vec<QioUdpLink>, cfg: &SyncConfig) -> Result<QioMpConn<SecureLink>> {
+  let key = SessionKey::resolve(&cfg.session_key);
+  let secure_li: Vec<SecureLink> = link_li
+    .into_iter()
+    .map(|link| key.wrap_udp(link, false))
+    .collect();
+  let mut mp = cfg.mp.clone();
+  let jumbo = cfg.pin_cpu
+    && secure_li
+      .first()
+      .and_then(|link| link.meta().local.to_socket_addr().ok())
+      .is_some_and(|addr| addr.ip().is_loopback());
+  tune_loopback_mtu(&mut mp, jumbo);
+  Ok(QioMpConn::listen(secure_li, mp)?)
 }
 
 /// Serves one sync session on a pre-bound or accepted `QioMpConn`.
@@ -219,9 +290,15 @@ pub async fn run_bidi_sync<A: SyncAuth + 'static>(
 
 async fn run_client_mode<A: SyncAuth + 'static>(
   peer_addr_li: Vec<LinkAddr>,
-  cfg: SyncConfig,
+  mut cfg: SyncConfig,
   auth: A,
 ) -> Result<SyncStats> {
+  let peer_loopback = peer_addr_li
+    .first()
+    .and_then(|a| a.to_socket_addr().ok())
+    .is_some_and(|peer| peer.ip().is_loopback());
+  let jumbo = cfg.pin_cpu && peer_loopback;
+  tune_loopback_mtu(&mut cfg.mp, jumbo);
   let bind_addr: SocketAddr = if peer_addr_li
     .first()
     .and_then(|a| a.to_socket_addr().ok())
@@ -231,8 +308,16 @@ async fn run_client_mode<A: SyncAuth + 'static>(
   } else {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
   };
-  let link_li = QioUdpLink::bind_pool(bind_addr, cfg.port_cnt.max(1))?;
-  let conn = QioMpConn::connect(link_li, peer_addr_li, cfg.mp.clone())?;
+  let link_li: Vec<QioUdpLink> = QioUdpLink::bind_pool(bind_addr, cfg.port_cnt.max(1))?
+    .into_iter()
+    .map(|link| tune_link_mtu(link, jumbo))
+    .collect();
+  let key = SessionKey::resolve(&cfg.session_key);
+  let secure_li = link_li
+    .into_iter()
+    .map(|link| key.wrap_udp(link, true))
+    .collect();
+  let conn = QioMpConn::connect(secure_li, peer_addr_li, cfg.mp.clone())?;
   client::run_client_conn(conn, cfg, auth).await
 }
 

@@ -9,6 +9,7 @@ mod catalog;
 mod chunk;
 mod engine;
 mod error;
+mod gear;
 mod ignore;
 #[cfg(feature = "cli")]
 pub mod json;
@@ -17,6 +18,7 @@ mod pipeline;
 #[doc(hidden)]
 pub mod progress_fmt;
 mod proto;
+mod security;
 mod slab;
 mod space;
 
@@ -31,7 +33,7 @@ pub use bootstrap::{
 };
 pub use catalog::{CatalogEntry, SyncCatalog};
 pub use chunk::{
-  ChunkMeta, adaptive_chunk_spec, chunk_bytes, chunk_bytes_with_avg, chunk_digest,
+  CHUNK_HARD_MAX, ChunkMeta, adaptive_chunk_spec, chunk_bytes, chunk_bytes_with_avg, chunk_digest,
   chunk_file_streaming, chunk_file_with_avg, chunk_offset_li, empty_chunk_li, hash_file_blake3,
   verify_file_blake3,
 };
@@ -52,5 +54,6 @@ pub use proto::{
   SyncMode, SyncPathRule, SyncRuleKind, decode_chunk_list, encode_chunk_list, encode_manifest_list,
   encode_wire_frame,
 };
+pub use security::SessionKey;
 pub use slab::{Compressor, PACK_BATCH_MAX, PackBatch};
 pub use space::rel_to_fs_path;

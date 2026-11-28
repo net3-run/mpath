@@ -1,6 +1,6 @@
 # Issue 038: 全工作区 SOTA 基准测试矩阵、汇编剖析流水线与跨机实测文档收官
 
-状态：Todo
+状态：进行中（cc 基准与剖析门禁已完成）
 优先级：P1
 依赖：`031`、`032`、`033`、`034`、`035`、`036`、`037`
 正交修改范围：各 crate `benches/`、`action.js`、`sh/profile.sh`、全局测试门禁与 `i18n/zh/` 文档修订
@@ -43,3 +43,49 @@
 ## 验收标准
 
 - 五大子系统全部拥有可一键复现、输出 `parity` 指纹与定量延迟/吞吐/内存指标的 benchmark；`sh/profile.sh` 校验热路径零 128 位软除法；多机 `rs.test` 与 `rs.bench` 全通过并产出更新后的中文文档与评测报表。
+
+## 本轮进展（2026-11-28）
+
+- 新增 `mpath-cc/benches/cc_hotpath.rs`：三种算法的 `on_ack` + `decision` + `on_sent_at` 稳态微基准。
+- `sh/profile.sh` 汇编门禁：按所属 crate 统计 `__udivti3`/`__divti3`，当前 `mpath-cc`、`mpath-core`、`mpath-obfs`、`bbb-term` 全部为零；同时校验 obfs 的 AES/PMULL 与 FEC 的 `pshufb`/`tbl`。
+- `sh/profile.sh bench` 用 `msync serve --insecure-dev-secret` 环回与 `rsync` 对同一 133 MiB 混合负载（含 200 个小文件）各跑三轮，校验内容指纹并输出中位耗时、吞吐与峰值 RSS。本机两次采样分别：rsync 172.5 / msync 337.3 MiB·s⁻¹；rsync 447.1 / msync 362.7 MiB·s⁻¹，msync 峰值 RSS 74 MiB、rsync 9.3 MiB。小文件与 AEAD 开销下 msync 不占优，需继续优化。
+- `msync` 基准补齐 64 MiB 单遍 FastCDC+BLAKE3（约 966 MiB/s）与 10 万条扁平索引插入（21.1 ms，4.7 M 条/s）。
+- 全工作区 `cargo clippy --all-targets --all-features -D warnings` 0 警告；`./test.sh` 323 通过、2 跳过。
+- `mpath-cc`、`mpath-core`、`mpath-obfs`、`bbb-term`、`msync` 增加 `action.js` 基准路由。
+- 剩余：`mpath-qio` 基准（依赖 033）、`msync`/`bbb` 大负载基准、多主机 `rs.bench` 与图表文档。
+
+### 2026-11-28 环回大负载与 `rsync` 对比
+
+- `msync` 拉取大文件先取认证分块摘要，按块校验后跳过整文件 BLAKE3 重读（`root_trusted`）；有本地基线时始终签名优先以支持分块复用，无基线时仅低 RTT 启用签名优先。1.15 GiB 混合负载首跑由约 3.55 s 降至 1.23 s。
+- 环回在 `pin_cpu` 下启用 8972 B 路径 MTU；1.15 GiB 大文件单次由关闭时的 2.85 s 降至 1.23 s，小文件收益有限，非回环与非绑核路径保持探测 MTU。
+- 新增 `msync/bench/rsync_bench.py`：合成 1.15 GiB、5000 小文件，以及真实 3009 文件源码仓库与 8227 文件 crate 源；交替运行、SHA-256 全量校验、中位耗时与峰值 RSS，支持 `--corpus label=path` 与 JSON 输出。服务端日志落盘避免管道写满阻塞；基准默认 `RUST_LOG=warn`。
+- `rsync` 增量补 `--modify-window=-1`：默认 1 秒 mtime 粒度会漏判同秒内的 4 KiB 改写，导致对照结果不可信。
+- 最终回环中位：1.15 GiB 全量 `msync` 1227 ms 对 `rsync` 1645 ms（1.34x）；5000 小文件 788 对 808 ms（1.03x）；源码仓库全量 632 对 683 ms（1.08x），4 KiB 增量 78 对 129 ms（1.65x）；crate 源全量 2682 对 2383 ms（0.89x），4 KiB 增量 72 对 199 ms（2.76x）；单文件 1 MiB 增量 1131 对 927 ms（0.82x，回环下本地重建成本占主导）。
+- 已知差距：1.15 GiB 全量时 `msync` 峰值 RSS 约 568 MiB，`rsync` 约 9.2 MiB，主要来自 `qio` 接收页池与 `mpath` 在途窗口，后续按 MTU 与在途字节收紧。
+
+### 2026-11-28 有向链路矩阵、netns 仿真与参数回收
+
+- 新增 `msync/bench/run_matrix.js`：部署一次后跑全部可达有向链路，失败链路记入 `failed_li` 但不中断其余链路；新增 `msync/bench/netns_sim.sh`：单机双 network namespace + `tc netem` 复现高 RTT/丢包链路，msync 与 rsync daemon 同向 `push` 对比。
+- 修复基准可信度问题：`serve`/`push`/`pull` 统一补 `--insecure-dev-secret`；rsync daemon 启动重试 3 次；高 RTT 主机 SSH 哈希/目录探测超时放宽；`bench.js` 支持 `MSYNC_BENCH_NO_AUX=1` 并在慢检查前落盘部分结果；rsync daemon 以 `uid/gid = root` 运行且改为同向 push（旧脚本实际在空目录上自拷，对照无效）。
+- 11 条有向链路、48 个有效场景：逐链路几何平均 1.16–3.88x，9 条链路 ≥2x；n1→sea 的 rsync 三个场景全部 30 s 超时，msync 13–15 s 完成。完整表格与瓶颈分析见 `msync/i18n/zh/bench/pairwise.md`。
+- 仿真（10 MSS 基线，100 ms RTT、16 MiB 单文件、4 端口）：0% 丢包 msync 1.55 s / rsync 2.31 s（1.49x）；1% 丢包 1.64 s / 2.78 s（1.70x）；1% 丢包下 `highspeed`/`balanced`/`smooth` 为 80/4.9/3.65 Mbps；5% 丢包 1/2/4 端口为 4.26/2.14/1.82 s（30/59/70 Mbps），单端口已慢于 rsync 3.64 s；1% 丢包 8 端口 1.62 s，较 4 端口无增益。
+- `PmtudState` 新增小包确认：连续 3 个大包丢失且无近期小包 ACK 时，路径主动发一个小于 MTU 的 Ping；收到 Pong 后标记“小包可达”，黑洞快速回退不再依赖应用层小包流量。`mixed_traffic_blackhole` 在 32 MSS 下由约 3 s 恢复到 0.26 s，`general_loss` 仍不误判。
+- `msync` 同步会话的初始窗口取 16 MSS，`mpath-core` 库默认仍为 IW10：0/1/5% 丢包分别 1.46/1.53/1.68 s，较 10 MSS 的 1.55/1.64/1.82 s 快 6%/7%/8%，且四路径均匀使用。20 MSS 在 0% 更快（1.41 s）但 5% 退化到 1.97 s；24 MSS 以上会使 128 KiB 传输挤在一条路径，故不采用。
+- 真实公网 A/B（同一 15.13 MiB 文件，新旧客户端交替 5 轮，取 `elapsed_ms` 中位）：c1→sea 3783 → 3550 ms（配对几何 1.08x，4/5 胜），c2→n1 1142 → 1091 ms（1.035x，4/5 胜）；实测丢包 9–27% / 5–12%，16 MSS 仍为 4/5 轮更快。
+- FEC 1/2 奇偶包在 1% 丢包下把线上字节放大 1.8/3.0 倍，完成时间 3.50/2.50 s，无稳定收益；不纳入 `--fec-parity` 参数，避免误用。
+- 门禁：`cargo +nightly fmt --check`、`cargo clippy -p msync -p mpath-cc -p mpath-core --all-targets -- -D warnings`、`./test.sh` 全通过。
+
+### 2026-11-28 拉取方向实测与长稳修复
+
+- 新增 n1→c1 拉取方向 A/B（`msync pull` 对 `rsync --daemon`，各 3 轮取中位）：132 MiB 全量 4846 对 14611 ms（3.02x）；1000 个 4 KiB 小文件 953 对 9381 ms（9.84x）；已有副本上远端改 1 MiB 1078 对 9860 ms（9.15x），线上仅 1.86 MB、复用 132.4 MB。完整口径见 `msync/i18n/zh/bench/pairwise.md`。
+- `mpath-core` 修复重传 `HelloAck` 使用新 wire seq 造成的控制帧空洞：握手完成时用 `RecvBitmap::skip_through` 丢弃握手期空洞，首个 DATA 不再卡在 `una` 之后；新增 `retransmitted_hello_ack_with_fresh_seq_does_not_wedge_una` 回归测试。
+- `mpath-cc` 的 Highspeed 毫秒时基由 `u32` 改为 `u64`，去掉 49.7 天封顶；相关 `_MS` 常量同步改宽，`lt_verify_stamp_us` 改由毫秒饱和乘 1000，避免同字段混用两种时基。
+- `msync` 读取本地 ChunkCache/BaselineMap 失败时不再 `unwrap_or_default` 静默清空，改为 `log::warn!` 后重建，损坏状态可在日志中定位。
+
+### 2026-11-28 第三轮 per-crate 审查与高优先级修复
+
+- `mpath-core`：FEC parity 不再分配/消耗 wire seq（否则每个 parity 在对端 `una` 上永久凿洞）；`AckFrame` 新增精确 `encoded_len` 与 `trim_sack_to_fit`，发送前按路径 MTU 裁剪 SACK，250 区间的 ACK 不再因超长而完全发不出；关闭后清空 ACK 紧急标记与待发控制帧，`next_timer` 在 `Closed && !close_pending` 返回 `None`，消除自旋。
+- `mpath-cc`：Fixed 的绝对速率哨兵不再作为 ppm 增益泄漏到 Highspeed/Smooth/Balanced；切回 Fixed 时恢复 `cfg.pacing_gain_ppm` 绝对速率并重启 pacing；`CongestionConfig::decode` 与 `CoreState::new` 统一做窗口/目标延迟消毒；新增 Fixed→Highspeed 哨兵回归测试。
+- `mpath-qio`：致命链路新增 `dead_link_li`，`mark_link_paths_lost` 同时清 `path_map`、停用 `bind_li` 并丢弃队列页，`route`/`register_path`/`expand` 拒绝死链路；TCP RX/TX 补齐 `ConnectionReset`/`ConnectionAborted`/`NotConnected` 等致命分类。
+- `msync`：`tx_buf_max` 提升到 16 MiB，覆盖单个 8 MiB 硬上限块，修复大块永久 `WindowFull` 死锁；`ChunkSig` 携带 `root_digest` 并与 manifest root 比对，使全量下载跳过整文件重哈希的前提真正成立；`async_prepare_part_with_reuse` 与 `finalize_part` 早期失败会删除 staging，避免 `.msync.part.*` 泄漏。
+- 审查结论：core 12 项、cc 5 项、qio 8 项、msync 7 项；本轮修掉两处严重（FEC 空洞、SACK 超 MTU）与一处 msync 死锁，剩余项（AckFrame 拷贝、块元数据计费、catalog O(N²)、qio close 无界、TCP attach 竞态）留待下一轮。

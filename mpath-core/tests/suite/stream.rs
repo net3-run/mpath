@@ -5,11 +5,13 @@ use std::time::{Duration, Instant};
 
 use aok::{OK, Void};
 use bytes::Bytes;
+use mpath_cc::CongestionMode;
+use mpath_codec::{Reader, Writer};
 use mpath_core::{
   MpConfig, MpSession, Role, StreamClass,
   wire::{
-    AckFrame, DataFrame, FLAG_FIN, FLAG_UNORDERED_OK, Frame, Header, PING_ECHO_BIT, PacketKind,
-    encode_packet,
+    AckFrame, DataFrame, FLAG_FIN, FLAG_UNORDERED_OK, Frame, HEADER_LEN, Header, HelloAck,
+    PING_ECHO_BIT, PacketKind, encode_packet,
   },
 };
 use mpath_link::{LinkAddr, LinkKind};
@@ -588,6 +590,102 @@ fn ordered_large_message_16mib_streaming_prefix_under_4mib_wnd() -> Void {
   assert!(
     max_buffered <= 16 * 1024,
     "expected bounded OOO streaming prefix under local swap: {max_buffered}"
+  );
+  OK
+}
+
+#[test]
+fn hello_retransmit_reuses_original_wire_seq() -> Void {
+  let t0 = Instant::now();
+  let mut client = MpSession::new(Role::Client, MpConfig::default(), vec![41012], t0)?;
+  client.add_path(0, test_addr(42012), t0)?;
+
+  let mut seq_li = Vec::new();
+  client.poll_transmit(t0, &mut |_, pkt| {
+    if let Ok(header) = Header::decode_slice(pkt)
+      && header.kind == PacketKind::Hello
+    {
+      seq_li.push(header.pkt_seq);
+    }
+    pkt.len()
+  });
+  assert_eq!(seq_li.len(), 1, "first transmit must emit one Hello");
+
+  let rtx_at = t0 + Duration::from_millis(400);
+  client.poll_transmit(rtx_at, &mut |_, pkt| {
+    if let Ok(header) = Header::decode_slice(pkt)
+      && header.kind == PacketKind::Hello
+    {
+      seq_li.push(header.pkt_seq);
+    }
+    pkt.len()
+  });
+  assert_eq!(seq_li.len(), 2, "retransmit timer must emit a second Hello");
+  assert_eq!(
+    seq_li[0], seq_li[1],
+    "Hello retransmit must reuse the original seq or the peer's una wedges"
+  );
+  OK
+}
+
+#[test]
+fn retransmitted_hello_ack_with_fresh_seq_does_not_wedge_una() -> Void {
+  let now = Instant::now();
+  let mut client = MpSession::new(Role::Client, MpConfig::default(), vec![41013], now)?;
+  client.add_path(0, test_addr(42013), now)?;
+
+  let mut hello = None;
+  client.poll_transmit(now, &mut |_, pkt| {
+    if let Ok(header) = Header::decode_slice(pkt) {
+      let mut rd = Reader::new(&pkt[HEADER_LEN..]);
+      if let Ok(Frame::Hello(frame)) = Frame::decode(header.kind, &mut rd) {
+        hello = Some(frame);
+      }
+    }
+    pkt.len()
+  });
+  let hello = hello.expect("client must emit Hello");
+
+  let conv = 0x1234_5678;
+  let ack = HelloAck {
+    nonce: [0x22; 16],
+    nonce_echo: hello.nonce,
+    conv_id: conv,
+    port_li: vec![42013],
+    caps: 0,
+    mtu: 1400,
+    init_wnd: 1 << 20,
+    cc_mode: CongestionMode::Highspeed,
+  };
+  let mut wire = vec![0u8; 512];
+  let len = {
+    let mut w = Writer::new(&mut wire);
+    Header::new(PacketKind::HelloAck, conv, 1).encode(&mut w)?;
+    Frame::HelloAck(ack).encode(&mut w)?;
+    w.position()
+  };
+  client.on_datagram(0, &wire[..len], now)?;
+  assert!(
+    client.is_active(),
+    "HelloAck seq=1 must establish the session"
+  );
+
+  // Server's first DATA packet uses the next wire seq; if the skipped seq=0
+  // left `una` below 2 the block would stay buffered forever.
+  let df = DataFrame {
+    stream_id: 1,
+    msg_seq: 0,
+    frag_offset: 0,
+    msg_len: 4,
+    flags: 0,
+    payload: Bytes::from_static(b"ping"),
+  };
+  let pkt = encode_data_pkt(conv, 0, 2, df)?;
+  client.on_datagram(0, &pkt, now)?;
+  assert_eq!(
+    drain_chunks(&mut client),
+    vec![(b"ping".to_vec(), false)],
+    "DATA after a repaired handshake gap must be delivered"
   );
   OK
 }

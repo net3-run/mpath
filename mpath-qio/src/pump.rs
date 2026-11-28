@@ -52,7 +52,16 @@ pub(crate) fn is_fatal_rx_err(err: &LinkError, is_reliable: bool) -> bool {
       let bad_fd = io_err.raw_os_error() == Some(EBADF);
       #[cfg(not(unix))]
       let bad_fd = false;
-      io_err.kind() == ErrorKind::BrokenPipe || bad_fd
+      let reliable_lost = is_reliable
+        && matches!(
+          io_err.kind(),
+          ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof
+        );
+      reliable_lost || bad_fd
     }
     _ => false,
   }
@@ -83,15 +92,30 @@ pub(crate) fn is_emsgsize_err(err: &LinkError) -> bool {
 }
 
 /// Returns `true` when a transmit failure is permanently fatal for this carrier.
-pub(crate) fn is_fatal_tx_err(err: &LinkError) -> bool {
-  matches!(
-    err,
+pub(crate) fn is_fatal_tx_err(err: &LinkError, is_reliable: bool) -> bool {
+  match err {
     LinkError::Closed
-      | LinkError::Unsupported
-      | LinkError::Addr
-      | LinkError::SegLen
-      | LinkError::Config
-  )
+    | LinkError::Unsupported
+    | LinkError::Addr
+    | LinkError::SegLen
+    | LinkError::Config => true,
+    LinkError::Io(io_err) if is_reliable => {
+      #[cfg(unix)]
+      let bad_fd = io_err.raw_os_error() == Some(EBADF);
+      #[cfg(not(unix))]
+      let bad_fd = false;
+      bad_fd
+        || matches!(
+          io_err.kind(),
+          ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof
+        )
+    }
+    _ => false,
+  }
 }
 
 fn try_flush_gso<L: AsyncLink<SlabPage>>(
@@ -129,22 +153,26 @@ fn try_flush_gso<L: AsyncLink<SlabPage>>(
   for (slot, page) in seg_arr.iter_mut().zip(queue.iter()).take(run) {
     *slot = page.as_slice();
   }
-  let ok = matches!(
-    link.try_send_prepared_gso(
-      &remote,
-      &seg_arr[..run],
-      u16::try_from(seg_len).unwrap_or(u16::MAX),
-    ),
-    Some(Ok(_))
-  );
-  if ok {
-    for _ in 0..run {
-      if let Some(page) = queue.pop_front() {
-        pool.put(page);
-      }
+  let Some(Ok(sent_byte)) = link.try_send_prepared_gso(
+    &remote,
+    &seg_arr[..run],
+    u16::try_from(seg_len).unwrap_or(u16::MAX),
+  ) else {
+    return false;
+  };
+  // Backends may accept only a prefix of the vector; consume exactly the
+  // segments fully or partially written and keep the rest queued.
+  let sent_seg = sent_byte
+    .saturating_add(seg_len.saturating_sub(1))
+    .checked_div(seg_len)
+    .unwrap_or(0)
+    .min(run);
+  for _ in 0..sent_seg {
+    if let Some(page) = queue.pop_front() {
+      pool.put(page);
     }
   }
-  ok
+  sent_seg == run
 }
 
 fn try_flush_mmsg<L: AsyncLink<SlabPage>>(
@@ -203,7 +231,7 @@ pub(crate) fn flush_queue_sync<L: AsyncLink<SlabPage>>(
     if let Err(err) = res {
       if is_emsgsize_err(&err) {
         on_emsgsize(pkt_len.saturating_sub(link.tx_headroom()));
-      } else if is_fatal_tx_err(&err) {
+      } else if is_fatal_tx_err(&err, link.meta().caps.contains(LinkCaps::RELIABLE_STREAM)) {
         return TxProgress::Fatal;
       }
     }
@@ -239,7 +267,7 @@ pub(crate) async fn flush_queue_async<L: AsyncLink<SlabPage>>(
     if let Err(err) = res {
       if is_emsgsize_err(&err) {
         on_emsgsize(pkt_len.saturating_sub(link.tx_headroom()));
-      } else if is_fatal_tx_err(&err) {
+      } else if is_fatal_tx_err(&err, link.meta().caps.contains(LinkCaps::RELIABLE_STREAM)) {
         for rem in queue.drain(..) {
           pool.put(rem);
         }

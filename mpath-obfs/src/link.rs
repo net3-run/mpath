@@ -2,7 +2,8 @@ use std::{
   cell::{Cell, RefCell},
   io::{Error as IoError, ErrorKind},
   marker::PhantomData,
-  ptr::from_ref,
+  ptr,
+  rc::Rc,
   time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -30,15 +31,22 @@ fn next_sender_id() -> u32 {
   SENDER_ID_SEQ.with(|c| {
     let mut cur = c.get();
     if cur == 0 {
-      let mut seed = [0u8; 16];
-      let addr = from_ref(c).addr() as u64;
-      let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u64, |d| d.as_nanos() as u64);
-      seed[..8].copy_from_slice(&addr.to_le_bytes());
-      seed[8..].copy_from_slice(&nanos.to_le_bytes());
-      let mixed = u32::try_from(hash64(&seed, SENDER_SEED_DOMAIN)).unwrap_or(1) & SENDER_ID_MASK;
-      cur = mixed.max(1);
+      // Seed every participating core from a CSPRNG so two paths created at the
+      // same instant on different cores never share a nonce prefix.
+      let mut seed = [0u8; 4];
+      cur = if getrandom::fill(&mut seed).is_ok() {
+        (u32::from_le_bytes(seed) & SENDER_ID_MASK).max(1)
+      } else {
+        let mut fallback = [0u8; 16];
+        let nanos = SystemTime::now()
+          .duration_since(UNIX_EPOCH)
+          .map_or(0u64, |d| d.as_nanos() as u64);
+        fallback[..8].copy_from_slice(&nanos.to_le_bytes());
+        fallback[8..].copy_from_slice(&(ptr::from_ref(c) as usize as u64).to_le_bytes());
+        let mixed =
+          u32::try_from(hash64(&fallback, SENDER_SEED_DOMAIN)).unwrap_or(1) & SENDER_ID_MASK;
+        mixed.max(1)
+      };
     }
     let next = (cur + 1) & SENDER_ID_MASK;
     c.set(next.max(1));
@@ -49,7 +57,7 @@ fn next_sender_id() -> u32 {
 const fn mode_hdr_len(mode: ObfsMode) -> usize {
   match mode {
     ObfsMode::Ihash => OBFS_HDR_LEN,
-    ObfsMode::Aes128Gcm | ObfsMode::Aes256Gcm => OBFS_AEAD_HDR_LEN,
+    ObfsMode::Aes128Gcm | ObfsMode::Aes256Gcm | ObfsMode::Aegis128L => OBFS_AEAD_HDR_LEN,
   }
 }
 
@@ -63,9 +71,10 @@ fn bad_obfs_err() -> LinkError {
 enum AeadCipher {
   None,
   Aes128(Box<Aes128Gcm>),
+  Aegis128L,
   Aes256 {
-    tx: Box<Aes256Gcm>,
-    rx: Box<Aes256Gcm>,
+    tx: Rc<Aes256Gcm>,
+    rx: Rc<Aes256Gcm>,
   },
 }
 
@@ -134,7 +143,16 @@ where
   #[must_use]
   pub fn new_aead(inner: L, key: ObfsKey, dir_client: bool) -> Self {
     let aead = AeadCipher::Aes128(Box::new(key.aead_cipher()));
-    Self::build(inner, key, ObfsMode::Aes128Gcm, aead, dir_client, 0, None)
+    let tx_ctr = u64::from(next_sender_id()) << SENDER_SEQ_BITS;
+    Self::build(
+      inner,
+      key,
+      ObfsMode::Aes128Gcm,
+      aead,
+      dir_client,
+      tx_ctr,
+      None,
+    )
   }
 
   /// Wraps `inner` with directional AES-256-GCM AEAD using separate TX/RX keys,
@@ -149,8 +167,8 @@ where
     dir_client: bool,
   ) -> Self {
     let aead = AeadCipher::Aes256 {
-      tx: Box::new(Aes256Gcm::new((&tx_key).into())),
-      rx: Box::new(Aes256Gcm::new((&rx_key).into())),
+      tx: Rc::new(Aes256Gcm::new((&tx_key).into())),
+      rx: Rc::new(Aes256Gcm::new((&rx_key).into())),
     };
     let tx_ctr = u64::from(next_sender_id()) << SENDER_SEQ_BITS;
     Self::build(
@@ -164,6 +182,44 @@ where
     )
   }
 
+  /// Wraps `inner` with single-pass AEGIS-128L (AES rounds only, no GHASH).
+  #[must_use]
+  pub fn new_aegis(inner: L, key: ObfsKey, dir_client: bool) -> Self {
+    let tx_ctr = u64::from(next_sender_id()) << SENDER_SEQ_BITS;
+    Self::build(
+      inner,
+      key,
+      ObfsMode::Aegis128L,
+      AeadCipher::Aegis128L,
+      dir_client,
+      tx_ctr,
+      Some(ReplayTable::new()),
+    )
+  }
+
+  /// Wraps `inner` while sharing already-expanded directional AES-256-GCM
+  /// ciphers, so a punch pool of many sockets pays key expansion twice instead
+  /// of once per socket and direction.
+  #[must_use]
+  pub fn new_aead256_shared(
+    inner: L,
+    key: ObfsKey,
+    tx: Rc<Aes256Gcm>,
+    rx: Rc<Aes256Gcm>,
+    dir_client: bool,
+  ) -> Self {
+    let tx_ctr = u64::from(next_sender_id()) << SENDER_SEQ_BITS;
+    Self::build(
+      inner,
+      key,
+      ObfsMode::Aes256Gcm,
+      AeadCipher::Aes256 { tx, rx },
+      dir_client,
+      tx_ctr,
+      Some(ReplayTable::new()),
+    )
+  }
+
   /// Enables strict sliding-window anti-replay and direction validation.
   #[must_use]
   pub fn with_replay_guard(mut self) -> Self {
@@ -171,10 +227,12 @@ where
     self
   }
 
-  /// Overrides the starting transmit nonce counter to isolate probe traffic from session traffic.
+  /// Overrides the starting transmit sequence number while keeping this link's
+  /// unique sender id, so probe traffic cannot alias another socket's nonce.
   #[must_use]
-  pub fn with_tx_ctr(self, tx_ctr: u64) -> Self {
-    self.tx_ctr.set(tx_ctr);
+  pub fn with_tx_ctr(self, seq: u64) -> Self {
+    let sender_bits = self.tx_ctr.get() & !SENDER_SEQ_MASK;
+    self.tx_ctr.set(sender_bits | (seq & SENDER_SEQ_MASK));
     self
   }
 
@@ -231,17 +289,21 @@ where
   }
 
   #[inline]
-  fn next_ctr(&self) -> u64 {
+  fn next_ctr(&self) -> LinkResult<u64> {
     let ctr = self.tx_ctr.get();
     let sender_bits = ctr & !SENDER_SEQ_MASK;
-    let next_seq = ctr.wrapping_add(1) & SENDER_SEQ_MASK;
+    let seq = ctr & SENDER_SEQ_MASK;
+    if seq == SENDER_SEQ_MASK {
+      return Err(LinkError::NonceExhausted);
+    }
+    let next_seq = seq + 1;
     self.tx_ctr.set(sender_bits | next_seq);
-    ctr
+    Ok(ctr)
   }
 
   #[inline]
   fn seal_in_place_buf(&self, buf: &mut [u8], plain_len: usize) -> LinkResult<usize> {
-    let ctr = self.next_ctr();
+    let ctr = self.next_ctr()?;
     match (self.mode, &self.aead) {
       (ObfsMode::Ihash, _) => self
         .key
@@ -254,6 +316,10 @@ where
       (ObfsMode::Aes256Gcm, AeadCipher::Aes256 { tx, .. }) => self
         .key
         .seal_aead256_in_place(tx, self.dir_client, ctr, buf, plain_len)
+        .map_err(|_| bad_obfs_err()),
+      (ObfsMode::Aegis128L, AeadCipher::Aegis128L) => self
+        .key
+        .seal_aegis_in_place(self.dir_client, ctr, buf, plain_len)
         .map_err(|_| bad_obfs_err()),
       _ => Err(bad_obfs_err()),
     }
@@ -272,6 +338,7 @@ where
       (ObfsMode::Aes256Gcm, AeadCipher::Aes256 { rx, .. }) => {
         self.key.open_aead256_in_place(rx, pkt, guard).ok()
       }
+      (ObfsMode::Aegis128L, AeadCipher::Aegis128L) => self.key.open_aegis_in_place(pkt, guard).ok(),
       _ => None,
     }
   }
@@ -385,7 +452,7 @@ where
 
   #[inline]
   fn tx_headroom(&self) -> usize {
-    self.hdr_len()
+    self.inner.tx_headroom() + self.hdr_len()
   }
 
   #[inline]

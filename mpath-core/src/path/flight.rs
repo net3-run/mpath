@@ -523,34 +523,21 @@ impl FlightRing {
       self.advance_head();
     }
     if !self.overflow.is_empty() && self.handshake_cnt > 0 {
-      self.overflow.retain(|_, pkt| !pkt.is_handshake());
       let mut d = 0usize;
       let mut h = 0usize;
-      if self.ring_len > 0 {
-        let mask = self.slot_li.len() - 1;
-        let mut seq = self.head_seq;
-        while seq_ahead(self.tail_seq, seq) {
-          if let Some((_, pkt)) = &self.slot_li[(seq as usize) & mask] {
-            if pkt.kind == PacketKind::Data {
-              d += 1;
-            }
-            if pkt.is_handshake() {
-              h += 1;
-            }
-          }
-          seq = seq.wrapping_add(1);
-        }
-      }
-      for pkt in self.overflow.values() {
-        if pkt.kind == PacketKind::Data {
-          d += 1;
-        }
+      self.overflow.retain(|_, pkt| {
         if pkt.is_handshake() {
+          if pkt.kind == PacketKind::Data {
+            d += 1;
+          }
           h += 1;
+          false
+        } else {
+          true
         }
-      }
-      self.data_cnt = d;
-      self.handshake_cnt = h;
+      });
+      self.data_cnt = self.data_cnt.saturating_sub(d);
+      self.handshake_cnt = self.handshake_cnt.saturating_sub(h);
     }
   }
 

@@ -105,6 +105,7 @@ impl<'de> Decode<'de> for SyncFrame {
       9 => Ok(Self::ChunkSig {
         req_id: r.u32_be()?,
         file_id: r.u32_be()?,
+        root_digest: PayloadDigest::decode(r)?,
         chunk_avg_len: r.u32_be()?,
         comp_type: r.u8()?,
         payload: decode_bytes(r)?,
@@ -184,6 +185,7 @@ impl SyncFrame {
         Self::ChunkSig {
           req_id: r.u32_be()?,
           file_id: r.u32_be()?,
+          root_digest: PayloadDigest::decode(&mut r)?,
           chunk_avg_len: r.u32_be()?,
           comp_type: r.u8()?,
           payload: decode_bytes_owned(&mut r, &body)?,

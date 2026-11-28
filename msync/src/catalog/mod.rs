@@ -1,9 +1,15 @@
-mod treap;
+//! Compact flat sync catalog.
+//!
+//! Entries live in one contiguous `Vec` sorted by reconciliation order
+//! `(timestamp, path, subspace)`, with a parallel prefix-sum array so RBSR
+//! `summarise_slice` and `split_slice` are `O(log N)` / `O(k)` instead of
+//! walking a pointer tree. Path lookups use a single hash index; path-order
+//! operations (directory digests) sort a borrowed index on demand, which keeps
+//! the steady-state footprint to three flat allocations.
 
-use std::{collections::BTreeMap, num::NonZeroU8, rc::Rc};
+use std::{cmp::Ordering, num::NonZeroU8, rc::Rc};
 
 use ihash::{HashMap, HashMapExt};
-use treap::{OrderTreap, diff_sum};
 
 use crate::{
   chunk::{CHUNK_AVG_MAX, ChunkMeta, adaptive_chunk_spec, empty_chunk_li},
@@ -108,73 +114,264 @@ impl CatalogEntry {
       fingerprint,
     }
   }
+
+  #[inline]
+  fn order(&self) -> ReconciliationIndex {
+    ReconciliationIndex::of_entry(&self.lengthy.entry)
+  }
 }
 
-/// Metadata-first catalog indexed by canonical path plus an augmented order-statistic
-/// treap in reconciliation order so RBSR summaries and splits stay `O(log N)`.
-#[derive(Clone, Debug, Default)]
+#[inline]
+fn diff_sum(hi: &Summary, lo: &Summary) -> Summary {
+  Summary {
+    count: hi.count.saturating_sub(lo.count),
+    size: hi.size.saturating_sub(lo.size),
+    fingerprint: hi.fingerprint.xor(lo.fingerprint),
+  }
+}
+
+#[inline]
+fn cmp_order(left: &CatalogEntry, right: &CatalogEntry) -> Ordering {
+  left
+    .lengthy
+    .entry
+    .timestamp
+    .cmp(&right.lengthy.entry.timestamp)
+    .then_with(|| left.lengthy.entry.path.cmp(&right.lengthy.entry.path))
+    .then_with(|| {
+      left
+        .lengthy
+        .entry
+        .subspace
+        .cmp(&right.lengthy.entry.subspace)
+    })
+}
+
+/// Flat metadata-first catalog sorted by reconciliation order with prefix sums.
+#[derive(Clone, Debug)]
 pub struct SyncCatalog {
-  by_path: BTreeMap<Path, CatalogEntry>,
-  by_order: OrderTreap,
+  entries: Vec<CatalogEntry>,
+  /// `prefix[i]` is the folded summary of `entries[..i]` (`len + 1` values).
+  prefix: Vec<Summary>,
+  by_path: HashMap<Path, u32>,
   subspace_cnt: HashMap<SubspaceId, usize>,
+  min_path: Option<Path>,
+  max_path: Option<Path>,
+}
+
+impl Default for SyncCatalog {
+  fn default() -> Self {
+    Self {
+      entries: Vec::new(),
+      prefix: vec![Summary::neutral()],
+      by_path: HashMap::new(),
+      subspace_cnt: HashMap::new(),
+      min_path: None,
+      max_path: None,
+    }
+  }
 }
 
 impl SyncCatalog {
   /// Creates an empty catalog.
   #[must_use]
   pub fn new() -> Self {
-    Self {
-      by_path: BTreeMap::new(),
-      by_order: OrderTreap::new(),
-      subspace_cnt: HashMap::new(),
+    Self::default()
+  }
+
+  /// Builds a catalog from an unordered entry list in one sort plus one prefix pass.
+  #[must_use]
+  pub fn from_entry_li(mut entry_li: Vec<CatalogEntry>) -> Self {
+    // Later duplicates win, matching repeated `put` semantics.
+    let mut latest: HashMap<Path, u32> = HashMap::with_capacity(entry_li.len());
+    for (idx, item) in entry_li.iter().enumerate() {
+      latest.insert(item.lengthy.entry.path.clone(), idx as u32);
     }
+    if latest.len() != entry_li.len() {
+      let mut unique = Vec::with_capacity(latest.len());
+      for (idx, item) in entry_li.into_iter().enumerate() {
+        let keep = latest
+          .get(&item.lengthy.entry.path)
+          .is_some_and(|&last| last == idx as u32);
+        if keep {
+          unique.push(item);
+        }
+      }
+      entry_li = unique;
+    }
+    entry_li.sort_unstable_by(cmp_order);
+    let mut by_path = HashMap::with_capacity(entry_li.len());
+    for (idx, item) in entry_li.iter().enumerate() {
+      by_path.insert(item.lengthy.entry.path.clone(), idx as u32);
+    }
+    let mut this = Self {
+      prefix: Vec::with_capacity(entry_li.len() + 1),
+      entries: entry_li,
+      by_path,
+      subspace_cnt: HashMap::new(),
+      min_path: None,
+      max_path: None,
+    };
+    this.prefix.push(Summary::neutral());
+    for idx in 0..this.entries.len() {
+      let summary = this.entries[idx].summary();
+      let subspace = this.entries[idx].lengthy.entry.subspace;
+      let path = this.entries[idx].lengthy.entry.path.clone();
+      let mut next = this.prefix.last().copied().unwrap_or_else(Summary::neutral);
+      next.combine_in_place(&summary);
+      this.prefix.push(next);
+      *this.subspace_cnt.entry(subspace).or_insert(0) += 1;
+      this.track_path(&path);
+    }
+    this
   }
 
   /// Number of tracked paths (including tombstones).
   #[must_use]
   pub fn len(&self) -> usize {
-    self.by_path.len()
+    self.entries.len()
   }
 
   /// True when the catalog has no entries.
   #[must_use]
   pub fn is_empty(&self) -> bool {
-    self.by_path.is_empty()
-  }
-
-  /// Number of live (non-tombstone) files.
-  #[must_use]
-  pub fn live_cnt(&self) -> usize {
-    self.by_path.values().filter(|e| !e.tombstone).count()
+    self.entries.is_empty()
   }
 
   /// Looks up an entry by path.
   #[must_use]
   pub fn get(&self, path: &Path) -> Option<&CatalogEntry> {
-    self.by_path.get(path)
+    let &idx = self.by_path.get(path)?;
+    self.entries.get(idx as usize)
   }
 
-  /// Iterates over all entries in canonical path order.
+  /// Iterates over all entries in reconciliation order.
   pub fn iter(&self) -> impl Iterator<Item = (&Path, &CatalogEntry)> {
-    self.by_path.iter()
+    self
+      .entries
+      .iter()
+      .map(|item| (&item.lengthy.entry.path, item))
   }
 
-  /// Iterates over entries inside `slice` via the reconciliation-order treap.
+  /// Iterates over entries inside `slice` via binary-searched reconciliation bounds.
   pub fn iter_slice<'a>(&'a self, slice: &'a AreaSlice) -> impl Iterator<Item = &'a CatalogEntry> {
-    self
-      .by_order
-      .iter_range(&slice.range.start, slice.range.end.as_ref())
-      .filter_map(move |key| self.by_path.get(&key.path))
+    let (lo, hi) = self.range_bounds(slice);
+    let body = if hi > lo { &self.entries[lo..hi] } else { &[] };
+    body
+      .iter()
       .filter(move |item| slice.includes_entry(&item.lengthy.entry))
   }
 
-  /// Iterates over entries under `prefix` via a lexicographic path range.
+  /// Iterates over entries under `prefix` (path order is not required by callers).
   pub fn iter_prefix<'a>(&'a self, prefix: &'a Path) -> impl Iterator<Item = &'a CatalogEntry> {
     self
+      .entries
+      .iter()
+      .filter(move |item| prefix.is_prefix_of(&item.lengthy.entry.path))
+  }
+
+  fn track_path(&mut self, path: &Path) {
+    if self.min_path.as_ref().is_none_or(|min| path < min) {
+      self.min_path = Some(path.clone());
+    }
+    if self.max_path.as_ref().is_none_or(|max| max < path) {
+      self.max_path = Some(path.clone());
+    }
+  }
+
+  fn rebuild_path_map(&mut self) {
+    self.by_path.clear();
+    self.by_path.reserve(self.entries.len());
+    for (idx, item) in self.entries.iter().enumerate() {
+      self
+        .by_path
+        .insert(item.lengthy.entry.path.clone(), idx as u32);
+    }
+  }
+
+  /// Recomputes prefix sums from `from` and keeps the trailing sentinel size.
+  fn reindex_from(&mut self, from: usize) {
+    self
+      .prefix
+      .resize(self.entries.len() + 1, Summary::neutral());
+    for idx in from..self.entries.len() {
+      let mut next = self.prefix[idx];
+      next.combine_in_place(&self.entries[idx].summary());
+      self.prefix[idx + 1] = next;
+    }
+  }
+
+  fn recompute_bounds(&mut self) {
+    self.min_path = None;
+    self.max_path = None;
+    for idx in 0..self.entries.len() {
+      let path = self.entries[idx].lengthy.entry.path.clone();
+      self.track_path(&path);
+    }
+  }
+
+  /// Inserts or replaces an entry, keeping order, prefix sums, and indexes consistent.
+  pub fn put(&mut self, item: CatalogEntry) {
+    let path = item.lengthy.entry.path.clone();
+    let old_sub = self
       .by_path
-      .range(prefix.clone()..)
-      .map(|(_, item)| item)
-      .take_while(move |item| prefix.is_prefix_of(&item.lengthy.entry.path))
+      .get(&path)
+      .and_then(|&idx| self.entries.get(idx as usize))
+      .map(|prev| prev.lengthy.entry.subspace);
+    let new_sub = item.lengthy.entry.subspace;
+    if let Some(&idx) = self.by_path.get(&path)
+      && let Some(prev) = self.entries.get(idx as usize)
+    {
+      if prev.order() == item.order() {
+        self.entries[idx as usize] = item;
+        self.reindex_from(idx as usize);
+        self.inc_subspace(new_sub);
+        if let Some(old) = old_sub {
+          self.dec_subspace(old);
+        }
+        return;
+      }
+      // Reconciliation key changed (timestamp/subspace): move within the table.
+      let idx = idx as usize;
+      self.entries.remove(idx);
+      self.prefix.remove(idx + 1);
+      // Keep the running totals valid before appending at the end.
+      self.reindex_from(idx);
+      self.by_path.remove(&path);
+      self.insert_at(item);
+      // Removing `idx` shifts every later entry, so rebuild the whole map.
+      self.rebuild_path_map();
+      self.inc_subspace(new_sub);
+      if let Some(old) = old_sub {
+        self.dec_subspace(old);
+      }
+      return;
+    }
+    let pos = self.insert_at(item);
+    if pos == self.entries.len() - 1 {
+      self.by_path.insert(path.clone(), pos as u32);
+    } else {
+      self.rebuild_path_map();
+    }
+    self.inc_subspace(new_sub);
+    self.track_path(&path);
+  }
+
+  /// Inserts `item` into its reconciliation slot and returns the slot.
+  fn insert_at(&mut self, item: CatalogEntry) -> usize {
+    let order = item.order();
+    let pos = self.entries.partition_point(|entry| entry.order() < order);
+    if pos == self.entries.len() {
+      self.entries.push(item);
+      let mut next = self.prefix.last().copied().unwrap_or_else(Summary::neutral);
+      next.combine_in_place(&self.entries[pos].summary());
+      self.prefix.push(next);
+    } else {
+      self.entries.insert(pos, item);
+      self.prefix.insert(pos + 1, Summary::neutral());
+      self.reindex_from(pos);
+    }
+    pos
   }
 
   fn inc_subspace(&mut self, sub: SubspaceId) {
@@ -191,35 +388,28 @@ impl SyncCatalog {
     }
   }
 
-  /// Inserts or replaces an entry, keeping path, treap, and subspace indexes consistent.
-  pub fn put(&mut self, item: CatalogEntry) {
-    let path = item.lengthy.entry.path.clone();
-    let order = ReconciliationIndex::of_entry(&item.lengthy.entry);
-    let sum = item.summary();
-    let new_sub = item.lengthy.entry.subspace;
-    if let Some(prev) = self.by_path.insert(path, item) {
-      self.dec_subspace(prev.lengthy.entry.subspace);
-      self
-        .by_order
-        .remove(&ReconciliationIndex::of_entry(&prev.lengthy.entry));
-    }
-    self.inc_subspace(new_sub);
-    self.by_order.insert(order, sum);
-  }
-
   /// Removes an entry completely (normal deletions use tombstones).
   pub fn remove(&mut self, path: &Path) -> Option<CatalogEntry> {
-    let removed = self.by_path.remove(path)?;
+    let idx = self.by_path.remove(path)? as usize;
+    let removed = self.entries.remove(idx);
+    self.prefix.remove(idx + 1);
+    self.reindex_from(idx);
+    self.rebuild_path_map();
     self.dec_subspace(removed.lengthy.entry.subspace);
-    self
-      .by_order
-      .remove(&ReconciliationIndex::of_entry(&removed.lengthy.entry));
+    if self.min_path.as_ref().is_some_and(|min| min == path)
+      || self.max_path.as_ref().is_some_and(|max| max == path)
+    {
+      self.recompute_bounds();
+    }
     Some(removed)
   }
 
   /// Marks `available` bytes for an existing path (e.g. after download completes).
   pub fn set_available(&mut self, path: &Path, available: u64) -> bool {
-    let Some(item) = self.by_path.get_mut(path) else {
+    let Some(&idx) = self.by_path.get(path) else {
+      return false;
+    };
+    let Some(item) = self.entries.get_mut(idx as usize) else {
       return false;
     };
     item.lengthy.set_available(available);
@@ -228,7 +418,10 @@ impl SyncCatalog {
 
   /// Dehydrates local payload (`available -> 0`) without creating a tombstone.
   pub fn forget_payload(&mut self, path: &Path) -> bool {
-    let Some(item) = self.by_path.get_mut(path) else {
+    let Some(&idx) = self.by_path.get(path) else {
+      return false;
+    };
+    let Some(item) = self.entries.get_mut(idx as usize) else {
       return false;
     };
     item.lengthy.dehydrate();
@@ -239,8 +432,8 @@ impl SyncCatalog {
   #[must_use]
   pub fn entry_li(&self, prefix: Option<&Path>) -> Vec<LengthyEntry> {
     self
-      .by_path
-      .values()
+      .entries
+      .iter()
       .filter(|item| {
         !item.tombstone && prefix.is_none_or(|p| p.is_prefix_of(&item.lengthy.entry.path))
       })
@@ -259,38 +452,50 @@ impl SyncCatalog {
     if !subspace_ok {
       return false;
     }
-    if slice.path_prefix.is_empty() || self.by_path.is_empty() {
+    if slice.path_prefix.is_empty() || self.entries.is_empty() {
       return true;
     }
-    let first_ok = self
-      .by_path
-      .first_key_value()
-      .is_some_and(|(p, _)| slice.path_prefix.is_prefix_of(p));
-    let last_ok = self
-      .by_path
-      .last_key_value()
-      .is_some_and(|(p, _)| slice.path_prefix.is_prefix_of(p));
-    first_ok && last_ok
+    let within = |path: &Option<Path>| {
+      path
+        .as_ref()
+        .is_some_and(|p| slice.path_prefix.is_prefix_of(p))
+    };
+    within(&self.min_path) && within(&self.max_path)
+  }
+
+  /// Binary-searches the reconciliation range bounds `[lo, hi)`.
+  fn range_bounds(&self, slice: &AreaSlice) -> (usize, usize) {
+    let start = &slice.range.start;
+    let lo = self
+      .entries
+      .partition_point(|item| start.cmp_entry(&item.lengthy.entry) == Ordering::Less);
+    let hi = match &slice.range.end {
+      None => self.entries.len(),
+      Some(end) => self
+        .entries
+        .partition_point(|item| end.cmp_entry(&item.lengthy.entry) == Ordering::Less),
+    };
+    (lo, hi.max(lo))
   }
 
   /// Computes the RBSR summary over `slice` in `O(log N)` when `slice` covers
-  /// every indexed subspace/prefix, falling back to filtered range scan otherwise.
+  /// every indexed subspace/prefix, falling back to a filtered range scan otherwise.
   #[must_use]
   pub fn summarise_slice(&self, slice: &AreaSlice) -> Summary {
+    let (lo, hi) = self.range_bounds(slice);
     if self.covers_all_entries(slice) {
-      return self
-        .by_order
-        .range_summary(&slice.range.start, slice.range.end.as_ref());
+      return diff_sum(&self.prefix[hi], &self.prefix[lo]);
     }
     let mut sum = Summary::neutral();
-    for item in self.iter_slice(slice) {
-      sum.combine_in_place(&item.summary());
+    for item in &self.entries[lo..hi] {
+      if slice.includes_entry(&item.lengthy.entry) {
+        sum.combine_in_place(&item.summary());
+      }
     }
     sum
   }
 
-  /// Splits `slice` into at most `k` disjoint subslices with summaries in
-  /// `O(k log N)` on uniform subspace/prefix trees.
+  /// Splits `slice` into at most `k` disjoint subslices with summaries.
   #[must_use]
   pub fn split_slice(&self, slice: &AreaSlice, k: NonZeroU8) -> Vec<(AreaSlice, Summary)> {
     if self.covers_all_entries(slice) {
@@ -331,49 +536,39 @@ impl SyncCatalog {
   }
 
   fn split_slice_fast(&self, slice: &AreaSlice, k: NonZeroU8) -> Vec<(AreaSlice, Summary)> {
-    let lo_sum = self.by_order.summary_less_than(&slice.range.start);
-    let lo_rank = lo_sum.count;
-    let hi_sum = match &slice.range.end {
-      Some(end) if *end <= slice.range.start => lo_sum.clone(),
-      Some(end) => self.by_order.summary_less_than(end),
-      None => self.by_order.total_summary(),
-    };
-    let n = hi_sum.count.saturating_sub(lo_rank);
+    let (lo, hi) = self.range_bounds(slice);
+    let n = hi.saturating_sub(lo);
     if n <= 1 {
-      return vec![(slice.clone(), diff_sum(&hi_sum, &lo_sum))];
+      return vec![(slice.clone(), diff_sum(&self.prefix[hi], &self.prefix[lo]))];
     }
-    let parts = u64::from(k.get()).min(n).max(2);
-    let mut out = Vec::with_capacity(parts as usize);
-    let mut cur_start = Some(slice.range.start.clone());
-    let mut prev_sum = lo_sum;
+    let parts = usize::from(k.get()).min(n).max(2);
+    let mut out = Vec::with_capacity(parts);
     for i in 0..parts {
-      let hi_off = ((i + 1) * n) / parts;
-      let is_last = i + 1 == parts;
-      let (end, next_sum) = if is_last {
-        (slice.range.end.clone(), hi_sum.clone())
+      let p_lo = lo + (i * n) / parts;
+      let p_hi = lo + ((i + 1) * n) / parts;
+      let start = if i == 0 {
+        slice.range.start.clone()
       } else {
-        let Some(bound) = self.by_order.kth_key(lo_rank + hi_off) else {
-          return vec![(slice.clone(), self.summarise_slice(slice))];
-        };
-        let bsum = self.by_order.summary_less_than(bound);
-        (Some(bound.clone()), bsum)
+        ReconciliationIndex::of_entry(&self.entries[p_lo].lengthy.entry)
       };
-      let start = cur_start
-        .take()
-        .unwrap_or_else(|| slice.range.start.clone());
-      cur_start = end.clone();
+      let end = if i + 1 == parts {
+        slice.range.end.clone()
+      } else {
+        Some(ReconciliationIndex::of_entry(
+          &self.entries[p_hi].lengthy.entry,
+        ))
+      };
       let sub = AreaSlice {
         subspace: slice.subspace,
         path_prefix: slice.path_prefix.clone(),
         range: ReconciliationRange { start, end },
       };
-      out.push((sub, diff_sum(&next_sum, &prev_sum)));
-      prev_sum = next_sum;
+      out.push((sub, diff_sum(&self.prefix[p_hi], &self.prefix[p_lo])));
     }
     out
   }
 
-  /// Returns all catalog entries falling inside `slice`.
+  /// Returns all catalog entries falling inside `slice` in reconciliation order.
   #[must_use]
   pub fn slice_entry_li(&self, slice: &AreaSlice) -> Vec<CatalogEntry> {
     self.iter_slice(slice).cloned().collect()
@@ -385,14 +580,19 @@ impl SyncCatalog {
     self.iter_prefix(prefix).cloned().collect()
   }
 
-  /// Computes a deterministic BLAKE3 tree root over all live entries under `prefix`.
+  /// Computes a deterministic BLAKE3 tree root over all live entries under
+  /// `prefix`, independent of insertion order (path-sorted).
   #[must_use]
   pub fn directory_root_digest(&self, prefix: &Path) -> PayloadDigest {
+    let mut matched: Vec<&CatalogEntry> = self
+      .entries
+      .iter()
+      .filter(|item| !item.tombstone && prefix.is_prefix_of(&item.lengthy.entry.path))
+      .collect();
+    matched.sort_unstable_by(|left, right| left.lengthy.entry.path.cmp(&right.lengthy.entry.path));
     let mut deriver = KeyDeriver::new(DOMAIN_TREE_ROOT);
-    for (path, item) in &self.by_path {
-      if item.tombstone || !prefix.is_prefix_of(path) {
-        continue;
-      }
+    for item in matched {
+      let path = &item.lengthy.entry.path;
       deriver.update(&(path.text_len() as u32).to_be_bytes());
       deriver.update(b"/");
       if !path.is_empty() {
@@ -409,21 +609,12 @@ impl SyncCatalog {
   pub fn logical_total(&self, prefix: &Path) -> (u64, u64) {
     let mut file_cnt = 0u64;
     let mut byte_cnt = 0u64;
-    for (path, item) in &self.by_path {
-      if !item.tombstone && prefix.is_prefix_of(path) {
+    for item in &self.entries {
+      if !item.tombstone && prefix.is_prefix_of(&item.lengthy.entry.path) {
         file_cnt += 1;
         byte_cnt = byte_cnt.saturating_add(item.lengthy.entry.payload_len);
       }
     }
     (file_cnt, byte_cnt)
-  }
-
-  /// Checks whether any local entry matches `subspace` and `path`.
-  #[must_use]
-  pub fn contains_subspace(&self, subspace: SubspaceId, path: &Path) -> bool {
-    self
-      .by_path
-      .get(path)
-      .is_some_and(|item| item.lengthy.entry.subspace == subspace)
   }
 }

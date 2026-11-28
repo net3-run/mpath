@@ -5,7 +5,7 @@ use std::{rc::Rc, time::Instant};
 
 use getrandom::fill as rand_fill;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
-use log::debug;
+use log::{Level, debug};
 use mpath_core::StreamClass;
 use mpath_link::AsyncLink;
 use mpath_qio::{QioMpConn, SlabPage};
@@ -16,7 +16,7 @@ pub(crate) use transfer::{decompress_manifest, map_remote_error, transfer_io_tim
 use crate::{
   Error, Result,
   auth::SyncAuth,
-  catalog::CatalogEntry,
+  catalog::{CatalogEntry, SyncCatalog},
   engine::{
     SyncConfig, SyncStats,
     common::{ProgressHandle, TransferCtx},
@@ -133,12 +133,14 @@ pub async fn run_client_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
   } else {
     HashSet::new()
   };
+  let mut entry_li = Vec::with_capacity(indexed_li.len());
   for item in indexed_li {
     if collect_seen {
       seen_rel.insert(item.rel_path);
     }
-    ctx.catalog.put(item.entry);
+    entry_li.push(item.entry);
   }
+  ctx.catalog = SyncCatalog::from_entry_li(entry_li);
   if collect_seen {
     ctx.run_baseline_delete(
       &ignore_filter,
@@ -345,6 +347,14 @@ pub async fn run_client_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
       prog.finish().await;
     }
     let totals = totals?;
+    if log::log_enabled!(Level::Debug) {
+      let mut path_li = Vec::new();
+      conn.path_stat_into(&mut path_li);
+      debug!(
+        "client: negotiated path mtu={:?}",
+        path_li.iter().map(|path| path.mtu).collect::<Vec<_>>()
+      );
+    }
     ctx.save_local_state().await?;
     totals
   };

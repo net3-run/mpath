@@ -2,13 +2,14 @@ use std::{cmp::Ordering, rc::Rc};
 
 use ihash::{HashMap, HashMapExt};
 use mpath_codec::{Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer};
-use unicode_width::UnicodeWidthChar;
 
 use crate::{
-  bufencode::{ENCODE_BUF_MIN, encode_buf_with},
+  bufencode::{ENCODE_BUF_MIN, encode_buf_with, push_u16_dec},
   cell::{Cell, Color, Row, attr, shared_blank_row},
   error::{Error, Result},
-  grid::{MAX_OSC_QUEUE, RowBuf, Screen, term_mode},
+  grapheme::{RowExtra, is_cluster_extend_parts, upgrades_width},
+  grid::{MAX_OSC_QUEUE, RowBuf, Screen, term_mode, width_bucket},
+  style::{Style, StyleTable},
 };
 
 const MAX_ROW_RUN: usize = 4096;
@@ -16,7 +17,7 @@ const MAX_ROW_RUN: usize = 4096;
 const MAX_PATCH_ROW: usize = 2048;
 const MAX_OSC_BATCH: usize = 16;
 const MAX_OSC_ITEM_LEN: usize = 128 * 1024;
-const STACK_SCROLL_ROWS: usize = 256;
+const STACK_SCROLL_ROW_CNT: usize = 256;
 
 const HDR_FULL: u16 = 1 << 0;
 const HDR_CURSOR_POS: u16 = 1 << 1;
@@ -37,6 +38,7 @@ const RUN_TEXT: u8 = 1 << 7;
 const RUN_FG: u8 = 1 << 6;
 const RUN_BG: u8 = 1 << 5;
 const RUN_ATTR: u8 = 1 << 4;
+const RUN_UL: u8 = 1 << 3;
 
 /// Optional scroll hint indicating vertical shift (`delta > 0` up, `delta < 0` down)
 /// inside inclusive row margins `[top..=bottom]`.
@@ -83,13 +85,52 @@ fn decode_osc_li(r: &mut Reader<'_>) -> CodecResult<Vec<(u64, Vec<u8>)>> {
   Ok(out)
 }
 
-fn rows_equal_rc(a: &Rc<Row>, b: &Rc<Row>) -> bool {
+#[inline]
+fn cell_equal_with(
+  a: Cell,
+  a_tab: &StyleTable,
+  b: Cell,
+  b_tab: &StyleTable,
+  same_tab: bool,
+) -> bool {
+  if same_tab {
+    a == b
+  } else {
+    a.ch == b.ch && a.attr == b.attr && a_tab.get(a.style_id) == b_tab.get(b.style_id)
+  }
+}
+
+#[inline]
+fn row_equal_rc(a: &Rc<Row>, b: &Rc<Row>) -> bool {
   Rc::ptr_eq(a, b)
     || (a.occ == b.occ
       && a.wrapped == b.wrapped
       && a.cell_li.len() == b.cell_li.len()
       && a.fingerprint() == b.fingerprint()
       && **a == **b)
+}
+
+fn row_equal_with(
+  a: &Rc<Row>,
+  a_tab: &StyleTable,
+  b: &Rc<Row>,
+  b_tab: &StyleTable,
+  same_tab: bool,
+) -> bool {
+  if same_tab {
+    return row_equal_rc(a, b);
+  }
+  if a.occ != b.occ
+    || a.wrapped != b.wrapped
+    || a.cell_li.len() != b.cell_li.len()
+    || a.extra != b.extra
+  {
+    return false;
+  }
+  a.cell_li[..usize::from(a.occ)]
+    .iter()
+    .zip(&b.cell_li[..usize::from(b.occ)])
+    .all(|(&ca, &cb)| cell_equal_with(ca, a_tab, cb, b_tab, false))
 }
 
 #[inline]
@@ -142,13 +183,13 @@ pub(crate) fn detect_scroll(prev: &RowBuf, next: &RowBuf) -> Option<ScrollHint> 
 
   let max_delta = n - 1;
   let vote_len = max_delta * 2 + 1;
-  let mut stack_votes = [0u16; STACK_SCROLL_ROWS * 2];
-  let mut heap_votes;
-  let votes: &mut [u16] = if vote_len <= stack_votes.len() {
-    &mut stack_votes[..vote_len]
+  let mut stack_vote_li = [0u16; STACK_SCROLL_ROW_CNT * 2];
+  let mut heap_vote_li;
+  let vote_li: &mut [u16] = if vote_len <= stack_vote_li.len() {
+    &mut stack_vote_li[..vote_len]
   } else {
-    heap_votes = vec![0u16; vote_len];
-    &mut heap_votes
+    heap_vote_li = vec![0u16; vote_len];
+    &mut heap_vote_li
   };
 
   for r in 0..n {
@@ -162,14 +203,14 @@ pub(crate) fn detect_scroll(prev: &RowBuf, next: &RowBuf) -> Option<ScrollHint> 
       let delta = i32::from(prev_r) - r as i32;
       if delta != 0 {
         let idx = (delta + max_delta as i32) as usize;
-        votes[idx] = votes[idx].saturating_add(1);
+        vote_li[idx] = vote_li[idx].saturating_add(1);
       }
     }
   }
 
-  let mut best_votes = 0u16;
+  let mut best_vote_cnt = 0u16;
   let mut best_delta = 0i32;
-  for (idx, &cnt) in votes.iter().enumerate() {
+  for (idx, &cnt) in vote_li.iter().enumerate() {
     if cnt == 0 {
       continue;
     }
@@ -177,12 +218,12 @@ pub(crate) fn detect_scroll(prev: &RowBuf, next: &RowBuf) -> Option<ScrollHint> 
     if delta == 0 {
       continue;
     }
-    if cnt > best_votes || (cnt == best_votes && delta.abs() < best_delta.abs()) {
-      best_votes = cnt;
+    if cnt > best_vote_cnt || (cnt == best_vote_cnt && delta.abs() < best_delta.abs()) {
+      best_vote_cnt = cnt;
       best_delta = delta;
     }
   }
-  if best_votes == 0 || best_delta == 0 {
+  if best_vote_cnt == 0 || best_delta == 0 {
     return None;
   }
 
@@ -197,7 +238,7 @@ pub(crate) fn detect_scroll(prev: &RowBuf, next: &RowBuf) -> Option<ScrollHint> 
   if best_delta > 0 {
     for r in 0..(n - shift) {
       let next_rc = next.row_rc(r);
-      if !next_rc.is_blank_cells() && rows_equal_rc(prev.row_rc(r + shift), next_rc) {
+      if !next_rc.is_blank_cells() && row_equal_rc(prev.row_rc(r + shift), next_rc) {
         if first_match.is_none() {
           first_match = Some(r);
         }
@@ -208,7 +249,7 @@ pub(crate) fn detect_scroll(prev: &RowBuf, next: &RowBuf) -> Option<ScrollHint> 
   } else {
     for r in shift..n {
       let next_rc = next.row_rc(r);
-      if !next_rc.is_blank_cells() && rows_equal_rc(prev.row_rc(r - shift), next_rc) {
+      if !next_rc.is_blank_cells() && row_equal_rc(prev.row_rc(r - shift), next_rc) {
         if first_match.is_none() {
           first_match = Some(r);
         }
@@ -229,10 +270,10 @@ pub(crate) fn detect_scroll(prev: &RowBuf, next: &RowBuf) -> Option<ScrollHint> 
   };
 
   let fixed_top_end = (0..raw_top)
-    .rfind(|&r| !next.row(r).is_blank_cells() && rows_equal_rc(prev.row_rc(r), next.row_rc(r)))
+    .rfind(|&r| !next.row(r).is_blank_cells() && row_equal_rc(prev.row_rc(r), next.row_rc(r)))
     .map_or(0, |r| r + 1);
   let fixed_bot_start = ((raw_bottom + 1)..n)
-    .find(|&r| !next.row(r).is_blank_cells() && rows_equal_rc(prev.row_rc(r), next.row_rc(r)))
+    .find(|&r| !next.row(r).is_blank_cells() && row_equal_rc(prev.row_rc(r), next.row_rc(r)))
     .unwrap_or(n);
 
   let top = fixed_top_end;
@@ -250,11 +291,11 @@ pub(crate) fn detect_scroll(prev: &RowBuf, next: &RowBuf) -> Option<ScrollHint> 
   let mut with_scroll_dirty = 0usize;
   for r in top..=bottom {
     let next_rc = next.row_rc(r);
-    if !rows_equal_rc(prev.row_rc(r), next_rc) {
+    if !row_equal_rc(prev.row_rc(r), next_rc) {
       no_scroll_dirty += 1;
     }
     let unchanged_after = match scrolled_prev_row(prev, r, hint) {
-      (Some(pr), _) => rows_equal_rc(pr, next_rc),
+      (Some(pr), _) => row_equal_rc(pr, next_rc),
       (None, _) => next_rc.is_blank_cells(),
     };
     if !unchanged_after {
@@ -306,23 +347,27 @@ fn read_compact_color(r: &mut Reader<'_>, present: bool) -> Result<u32> {
 }
 
 fn encode_cell_span_runs(
-  cells: &[Cell],
+  cell_li: &[Cell],
+  extra: Option<&RowExtra>,
   start: usize,
   end: usize,
+  tab: &StyleTable,
   w: &mut Writer<'_>,
 ) -> CodecResult<()> {
   let cnt_pos = w.reserve(2)?;
   let mut run_cnt = 0u16;
   let mut idx = start;
   while idx < end {
-    let first = cells[idx];
+    let first = cell_li[idx];
     if first.is_wide_cont() {
       idx += 1;
       continue;
     }
-    let fg = first.fg;
-    let bg = first.bg;
-    let run_attr = first.attr & !attr::WIDE_CONT;
+    let style = tab.get(first.style_id);
+    let fg = style.fg;
+    let bg = style.bg;
+    let ul = style.ul;
+    let run_attr = first.attr & !(attr::WIDE_CONT | attr::WIDE | attr::HAS_GRAPHEME);
     let mut style_bits = 0u8;
     if fg != 0 {
       style_bits |= RUN_FG;
@@ -333,12 +378,15 @@ fn encode_cell_span_runs(
     if run_attr != 0 {
       style_bits |= RUN_ATTR;
     }
+    if ul != 0 {
+      style_bits |= RUN_UL;
+    }
 
-    if first.ch == ' ' && first.width == 1 {
+    if first.ch == ' ' && first.width() == 1 {
       let mut cnt = 1usize;
       while idx + cnt < end {
-        let c = cells[idx + cnt];
-        if c.ch == ' ' && c.width == 1 && c.fg == fg && c.bg == bg && c.attr == first.attr {
+        let c = cell_li[idx + cnt];
+        if c.ch == ' ' && c.width() == 1 && c.style_id == first.style_id && c.attr == first.attr {
           cnt += 1;
         } else {
           break;
@@ -348,6 +396,7 @@ fn encode_cell_span_runs(
       w.varint(cnt as u64)?;
       write_compact_color(w, fg)?;
       write_compact_color(w, bg)?;
+      write_compact_color(w, ul)?;
       if run_attr != 0 {
         w.u16_be(run_attr)?;
       }
@@ -356,17 +405,22 @@ fn encode_cell_span_runs(
       let mut scan = idx;
       let mut utf8_len = 0usize;
       while scan < end {
-        let c = cells[scan];
+        let c = cell_li[scan];
         if c.is_wide_cont() {
           scan += 1;
           continue;
         }
-        if c.ch == ' ' && c.width == 1 {
+        if c.ch == ' ' && c.width() == 1 {
           break;
         }
-        if c.fg == fg && c.bg == bg && (c.attr & !attr::WIDE_CONT) == run_attr {
+        if c.style_id == first.style_id
+          && (c.attr & !(attr::WIDE_CONT | attr::WIDE | attr::HAS_GRAPHEME)) == run_attr
+        {
           utf8_len += c.ch.len_utf8();
-          scan += if c.width == 2 { 2 } else { 1 };
+          if let Some(gr) = extra.and_then(|e| e.get(scan as u16)) {
+            utf8_len += gr.len();
+          }
+          scan += if c.width() == 2 { 2 } else { 1 };
         } else {
           break;
         }
@@ -374,19 +428,23 @@ fn encode_cell_span_runs(
       w.u8(RUN_TEXT | style_bits)?;
       write_compact_color(w, fg)?;
       write_compact_color(w, bg)?;
+      write_compact_color(w, ul)?;
       if run_attr != 0 {
         w.u16_be(run_attr)?;
       }
       w.varint(utf8_len as u64)?;
       let mut enc = [0u8; 4];
       while idx < scan {
-        let c = cells[idx];
+        let c = cell_li[idx];
         if c.is_wide_cont() {
           idx += 1;
           continue;
         }
         w.buf(c.ch.encode_utf8(&mut enc).as_bytes())?;
-        idx += if c.width == 2 { 2 } else { 1 };
+        if let Some(gr) = extra.and_then(|e| e.get(idx as u16)) {
+          w.buf(gr.as_bytes())?;
+        }
+        idx += if c.width() == 2 { 2 } else { 1 };
       }
     }
     run_cnt = run_cnt.saturating_add(1);
@@ -395,32 +453,39 @@ fn encode_cell_span_runs(
   Ok(())
 }
 
-fn encode_sparse_spans(prev: &Row, next: &Row, w: &mut Writer<'_>) -> CodecResult<usize> {
+fn encode_sparse_spans(
+  prev: &Row,
+  next: &Row,
+  tab: &StyleTable,
+  w: &mut Writer<'_>,
+) -> CodecResult<usize> {
+  debug_assert!(!prev.has_extra() && !next.has_extra());
   let limit = usize::from(next.occ).min(next.cell_li.len());
-  let prev_cells = &prev.cell_li;
-  let next_cells = &next.cell_li;
+  let prev_cell_li = &prev.cell_li;
+  let next_cell_li = &next.cell_li;
   let span_cnt_pos = w.reserve(2)?;
   let mut span_cnt = 0u16;
   let mut c = 0usize;
 
   while c < limit {
-    if prev_cells.get(c) == Some(&next_cells[c]) {
+    if prev_cell_li.get(c) == Some(&next_cell_li[c]) {
       c += 1;
       continue;
     }
     let mut start = c;
-    if next_cells[start].is_wide_cont() && start > 0 {
+    if next_cell_li[start].is_wide_cont() && start > 0 {
       start -= 1;
     }
     let mut end = start;
     while end < limit {
-      if prev_cells.get(end) != Some(&next_cells[end]) {
-        let step = if next_cells[end].width == 2 { 2 } else { 1 };
+      if prev_cell_li.get(end) != Some(&next_cell_li[end]) {
+        let step = if next_cell_li[end].width() == 2 { 2 } else { 1 };
         end = (end + step).min(limit);
       } else {
         // Coalesce tiny unchanged gaps up to 3 cells so sparse headers stay minimal.
         let gap_end = (end + 3).min(limit);
-        if let Some(next_diff) = (end..gap_end).find(|&k| prev_cells.get(k) != Some(&next_cells[k]))
+        if let Some(next_diff) =
+          (end..gap_end).find(|&k| prev_cell_li.get(k) != Some(&next_cell_li[k]))
         {
           end = next_diff;
         } else {
@@ -429,7 +494,7 @@ fn encode_sparse_spans(prev: &Row, next: &Row, w: &mut Writer<'_>) -> CodecResul
       }
     }
     w.varint(start as u64)?;
-    encode_cell_span_runs(next_cells, start, end, w)?;
+    encode_cell_span_runs(next_cell_li, next.extra.as_deref(), start, end, tab, w)?;
     span_cnt = span_cnt.saturating_add(1);
     c = end;
   }
@@ -442,6 +507,8 @@ fn encode_row_streaming(
   row_idx: u16,
   prev_opt: Option<&Row>,
   next_row: &Row,
+  tab: &StyleTable,
+  same_tab: bool,
   w: &mut Writer<'_>,
 ) -> CodecResult<()> {
   w.varint(u64::from(row_idx))?;
@@ -450,8 +517,11 @@ fn encode_row_streaming(
     return Ok(());
   }
   let base_flags = if next_row.wrapped { ROW_WRAPPED } else { 0 };
-  if let Some(prev) = prev_opt
+  if same_tab
+    && let Some(prev) = prev_opt
     && prev.cell_li.len() == next_row.cell_li.len()
+    && !prev.has_extra()
+    && !next_row.has_extra()
   {
     let checkpoint = w.position();
     let clear_tail = next_row.occ < prev.occ;
@@ -460,7 +530,7 @@ fn encode_row_streaming(
     if clear_tail {
       w.varint(u64::from(next_row.occ))?;
     }
-    encode_sparse_spans(prev, next_row, w)?;
+    encode_sparse_spans(prev, next_row, tab, w)?;
     let sparse_len = w.position() - checkpoint;
     let occ = usize::from(next_row.occ).min(next_row.cell_li.len());
     if sparse_len <= 1 + occ * 3 {
@@ -472,10 +542,16 @@ fn encode_row_streaming(
 
   w.u8(base_flags)?;
   let occ = usize::from(next_row.occ).min(next_row.cell_li.len());
-  encode_cell_span_runs(&next_row.cell_li, 0, occ, w)
+  encode_cell_span_runs(&next_row.cell_li, next_row.extra.as_deref(), 0, occ, tab, w)
 }
 
-fn apply_span_runs(row: &mut Row, mut col: usize, cols: usize, r: &mut Reader<'_>) -> Result<()> {
+fn apply_span_runs(
+  row: &mut Row,
+  mut col: usize,
+  cols: usize,
+  tab: &mut StyleTable,
+  r: &mut Reader<'_>,
+) -> Result<()> {
   let run_cnt = usize::from(r.u16_be()?);
   if run_cnt > MAX_ROW_RUN {
     return Err(Error::InvalidFrame);
@@ -486,42 +562,71 @@ fn apply_span_runs(row: &mut Row, mut col: usize, cols: usize, r: &mut Reader<'_
       let cnt = usize::try_from(r.varint()?).map_err(|_| Error::InvalidFrame)?;
       let fg = read_compact_color(r, (tag & RUN_FG) != 0)?;
       let bg = read_compact_color(r, (tag & RUN_BG) != 0)?;
+      let ul = read_compact_color(r, (tag & RUN_UL) != 0)?;
       let cell_attr = if (tag & RUN_ATTR) != 0 {
         r.u16_be()?
       } else {
         0
       };
-      let cell = Cell::blank_with(fg, bg, cell_attr);
+      let sid = tab.intern(Style { fg, bg, ul });
+      let cell = Cell::blank_with(sid, cell_attr);
       let end = col.saturating_add(cnt).min(cols);
       if col < end {
         row.cell_li[col..end].fill(cell);
+        row.clear_gr_range(col, end);
         col = end;
       }
     } else {
       let fg = read_compact_color(r, (tag & RUN_FG) != 0)?;
       let bg = read_compact_color(r, (tag & RUN_BG) != 0)?;
+      let ul = read_compact_color(r, (tag & RUN_UL) != 0)?;
       let cell_attr = if (tag & RUN_ATTR) != 0 {
         r.u16_be()?
       } else {
         0
       };
+      let sid = tab.intern(Style { fg, bg, ul });
       let byte_len = usize::try_from(r.varint()?).map_err(|_| Error::InvalidFrame)?;
       if byte_len > MAX_OSC_ITEM_LEN {
         return Err(Error::InvalidFrame);
       }
       let raw = r.take(byte_len)?;
       let text = str::from_utf8(raw).map_err(|_| Error::InvalidFrame)?;
+      let mut head: Option<usize> = None;
       for ch in text.chars() {
+        if let Some(h) = head {
+          let (base, wide) = {
+            let cell = row.cell_li[h];
+            (cell.ch, cell.width())
+          };
+          let extra = row.gr_at(h as u16).unwrap_or("");
+          if is_cluster_extend_parts(ch, base, extra) {
+            row.push_gr(h as u16, ch);
+            if upgrades_width(ch, base) && wide == 1 && h + 1 < cols {
+              let attr_bits = row.cell_li[h].attr | attr::WIDE | attr::HAS_GRAPHEME;
+              row.cell_li[h].attr = attr_bits;
+              row.clear_gr((h + 1) as u16);
+              row.cell_li[h + 1] = Cell::wide_cont(sid, attr_bits);
+              col = col.max(h + 2);
+            }
+            continue;
+          }
+        }
         if col >= cols {
           break;
         }
-        let w = UnicodeWidthChar::width(ch).unwrap_or(1);
+        let w = usize::from(width_bucket(ch));
         if w >= 2 && col + 1 < cols {
-          row.cell_li[col] = Cell::new(ch, fg, bg, cell_attr, 2);
-          row.cell_li[col + 1] = Cell::new(' ', fg, bg, cell_attr | attr::WIDE_CONT, 0);
+          row.set_wide_pair(
+            col,
+            Cell::wide(ch, sid, cell_attr),
+            Cell::wide_cont(sid, cell_attr),
+          );
+          head = Some(col);
           col += 2;
         } else {
-          row.cell_li[col] = Cell::new(ch, fg, bg, cell_attr, 1);
+          row.set_cell(col, Cell::new(ch, sid, cell_attr));
+          head = Some(col);
           col += 1;
         }
       }
@@ -571,6 +676,7 @@ pub fn encode_diff_into(
     || base.is_none_or(|p| {
       p.cursor.fg != next.cursor.fg
         || p.cursor.bg != next.cursor.bg
+        || p.cursor.ul != next.cursor.ul
         || p.cursor.attr != next.cursor.attr
         || p.cursor_style != next.cursor_style
     })
@@ -605,7 +711,8 @@ pub fn encode_diff_into(
     hdr_flags |= HDR_OSC;
   }
 
-  let scroll_opt = if !full && let Some(prev) = base {
+  let same_tab = !full && base.is_some_and(|p| p.style_tab.is_prefix_of(&next.style_tab));
+  let scroll_opt = if same_tab && let Some(prev) = base {
     let next_buf = next.active_buf();
     let prev_buf = prev.active_buf();
     let changed_cnt = prev_buf
@@ -637,6 +744,7 @@ pub fn encode_diff_into(
   if (hdr_flags & HDR_CURSOR_STYLE) != 0 {
     w.u32_be(next.cursor.fg)?;
     w.u32_be(next.cursor.bg)?;
+    w.u32_be(next.cursor.ul)?;
     w.u16_be(next.cursor.attr)?;
     w.u8(next.cursor_style)?;
   }
@@ -677,13 +785,13 @@ pub fn encode_diff_into(
   }
 
   let next_buf = next.active_buf();
-  let rows_cnt_pos = w.reserve(2)?;
+  let row_cnt_pos = w.reserve(2)?;
   let mut patch_cnt = 0u16;
 
   if full {
     for (idx, row_rc) in next_buf.iter().enumerate() {
       if !row_rc.is_blank_cells() {
-        encode_row_streaming(idx as u16, None, row_rc, w)?;
+        encode_row_streaming(idx as u16, None, row_rc, &next.style_tab, same_tab, w)?;
         patch_cnt = patch_cnt.saturating_add(1);
       }
     }
@@ -693,18 +801,32 @@ pub fn encode_diff_into(
       for (idx, next_rc) in next_buf.iter().enumerate() {
         let (prev_opt, is_fresh_blank) = scrolled_prev_row(prev_buf, idx, hint);
         let unchanged = match prev_opt {
-          Some(pr) => rows_equal_rc(pr, next_rc),
+          Some(pr) => row_equal_with(pr, &prev.style_tab, next_rc, &next.style_tab, same_tab),
           None => is_fresh_blank && next_rc.is_blank_cells(),
         };
         if !unchanged {
-          encode_row_streaming(idx as u16, prev_opt.map(AsRef::as_ref), next_rc, w)?;
+          encode_row_streaming(
+            idx as u16,
+            prev_opt.map(AsRef::as_ref),
+            next_rc,
+            &next.style_tab,
+            same_tab,
+            w,
+          )?;
           patch_cnt = patch_cnt.saturating_add(1);
         }
       }
     } else {
       for (idx, (prev_rc, next_rc)) in prev_buf.iter().zip(next_buf.iter()).enumerate() {
-        if !rows_equal_rc(prev_rc, next_rc) {
-          encode_row_streaming(idx as u16, Some(prev_rc), next_rc, w)?;
+        if !row_equal_with(prev_rc, &prev.style_tab, next_rc, &next.style_tab, same_tab) {
+          encode_row_streaming(
+            idx as u16,
+            Some(prev_rc),
+            next_rc,
+            &next.style_tab,
+            same_tab,
+            w,
+          )?;
           patch_cnt = patch_cnt.saturating_add(1);
         }
       }
@@ -714,9 +836,9 @@ pub fn encode_diff_into(
   if patch_cnt > 0 {
     hdr_flags |= HDR_ROWS;
     w.fill_u16_be(hdr_pos, hdr_flags)?;
-    w.fill_u16_be(rows_cnt_pos, patch_cnt)?;
+    w.fill_u16_be(row_cnt_pos, patch_cnt)?;
   } else {
-    w.rewind(rows_cnt_pos);
+    w.rewind(row_cnt_pos);
   }
   Ok(())
 }
@@ -754,6 +876,7 @@ pub fn decode_apply_diff(screen: &mut Screen, r: &mut Reader<'_>) -> Result<()> 
   if (hdr_flags & HDR_CURSOR_STYLE) != 0 {
     screen.cursor.fg = r.u32_be()?;
     screen.cursor.bg = r.u32_be()?;
+    screen.cursor.ul = r.u32_be()?;
     screen.cursor.attr = r.u16_be()?;
     screen.cursor_style = r.u8()?.min(6);
   }
@@ -788,10 +911,34 @@ pub fn decode_apply_diff(screen: &mut Screen, r: &mut Reader<'_>) -> Result<()> 
   }
   if (hdr_flags & HDR_SCROLL) != 0 {
     let hint = ScrollHint::decode(r)?;
-    if hint.delta > 0 {
-      screen.scroll_up_range(hint.top, hint.bottom, hint.delta.unsigned_abs());
-    } else if hint.delta < 0 {
-      screen.scroll_down_range(hint.top, hint.bottom, hint.delta.unsigned_abs());
+    let max_row = rows - 1;
+    let top = hint.top.min(max_row);
+    let bottom = hint.bottom.min(max_row);
+    if top <= bottom && hint.delta != 0 {
+      let span = usize::from(bottom - top + 1);
+      let shift = usize::from(hint.delta.unsigned_abs()).min(span);
+      let rev = screen.next_gen();
+      // Match encoder `next_rc.is_blank_cells()` assumption regardless of active `cursor.bg`.
+      let buf = screen.active_buf_mut();
+      if hint.delta > 0 {
+        buf.scroll_up(
+          usize::from(top),
+          usize::from(bottom),
+          shift,
+          cols,
+          Cell::BLANK,
+          rev,
+        );
+      } else {
+        buf.scroll_down(
+          usize::from(top),
+          usize::from(bottom),
+          shift,
+          cols,
+          Cell::BLANK,
+          rev,
+        );
+      }
     }
   }
   if (hdr_flags & HDR_FULL) != 0 {
@@ -803,14 +950,14 @@ pub fn decode_apply_diff(screen: &mut Screen, r: &mut Reader<'_>) -> Result<()> 
     if patch_cnt > MAX_PATCH_ROW {
       return Err(Error::InvalidFrame);
     }
-    let rows_usize = usize::from(rows);
-    let cols_usize = usize::from(cols);
+    let row_cnt = usize::from(rows);
+    let col_cnt = usize::from(cols);
     let rev = screen.next_gen();
     let blank_rc = shared_blank_row(cols);
-    let buf = screen.active_buf_mut();
+    let (buf, table) = screen.buf_and_style();
     for _ in 0..patch_cnt {
       let row_idx = usize::try_from(r.varint()?).map_err(|_| Error::InvalidFrame)?;
-      if row_idx >= rows_usize {
+      if row_idx >= row_cnt {
         return Err(Error::InvalidFrame);
       }
       let rflags = r.u8()?;
@@ -824,27 +971,28 @@ pub fn decode_apply_diff(screen: &mut Screen, r: &mut Reader<'_>) -> Result<()> 
           Some(
             usize::try_from(r.varint()?)
               .map_err(|_| Error::InvalidFrame)?
-              .min(cols_usize),
+              .min(col_cnt),
           )
         } else {
           None
         };
         let span_cnt = usize::from(r.u16_be()?);
-        if span_cnt > cols_usize {
+        if span_cnt > col_cnt {
           return Err(Error::InvalidFrame);
         }
         let row = buf.row_mut(row_idx);
         if let Some(tail_start) = new_occ {
-          let prev_occ = usize::from(row.occ).min(cols_usize);
+          let prev_occ = usize::from(row.occ).min(col_cnt);
           if tail_start < prev_occ {
             row.cell_li[tail_start..prev_occ].fill(Cell::BLANK);
+            row.clear_gr_range(tail_start, prev_occ);
           }
         }
         for _ in 0..span_cnt {
           let start = usize::try_from(r.varint()?)
             .map_err(|_| Error::InvalidFrame)?
-            .min(cols_usize);
-          apply_span_runs(row, start, cols_usize, r)?;
+            .min(col_cnt);
+          apply_span_runs(row, start, col_cnt, table, r)?;
         }
         row.wrapped = wrapped;
         row.recompute_occ();
@@ -852,7 +1000,8 @@ pub fn decode_apply_diff(screen: &mut Screen, r: &mut Reader<'_>) -> Result<()> 
       } else {
         let row = buf.row_mut(row_idx);
         row.cell_li.fill(Cell::BLANK);
-        apply_span_runs(row, 0, cols_usize, r)?;
+        row.extra = None;
+        apply_span_runs(row, 0, col_cnt, table, r)?;
         row.wrapped = wrapped;
         row.recompute_occ();
         row.mark_dirty(rev);
@@ -879,57 +1028,25 @@ fn dec_len_u16(v: u16) -> usize {
 }
 
 #[inline]
-fn push_dec_u16(out: &mut Vec<u8>, mut v: u16) {
-  let mut tmp = [0u8; 5];
-  let mut idx = tmp.len();
-  loop {
-    idx -= 1;
-    tmp[idx] = b'0' + (v % 10) as u8;
-    v /= 10;
-    if v == 0 {
-      break;
-    }
-  }
-  out.extend_from_slice(&tmp[idx..]);
-}
-
-#[inline]
 fn push_dec_u8(out: &mut Vec<u8>, v: u8) {
-  if v >= 100 {
-    out.push(b'0' + v / 100);
-    out.push(b'0' + (v / 10) % 10);
-    out.push(b'0' + v % 10);
-  } else if v >= 10 {
-    out.push(b'0' + v / 10);
-    out.push(b'0' + v % 10);
-  } else {
-    out.push(b'0' + v);
-  }
+  push_u16_dec(out, u16::from(v));
 }
 
 #[inline]
-/// Forgets the believed cursor position when a pending wrap was left unconsumed.
-///
-/// The pending wrap makes the real cursor sit at the end of the previous row, so any relative
-/// move computed from the believed position would paint the wrong line; clearing the position
-/// forces the next move to be an absolute `CUP`.
-fn forget_wrap(cur_x: &mut i32, cur_y: &mut i32, wrap_ready_row: &mut Option<usize>) -> bool {
+fn forget_wrap(cur_x: &mut i32, cur_y: &mut i32, wrap_ready_row: &mut Option<usize>) {
   if wrap_ready_row.take().is_some() {
     *cur_x = -1;
     *cur_y = -1;
-    true
-  } else {
-    false
   }
 }
 
 #[inline]
 fn push_cup(out: &mut Vec<u8>, row_1based: u16, col_1based: u16) {
   out.extend_from_slice(b"\x1b[");
-  push_dec_u16(out, row_1based);
+  push_u16_dec(out, row_1based);
   if col_1based > 1 {
     out.push(b';');
-    push_dec_u16(out, col_1based);
+    push_u16_dec(out, col_1based);
   }
   out.push(b'H');
 }
@@ -978,7 +1095,7 @@ fn push_move_cursor(
           + 1;
         if cuf_len < cup_len {
           out.extend_from_slice(b"\x1b[");
-          push_dec_u16(out, dx);
+          push_u16_dec(out, dx);
           out.push(b'C');
           *cur_x = tx;
           return;
@@ -998,17 +1115,23 @@ fn push_move_cursor(
   *cur_x = tx;
 }
 
-fn append_sgr_params(
+#[derive(Clone, Copy, Default)]
+struct SgrClear {
+  attr: u16,
+  fg: bool,
+  bg: bool,
+  ul: bool,
+}
+
+fn append_sgr_param_li(
   out: &mut Vec<u8>,
-  eff: (u32, u32, u16),
-  next: (u32, u32, u16),
+  eff: (u32, u32, u32, u16),
+  next: (u32, u32, u32, u16),
   reset_all: bool,
-  clear_selective: u16,
-  clear_fg: bool,
-  clear_bg: bool,
+  clear: SgrClear,
 ) {
-  let (eff_fg, eff_bg, eff_attr) = eff;
-  let (fg, bg, new_attr) = next;
+  let (eff_fg, eff_bg, eff_ul_color, eff_attr) = eff;
+  let (fg, bg, ul_color, new_attr) = next;
   let mut first = true;
   let mut sep = |s: &mut Vec<u8>| {
     if first {
@@ -1022,9 +1145,7 @@ fn append_sgr_params(
     out.push(b'0');
   } else {
     let new_ul = attr::underline_style(new_attr);
-    if (clear_selective & (attr::BOLD | attr::DIM)) != 0
-      && (new_attr & (attr::BOLD | attr::DIM)) == 0
-    {
+    if (clear.attr & (attr::BOLD | attr::DIM)) != 0 && (new_attr & (attr::BOLD | attr::DIM)) == 0 {
       sep(out);
       out.extend_from_slice(b"22");
     }
@@ -1035,7 +1156,7 @@ fn append_sgr_params(
       (attr::HIDDEN, b"28".as_slice()),
       (attr::STRIKE, b"29".as_slice()),
     ] {
-      if (clear_selective & flag) != 0 {
+      if (clear.attr & flag) != 0 {
         sep(out);
         out.extend_from_slice(code);
       }
@@ -1044,17 +1165,21 @@ fn append_sgr_params(
     // zeroes them), so decide from `clear_selective`; relying on `eff_ul` left the whole
     // sequence empty and turned it into a plain `\x1b[m`, which resets the colors that the
     // following cells still assume are active.
-    if (clear_selective & (attr::UNDERLINE | attr::UL_STYLE_MASK)) != 0 && new_ul == 0 {
+    if (clear.attr & (attr::UNDERLINE | attr::UL_STYLE_MASK)) != 0 && new_ul == 0 {
       sep(out);
       out.extend_from_slice(b"24");
     }
-    if clear_fg {
+    if clear.fg {
       sep(out);
       out.extend_from_slice(b"39");
     }
-    if clear_bg {
+    if clear.bg {
       sep(out);
       out.extend_from_slice(b"49");
+    }
+    if clear.ul {
+      sep(out);
+      out.extend_from_slice(b"59");
     }
   }
 
@@ -1128,14 +1253,30 @@ fn append_sgr_params(
       push_dec_u8(out, b);
     }
   }
+  if ul_color != eff_ul_color && ul_color != 0 {
+    let c = Color(ul_color);
+    if let Some(idx) = c.as_indexed() {
+      sep(out);
+      out.extend_from_slice(b"58;5;");
+      push_dec_u8(out, idx);
+    } else if let Some((r, g, b)) = c.as_rgb() {
+      sep(out);
+      out.extend_from_slice(b"58;2;");
+      push_dec_u8(out, r);
+      out.push(b';');
+      push_dec_u8(out, g);
+      out.push(b';');
+      push_dec_u8(out, b);
+    }
+  }
 }
 
-fn push_sgr(out: &mut Vec<u8>, cur: (u32, u32, u16), next: (u32, u32, u16)) {
+fn push_sgr(out: &mut Vec<u8>, cur: (u32, u32, u32, u16), next: (u32, u32, u32, u16)) {
   if cur == next {
     return;
   }
-  let (cur_fg, cur_bg, cur_attr) = cur;
-  let (fg, bg, new_attr) = next;
+  let (cur_fg, cur_bg, cur_ul_color, cur_attr) = cur;
+  let (fg, bg, ul_color, new_attr) = next;
   let cur_ul = attr::underline_style(cur_attr);
   let new_ul = attr::underline_style(new_attr);
   let ul_bits = attr::UNDERLINE | attr::UL_STYLE_MASK;
@@ -1144,8 +1285,9 @@ fn push_sgr(out: &mut Vec<u8>, cur: (u32, u32, u16), next: (u32, u32, u16)) {
     | if ul_cleared { attr::UNDERLINE } else { 0 };
   let clear_fg = cur_fg != 0 && fg == 0;
   let clear_bg = cur_bg != 0 && bg == 0;
+  let clear_ul = cur_ul_color != 0 && ul_color == 0;
 
-  if fg == 0 && bg == 0 && new_attr == 0 {
+  if fg == 0 && bg == 0 && ul_color == 0 && new_attr == 0 {
     out.extend_from_slice(b"\x1b[0m");
     return;
   }
@@ -1155,28 +1297,40 @@ fn push_sgr(out: &mut Vec<u8>, cur: (u32, u32, u16), next: (u32, u32, u16)) {
   let kept_attr = (cur_attr & new_attr) & !if cur_ul != new_ul { ul_bits } else { 0 };
 
   out.extend_from_slice(b"\x1b[");
-  if must_reset || (!clear_fg && !clear_bg && clear_mask == 0) {
+  if must_reset || (!clear_fg && !clear_bg && !clear_ul && clear_mask == 0) {
     let eff = if must_reset {
-      (0, 0, 0)
+      (0, 0, 0, 0)
     } else {
-      (cur_fg, cur_bg, kept_attr)
+      (cur_fg, cur_bg, cur_ul_color, kept_attr)
     };
-    append_sgr_params(out, eff, next, must_reset, 0, false, false);
+    append_sgr_param_li(out, eff, next, must_reset, SgrClear::default());
     out.push(b'm');
     return;
   }
 
   let start = out.len();
-  append_sgr_params(out, (0, 0, 0), next, true, 0, false, false);
+  append_sgr_param_li(out, (0, 0, 0, 0), next, true, SgrClear::default());
   let full_len = out.len() - start;
 
   let eff_sel = (
     if clear_fg { 0 } else { cur_fg },
     if clear_bg { 0 } else { cur_bg },
+    if clear_ul { 0 } else { cur_ul_color },
     kept_attr,
   );
   let sel_start = out.len();
-  append_sgr_params(out, eff_sel, next, false, clear_mask, clear_fg, clear_bg);
+  append_sgr_param_li(
+    out,
+    eff_sel,
+    next,
+    false,
+    SgrClear {
+      attr: clear_mask,
+      fg: clear_fg,
+      bg: clear_bg,
+      ul: clear_ul,
+    },
+  );
   let sel_len = out.len() - sel_start;
 
   if sel_len < full_len && sel_len != 0 {
@@ -1224,8 +1378,9 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
     }
     None => true,
   };
+  let same_tab = !full_redraw && prev.is_some_and(|p| p.style_tab.is_prefix_of(&next.style_tab));
 
-  let mut cur_sgr = (0u32, 0u32, 0u16);
+  let mut cur_sgr = (0u32, 0u32, 0u32, 0u16);
   // The previous frame ended by parking the cursor on `prev.cursor`, so an incremental frame can
   // start from there instead of paying a CUP before the first changed cell (typing is a run of
   // one-cell frames right where the cursor already is).
@@ -1243,20 +1398,20 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
     out.extend_from_slice(b"\x1b[?25l\x1b[0m\x1b[H\x1b[2J");
     cur_x = 0;
     cur_y = 0;
-  } else if let Some(p) = prev {
+  } else if same_tab && let Some(p) = prev {
     let prev_buf = p.active_buf();
     if next_buf.len() >= 3
       && prev_buf
         .iter()
         .zip(next_buf.iter())
-        .filter(|(pr, nr)| !rows_equal_rc(pr, nr))
+        .filter(|(pr, nr)| !row_equal_rc(pr, nr))
         .take(2)
         .count()
         == 2
       && let Some(hint) = detect_scroll(prev_buf, next_buf)
     {
-      push_sgr(out, cur_sgr, (0, 0, 0));
-      cur_sgr = (0, 0, 0);
+      push_sgr(out, cur_sgr, (0, 0, 0, 0));
+      cur_sgr = (0, 0, 0, 0);
       let is_full = hint.top == 0 && hint.bottom == next.rows - 1;
       let shift = hint.delta.unsigned_abs();
       if is_full {
@@ -1268,16 +1423,16 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
           cur_x = 0;
         } else {
           out.extend_from_slice(b"\x1b[");
-          push_dec_u16(out, shift);
+          push_u16_dec(out, shift);
           out.push(b'T');
           cur_x = -1;
           cur_y = -1;
         }
       } else {
         out.extend_from_slice(b"\x1b[");
-        push_dec_u16(out, hint.top + 1);
+        push_u16_dec(out, hint.top + 1);
         out.push(b';');
-        push_dec_u16(out, hint.bottom + 1);
+        push_u16_dec(out, hint.bottom + 1);
         out.push(b'r');
         if hint.delta > 0 {
           push_cup(out, hint.bottom + 1, 1);
@@ -1309,8 +1464,9 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
       (prev.and_then(|p| p.active_buf().get_rc(r_idx)), false)
     };
 
-    if let Some(pr) = prev_row_opt
-      && rows_equal_rc(pr, next_rc)
+    if let Some(p) = prev
+      && let Some(pr) = prev_row_opt
+      && row_equal_with(pr, &p.style_tab, next_rc, &next.style_tab, same_tab)
     {
       // The real cursor is still parked at the end of the wrapped row, so the believed
       // position must be dropped before any later move is computed from it.
@@ -1350,20 +1506,23 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
           if any_prev_dirty {
             forget_wrap(&mut cur_x, &mut cur_y, &mut wrap_ready_row);
             push_move_cursor(out, &mut cur_x, &mut cur_y, r_idx as u16, c_idx as u16);
-            push_sgr(out, cur_sgr, (0, 0, 0));
-            cur_sgr = (0, 0, 0);
+            push_sgr(out, cur_sgr, (0, 0, 0, 0));
+            cur_sgr = (0, 0, 0, 0);
             out.extend_from_slice(b"\x1b[");
-            push_dec_u16(out, span as u16);
+            push_u16_dec(out, span as u16);
             out.push(b'X');
           }
           c_idx = blank_end;
           continue;
         }
       }
-      if let Some(pr) = prev_row_opt
-        && pr.cell_li.get(c_idx) == Some(&cell)
+      if let Some(p) = prev
+        && let Some(pr) = prev_row_opt
+        && let Some(&prev_cell) = pr.cell_li.get(c_idx)
+        && cell_equal_with(prev_cell, &p.style_tab, cell, &next.style_tab, same_tab)
+        && (!cell.has_grapheme() || pr.gr_at(c_idx as u16) == next_rc.gr_at(c_idx as u16))
       {
-        c_idx += if cell.width == 2 { 2 } else { 1 };
+        c_idx += if cell.width() == 2 { 2 } else { 1 };
         continue;
       }
 
@@ -1380,13 +1539,41 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
         push_move_cursor(out, &mut cur_x, &mut cur_y, r_idx as u16, c_idx as u16);
       }
 
-      let next_sgr = (cell.fg, cell.bg, cell.attr & !attr::WIDE_CONT);
+      let style = next.style_tab.get(cell.style_id);
+      let next_sgr = (
+        style.fg,
+        style.bg,
+        style.ul,
+        cell.attr & !(attr::WIDE_CONT | attr::WIDE | attr::HAS_GRAPHEME),
+      );
       push_sgr(out, cur_sgr, next_sgr);
       cur_sgr = next_sgr;
       let mut enc = [0u8; 4];
       out.extend_from_slice(cell.ch.encode_utf8(&mut enc).as_bytes());
-      let step = if cell.width == 2 { 2 } else { 1 };
-      c_idx += step;
+      if let Some(gr) = next_rc.gr_at(c_idx as u16) {
+        out.extend_from_slice(gr.as_bytes());
+      }
+      let step = if cell.width() == 2 { 2 } else { 1 };
+      // Long runs of one glyph (progress bars, box rules, padding) collapse into `REP`.
+      let mut repeat = 0usize;
+      if step == 1 && cell.ch != ' ' {
+        while c_idx + repeat + 1 < visible_end {
+          let k = c_idx + repeat + 1;
+          if next_rc.cell_li[k] == cell && next_rc.gr_at(k as u16).is_none() {
+            repeat += 1;
+          } else {
+            break;
+          }
+        }
+      }
+      if repeat >= 5 {
+        out.extend_from_slice(b"\x1b[");
+        push_u16_dec(out, repeat as u16);
+        out.push(b'b');
+        c_idx += step * (repeat + 1);
+      } else {
+        c_idx += step;
+      }
       if c_idx >= cols {
         if next_rc.wrapped && autowrap {
           wrap_ready_row = Some(r_idx);
@@ -1411,8 +1598,8 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
         r_idx as u16,
         visible_end as u16,
       );
-      push_sgr(out, cur_sgr, (0, 0, 0));
-      cur_sgr = (0, 0, 0);
+      push_sgr(out, cur_sgr, (0, 0, 0, 0));
+      cur_sgr = (0, 0, 0, 0);
       out.extend_from_slice(b"\x1b[K");
     }
   }
@@ -1429,35 +1616,16 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
   // Sync modes (app_cursor, app_keypad, bracketed paste, focus, mouse, kbd, cursor style).
   let prev_mode = prev.map_or(0, |p| p.mode);
   let prev_mouse = prev.map_or(0, |p| p.mouse_mode);
-  if full_redraw || (prev_mode & term_mode::APP_CURSOR) != (next.mode & term_mode::APP_CURSOR) {
-    out.extend_from_slice(if next.has_mode(term_mode::APP_CURSOR) {
-      b"\x1b[?1h"
-    } else {
-      b"\x1b[?1l"
-    });
-  }
-  if full_redraw || (prev_mode & term_mode::APP_KEYPAD) != (next.mode & term_mode::APP_KEYPAD) {
-    out.extend_from_slice(if next.has_mode(term_mode::APP_KEYPAD) {
-      b"\x1b="
-    } else {
-      b"\x1b>"
-    });
-  }
-  if full_redraw
-    || (prev_mode & term_mode::BRACKETED_PASTE) != (next.mode & term_mode::BRACKETED_PASTE)
-  {
-    out.extend_from_slice(if next.has_mode(term_mode::BRACKETED_PASTE) {
-      b"\x1b[?2004h"
-    } else {
-      b"\x1b[?2004l"
-    });
-  }
-  if full_redraw || (prev_mode & term_mode::FOCUS_EVENT) != (next.mode & term_mode::FOCUS_EVENT) {
-    out.extend_from_slice(if next.has_mode(term_mode::FOCUS_EVENT) {
-      b"\x1b[?1004h"
-    } else {
-      b"\x1b[?1004l"
-    });
+  const MODE_SYNC_LI: &[(u16, &[u8], &[u8])] = &[
+    (term_mode::APP_CURSOR, b"\x1b[?1h", b"\x1b[?1l"),
+    (term_mode::APP_KEYPAD, b"\x1b=", b"\x1b>"),
+    (term_mode::BRACKETED_PASTE, b"\x1b[?2004h", b"\x1b[?2004l"),
+    (term_mode::FOCUS_EVENT, b"\x1b[?1004h", b"\x1b[?1004l"),
+  ];
+  for &(flag, on_seq, off_seq) in MODE_SYNC_LI {
+    if full_redraw || (prev_mode & flag) != (next.mode & flag) {
+      out.extend_from_slice(if next.has_mode(flag) { on_seq } else { off_seq });
+    }
   }
   if full_redraw
     || prev_mouse != next.mouse_mode
@@ -1468,11 +1636,11 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
     } else {
       if prev_mouse != 0 && prev_mouse != next.mouse_mode {
         out.extend_from_slice(b"\x1b[?");
-        push_dec_u16(out, prev_mouse);
+        push_u16_dec(out, prev_mouse);
         out.push(b'l');
       }
       out.extend_from_slice(b"\x1b[?");
-      push_dec_u16(out, next.mouse_mode);
+      push_u16_dec(out, next.mouse_mode);
       out.push(b'h');
       out.extend_from_slice(if next.has_mode(term_mode::SGR_MOUSE) {
         b"\x1b[?1006h"
@@ -1485,7 +1653,7 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
   let next_kbd = next.kbd_flags();
   if prev_kbd != next_kbd || (full_redraw && next_kbd != 0) {
     out.extend_from_slice(b"\x1b[=");
-    push_dec_u16(out, next_kbd);
+    push_u16_dec(out, next_kbd);
     out.extend_from_slice(b";1u");
   }
   let prev_mok = prev.map_or(0, |p| p.modify_other_keys);
@@ -1519,7 +1687,7 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
       b"\x1b[?25l"
     });
   }
-  push_sgr(out, cur_sgr, (0, 0, 0));
+  push_sgr(out, cur_sgr, (0, 0, 0, 0));
 
   if out.len() == body_start {
     out.truncate(sync_start);

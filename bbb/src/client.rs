@@ -3,6 +3,7 @@ use std::thread;
 use std::{
   cell::RefCell,
   env,
+  future::pending,
   io::{self, Read, Write},
   mem,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -35,7 +36,7 @@ use qio::{
   Either, JoinHandle, Runtime,
   chan::{AsyncRx, MAsyncTx, mpsc},
   select, spawn_local,
-  time::timeout,
+  time::{sleep, timeout},
 };
 #[cfg(unix)]
 use qio::{
@@ -62,7 +63,10 @@ use crate::{
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 const BANNER_AFTER: Duration = Duration::from_secs(2);
-const ROAM_FIRST_WAIT: Duration = Duration::from_secs(2);
+/// Silence that starts background roaming; the UI banner keeps its own 2 s delay.
+const ROAM_SILENCE_TRIGGER: Duration = Duration::from_millis(600);
+/// Head start for UDP before the TCP simultaneous-open race joins in.
+const ROAM_TCP_RACE_DELAY: Duration = Duration::from_millis(250);
 const RECONNECT_BACKOFF_SEC_LI: &[u64] = &[2, 3, 5, 8, 10];
 const STDIN_READ_BUF: usize = 8192;
 const ACK_DELAY: Duration = Duration::from_millis(25);
@@ -682,6 +686,11 @@ impl RoamTracker {
   }
 
   fn status_banner(&mut self, silence: Duration, now: Instant) -> Option<StatusBanner> {
+    // Arm recovery as soon as the link is convincingly silent, independently of
+    // the friendlier 2 s UI banner. A dead network no longer waits 4 s.
+    if self.next_retry_at.is_none() && silence >= ROAM_SILENCE_TRIGGER {
+      self.next_retry_at = Some(now);
+    }
     if self.give_up {
       return Some(StatusBanner {
         text: RECONNECT_LOST_TEXT.to_owned(),
@@ -689,9 +698,6 @@ impl RoamTracker {
     }
     if silence < BANNER_AFTER {
       return None;
-    }
-    if self.next_retry_at.is_none() {
-      self.next_retry_at = Some(now + ROAM_FIRST_WAIT);
     }
     Some(StatusBanner {
       text: reconnect_banner_text(
@@ -799,18 +805,33 @@ async fn recover_with_candidate(
     let c = cand.borrow();
     (c.srv_udp_li.clone(), c.tcp_sa_li.clone())
   };
-  if !srv_udp_li.is_empty() {
-    let punched = roam_obfs_udp(&srv_udp_li, key, ROAM_UDP_PUNCH_TIMEOUT).await;
-    if !punched.is_empty() && !adder.add_punched_path_li(punched).is_empty() {
-      return true;
+  // UDP starts immediately; TCP joins after a short head start (Happy Eyeballs
+  // style) instead of waiting for the whole 2.5 s punch budget to expire.
+  let udp_fut = roam_obfs_udp(&srv_udp_li, key, ROAM_UDP_PUNCH_TIMEOUT);
+  let tcp_fut = async {
+    if tcp_sa_li.is_empty() {
+      return pending::<Option<_>>().await;
     }
+    sleep(ROAM_TCP_RACE_DELAY).await;
+    dial_mux_tcp_any(&tcp_sa_li, key, ROAM_TCP_DIAL_TIMEOUT)
+      .await
+      .ok()
+  };
+  match select(udp_fut, tcp_fut).await {
+    Either::Left(punched) => {
+      if !punched.is_empty() && !adder.add_punched_path_li(punched).is_empty() {
+        return true;
+      }
+      if !tcp_sa_li.is_empty()
+        && let Ok(tcp_path) = dial_mux_tcp_any(&tcp_sa_li, key, ROAM_TCP_DIAL_TIMEOUT).await
+      {
+        return adder.add_punched_path(tcp_path).is_ok();
+      }
+      false
+    }
+    Either::Right(Some(tcp_path)) => adder.add_punched_path(tcp_path).is_ok(),
+    Either::Right(None) => false,
   }
-  if !tcp_sa_li.is_empty()
-    && let Ok(tcp_path) = dial_mux_tcp_any(&tcp_sa_li, key, ROAM_TCP_DIAL_TIMEOUT).await
-  {
-    return adder.add_punched_path(tcp_path).is_ok();
-  }
-  false
 }
 
 /// Transport, diagnostics and roaming handles shared by every session loop.
@@ -1041,35 +1062,36 @@ async fn run_pty_client(
       || now.saturating_duration_since(last_hb) >= HEARTBEAT_INTERVAL
       || ssp.needs_resend(now, Duration::from_millis(120))
     {
-      last_hb = now;
-      ack_pending_since = None;
-      unacked_frame_cnt = 0;
-      if let Some(pkt) = ssp.build_user_msg(true, now) {
-        let _ = conn.try_send_datagram(pkt);
-      }
+      flush_user_msg(
+        &conn,
+        &mut ssp,
+        true,
+        now,
+        &mut last_hb,
+        &mut ack_pending_since,
+        &mut unacked_frame_cnt,
+      );
     }
 
     let silence = now.saturating_duration_since(conn.last_recv_at());
     let mut banner = roam.status_banner(silence, now);
     if roam.due(now) {
-      let attempt = roam.attempt_cnt + 1;
       roam.start_recovery(conn.path_adder(), roam_done_tx.clone());
-      let reconnect_banner = StatusBanner {
-        text: reconnect_banner_text(silence, attempt, roam.next_retry_at, true, now),
-      };
-      if last_banner_text.as_deref() != Some(reconnect_banner.text.as_str()) {
-        last_banner_text = Some(reconnect_banner.text.clone());
+      banner = roam.status_banner(silence, now);
+      if let Some(ref b) = banner {
+        if last_banner_text.as_deref() != Some(b.text.as_str()) {
+          last_banner_text = Some(b.text.clone());
+        }
+        render_to_stdout(
+          &mut stdout,
+          &mut prev_view,
+          &mut has_prev_view,
+          &mut ansi_buf,
+          ssp.screen(),
+          &pred,
+          Some(b),
+        );
       }
-      render_to_stdout(
-        &mut stdout,
-        &mut prev_view,
-        &mut has_prev_view,
-        &mut ansi_buf,
-        ssp.screen(),
-        &pred,
-        Some(&reconnect_banner),
-      );
-      banner = Some(reconnect_banner);
     }
 
     let wait_dur = ack_pending_since.map_or(Duration::from_millis(250), |since| {
@@ -1092,13 +1114,16 @@ async fn run_pty_client(
             if ack_pending_since.is_none() {
               ack_pending_since = Some(now);
             }
-            if (unacked_frame_cnt >= ACK_COALESCE_FRAMES || update.exit_code.is_some())
-              && let Some(ack_pkt) = ssp.build_user_msg(true, now)
-            {
-              last_hb = now;
-              ack_pending_since = None;
-              unacked_frame_cnt = 0;
-              let _ = conn.try_send_datagram(ack_pkt);
+            if unacked_frame_cnt >= ACK_COALESCE_FRAMES || update.exit_code.is_some() {
+              flush_user_msg(
+                &conn,
+                &mut ssp,
+                true,
+                now,
+                &mut last_hb,
+                &mut ack_pending_since,
+                &mut unacked_frame_cnt,
+              );
             }
             pred.cull(ssp.screen(), update.echo_ack, now);
             last_banner_text = None;
@@ -1129,7 +1154,22 @@ async fn run_pty_client(
         }
         Either::Left(Either::Left(None)) => break,
         Either::Left(Either::Right(Ok(outcome))) => {
-          roam.on_attempt_finished(Instant::now(), outcome);
+          let now = Instant::now();
+          roam.on_attempt_finished(now, outcome);
+          // A finished attempt may have installed a fresh path. Send one SSP
+          // heartbeat so the peer sees the new lane immediately instead of
+          // waiting up to a full 3 s heartbeat interval.
+          if outcome == ROAM_DONE_FINISHED {
+            flush_user_msg(
+              &conn,
+              &mut ssp,
+              true,
+              now,
+              &mut last_hb,
+              &mut ack_pending_since,
+              &mut unacked_frame_cnt,
+            );
+          }
         }
         Either::Left(Either::Right(Err(_))) => {}
         Either::Right(Either::Left(Ok(Some(raw_bytes)))) => {
@@ -1162,12 +1202,15 @@ async fn run_pty_client(
             let now = Instant::now();
             let seq = ssp.queue_key(&emit_li);
             pred.on_user_bytes(&emit_li, ssp.screen(), seq, now);
-            if let Some(pkt) = ssp.build_user_msg(false, now) {
-              last_hb = now;
-              ack_pending_since = None;
-              unacked_frame_cnt = 0;
-              let _ = conn.try_send_datagram(pkt);
-            }
+            flush_user_msg(
+              &conn,
+              &mut ssp,
+              false,
+              now,
+              &mut last_hb,
+              &mut ack_pending_since,
+              &mut unacked_frame_cnt,
+            );
             last_banner_text = banner.as_ref().map(|b| b.text.clone());
             render_to_stdout(
               &mut stdout,
@@ -1184,15 +1227,17 @@ async fn run_pty_client(
         Either::Right(Either::Right(Ok(ClientSignal::Resize(c, r)))) => {
           let now = Instant::now();
           let _ = ssp.queue_resize(c, r);
-          // Frames still in flight carry the old size; the next one must repaint from scratch
-          // instead of diffing against a screen of the previous geometry.
-          has_prev_view = false;
-          if let Some(pkt) = ssp.build_user_msg(false, now) {
-            last_hb = now;
-            ack_pending_since = None;
-            unacked_frame_cnt = 0;
-            let _ = conn.try_send_datagram(pkt);
-          }
+          // `render_ansi` already emits a full screen redraw when `prev_view` dimensions differ,
+          // so keeping `has_prev_view` avoids replaying already-delivered `osc_li` entries.
+          flush_user_msg(
+            &conn,
+            &mut ssp,
+            false,
+            now,
+            &mut last_hb,
+            &mut ack_pending_since,
+            &mut unacked_frame_cnt,
+          );
         }
         Either::Right(Either::Right(Ok(ClientSignal::Redraw))) => {
           if raw_guard.is_some() {
@@ -1205,12 +1250,15 @@ async fn run_pty_client(
           if info.col > 0 && info.row > 0 {
             let now = Instant::now();
             let _ = ssp.queue_resize(info.col, info.row);
-            if let Some(pkt) = ssp.build_user_msg(false, now) {
-              last_hb = now;
-              ack_pending_since = None;
-              unacked_frame_cnt = 0;
-              let _ = conn.try_send_datagram(pkt);
-            }
+            flush_user_msg(
+              &conn,
+              &mut ssp,
+              false,
+              now,
+              &mut last_hb,
+              &mut ack_pending_since,
+              &mut unacked_frame_cnt,
+            );
           }
           has_prev_view = false;
           render_to_stdout(
@@ -1279,18 +1327,39 @@ async fn run_pty_client(
   Ok(exit_code)
 }
 
+fn flush_user_msg(
+  conn: &QioMpConn<ObfsLink<QioLink, SlabPage>>,
+  ssp: &mut SspClient,
+  heartbeat: bool,
+  now: Instant,
+  last_hb: &mut Instant,
+  ack_pending_since: &mut Option<Instant>,
+  unacked_frame_cnt: &mut u32,
+) {
+  if let Some(pkt) = ssp.build_user_msg(heartbeat, now) {
+    *last_hb = now;
+    *ack_pending_since = None;
+    *unacked_frame_cnt = 0;
+    let _ = conn.try_send_datagram(pkt);
+  }
+}
+
 fn print_primary_screen_lines(stdout: &mut io::Stdout, screen: &Screen) {
   let line_li: Vec<String> = screen
     .active_row_iter()
     .map(|row| {
-      row
-        .cell_li
-        .iter()
-        .filter(|c| !c.is_wide_cont())
-        .map(|c| c.ch)
-        .collect::<String>()
-        .trim_end()
-        .to_string()
+      let mut line = String::new();
+      for (col_idx, cell) in row.cell_li.iter().enumerate() {
+        if cell.is_wide_cont() {
+          continue;
+        }
+        line.push(cell.ch);
+        if let Some(gr) = row.gr_at(col_idx as u16) {
+          line.push_str(gr);
+        }
+      }
+      line.truncate(line.trim_end().len());
+      line
     })
     .collect();
   if let Some(last_idx) = line_li.iter().rposition(|s| !s.is_empty()) {

@@ -6,12 +6,14 @@ pub(crate) mod tx_sched;
 
 use std::{
   cell::Cell,
+  fs::remove_file,
   path::{Path as FsPath, PathBuf},
   rc::Rc,
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
+pub(crate) use ctx::FinalizeReq;
 pub use ctx::TransferCtx;
 use getrandom::fill as rand_fill;
 use ihash::HashSet;
@@ -30,7 +32,7 @@ use crate::{
   space::BaselineMap,
 };
 
-pub(crate) const MAX_RX_PIPELINE: usize = 32;
+pub(crate) const MAX_RX_PIPELINE: usize = 16;
 pub(crate) const MAX_EAGER_PUSH_BYTES: usize = 24 * 1024 * 1024;
 pub(crate) const MAX_ACTIVE_LARGE_FILES: usize = 16;
 
@@ -167,6 +169,7 @@ pub(crate) struct PendingSig {
 /// Inbound `ChunkSig` wire parameters passed to [`TransferCtx::complete_pending_sig`].
 pub(crate) struct InboundChunkSig {
   pub file_id: u32,
+  pub root_digest: PayloadDigest,
   pub chunk_avg_len: u32,
   pub comp_type: u8,
   pub payload: Bytes,
@@ -182,10 +185,43 @@ pub struct ActiveFileDownload {
   pub entry: Entry,
   pub chunk_avg_len: u32,
   pub(crate) chunks: DownloadChunks,
+  /// True when every byte was fetched (no local reuse) and each chunk digest
+  /// was checked against the authenticated `ChunkSig` list, so the assembled
+  /// file already implies the manifest root and the post-write BLAKE3 re-read
+  /// can be skipped.
+  pub(crate) root_trusted: bool,
   pub mtime_ns: u64,
   pub last_rx_at: Instant,
   pub last_retry_at: Option<Instant>,
   pub retry_cnt: u8,
+  /// Removes the staging part if the download is dropped before finalization.
+  pub _part_guard: PartGuard,
+}
+
+/// Best-effort cleanup for an abandoned `.msync.part.*` staging file.
+#[derive(Debug)]
+pub struct PartGuard {
+  path: PathBuf,
+}
+
+impl PartGuard {
+  #[must_use]
+  pub fn new(path: PathBuf) -> Self {
+    Self { path }
+  }
+
+  /// Disarms cleanup after the staging file was renamed onto its target.
+  pub fn disarm(&mut self) {
+    self.path = PathBuf::new();
+  }
+}
+
+impl Drop for PartGuard {
+  fn drop(&mut self) {
+    if !self.path.as_os_str().is_empty() {
+      let _ = remove_file(&self.path);
+    }
+  }
 }
 
 /// Early large-file data chunk buffered before its download state opens.
@@ -202,12 +238,24 @@ pub struct EarlyDataFrame {
 pub async fn load_local_state(root: &FsPath) -> Result<(ChunkCache, BaselineMap)> {
   let cache_path = ChunkCache::cache_path(root);
   let cache = match async_read_optional(&cache_path).await? {
-    Some(raw) => ChunkCache::from_bytes(&raw).unwrap_or_default(),
+    Some(raw) => ChunkCache::from_bytes(&raw).unwrap_or_else(|err| {
+      log::warn!(
+        "discarding unreadable chunk cache {}: {err}",
+        cache_path.display()
+      );
+      ChunkCache::new()
+    }),
     None => ChunkCache::new(),
   };
   let base_path = BaselineMap::file_path(root);
   let baseline = match async_read_optional(&base_path).await? {
-    Some(raw) => BaselineMap::from_bytes(&raw).unwrap_or_default(),
+    Some(raw) => BaselineMap::from_bytes(&raw).unwrap_or_else(|err| {
+      log::warn!(
+        "discarding unreadable baseline map {}: {err}",
+        base_path.display()
+      );
+      BaselineMap::new()
+    }),
     None => BaselineMap::new(),
   };
   Ok((cache, baseline))

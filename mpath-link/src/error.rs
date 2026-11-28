@@ -22,6 +22,8 @@ pub enum Error {
   MsgTooLarge { max: usize, got: usize },
   #[error("invalid link configuration")]
   Config,
+  #[error("packet nonce space exhausted; rekey or rotate the path")]
+  NonceExhausted,
 }
 
 impl Error {

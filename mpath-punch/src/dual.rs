@@ -5,6 +5,7 @@ use mpath_link::LinkAddr;
 use crate::{
   PunchMethod, PunchProfile, PunchSignal,
   error::{Error, Result},
+  port::PortSet,
   push_unique_addr, select_punch_method,
   sym::{PortSpray, predict_easy_sym_port},
 };
@@ -181,13 +182,21 @@ pub fn build_family_dst_li(
         .or_else(|| remote.candidate_li.iter().find(|c| c.addr.port_hint != 0))
         .map(|c| c.addr);
       if let Some(tpl) = template {
+        let mut seen = PortSet::new();
+        for addr in &dst_li {
+          if addr.kind == tpl.kind && addr.ip == tpl.ip {
+            seen.insert(addr.port_hint);
+          }
+        }
         let base = i32::from(tpl.port_hint);
         for delta in 1..=50i32 {
           for signed in [base + delta, base - delta] {
             if (1024..=i32::from(u16::MAX)).contains(&signed) {
               let mut p = tpl;
               p.port_hint = signed as u16;
-              push_unique_addr(&mut dst_li, p);
+              if seen.insert(p.port_hint) {
+                dst_li.push(p);
+              }
             }
           }
         }
@@ -195,7 +204,9 @@ pub fn build_family_dst_li(
         for _ in 0..spray_cnt {
           let mut p = tpl;
           p.port_hint = spray.next_port();
-          push_unique_addr(&mut dst_li, p);
+          if seen.insert(p.port_hint) {
+            dst_li.push(p);
+          }
         }
       }
       (dst_li, spray_cnt.max(1))

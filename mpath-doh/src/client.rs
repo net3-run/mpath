@@ -23,12 +23,12 @@ use qio::{
   time::timeout,
   try_current_driver,
 };
-use webpki_root_certs::TLS_SERVER_ROOT_CERTS;
 
 use crate::{
   bootstrap::{DEFAULT_PROVIDER_LI, DohProviderSpec, DohScheme},
   error::{DohError, Result},
   filter::filter_addr_li,
+  tls::install_webpki_root_li,
 };
 
 const CONTENT_TYPE_DNS: &str = "application/dns-message";
@@ -246,9 +246,7 @@ impl DohCore {
       .with_alpn(AlpnPolicy::Auto)
       .with_resolver(resolver);
     if spec.scheme == DohScheme::Https {
-      for cert in TLS_SERVER_ROOT_CERTS {
-        builder = builder.with_root_cert(cert.as_ref().to_vec());
-      }
+      builder = install_webpki_root_li(builder);
     }
     let client = builder.build()?;
     client_li[idx] = Some(client.clone());

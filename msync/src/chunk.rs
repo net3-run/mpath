@@ -1,19 +1,11 @@
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
 use std::{
-  borrow::Cow,
-  fs::File,
-  io::{ErrorKind, Read, Seek, SeekFrom},
+  fs::{self, File},
+  io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom},
   path::{Path as FsPath, PathBuf},
   rc::Rc,
-  thread::{available_parallelism, scope},
 };
 
-use blake3::{
-  Hasher,
-  hazmat::{ChainingValue, HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root},
-};
-use fastcdc::v2020::{FastCDC, Normalization, get_gear_with_seed, select_masks};
+use blake3::Hasher;
 use ihash::{HashMap, HashMapExt, hash128};
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, varint,
@@ -21,6 +13,7 @@ use mpath_codec::{
 
 use crate::{
   Error, Result,
+  gear::{GEAR, GEAR_LS, select_masks},
   ignore::STATE_DIR,
   model::{PayloadDigest, decode_vec, encode_vec, payload_root},
 };
@@ -36,11 +29,6 @@ pub const SMALL_FILE_MAX: usize = 32 * 1024;
 
 /// Sliding scan window reused across large-file CDC passes (2 MiB).
 const CDC_WINDOW: usize = 2 * 1024 * 1024;
-const PARALLEL_HASH_MIN: u64 = 16 * 1024 * 1024;
-const BLAKE3_STRIPE_LEN: usize = 4 * 1024 * 1024;
-const BLAKE3_READ_BUF: usize = 256 * 1024;
-const PARALLEL_HASH_WORKER_MAX: usize = 4;
-
 const CACHE_MAGIC: [u8; 4] = *b"MPSC";
 const CACHE_VERSION: u8 = 3;
 const CACHE_FILE_NAME: &str = "chunk_cache.bin";
@@ -287,14 +275,19 @@ pub fn chunk_bytes_with_avg(data: &[u8], avg_len: usize) -> (PayloadDigest, Vec<
     return (root, Vec::new());
   }
   let (min_len, avg_len, max_len) = chunk_spec_from_avg(avg_len);
-  let chunker = FastCDC::new(data, min_len, avg_len, max_len);
+  let mut cutter = StreamingCutter::new(min_len, avg_len, max_len);
   let mut chunk_li = Vec::with_capacity(data.len().div_ceil(avg_len));
-  for cut in chunker {
-    let slice = &data[cut.offset..cut.offset + cut.length];
+  let mut offset = 0usize;
+  while offset < data.len() {
+    let Some(cut_len) = cutter.next_cut(&data[offset..], true) else {
+      break;
+    };
+    let slice = &data[offset..offset + cut_len];
     chunk_li.push(ChunkMeta {
-      len: cut.length as u32,
+      len: cut_len as u32,
       digest: chunk_digest(slice),
     });
+    offset += cut_len;
   }
   (root, chunk_li)
 }
@@ -309,25 +302,13 @@ struct StreamingCutter {
   mask_l: u64,
   mask_s_ls: u64,
   mask_l_ls: u64,
-  gear: &'static [u64; 256],
-  gear_ls: &'static [u64; 256],
   scanned_len: usize,
   hash: u64,
 }
 
-fn static_gear_pair() -> (&'static [u64; 256], &'static [u64; 256]) {
-  let (Cow::Borrowed(gear), Cow::Borrowed(gear_ls)) = get_gear_with_seed(0) else {
-    unreachable!("seed=0 always returns borrowed static tables");
-  };
-  let gear_arr: &'static [u64; 256] = gear.try_into().expect("GEAR table has 256 entries");
-  let gear_ls_arr: &'static [u64; 256] = gear_ls.try_into().expect("GEAR_LS table has 256 entries");
-  (gear_arr, gear_ls_arr)
-}
-
 impl StreamingCutter {
   fn new(min_size: usize, avg_size: usize, max_size: usize) -> Self {
-    let (mask_s, mask_l) = select_masks(avg_size, Normalization::Level1);
-    let (gear, gear_ls) = static_gear_pair();
+    let (mask_s, mask_l) = select_masks(avg_size);
     Self {
       min_size,
       avg_size,
@@ -336,8 +317,6 @@ impl StreamingCutter {
       mask_l,
       mask_s_ls: mask_s << 1,
       mask_l_ls: mask_l << 1,
-      gear,
-      gear_ls,
       scanned_len: 0,
       hash: 0,
     }
@@ -372,12 +351,14 @@ impl StreamingCutter {
 
     let limit1 = limit_total.min(self.avg_size) & !1;
     while pos < limit1 {
-      hash = (hash << 2).wrapping_add(self.gear_ls[usize::from(buf[pos])]);
+      // SAFETY: `pos + 1 < limit1 <= avail`, so both probes are in bounds.
+      let (b0, b1) = unsafe { (*buf.get_unchecked(pos), *buf.get_unchecked(pos + 1)) };
+      hash = (hash << 2).wrapping_add(GEAR_LS[usize::from(b0)]);
       if (hash & self.mask_s_ls) == 0 {
         self.reset();
         return Some(pos);
       }
-      hash = hash.wrapping_add(self.gear[usize::from(buf[pos + 1])]);
+      hash = hash.wrapping_add(GEAR[usize::from(b1)]);
       if (hash & self.mask_s) == 0 {
         self.reset();
         return Some(pos + 1);
@@ -387,12 +368,14 @@ impl StreamingCutter {
 
     let limit2 = limit_total & !1;
     while pos < limit2 {
-      hash = (hash << 2).wrapping_add(self.gear_ls[usize::from(buf[pos])]);
+      // SAFETY: same bound as above with the relaxed masks.
+      let (b0, b1) = unsafe { (*buf.get_unchecked(pos), *buf.get_unchecked(pos + 1)) };
+      hash = (hash << 2).wrapping_add(GEAR_LS[usize::from(b0)]);
       if (hash & self.mask_l_ls) == 0 {
         self.reset();
         return Some(pos);
       }
-      hash = hash.wrapping_add(self.gear[usize::from(buf[pos + 1])]);
+      hash = hash.wrapping_add(GEAR[usize::from(b1)]);
       if (hash & self.mask_l) == 0 {
         self.reset();
         return Some(pos + 1);
@@ -414,192 +397,25 @@ impl StreamingCutter {
   }
 }
 
-fn merge_stripe_cv(cv_li: &[ChainingValue]) -> ChainingValue {
-  if cv_li.len() == 1 {
-    return cv_li[0];
-  }
-  let left_cnt = cv_li.len().div_ceil(2).next_power_of_two();
-  let left = merge_stripe_cv(&cv_li[..left_cnt]);
-  let right = merge_stripe_cv(&cv_li[left_cnt..]);
-  merge_subtrees_non_root(&left, &right, Mode::Hash)
-}
-
-fn merge_stripe_root(cv_li: &[ChainingValue]) -> PayloadDigest {
-  debug_assert!(cv_li.len() >= 2);
-  let left_cnt = cv_li.len().div_ceil(2).next_power_of_two();
-  let left = merge_stripe_cv(&cv_li[..left_cnt]);
-  let right = merge_stripe_cv(&cv_li[left_cnt..]);
-  PayloadDigest::from(*merge_subtrees_root(&left, &right, Mode::Hash).as_bytes())
-}
-
-#[cfg(unix)]
-fn read_exact_at_file(file: &File, mut offset: u64, mut dst: &mut [u8]) -> Result<()> {
-  while !dst.is_empty() {
-    match file.read_at(dst, offset) {
-      Ok(0) => return Err(Error::UnexpectedEof),
-      Ok(n) => {
-        offset += n as u64;
-        dst = &mut dst[n..];
-      }
-      Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-      Err(err) => return Err(err.into()),
-    }
-  }
-  Ok(())
-}
-
-fn hash_stripe_range_unix(
-  file: &File,
-  file_len: u64,
-  start_stripe: usize,
-  end_stripe: usize,
-  buf: &mut [u8],
-) -> Result<Vec<ChainingValue>> {
-  #[cfg(unix)]
-  {
-    let mut out = Vec::with_capacity(end_stripe.saturating_sub(start_stripe));
-    for stripe_idx in start_stripe..end_stripe {
-      let stripe_off = (stripe_idx as u64) * (BLAKE3_STRIPE_LEN as u64);
-      let stripe_end = stripe_off
-        .saturating_add(BLAKE3_STRIPE_LEN as u64)
-        .min(file_len);
-      let mut hasher = Hasher::new();
-      hasher.set_input_offset(stripe_off);
-      let mut pos = stripe_off;
-      while pos < stripe_end {
-        let take = usize::try_from(stripe_end - pos)
-          .unwrap_or(buf.len())
-          .min(buf.len());
-        read_exact_at_file(file, pos, &mut buf[..take])?;
-        hasher.update(&buf[..take]);
-        pos += take as u64;
-      }
-      out.push(hasher.finalize_non_root());
-    }
-    Ok(out)
-  }
-  #[cfg(not(unix))]
-  {
-    let _ = (file, file_len, start_stripe, end_stripe, buf);
-    Err(Error::Protocol)
-  }
-}
-
-fn hash_stripe_range_seek(
-  path: &FsPath,
-  file_len: u64,
-  start_stripe: usize,
-  end_stripe: usize,
-  buf: &mut [u8],
-) -> Result<Vec<ChainingValue>> {
-  let mut file = File::open(path)?;
-  let start_off = (start_stripe as u64) * (BLAKE3_STRIPE_LEN as u64);
-  file.seek(SeekFrom::Start(start_off))?;
-  let mut out = Vec::with_capacity(end_stripe.saturating_sub(start_stripe));
-  for stripe_idx in start_stripe..end_stripe {
-    let stripe_off = (stripe_idx as u64) * (BLAKE3_STRIPE_LEN as u64);
-    let stripe_end = stripe_off
-      .saturating_add(BLAKE3_STRIPE_LEN as u64)
-      .min(file_len);
-    let mut hasher = Hasher::new();
-    hasher.set_input_offset(stripe_off);
-    let mut pos = stripe_off;
-    while pos < stripe_end {
-      let take = usize::try_from(stripe_end - pos)
-        .unwrap_or(buf.len())
-        .min(buf.len());
-      let mut done = 0usize;
-      while done < take {
-        match Read::read(&mut file, &mut buf[done..take]) {
-          Ok(0) => return Err(Error::UnexpectedEof),
-          Ok(n) => done += n,
-          Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-          Err(err) => return Err(err.into()),
-        }
-      }
-      hasher.update(&buf[..take]);
-      pos += take as u64;
-    }
-    out.push(hasher.finalize_non_root());
-  }
-  Ok(out)
-}
-
-fn hash_file_blake3_parallel(path: &FsPath, file: &File, file_len: u64) -> Result<PayloadDigest> {
-  let stripe_cnt =
-    usize::try_from(file_len.div_ceil(BLAKE3_STRIPE_LEN as u64)).map_err(|_| Error::Protocol)?;
-  let workers = available_parallelism()
-    .map(usize::from)
-    .unwrap_or(1)
-    .min(PARALLEL_HASH_WORKER_MAX)
-    .min(stripe_cnt);
-  if workers <= 1 || stripe_cnt <= 1 {
-    return hash_file_blake3_serial(file, file_len);
-  }
-  let use_unix = cfg!(unix);
-  let res: Result<Vec<ChainingValue>> = scope(|s| {
-    let mut handle_li = Vec::with_capacity(workers);
-    for worker_idx in 0..workers {
-      let start = (worker_idx * stripe_cnt) / workers;
-      let end = ((worker_idx + 1) * stripe_cnt) / workers;
-      handle_li.push(s.spawn(move || {
-        let mut buf = vec![0u8; BLAKE3_READ_BUF];
-        if use_unix {
-          hash_stripe_range_unix(file, file_len, start, end, &mut buf)
-        } else {
-          hash_stripe_range_seek(path, file_len, start, end, &mut buf)
-        }
-      }));
-    }
-    let mut all_cv = Vec::with_capacity(stripe_cnt);
-    for handle in handle_li {
-      let part = handle.join().map_err(|_| Error::ChannelClosed)??;
-      all_cv.extend(part);
-    }
-    Ok(all_cv)
-  });
-  let all_cv = res?;
-  if all_cv.len() == 1 {
-    Ok(hash_file_blake3_serial(file, file_len)?)
-  } else {
-    Ok(merge_stripe_root(&all_cv))
-  }
-}
-
-fn hash_file_blake3_serial(mut file: &File, expected_len: u64) -> Result<PayloadDigest> {
-  file.seek(SeekFrom::Start(0))?;
-  let mut hasher = Hasher::new();
-  let mut buf = vec![0u8; BLAKE3_READ_BUF];
-  let mut seen = 0u64;
-  loop {
-    let n = match Read::read(&mut file, &mut buf) {
-      Ok(0) => break,
-      Ok(n) => n,
-      Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-      Err(err) => return Err(err.into()),
-    };
-    seen = seen.saturating_add(n as u64);
-    hasher.update(&buf[..n]);
-  }
-  if expected_len > 0 && seen != expected_len {
+fn hash_file_blake3_path(path: &FsPath, expected_len: u64) -> Result<PayloadDigest> {
+  let len = fs::metadata(path)?.len();
+  if expected_len > 0 && len != expected_len {
     return Err(Error::UnexpectedEof);
   }
+  let mut hasher = Hasher::new();
+  hasher
+    .update_mmap_rayon(path)
+    .map_err(|err| IoError::new(err.kind(), err))?;
   Ok(PayloadDigest::from(*hasher.finalize().as_bytes()))
 }
 
-/// Computes the exact BLAKE3 digest of a file on disk using striped parallel
-/// `blake3::hazmat` hashing for large files (`>= 16 MiB`).
+/// Computes the exact BLAKE3 digest of a file on disk in one streaming pass.
 pub fn hash_file_blake3(path: &FsPath) -> Result<PayloadDigest> {
-  let file = File::open(path)?;
-  let len = file.metadata()?.len();
+  let len = fs::metadata(path)?.len();
   if len == 0 {
     return Ok(payload_root(&[]));
   }
-  if len >= PARALLEL_HASH_MIN {
-    hash_file_blake3_parallel(path, &file, len)
-  } else {
-    hash_file_blake3_serial(&file, 0)
-  }
+  hash_file_blake3_path(path, 0)
 }
 
 /// Verifies a file on disk against its expected whole-file BLAKE3 root digest.
@@ -676,11 +492,8 @@ fn stream_cdc_from_open_file(
   Ok((chunk_li, total_chunked))
 }
 
-/// Streams a file from disk computing its BLAKE3 root, chosen average chunk
-/// length, and FastCDC chunk list.
-///
-/// Large files (`>= 16 MiB`) overlap parallel striped BLAKE3 hashing with a
-/// rolling-state [`StreamingCutter`] scan so tail bytes are never rescanned.
+/// Streams a file from disk once, fusing FastCDC chunking, per-chunk
+/// `ihash128` digests, and the whole-file BLAKE3 root in the same pass.
 pub(crate) fn chunk_file_streaming_with_buf_and_avg(
   path: &FsPath,
   avg_override: Option<usize>,
@@ -704,35 +517,8 @@ pub(crate) fn chunk_file_streaming_with_buf_and_avg(
   };
   let avg_u32 = u32::try_from(avg_size).unwrap_or(CHUNK_AVG_MAX as u32);
 
-  if len >= PARALLEL_HASH_MIN && available_parallelism().map(usize::from).unwrap_or(1) > 1 {
-    let file_ref = &file;
-    let mut cdc_file = File::open(path)?;
-    let (hash_res, cdc_res) = scope(|s| {
-      let h = s.spawn(move || hash_file_blake3_parallel(path, file_ref, len));
-      let cdc = stream_cdc_from_open_file(
-        &mut cdc_file,
-        min_size,
-        avg_size,
-        max_size,
-        len,
-        chunk_buf,
-        None,
-      );
-      let joined = match h.join() {
-        Ok(res) => res,
-        Err(_) => Err(Error::ChannelClosed),
-      };
-      (joined, cdc)
-    });
-    if let (Ok(root), Ok((chunk_li, total_chunked))) = (hash_res, cdc_res)
-      && total_chunked == len
-    {
-      return Ok((root, avg_u32, chunk_li));
-    }
-  }
-
   let mut hasher = Hasher::new();
-  let (chunk_li, _) = stream_cdc_from_open_file(
+  let (chunk_li, total_chunked) = stream_cdc_from_open_file(
     &mut file,
     min_size,
     avg_size,
@@ -741,6 +527,9 @@ pub(crate) fn chunk_file_streaming_with_buf_and_avg(
     chunk_buf,
     Some(&mut hasher),
   )?;
+  if total_chunked != len {
+    return Err(IoError::new(ErrorKind::InvalidData, "file size changed while hashing").into());
+  }
   let root = PayloadDigest::from(*hasher.finalize().as_bytes());
   Ok((root, avg_u32, chunk_li))
 }

@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant};
 
 use super::{ECN_BETA_PPM, UNSET_US};
-use crate::{AckSample, CongestionState, CoreState, MinMax, RateSample, micro, mul_div_ppm};
+use crate::{
+  AckSample, CongestionState, CoreState, MinMax, RateSample, micro, mul_div, mul_div_ppm,
+};
 
 mod filter;
 mod probe;
@@ -9,17 +11,12 @@ mod window;
 
 use filter::{BW_WIN, ExtraAcked, HsPhase, VIVACE_GRAD_THRESH_PPM, VIVACE_QUEUE_FLOOR_US};
 
-const UNSET_MS: u32 = u32::MAX;
+const UNSET_MS: u64 = u64::MAX;
 const UNSET_U32: u32 = u32::MAX;
 
 #[inline]
-const fn us_to_ms(us: u64) -> u32 {
-  let ms = us / 1_000;
-  if ms >= u32::MAX as u64 {
-    u32::MAX - 1
-  } else {
-    ms as u32
-  }
+const fn us_to_ms(us: u64) -> u64 {
+  us / 1_000
 }
 
 /// Aspera FASP-style rate-decoupled BBRv3/Vivace/LADR controller state
@@ -47,16 +44,16 @@ pub(crate) struct HighspeedState {
   /// Loss classified as random this round: the path lost packets while its
   /// queue stayed flat, so the rate is compensated instead of cut.
   random_loss_ppm: u32,
-  round_stamp_ms: u32,
-  rtt_win_stamp_ms: u32,
-  rtt_stamp_ms: u32,
-  lo_stamp_ms: u32,
-  cycle_stamp_ms: u32,
-  probe_rtt_until_ms: u32,
-  loss_round_stamp_ms: u32,
-  lt_lock_stamp_ms: u32,
-  lt_settle_until_ms: u32,
-  lt_cooldown_until_ms: u32,
+  round_stamp_ms: u64,
+  rtt_win_stamp_ms: u64,
+  rtt_stamp_ms: u64,
+  lo_stamp_ms: u64,
+  cycle_stamp_ms: u64,
+  probe_rtt_until_ms: u64,
+  loss_round_stamp_ms: u64,
+  lt_lock_stamp_ms: u64,
+  lt_settle_until_ms: u64,
+  lt_cooldown_until_ms: u64,
   lt_lock_acked: u32,
   lt_lock_lost: u32,
   bw: u64,
@@ -146,7 +143,17 @@ impl HighspeedState {
   }
 
   pub(crate) fn from_core(core: &mut CoreState, now: Instant) -> Self {
-    let bw = core.pacing_rate;
+    // A Fixed controller stores an absolute rate in `pacing_gain_ppm`; reliable
+    // links set it near `u32::MAX` to disable pacing. Never seed a bandwidth
+    // estimator with that sentinel: clamp to 4x the cwnd-derived rate and let
+    // Startup re-learn when no RTT sample exists yet.
+    let srtt_us = micro(core.srtt);
+    let ceiling = if srtt_us == 0 {
+      0
+    } else {
+      mul_div(core.cwnd, 1_000_000, srtt_us).saturating_mul(4)
+    };
+    let bw = core.pacing_rate.min(ceiling);
     let prev_round_srtt_us = u32::try_from(micro(core.srtt)).unwrap_or(u32::MAX - 1);
     let prev_round_loss_ppm = core.loss_ppm;
     let rtt_win_us = core.min_rtt.map_or(UNSET_U32, |d| {

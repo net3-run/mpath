@@ -1,17 +1,19 @@
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::result;
+#[cfg(target_os = "macos")]
+use std::{ffi::CString, os::unix::ffi::OsStrExt};
 use std::{
   io::{Error as IoError, ErrorKind},
   path::{Path as FsPath, PathBuf},
 };
-#[cfg(target_os = "linux")]
-use std::result;
 
 use bytes::Bytes;
 use ihash::HashSet;
 #[cfg(target_os = "linux")]
 use libc::{
-  EACCES, EINVAL, ENOSYS, EOPNOTSUPP, EXDEV, c_int, c_long, c_ulong, copy_file_range, ioctl, loff_t,
+  EACCES, EINVAL, ENOSYS, EOPNOTSUPP, EXDEV, c_int, c_ulong, copy_file_range, ioctl, loff_t,
 };
 #[cfg(unix)]
 use libc::{UTIME_OMIT, c_long, futimens, timespec};
@@ -27,7 +29,7 @@ use crate::{
   Error, Result,
   chunk::DeltaStep,
   ignore::{PART_PREFIX, is_reserved_rel},
-  space::{make_part_path, rel_to_fs_path, rel_to_fs_path_cached},
+  space::{part_path_for_target, rel_to_fs_path, rel_to_fs_path_cached},
 };
 
 const IO_BATCH_WAVE: usize = 64;
@@ -152,7 +154,7 @@ pub async fn async_write_atomic(
   if let Some(parent) = target.parent() {
     create_dir_all(parent).await?;
   }
-  let part = make_part_path(root, rel, nonce)?;
+  let part = part_path_for_target(&target, nonce)?;
   write_part_and_rename(&part, &target, data, mtime_ns).await
 }
 
@@ -267,6 +269,23 @@ fn try_reflink_span(src_fd: c_int, dst_fd: c_int, dst_off: u64, src_off: u64, le
   };
   // SAFETY: `FICLONERANGE` borrows `FileCloneRange` synchronously for the ioctl duration.
   unsafe { ioctl(dst_fd, FICLONERANGE_IOCTL as _, &raw const range) == 0 }
+}
+
+/// Clones `src` to `dst` with copy-on-write when the filesystem supports it.
+///
+/// APFS `clonefile` makes the whole-file reuse path O(1) metadata work instead
+/// of reading and rewriting every unchanged byte; the caller overwrites only
+/// the fetched chunks afterwards.
+#[cfg(target_os = "macos")]
+fn try_clone_file(src: &FsPath, dst: &FsPath) -> bool {
+  let (Ok(src_c), Ok(dst_c)) = (
+    CString::new(src.as_os_str().as_bytes()),
+    CString::new(dst.as_os_str().as_bytes()),
+  ) else {
+    return false;
+  };
+  // SAFETY: both paths are NUL-terminated and remain alive for the call.
+  unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) == 0 }
 }
 
 #[cfg(target_os = "linux")]
@@ -388,7 +407,7 @@ pub async fn async_copy_atomic(src: &FsPath, root: &FsPath, rel: &str, nonce: u6
   if let Some(parent) = target.parent() {
     create_dir_all(parent).await?;
   }
-  let part = make_part_path(root, rel, nonce)?;
+  let part = part_path_for_target(&target, nonce)?;
   let src_file = OpenOpt::new().read(true).open(src).await?;
   let total_len = src_file.stat().await?.size;
   let mut part_file = OpenOpt::new()
@@ -421,18 +440,43 @@ pub async fn async_prepare_part_with_reuse(
   total_len: u64,
   step_li: &[DeltaStep],
 ) -> Result<File> {
+  let res = prepare_part_inner(src_path, part_path, total_len, step_li).await;
+  if res.is_err() {
+    let _ = async_remove_optional(part_path).await;
+  }
+  res
+}
+
+async fn prepare_part_inner(
+  src_path: Option<&FsPath>,
+  part_path: &FsPath,
+  total_len: u64,
+  step_li: &[DeltaStep],
+) -> Result<File> {
   if let Some(parent) = part_path.parent() {
     create_dir_all(parent).await?;
   }
-  let mut part_file = OpenOpt::new()
-    .create(true)
-    .write(true)
-    .truncate(true)
-    .open(part_path)
-    .await?;
-  if total_len > 0 {
-    part_file.set_len(total_len).await?;
-  }
+  #[cfg(target_os = "macos")]
+  let cloned = src_path.is_some_and(|src| try_clone_file(src, part_path));
+  #[cfg(not(target_os = "macos"))]
+  let cloned = false;
+  let mut part_file = if cloned {
+    OpenOpt::new()
+      .read(true)
+      .write(true)
+      .open(part_path)
+      .await?
+  } else {
+    OpenOpt::new()
+      .create(true)
+      .write(true)
+      .truncate(true)
+      .open(part_path)
+      .await?
+  };
+  // A cloned source may be longer than the remote baseline, so always size
+  // the staging file to the target length (including zero).
+  part_file.set_len(total_len).await?;
   if let Some(src) = src_path {
     let mut span_li: Vec<(u64, u64, u64)> = Vec::new();
     for step in step_li {
@@ -455,9 +499,16 @@ pub async fn async_prepare_part_with_reuse(
       }
     }
     if !span_li.is_empty() {
-      let src_file = OpenOpt::new().read(true).open(src).await?;
-      copy_file_spans(&src_file, &mut part_file, &span_li).await?;
-      let _ = src_file.close().await;
+      if cloned {
+        // Clone already placed every byte at its original offset; only spans
+        // whose target offset moved require a copy.
+        span_li.retain(|&(dst, src_off, _)| dst != src_off);
+      }
+      if !span_li.is_empty() {
+        let src_file = OpenOpt::new().read(true).open(src).await?;
+        copy_file_spans(&src_file, &mut part_file, &span_li).await?;
+        let _ = src_file.close().await;
+      }
     }
   }
   Ok(part_file)

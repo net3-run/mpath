@@ -1,9 +1,12 @@
+use std::fmt::{Debug, Formatter, Result as FmtResult};
+
 use blake3::Hash as Blake3Hash;
 use mpath_codec::{Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer};
 
 use crate::{
   Error, Result,
   model::{KeyDeriver, Path, SubspaceId, derive_key},
+  security::wipe,
 };
 
 const DOMAIN_RW_KEY: &str = "mpath/sync-rw-key/v1";
@@ -109,12 +112,32 @@ pub trait SyncAuth {
 
 /// Standalone shared-secret authentication (Resilio-style RW / RO secrets)
 /// using BLAKE3 keyed MACs without any group or SNOVA dependency.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct StandaloneSecretAuth {
   rw_key: Option<[u8; 32]>,
   ro_key: [u8; 32],
   subspace: SubspaceId,
   scope_prefix: Path,
+}
+
+impl Debug for StandaloneSecretAuth {
+  fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+    f.debug_struct("StandaloneSecretAuth")
+      .field("rw_key", &self.rw_key.map(|_| "[REDACTED]"))
+      .field("ro_key", &"[REDACTED]")
+      .field("subspace", &self.subspace)
+      .field("scope_prefix", &self.scope_prefix)
+      .finish()
+  }
+}
+
+impl Drop for StandaloneSecretAuth {
+  fn drop(&mut self) {
+    if let Some(ref mut key) = self.rw_key {
+      wipe(key);
+    }
+    wipe(&mut self.ro_key);
+  }
 }
 
 impl StandaloneSecretAuth {

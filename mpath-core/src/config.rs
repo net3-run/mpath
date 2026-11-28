@@ -40,6 +40,11 @@ pub struct MpConfig {
   pub mtu_max: u16,
   /// Session-wide send window cap in bytes, clamped to [`WND_MAX`].
   pub max_wnd: u64,
+  /// Per-stream application send-queue cap in bytes, clamped to [`WND_MAX`].
+  ///
+  /// This bounds memory held before segmentation; the network window remains
+  /// governed by [`Self::max_wnd`]. `0` means use `max_wnd`.
+  pub tx_buf_max: u64,
   /// Receive window advertised to the peer in bytes, clamped to [`WND_MAX`].
   pub recv_wnd_max: u64,
   /// Receive window carried in the handshake before any measurement.
@@ -79,6 +84,7 @@ impl Default for MpConfig {
       mtu_base: MTU_BASE,
       mtu_max: MTU_MAX,
       max_wnd: WND_MAX,
+      tx_buf_max: WND_MAX,
       recv_wnd_max: WND_MAX,
       init_wnd: WND_INIT,
       handshake_timeout: HANDSHAKE_TIMEOUT,
@@ -129,6 +135,18 @@ impl MpConfig {
       WND_MAX
     } else {
       self.max_wnd
+    }
+  }
+
+  /// Per-stream queued-byte cap actually used, always within [`WND_MAX`].
+  #[must_use]
+  pub const fn tx_buf_max_clamped(&self) -> u64 {
+    if self.tx_buf_max == 0 {
+      self.max_wnd_clamped()
+    } else if self.tx_buf_max > WND_MAX {
+      WND_MAX
+    } else {
+      self.tx_buf_max
     }
   }
 

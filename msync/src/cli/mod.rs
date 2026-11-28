@@ -148,6 +148,7 @@ pub struct CommonOpt {
   pub secret: Option<String>,
   pub secret_ro: bool,
   pub secret_file: Option<PathBuf>,
+  pub insecure_dev_secret: bool,
   pub json: bool,
 }
 
@@ -175,6 +176,7 @@ impl fmt::Debug for CommonOpt {
       .field("has_secret", &self.secret.is_some())
       .field("secret_ro", &self.secret_ro)
       .field("secret_file", &self.secret_file)
+      .field("insecure_dev_secret", &self.insecure_dev_secret)
       .field("json", &self.json)
       .finish()
   }

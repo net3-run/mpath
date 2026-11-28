@@ -16,10 +16,10 @@ use crate::{
   mul_div_ppm,
 };
 
-const MIN_RTT_WINDOW_MS: u32 = 10_000;
-const PROBE_RTT_SPAN_MS: u32 = 200;
-const PROBE_WAIT_MS: u32 = 2_000;
-const LT_SETTLE_FLOOR_MS: u32 = 30;
+const MIN_RTT_WINDOW_MS: u64 = 10_000;
+const PROBE_RTT_SPAN_MS: u64 = 200;
+const PROBE_WAIT_MS: u64 = 2_000;
+const LT_SETTLE_FLOOR_MS: u64 = 30;
 
 impl HighspeedState {
   pub(super) fn set_phase(&mut self, core: &mut CoreState, phase: HsPhase) {
@@ -31,7 +31,7 @@ impl HighspeedState {
     };
   }
 
-  pub(super) fn advance_round(&mut self, core: &CoreState, now_ms: u32, rate: Option<RateSample>) {
+  pub(super) fn advance_round(&mut self, core: &CoreState, now_ms: u64, rate: Option<RateSample>) {
     if let Some(rs) = rate
       && rs.valid
     {
@@ -59,9 +59,12 @@ impl HighspeedState {
       let cur_srtt_us = micro(core.srtt);
       let min_rtt_us = micro(core.min_rtt()).max(1);
       self.queue_grad_ppm = if self.prev_round_srtt_us > 0 {
-        let diff = i128::from(cur_srtt_us) - i128::from(self.prev_round_srtt_us);
-        let grad = (diff * 1_000_000) / i128::from(min_rtt_us);
-        i32::try_from(grad.clamp(i128::from(i32::MIN), i128::from(i32::MAX))).unwrap_or(0)
+        let cur = i64::try_from(cur_srtt_us).unwrap_or(i64::MAX);
+        let prev = i64::from(self.prev_round_srtt_us);
+        let diff = cur.saturating_sub(prev);
+        let den = i64::try_from(min_rtt_us).unwrap_or(i64::MAX).max(1);
+        let grad = diff.saturating_mul(1_000_000) / den;
+        i32::try_from(grad.clamp(i64::from(i32::MIN), i64::from(i32::MAX))).unwrap_or(0)
       } else {
         0
       };
@@ -179,7 +182,7 @@ impl HighspeedState {
     }
   }
 
-  pub(super) fn update_min_rtt(&mut self, core: &mut CoreState, now_ms: u32, rtt: Duration) {
+  pub(super) fn update_min_rtt(&mut self, core: &mut CoreState, now_ms: u64, rtt: Duration) {
     let rtt_us = u32::try_from(micro(rtt)).unwrap_or(u32::MAX - 1);
     let win_expired = now_ms.saturating_sub(self.rtt_win_stamp_ms) >= MIN_RTT_WINDOW_MS;
     if rtt_us > 0 && (self.rtt_win_us == UNSET_U32 || rtt_us < self.rtt_win_us || win_expired) {
@@ -208,7 +211,7 @@ impl HighspeedState {
     );
   }
 
-  pub(super) fn check_startup(&mut self, core: &mut CoreState, now_ms: u32, app_limited: bool) {
+  pub(super) fn check_startup(&mut self, core: &mut CoreState, now_ms: u64, app_limited: bool) {
     let bw = self.effective_bw();
     if self.phase != HsPhase::Startup || app_limited || bw == 0 || !self.round_start {
       return;
@@ -238,7 +241,7 @@ impl HighspeedState {
     }
   }
 
-  pub(super) fn check_drain(&mut self, core: &mut CoreState, now_ms: u32) {
+  pub(super) fn check_drain(&mut self, core: &mut CoreState, now_ms: u64) {
     if self.phase != HsPhase::Drain {
       return;
     }
@@ -251,7 +254,7 @@ impl HighspeedState {
         self.cycle_stamp_ms = now_ms;
         let settle_ms = us_to_ms(micro(core.srtt).saturating_mul(2)).max(LT_SETTLE_FLOOR_MS);
         self.lt_settle_until_ms = now_ms.saturating_add(settle_ms);
-        self.lt_verify_stamp_us = u64::from(now_ms) * 1_000;
+        self.lt_verify_stamp_us = now_ms.saturating_mul(1_000);
         self.lt_lock_acked = 0;
         self.lt_lock_lost = 0;
       } else {
@@ -260,18 +263,18 @@ impl HighspeedState {
     }
   }
 
-  pub(super) fn start_probe_down(&mut self, core: &mut CoreState, now_ms: u32) {
+  pub(super) fn start_probe_down(&mut self, core: &mut CoreState, now_ms: u64) {
     self.set_phase(core, HsPhase::ProbeBwDown);
     self.cycle_stamp_ms = now_ms;
   }
 
-  fn start_probe_refill(&mut self, core: &mut CoreState, now_ms: u32) {
+  fn start_probe_refill(&mut self, core: &mut CoreState, now_ms: u64) {
     self.inflight_lo = u64::MAX;
     self.set_phase(core, HsPhase::ProbeBwRefill);
     self.cycle_stamp_ms = now_ms;
   }
 
-  pub(super) fn enter_drain(&mut self, core: &mut CoreState, now_ms: u32) {
+  pub(super) fn enter_drain(&mut self, core: &mut CoreState, now_ms: u64) {
     let floor = core.cfg.min_cwnd.max(1);
     let filled = core.cwnd.max(core.bdp_byte(self.effective_bw()));
     self.inflight_hi = self.inflight_hi.min(filled).max(floor);
@@ -283,7 +286,7 @@ impl HighspeedState {
   pub(super) fn update_probe_bw(
     &mut self,
     core: &mut CoreState,
-    now_ms: u32,
+    now_ms: u64,
     acked: u64,
     app_limited: bool,
   ) {
@@ -308,6 +311,9 @@ impl HighspeedState {
       HsPhase::ProbeBwRefill => {
         if !self.lt_is_locked && self.round_start {
           self.set_phase(core, HsPhase::ProbeBwUp);
+          // Each ProbeBw cycle starts its ramp from the slowest step; the step
+          // may only advance inside this cycle, not accumulate for days.
+          self.probe_up_step = 0;
           self.start_probe_up(core);
           self.cycle_stamp_ms = now_ms;
         }
@@ -326,7 +332,7 @@ impl HighspeedState {
         let elapsed_ms = now_ms.saturating_sub(self.cycle_stamp_ms);
         let pipe = mul_div_ppm(core.bdp_byte(bw), u64::from(core.tuning.up_gain_ppm));
         let queue_full = elapsed_ms >= span_ms && core.inflight > pipe;
-        let overdue = u64::from(elapsed_ms) >= u64::from(span_ms).saturating_mul(UP_SPAN_MAX);
+        let overdue = elapsed_ms >= span_ms.saturating_mul(UP_SPAN_MAX);
         if queue_full || overdue {
           self.start_probe_down(core, now_ms);
         }
@@ -350,8 +356,11 @@ impl HighspeedState {
     self.probe_up_byte = self.probe_up_byte.saturating_add(acked);
     if self.probe_up_byte >= self.probe_up_cnt.max(1) {
       let cnt = self.probe_up_cnt.max(1);
-      let delta = self.probe_up_byte / cnt;
-      self.probe_up_byte -= delta * cnt;
+      // `probe_up_byte` is bytes while `cnt` can collapse to 1, so an
+      // unclamped delta would add ~ACK-size * MSS and erase the learned
+      // upper bound. Grow by at most one MSS and consume the budget.
+      let delta = (self.probe_up_byte / cnt).min(1);
+      self.probe_up_byte = 0;
       let floor = core.cfg.min_cwnd.max(1);
       let max = core.cfg.max_cwnd.max(floor);
       self.inflight_hi = self
@@ -364,7 +373,7 @@ impl HighspeedState {
     }
   }
 
-  pub(super) fn check_probe_rtt(&mut self, core: &mut CoreState, now_ms: u32) {
+  pub(super) fn check_probe_rtt(&mut self, core: &mut CoreState, now_ms: u64) {
     if self.phase == HsPhase::ProbeRtt {
       if self.probe_rtt_until_ms == UNSET_MS || now_ms >= self.probe_rtt_until_ms {
         let floor = core.cfg.min_cwnd.max(1);
@@ -390,7 +399,7 @@ impl HighspeedState {
     }
   }
 
-  pub(super) fn abort_probe_rtt(&mut self, core: &mut CoreState, now_ms: u32) {
+  pub(super) fn abort_probe_rtt(&mut self, core: &mut CoreState, now_ms: u64) {
     self.probe_rtt_until_ms = UNSET_MS;
     self.prior_cwnd = 0;
     self.set_phase(core, HsPhase::ProbeBwDown);

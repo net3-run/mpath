@@ -2,6 +2,7 @@ use aok::{OK, Void};
 use mpath_codec::{
   Decode, Encode, Error, Reader, Writer, decode_exact, decode_vec_bounded, encode_slice,
   encode_to_vec, encode_u32_framed,
+  varint::{QUIC_MAX, decode_quic, encode_quic, quic_len},
 };
 
 #[ctor::ctor(unsafe)]
@@ -39,6 +40,36 @@ fn primitive_and_varint_roundtrip() -> Void {
   assert_eq!(<&str>::decode(&mut r)?, "mpath-zero-copy");
   assert_eq!(<[u8; 4]>::decode(&mut r)?, [1, 2, 3, 4]);
   assert!(r.is_empty());
+  OK
+}
+
+#[test]
+fn quic_varint_boundaries_and_short_buffer() -> Void {
+  for value in [
+    0u64,
+    1,
+    63,
+    64,
+    16_383,
+    16_384,
+    (1 << 30) - 1,
+    1 << 30,
+    QUIC_MAX,
+  ] {
+    let mut buf = [0u8; 8];
+    let len = encode_quic(value, &mut buf)?;
+    assert_eq!(len, quic_len(value));
+    assert_eq!(decode_quic(&buf)?, (value, len));
+  }
+  assert_eq!(
+    encode_quic(QUIC_MAX + 1, &mut [0u8; 8]),
+    Err(Error::VarintOverflow)
+  );
+  assert_eq!(encode_quic(64, &mut [0u8; 1]), Err(Error::BufferFull));
+  assert_eq!(decode_quic(&[]), Err(Error::Truncated));
+  assert_eq!(decode_quic(&[0x40]), Err(Error::Truncated));
+  assert_eq!(decode_quic(&[0x80, 0, 0]), Err(Error::Truncated));
+  assert_eq!(decode_quic(&[0xC0, 0, 0, 0, 0, 0, 0, 5])?, (5, 8));
   OK
 }
 

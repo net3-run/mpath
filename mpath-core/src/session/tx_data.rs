@@ -794,19 +794,16 @@ fn send_lane<S: TxSink>(
       if txo.blocked() {
         break;
       }
-      let p_seq = session.path_li[path_id].seq;
-      let p_hdr = Header::new(PacketKind::FecParity, conv, p_seq).with_slot(slot);
+      // Parity is not ack-eliciting and never enters the flight table. Using
+      // seq 0 keeps it out of the receiver's cumulative `una`; allocating a
+      // wire seq here would leave a permanent hole for every parity packet.
+      let p_hdr = Header::new(PacketKind::FecParity, conv, 0).with_slot(slot);
       let p_cap = HEADER_LEN + 1 + parity.encoded_len();
-      if session
-        .emit_encoded(path_id, p_cap, false, now, txo, |w| {
-          p_hdr.encode(w)?;
-          w.u8(PacketKind::FecParity.to_u8())?;
-          parity.encode(w)
-        })
-        .is_some()
-      {
-        let _ = session.path_li[path_id].next_seq();
-      }
+      let _ = session.emit_encoded(path_id, p_cap, false, now, txo, |w| {
+        p_hdr.encode(w)?;
+        w.u8(PacketKind::FecParity.to_u8())?;
+        parity.encode(w)
+      });
     }
   }
   session.try_reclaim_stream(stream_id);

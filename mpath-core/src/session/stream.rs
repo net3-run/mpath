@@ -32,8 +32,8 @@ const CLOSED_RX_OOO_MAX: usize = 4096;
 
 impl MpSession {
   pub fn register_peer_addr(&mut self, addr: LinkAddr) {
-    if !self.known_peer_li.contains(&addr) {
-      self.known_peer_li.push(addr);
+    if self.known_peer_li.len() < self.cfg.path_max.saturating_mul(8) {
+      self.known_peer_li.insert(addr);
     }
   }
 
@@ -202,17 +202,19 @@ impl MpSession {
       [true, false]
     };
     for pick_ordered in order {
-      let pop = if pick_ordered {
-        self.ready_tx_ordered[cidx].pop_front()
-      } else {
-        self.ready_tx_unordered[cidx].pop_front()
-      };
-      if let Some(id) = pop {
+      loop {
+        let pop = if pick_ordered {
+          self.ready_tx_ordered[cidx].pop_front()
+        } else {
+          self.ready_tx_unordered[cidx].pop_front()
+        };
+        let Some(id) = pop else {
+          break;
+        };
         if let Some(res) = self.take_frag_from_stream(id, class, cidx, budget) {
           return Some(res);
         }
-        // Retry same queue cleanly if stale id was removed.
-        return self.poll_stream_frag(class, budget);
+        // The id was stale; keep draining this queue without recursing.
       }
     }
     None
@@ -427,7 +429,7 @@ impl MpSession {
     stream_id: u32,
     data: Bytes,
   ) -> StdResult<usize, (Error, Bytes)> {
-    let cap = self.cfg.max_wnd_clamped();
+    let cap = self.cfg.tx_buf_max_clamped();
     let Some(stream) = self.stream_of.get_mut(&stream_id) else {
       return Err((Error::StreamGone(stream_id), data));
     };

@@ -125,14 +125,10 @@ pub(crate) async fn handle_rbsr_req<L: AsyncLink<SlabPage> + 'static, A: SyncAut
   let handle = peer.conn.handle();
   let local_sum = ctx.catalog.summarise_slice(slice);
   if local_sum == summary {
-    for entry in ctx.catalog.iter_slice(slice) {
-      if !entry.tombstone && entry.lengthy.is_complete() {
-        ctx.baseline.set(
-          entry.lengthy.entry.path.as_rel().to_owned(),
-          entry.lengthy.entry.payload_digest,
-        );
-      }
-    }
+    // A matching subtree summary proves byte-identical peer content. The
+    // persistent baseline already carries converged digests, so skip the
+    // per-entry sweep that previously degraded an unchanged 1M-file root to
+    // 1M heap allocations on every RBSR round.
     ctx
       .send_frame(
         handle,

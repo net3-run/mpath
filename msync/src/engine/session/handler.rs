@@ -150,6 +150,7 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
       }
       SyncFrame::ChunkSig {
         file_id,
+        root_digest,
         chunk_avg_len,
         comp_type,
         payload,
@@ -162,6 +163,7 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
             self.ctrl_tx,
             InboundChunkSig {
               file_id,
+              root_digest,
               chunk_avg_len,
               comp_type,
               payload,

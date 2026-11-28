@@ -35,6 +35,7 @@ pub struct PmtudState {
   lo_since_ns: u64,
   ready_at_ns: u64,
   recheck_at_ns: u64,
+  small_probe_ts_us: u32,
   retry_span_us: u32,
   lo: u16,
   hi: u16,
@@ -66,6 +67,7 @@ impl PmtudState {
       lo_since_ns: stamp,
       ready_at_ns: UNSET_NS,
       recheck_at_ns: UNSET_NS,
+      small_probe_ts_us: 0,
       retry_span_us: PROBE_RETRY_DEFAULT_US,
       lo: if base < MTU_MIN { MTU_MIN } else { base },
       hi: u16::MAX,
@@ -257,6 +259,38 @@ impl PmtudState {
     }
   }
 
+  /// True when large-only losses need a small forward packet to confirm that
+  /// the path still carries traffic below the current MTU.
+  #[must_use]
+  pub fn needs_small_probe(&self, now_ns: u64, now_us: u32) -> bool {
+    if self.lo <= MTU_MIN || self.large_loss_cnt < BLACKHOLE_LOSS_THRESH {
+      return false;
+    }
+    if self.last_small_ack_ns != UNSET_NS
+      && now_ns.saturating_sub(self.last_small_ack_ns) <= BLACKHOLE_SPAN_NS
+    {
+      return false;
+    }
+    self.small_probe_ts_us == 0
+      || now_us.wrapping_sub(self.small_probe_ts_us) >= self.retry_span_us.max(100_000)
+  }
+
+  /// Records that a small confirmation ping was emitted.
+  pub fn note_small_probe_sent(&mut self, ts_us: u32) {
+    self.small_probe_ts_us = ts_us;
+  }
+
+  /// Records a forwarded small packet echoed by the peer.
+  ///
+  /// Only the echo of the latest confirmation ping is accepted, so a stale or
+  /// unrelated Pong cannot satisfy the fast blackhole path.
+  pub fn note_small_probe_ack(&mut self, ts_us: u32, now_ns: u64) {
+    if ts_us == 0 || ts_us != self.small_probe_ts_us {
+      return;
+    }
+    self.last_small_ack_ns = now_ns.min(UNSET_NS - 1);
+  }
+
   /// Evaluates both the fast mixed-traffic trigger (`>= 3` large losses while
   /// small packets are still ACKed) and the 2s clock-driven bulk-traffic fallback.
   pub fn poll_blackhole(&mut self, now_ns: u64) -> bool {
@@ -319,11 +353,14 @@ impl PmtudState {
     };
     let bh_at = (self.lo > MTU_MIN && self.blackhole_since_ns != UNSET_NS)
       .then(|| self.blackhole_since_ns.saturating_add(BLACKHOLE_SPAN_NS));
-    match (probe_at, bh_at) {
-      (Some(a), Some(b)) => Some(a.min(b)),
-      (Some(a), None) | (None, Some(a)) => Some(a),
-      (None, None) => None,
-    }
+    let confirm_at = (self.lo > MTU_MIN
+      && self.large_loss_cnt >= BLACKHOLE_LOSS_THRESH
+      && self.small_probe_ts_us != 0)
+      .then(|| {
+        u64::from(self.small_probe_ts_us) * 1_000
+          + u64::from(self.retry_span_us.max(100_000)) * 1_000
+      });
+    [probe_at, bh_at, confirm_at].into_iter().flatten().min()
   }
 
   #[inline]

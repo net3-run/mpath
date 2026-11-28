@@ -1,4 +1,5 @@
 use std::{
+  collections::VecDeque,
   env, fs,
   io::{Read, Write},
   net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream},
@@ -24,7 +25,7 @@ use qio::{
   spawn_local,
   sync::Mutex,
   tcp::{OwnedReadHalf, OwnedWriteHalf, TcpListener, TcpStream},
-  time::sleep,
+  time::{sleep, timeout},
 };
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -762,7 +763,10 @@ fn mock_ssh_kex_both_ciphers_ctl_and_exit_127() -> Void {
         assert_eq!(reply.req_id, 9);
         assert_eq!(reply.payload, b"ssh-ctl-pong");
       }
-      let _ = srv_task.await;
+      timeout(Duration::from_millis(500), srv_task)
+        .await
+        .expect("rekey mock must finish")
+        .expect("rekey mock task");
     }
 
     // Also verify StdioControlChannel over TCP pipes.
@@ -993,6 +997,8 @@ struct MockSrvSession {
   rx_seq: u32,
   tx_seq: u32,
   stash: Vec<u8>,
+  /// Packets that arrived while a key exchange was running; replay first.
+  pending: VecDeque<Vec<u8>>,
 }
 
 impl MockSrvSession {
@@ -1052,6 +1058,7 @@ impl MockSrvSession {
       rx_seq: 0,
       tx_seq: 0,
       stash,
+      pending: VecDeque::new(),
     };
     sess.run_kex(&mut rd, &mut wr, true, None).await?;
 
@@ -1088,6 +1095,14 @@ impl MockSrvSession {
   }
 
   async fn read_pkt(&mut self, rd: &mut OwnedReadHalf) -> Vec<u8> {
+    if let Some(pkt) = self.pending.pop_front() {
+      return pkt;
+    }
+    self.read_pkt_wire(rd).await
+  }
+
+  /// Reads the next wire packet, bypassing the rekey replay queue.
+  async fn read_pkt_wire(&mut self, rd: &mut OwnedReadHalf) -> Vec<u8> {
     let pkt = self
       .in_cipher
       .read_pkt(rd, &mut self.stash, self.rx_seq)
@@ -1117,15 +1132,19 @@ impl MockSrvSession {
     let i_c = match pre_client_kex {
       Some(pkt) => pkt,
       None => loop {
-        let pkt = self.read_pkt(rd).await;
+        let pkt = self.read_pkt_wire(rd).await;
         if pkt[0] == 20 {
           break pkt;
         }
+        // Real peers may keep sending application data until they have
+        // processed our KEXINIT; replay it after the exchange instead of
+        // dropping it.
+        self.pending.push_back(pkt);
       },
     };
     assert_eq!(i_c[0], 20);
 
-    let init_pkt = self.read_pkt(rd).await;
+    let init_pkt = self.read_pkt_wire(rd).await;
     assert_eq!(init_pkt[0], 30);
     let q_c = MockReader(&init_pkt[1..]).bytes().to_vec();
 
@@ -1177,7 +1196,7 @@ impl MockSrvSession {
         .unwrap_or([0; 12]),
     };
 
-    let nk = self.read_pkt(rd).await;
+    let nk = self.read_pkt_wire(rd).await;
     assert_eq!(nk, [21]);
     if initial {
       self.rx_seq = 0;
@@ -1391,8 +1410,16 @@ fn proxy_jump_direct_tcpip_zero_loopback() -> Void {
     assert_eq!(reply.payload, b"ssh-ctl-pong");
     let _ = ctl.close().await;
     drop(client);
-    let _ = target_task.await;
-    let _ = jump_task.await;
+    // The mock proxy only observes EOF after the client's transport
+    // dispatcher is fully dropped, so bound the wait instead of blocking the
+    // whole test on mock teardown.
+    timeout(Duration::from_millis(500), target_task)
+      .await
+      .expect("target mock must finish")
+      .expect("target mock task");
+    // The jump mock only observes EOF once the client's detached transport
+    // task is aborted at drop, so bound the wait instead of blocking forever.
+    let _ = timeout(Duration::from_millis(500), jump_task).await;
     OK
   })
 }
@@ -1445,7 +1472,7 @@ async fn run_mock_ssh_rekey_server(
 
   let mut ctl_buf = Vec::new();
   loop {
-    if sess.stash.is_empty() {
+    if sess.stash.is_empty() && sess.pending.is_empty() {
       let (res, b) = rd.read(Vec::with_capacity(4096)).await;
       match res {
         Ok(0) | Err(_) => break,
@@ -1501,7 +1528,8 @@ fn ssh_rekey_server_initiated_and_client_byte_threshold() -> Void {
       let cp = client_key.public_key().clone();
       let srv_task = rt.spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");
-        let _ = run_mock_ssh_rekey_server(stream, CipherKind::ChaCha20Poly1305, hk, cp, true).await;
+        let r = run_mock_ssh_rekey_server(stream, CipherKind::ChaCha20Poly1305, hk, cp, true).await;
+        let _ = r;
       });
       let target = SshTarget {
         host: "127.0.0.1".into(),
@@ -1532,7 +1560,12 @@ fn ssh_rekey_server_initiated_and_client_byte_threshold() -> Void {
       assert_eq!(second.payload, b"after-server-rekey");
       assert_eq!(client.rekey_cnt(), 1);
       let _ = ctl.close().await;
-      let _ = srv_task.await;
+      drop(ctl);
+      drop(client);
+      timeout(Duration::from_millis(500), srv_task)
+        .await
+        .expect("rekey mock must finish")
+        .expect("rekey mock task");
     }
 
     // 2. Client-initiated rekey triggered by byte threshold across both AEAD ciphers.
@@ -1579,7 +1612,12 @@ fn ssh_rekey_server_initiated_and_client_byte_threshold() -> Void {
         client.rekey_cnt()
       );
       let _ = ctl.close().await;
-      let _ = srv_task.await;
+      drop(ctl);
+      drop(client);
+      timeout(Duration::from_millis(500), srv_task)
+        .await
+        .expect("rekey mock must finish")
+        .expect("rekey mock task");
     }
     OK
   })

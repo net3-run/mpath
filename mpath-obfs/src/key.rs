@@ -1,3 +1,4 @@
+use aegis::aegis128l::Aegis128L;
 use aes_gcm::{
   Aes128Gcm, Aes256Gcm,
   aead::{AeadInOut, KeyInit, Nonce, Tag},
@@ -21,6 +22,9 @@ const DOMAIN_SALT: u64 = 0x7575_685F_7361_6C31;
 const DOMAIN_MASK: u64 = 0x7575_685F_6D73_6B31;
 const DIR_SERVER_BIT: u64 = 1u64 << 63;
 const REPLAY_CTR_MASK: u64 = !DIR_SERVER_BIT;
+/// Width of the RFC 6479 sliding replay bitmap.
+pub const REPLAY_WIN_BITS: u32 = 2048;
+const REPLAY_WIN_WORD_CNT: usize = (REPLAY_WIN_BITS / 64) as usize;
 const MAX_REPLAY_SENDER_CNT: usize = 16;
 
 /// Packet protection mode offered by [`crate::ObfsLink`].
@@ -33,14 +37,28 @@ pub enum ObfsMode {
   Aes128Gcm,
   /// Directional AES-256-GCM AEAD over payload with 16-byte header AAD (32B header).
   Aes256Gcm,
+  /// AEGIS-128L single-pass AEAD (AES rounds only, no GHASH) with 16-byte header AAD.
+  Aegis128L,
 }
 
-/// RFC 6479 64-bit sliding anti-replay bitmap for monotonic `63`-bit counters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// AEGIS-128L authentication tag width used on the wire.
+const AEGIS_TAG_BYTES: usize = 16;
+
+/// RFC 6479 2048-bit sliding anti-replay bitmap for monotonic `63`-bit counters.
+///
+/// A 2048-packet window absorbs the reordering a 44-segment GRO batch, multipath
+/// jitter and a 1 Gbps+ path can produce without dropping legitimate packets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReplayWindow {
   max_ctr: u64,
-  bitmap: u64,
+  bitmap: [u64; REPLAY_WIN_WORD_CNT],
   init: bool,
+}
+
+impl Default for ReplayWindow {
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 impl ReplayWindow {
@@ -48,42 +66,84 @@ impl ReplayWindow {
   pub const fn new() -> Self {
     Self {
       max_ctr: 0,
-      bitmap: 0,
+      bitmap: [0; REPLAY_WIN_WORD_CNT],
       init: false,
     }
   }
 
-  /// Accepts `ctr` only if strictly fresh within `[max_ctr - 63, ...]`, updating the bitmap.
+  /// Returns whether `ctr` is fresh without mutating the window, so a stale
+  /// replay can be rejected before paying for AEAD verification.
+  #[must_use]
   #[inline]
-  pub const fn check_and_accept(&mut self, ctr: u64) -> bool {
+  pub fn peek_fresh(&self, ctr: u64) -> bool {
+    let ctr = ctr & REPLAY_CTR_MASK;
+    if !self.init {
+      return true;
+    }
+    if ctr > self.max_ctr {
+      return true;
+    }
+    let diff = self.max_ctr - ctr;
+    if diff >= u64::from(REPLAY_WIN_BITS) {
+      return false;
+    }
+    let idx = (diff / 64) as usize;
+    (self.bitmap[idx] & (1u64 << (diff % 64))) == 0
+  }
+
+  /// Commits a counter that passed [`Self::peek_fresh`] into the sliding bitmap.
+  #[inline]
+  pub fn commit(&mut self, ctr: u64) {
     let ctr = ctr & REPLAY_CTR_MASK;
     if !self.init {
       self.init = true;
       self.max_ctr = ctr;
-      self.bitmap = 1;
-      return true;
+      self.bitmap = [0; REPLAY_WIN_WORD_CNT];
+      self.bitmap[0] = 1;
+      return;
     }
     if ctr > self.max_ctr {
-      let shift = ctr - self.max_ctr;
-      self.bitmap = if shift >= 64 {
-        1
+      let shift = (ctr - self.max_ctr) as usize;
+      if shift >= REPLAY_WIN_BITS as usize {
+        self.bitmap.fill(0);
       } else {
-        (self.bitmap << shift) | 1
-      };
+        let word = shift / 64;
+        let bit = (shift % 64) as u32;
+        if bit == 0 {
+          for idx in (word..REPLAY_WIN_WORD_CNT).rev() {
+            self.bitmap[idx] = self.bitmap[idx - word];
+          }
+        } else {
+          for idx in (word..REPLAY_WIN_WORD_CNT).rev() {
+            let hi = self.bitmap[idx - word];
+            let lo = if idx > word {
+              self.bitmap[idx - word - 1]
+            } else {
+              0
+            };
+            self.bitmap[idx] = (hi << bit) | (lo >> (64 - bit));
+          }
+        }
+        self.bitmap[..word].fill(0);
+      }
       self.max_ctr = ctr;
-      true
-    } else {
-      let diff = self.max_ctr - ctr;
-      if diff >= 64 {
-        return false;
-      }
-      let bit = 1u64 << diff;
-      if (self.bitmap & bit) != 0 {
-        return false;
-      }
-      self.bitmap |= bit;
-      true
+      self.bitmap[0] |= 1;
+      return;
     }
+    let diff = self.max_ctr - ctr;
+    if diff < u64::from(REPLAY_WIN_BITS) {
+      self.bitmap[(diff / 64) as usize] |= 1u64 << (diff % 64);
+    }
+  }
+
+  /// Accepts `ctr` only if fresh and updates the bitmap in one step.
+  #[inline]
+  pub fn check_and_accept(&mut self, ctr: u64) -> bool {
+    if !self.peek_fresh(ctr) {
+      return false;
+    }
+    self.commit(ctr);
+    true
   }
 }
 
@@ -111,16 +171,31 @@ impl Default for ReplayTable {
 
 impl ReplayTable {
   #[must_use]
-  pub const fn new() -> Self {
+  pub fn new() -> Self {
     Self {
       slot_li: [None; MAX_REPLAY_SENDER_CNT],
       tick: 0,
     }
   }
 
-  /// Accepts `ctr` only if strictly fresh inside the matching `sender_id` window.
+  /// Returns whether `ctr` looks fresh for its `sender_id` without committing.
+  #[must_use]
   #[inline]
-  pub fn check_and_accept(&mut self, ctr: u64) -> bool {
+  pub fn peek_fresh(&self, ctr: u64) -> bool {
+    let masked = ctr & REPLAY_CTR_MASK;
+    let sender_id = (masked >> SENDER_SEQ_BITS) as u32;
+    let seq = masked & SENDER_SEQ_MASK;
+    self
+      .slot_li
+      .iter()
+      .flatten()
+      .find(|slot| slot.sender_id == sender_id)
+      .is_none_or(|slot| slot.win.peek_fresh(seq))
+  }
+
+  /// Commits a counter that passed [`Self::peek_fresh`], inserting a slot when needed.
+  #[inline]
+  pub fn commit(&mut self, ctr: u64) {
     let masked = ctr & REPLAY_CTR_MASK;
     let sender_id = (masked >> SENDER_SEQ_BITS) as u32;
     let seq = masked & SENDER_SEQ_MASK;
@@ -133,7 +208,8 @@ impl ReplayTable {
       match slot_opt {
         Some(slot) if slot.sender_id == sender_id => {
           slot.last_tick = self.tick;
-          return slot.win.check_and_accept(seq);
+          slot.win.commit(seq);
+          return;
         }
         Some(slot) if empty_idx.is_none() && slot.last_tick < oldest_tick => {
           oldest_tick = slot.last_tick;
@@ -147,31 +223,52 @@ impl ReplayTable {
 
     let insert_idx = empty_idx.unwrap_or(target_idx);
     let mut win = ReplayWindow::new();
-    let ok = win.check_and_accept(seq);
+    win.commit(seq);
     self.slot_li[insert_idx] = Some(ReplaySlot {
       sender_id,
       last_tick: self.tick,
       win,
     });
-    ok
+  }
+
+  /// Accepts `ctr` only if strictly fresh inside the matching `sender_id` window.
+  #[inline]
+  pub fn check_and_accept(&mut self, ctr: u64) -> bool {
+    if !self.peek_fresh(ctr) {
+      return false;
+    }
+    self.commit(ctr);
+    true
   }
 }
 
 pub(crate) trait ReplayChecker {
-  fn check_and_accept(&mut self, ctr: u64) -> bool;
+  fn peek_fresh(&self, ctr: u64) -> bool;
+
+  fn commit(&mut self, ctr: u64);
 }
 
 impl ReplayChecker for ReplayWindow {
   #[inline]
-  fn check_and_accept(&mut self, ctr: u64) -> bool {
-    Self::check_and_accept(self, ctr)
+  fn peek_fresh(&self, ctr: u64) -> bool {
+    Self::peek_fresh(self, ctr)
+  }
+
+  #[inline]
+  fn commit(&mut self, ctr: u64) {
+    Self::commit(self, ctr);
   }
 }
 
 impl ReplayChecker for ReplayTable {
   #[inline]
-  fn check_and_accept(&mut self, ctr: u64) -> bool {
-    Self::check_and_accept(self, ctr)
+  fn peek_fresh(&self, ctr: u64) -> bool {
+    Self::peek_fresh(self, ctr)
+  }
+
+  #[inline]
+  fn commit(&mut self, ctr: u64) {
+    Self::commit(self, ctr);
   }
 }
 
@@ -191,6 +288,14 @@ const fn aead_nonce12(nonce_le: &[u8; 8]) -> [u8; 12] {
     nonce_le[6],
     nonce_le[7],
   ]
+}
+
+/// Expands the unique 8-byte wire counter into the 16-byte AEGIS nonce.
+#[inline]
+fn aegis_nonce16(nonce_le: &[u8; 8]) -> [u8; 16] {
+  let mut out = [0u8; 16];
+  out[..8].copy_from_slice(nonce_le);
+  out
 }
 
 /// Per-session obfuscation key derived from a 16-byte UUID.
@@ -379,6 +484,29 @@ impl ObfsKey {
     Ok(total)
   }
 
+  /// Single-pass AEGIS-128L seal in place over `buf[OBFS_AEAD_HDR_LEN..]`.
+  #[inline]
+  pub fn seal_aegis_in_place(
+    &self,
+    dir_client: bool,
+    ctr: u64,
+    buf: &mut [u8],
+    payload_len: usize,
+  ) -> Result<usize> {
+    let total = OBFS_AEAD_HDR_LEN
+      .checked_add(payload_len)
+      .ok_or(Error::BufferTooSmall)?;
+    if buf.len() < total {
+      return Err(Error::BufferTooSmall);
+    }
+    let (hdr, body) = buf[..total].split_at_mut(OBFS_AEAD_HDR_LEN);
+    let (_, nonce_le) = self.write_wire_prefix(dir_client, ctr, hdr);
+    let cipher = Aegis128L::<AEGIS_TAG_BYTES>::new(&self.uuid, &aegis_nonce16(&nonce_le));
+    let tag = cipher.encrypt_in_place(body, &hdr[..16]);
+    hdr[16..32].copy_from_slice(&tag);
+    Ok(total)
+  }
+
   /// Verifies session id + integrity tag and de-obfuscates `pkt` in place,
   /// returning the plaintext payload slice `&mut pkt[OBFS_HDR_LEN..]`.
   #[inline]
@@ -441,17 +569,20 @@ impl ObfsKey {
   ) -> Result<&'a mut [u8]> {
     let (_, nonce) =
       self.verify_sid_and_dir(pkt, OBFS_HDR_LEN, guard.as_ref().map(|(ec, _)| *ec))?;
+    let ctr = guard.as_ref().map(|(..)| self.parse_nonce(nonce).1);
+    if let (Some(ctr), Some((_, replay))) = (ctr, guard.as_ref())
+      && !replay.peek_fresh(ctr)
+    {
+      return Err(Error::Replay);
+    }
     let tag = u32::from_le_bytes(pkt[16..20].try_into().map_err(|_| Error::Truncated)?);
     let body = &mut pkt[OBFS_HDR_LEN..];
     let expected = hash32(body, self.tag_seed ^ nonce);
     if tag != expected {
       return Err(Error::BadTag);
     }
-    if let Some((_, replay)) = guard {
-      let (_, ctr) = self.parse_nonce(nonce);
-      if !replay.check_and_accept(ctr) {
-        return Err(Error::Replay);
-      }
+    if let (Some(ctr), Some((_, replay))) = (ctr, guard) {
+      replay.commit(ctr);
     }
     if !body.is_empty() {
       stream(&self.uuid, nonce).xor_keystream(body);
@@ -494,17 +625,47 @@ impl ObfsKey {
   {
     let (nonce_le, nonce) =
       self.verify_sid_and_dir(pkt, OBFS_AEAD_HDR_LEN, guard.as_ref().map(|(ec, _)| *ec))?;
+    let ctr = guard.as_ref().map(|(..)| self.parse_nonce(nonce).1);
+    if let (Some(ctr), Some((_, replay))) = (ctr, guard.as_ref())
+      && !replay.peek_fresh(ctr)
+    {
+      return Err(Error::Replay);
+    }
     let (hdr, body) = pkt.split_at_mut(OBFS_AEAD_HDR_LEN);
     let tag: [u8; 16] = hdr[16..32].try_into().map_err(|_| Error::Truncated)?;
     let gcm_nonce = aead_nonce12(&nonce_le);
     cipher
       .decrypt_inout_detached((&gcm_nonce).into(), &hdr[..16], body.into(), (&tag).into())
       .map_err(|_| Error::BadTag)?;
-    if let Some((_, replay)) = guard {
-      let (_, ctr) = self.parse_nonce(nonce);
-      if !replay.check_and_accept(ctr) {
-        return Err(Error::Replay);
-      }
+    if let (Some(ctr), Some((_, replay))) = (ctr, guard) {
+      replay.commit(ctr);
+    }
+    Ok(body)
+  }
+
+  /// Verifies and decrypts an AEGIS-128L packet in place with multi-sender anti-replay.
+  #[inline]
+  pub(crate) fn open_aegis_in_place<'a, G: ReplayChecker>(
+    &self,
+    pkt: &'a mut [u8],
+    guard: Option<(bool, &mut G)>,
+  ) -> Result<&'a mut [u8]> {
+    let (nonce_le, nonce) =
+      self.verify_sid_and_dir(pkt, OBFS_AEAD_HDR_LEN, guard.as_ref().map(|(ec, _)| *ec))?;
+    let ctr = guard.as_ref().map(|(..)| self.parse_nonce(nonce).1);
+    if let (Some(ctr), Some((_, replay))) = (ctr, guard.as_ref())
+      && !replay.peek_fresh(ctr)
+    {
+      return Err(Error::Replay);
+    }
+    let (hdr, body) = pkt.split_at_mut(OBFS_AEAD_HDR_LEN);
+    let tag: [u8; AEGIS_TAG_BYTES] = hdr[16..32].try_into().map_err(|_| Error::Truncated)?;
+    let cipher = Aegis128L::<AEGIS_TAG_BYTES>::new(&self.uuid, &aegis_nonce16(&nonce_le));
+    cipher
+      .decrypt_in_place(body, &tag, &hdr[..16])
+      .map_err(|_| Error::BadTag)?;
+    if let (Some(ctr), Some((_, replay))) = (ctr, guard) {
+      replay.commit(ctr);
     }
     Ok(body)
   }

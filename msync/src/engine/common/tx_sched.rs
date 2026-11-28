@@ -17,7 +17,7 @@ use crate::{
   space::rel_to_fs_path_cached,
 };
 
-const MAX_TX_COMPRESS_INFLIGHT: usize = 16;
+const MAX_TX_COMPRESS_INFLIGHT: usize = 8;
 const MAX_TX_SUBMIT_PER_PUMP: usize = 4;
 const MAX_PACK_INFLIGHT: usize = 4;
 

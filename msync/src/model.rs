@@ -375,8 +375,27 @@ impl Ord for Path {
     if self.raw.len() == other.raw.len() && ptr_eq(self.raw.as_ptr(), other.raw.as_ptr()) {
       return Ordering::Equal;
     }
-    self.component_iter().cmp(other.component_iter())
+    // Component-wise comparison in one byte scan: end-of-path sorts before any
+    // byte and `/` sorts before every non-separator byte.
+    let left = self.raw.as_ref();
+    let right = other.raw.as_ref();
+    let common = left.len().min(right.len());
+    for idx in 0..common {
+      let a = sep_rank(left[idx]);
+      let b = sep_rank(right[idx]);
+      match a.cmp(&b) {
+        Ordering::Equal => {}
+        ord => return ord,
+      }
+    }
+    left.len().cmp(&right.len())
   }
+}
+
+/// Maps `/` to `1` so it sorts before every regular path byte; path end is `0`.
+#[inline]
+const fn sep_rank(byte: u8) -> u16 {
+  if byte == b'/' { 1 } else { byte as u16 + 1 }
 }
 
 impl fmt::Debug for Path {
@@ -510,8 +529,15 @@ impl EntryFingerprint {
   #[inline]
   pub fn xor(self, other: Self) -> Self {
     let mut out = [0u8; 32];
-    for (slot, (left, right)) in out.iter_mut().zip(self.0.iter().zip(&other.0)) {
-      *slot = left ^ right;
+    let (left_li, _) = self.0.as_chunks::<8>();
+    let (right_li, _) = other.0.as_chunks::<8>();
+    for (slot, (left, right)) in out
+      .as_chunks_mut::<8>()
+      .0
+      .iter_mut()
+      .zip(left_li.iter().zip(right_li))
+    {
+      *slot = (u64::from_ne_bytes(*left) ^ u64::from_ne_bytes(*right)).to_ne_bytes();
     }
     Self(out)
   }
@@ -832,7 +858,7 @@ impl<'de> Decode<'de> for AreaSlice {
 }
 
 /// Count, byte total, and XOR fingerprint summarizing an entry slice.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Summary {
   pub count: u64,
   pub size: u64,

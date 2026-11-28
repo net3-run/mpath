@@ -1,10 +1,11 @@
 use std::{
   borrow::Cow,
   collections::VecDeque,
+  mem,
   time::{Duration, Instant},
 };
 
-use autozstd::{Adaptive, NetSignal, Type, decode_limit};
+use autozstd::{Level, Type, decode_limit};
 use bytes::Bytes;
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, decode_vec_bounded,
@@ -43,6 +44,8 @@ const FRAG_SLOT_CNT: usize = 4;
 /// make a TUI redraw atomic, short enough that a missing `?2026l` cannot freeze the session.
 const SYNC_OUTPUT_HOLD_MAX: Duration = Duration::from_millis(120);
 const COMPRESS_MIN_BYTES: usize = 96;
+/// Extra bytes a diff from the acked base may cost before the cheaper optimistic base wins.
+const PROSPECTIVE_SLACK: usize = 256;
 const DEFAULT_SSP_BW_BPS: u64 = 16 * 1024 * 1024;
 const DEFAULT_SSP_RTT_US: u64 = 20_000;
 
@@ -238,7 +241,6 @@ struct Snapshot {
 pub struct SspHost {
   parser: VtParser,
   current: Screen,
-  adaptive: Adaptive,
   cur_num: u64,
   sent_li: VecDeque<Snapshot>,
   acked_num: u64,
@@ -254,6 +256,8 @@ pub struct SspHost {
   last_sent_num: u64,
   last_rtt_us: u64,
   diff_buf: Vec<u8>,
+  /// Scratch buffer for the prospective (acked-base) diff.
+  ack_diff_buf: Vec<u8>,
   frame_buf: Vec<u8>,
 }
 
@@ -271,7 +275,6 @@ impl SspHost {
     Self {
       parser: VtParser::new(),
       current: initial,
-      adaptive: Adaptive::new(),
       cur_num: 0,
       sent_li,
       acked_num: 0,
@@ -285,6 +288,7 @@ impl SspHost {
       last_sent_num: 0,
       last_rtt_us: DEFAULT_SSP_RTT_US,
       diff_buf: Vec::with_capacity(ENCODE_BUF_MIN),
+      ack_diff_buf: Vec::with_capacity(ENCODE_BUF_MIN),
       frame_buf: Vec::with_capacity(ENCODE_BUF_MIN),
     }
   }
@@ -457,6 +461,8 @@ impl SspHost {
     bw_bps: u64,
     rtt_us: u64,
   ) -> Vec<Bytes> {
+    // Kept for callers that still report link capacity; compression is now a fixed fast level.
+    let _ = bw_bps;
     let eff_rtt = if rtt_us == 0 {
       DEFAULT_SSP_RTT_US
     } else {
@@ -512,7 +518,7 @@ impl SspHost {
     }
 
     let base_snap = Self::pick_assumed_base(&self.sent_li, self.acked_num, now, eff_rtt);
-    let (old_num, base_screen) = match base_snap {
+    let (mut old_num, base_screen) = match base_snap {
       Some(snap) => (snap.num, Some(&snap.screen)),
       None => (0, None),
     };
@@ -524,14 +530,29 @@ impl SspHost {
       log::warn!("bbb-term: diff encode failed: {err}");
       return Vec::new();
     }
+    // Mosh-style prospective resend: the client is guaranteed to hold the acked screen, so when a
+    // diff from there is barely larger than the optimistic one, prefer it. A single lost frame
+    // then no longer forces the client to drop the next incremental frame and wait a full RTO.
+    if old_num != self.acked_num
+      && let Some(acked_snap) = self.sent_li.iter().find(|s| s.num == self.acked_num)
+      && encode_diff_to_vec(
+        Some(&acked_snap.screen),
+        &self.current,
+        &mut self.ack_diff_buf,
+      )
+      .is_ok()
+      && self.ack_diff_buf.len() <= self.diff_buf.len() + PROSPECTIVE_SLACK
+    {
+      old_num = self.acked_num;
+      mem::swap(&mut self.diff_buf, &mut self.ack_diff_buf);
+    }
+    // Screen diffs are latency-sensitive and often consist of long runs of identical prompt
+    // rows. The adaptive planner can pick a high mzstd level for such a diff, and mzstd's lazy
+    // binary-tree match finder degrades catastrophically (minutes of CPU, no frame emitted) on
+    // those runs. A fixed fastest level is linear, still compresses terminal diffs, and keeps
+    // the session responsive.
     let env_opt = if self.diff_buf.len() >= COMPRESS_MIN_BYTES {
-      let eff_bw = if bw_bps == 0 {
-        DEFAULT_SSP_BW_BPS
-      } else {
-        bw_bps
-      };
-      let sig = NetSignal::low_latency(eff_bw, eff_rtt);
-      let env = self.adaptive.encode_signal(&self.diff_buf, &sig);
+      let env = autozstd::encode(&self.diff_buf, Level::Fastest);
       if env.first() == Some(&(Type::Zstd as u8)) && env.len() < self.diff_buf.len() {
         Some(env)
       } else {
@@ -788,10 +809,13 @@ impl SspClient {
     let seq = self.next_user_seq;
     self.next_user_seq = self.next_user_seq.saturating_add(1);
     // A resize carries an absolute size, so a drag storm collapses to its latest value instead
-    // of replaying dozens of intermediate sizes (and their acks) through the session.
-    self
-      .pending_li
-      .retain(|(_, ev)| !matches!(ev, UserEvent::Resize { .. }));
+    // of replaying dozens of intermediate sizes; keep a no-op placeholder so sequence numbers
+    // stay contiguous with `SspHost::on_user_msg` (`base_seq + idx`).
+    for (_, ev) in &mut self.pending_li {
+      if matches!(ev, UserEvent::Resize { .. }) {
+        *ev = UserEvent::Key(Vec::new());
+      }
+    }
     self
       .pending_li
       .push_back((seq, UserEvent::Resize { col_cnt, row_cnt }));

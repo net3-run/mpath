@@ -27,7 +27,7 @@ use bbb::{
     reconnect_banner_text, roam_client_new_udp,
   },
   daemon::{DaemonCfg, DaemonReadyInfo, run_daemon},
-  ipc::{IpcReq, IpcResp, SessionMode, recv_ipc, send_ipc},
+  ipc::{IpcReq, IpcResp, SessionMode, prepare_sock_dir, recv_ipc, send_ipc, stop_daemon},
   proto::{ExecFrameDecoder, ExecStreamFrame},
   pty::{PtyEvent, PtyReactor, PtySpec},
   serve_session::serve_session_over_ctl,
@@ -283,6 +283,47 @@ fn pty_sh_mode(col_cnt: u16, row_cnt: u16) -> SessionMode {
       Vec::new()
     },
   }
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_socket_is_private_and_second_instance_is_refused() -> Result<()> {
+  use std::os::unix::fs::PermissionsExt;
+
+  let dir = TempDir::new("sock-perm")?;
+  let loose = dir.path().join("loose");
+  fs::create_dir(&loose)?;
+  fs::set_permissions(&loose, fs::Permissions::from_mode(0o777))?;
+  prepare_sock_dir(&loose.join("b.sock"))?;
+  assert_eq!(
+    fs::metadata(&loose)?.permissions().mode() & 0o777,
+    0o700,
+    "an existing socket directory must be tightened to owner-only"
+  );
+
+  let sock = dir.path().join("d.sock");
+  let (info, daemon_h) = spawn_test_daemon(sock.clone(), 1)?;
+  let mode = fs::metadata(&info.sock_path)?.permissions().mode() & 0o777;
+  assert_eq!(mode, 0o600, "daemon socket must be owner-only");
+
+  let second = Runtime::new()?.block_on(run_daemon(
+    DaemonCfg {
+      sock_path: sock.clone(),
+      port_cnt: 1,
+      daemon_idle_sec: 1,
+      loopback_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+    },
+    None,
+  ));
+  assert!(
+    second.is_err(),
+    "a second daemon must not replace a live socket"
+  );
+
+  let stopped = Runtime::new()?.block_on(stop_daemon(&sock))?;
+  assert!(stopped.is_some(), "the live daemon must be stoppable");
+  let _ = daemon_h.join();
+  OK
 }
 
 #[test]

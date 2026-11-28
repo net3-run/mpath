@@ -309,10 +309,16 @@ pub async fn classify_nat(
 
   // Send 3 probes per server (plain, change_port, change_ip+port) from ONE bound socket so
   // symmetric vs cone port allocation is observed cleanly on the same source port.
-  let mut pending_li: Vec<([u8; 12], SocketAddr, Instant)> = Vec::new();
+  // One bit per probe class: plain, `change_port`, and `change_ip+port`.
+  const DONE_MASK: u8 = 0b111;
+  let mut pending_li: Vec<([u8; 12], SocketAddr, Instant, u8)> = Vec::new();
   let mut raw = [0u8; STUN_MAX_PKT];
   for &srv in &cand_li {
-    for (cip, cport) in [(false, false), (false, true), (true, true)] {
+    for (bit, cip, cport) in [
+      (0b001, false, false),
+      (0b010, false, true),
+      (0b100, true, true),
+    ] {
       let tx_id = new_tx_id();
       let req = StunReq {
         tx_id,
@@ -324,17 +330,19 @@ pub async fn classify_nat(
         let _ = sock
           .send_to(LocalBuf::copy_from_slice(&raw[..len]), srv)
           .await;
-        pending_li.push((tx_id, srv, Instant::now()));
+        pending_li.push((tx_id, srv, Instant::now(), bit));
       }
     }
   }
 
   let mut sample_li: Vec<StunSample> = Vec::new();
-  let mut seen_srv_li: Vec<SocketAddr> = Vec::with_capacity(cand_li.len());
+  // Per-server class bitmask so a fast plain reply cannot end collection before
+  // the `change_port` / `change_ip` filtering replies arrive.
+  let mut srv_mask_li = vec![0u8; cand_li.len()];
   let collect_fut = async {
     let mut buf = LocalBufMut::with_cap(STUN_MAX_PKT);
     let deadline = Instant::now() + wait_dur;
-    while seen_srv_li.len() < cand_li.len() && !pending_li.is_empty() {
+    while !pending_li.is_empty() && !srv_mask_li.iter().all(|&mask| mask == DONE_MASK) {
       let rem = deadline.saturating_duration_since(Instant::now());
       if rem.is_zero() {
         break;
@@ -353,13 +361,13 @@ pub async fn classify_nat(
       let Some(pos) = pending_li.iter().position(|p| p.0 == resp.tx_id) else {
         continue;
       };
-      let (_, srv, sent_at) = pending_li.swap_remove(pos);
+      let (_, srv, sent_at, class_bit) = pending_li.swap_remove(pos);
       let Some(mapped) = resp.mapped else {
         continue;
       };
       if is_public_ip(mapped.ip()) {
-        if !seen_srv_li.contains(&srv) {
-          seen_srv_li.push(srv);
+        if let Some(idx) = cand_li.iter().position(|cand| *cand == srv) {
+          srv_mask_li[idx] |= class_bit;
         }
         sample_li.push(StunSample {
           server: srv,

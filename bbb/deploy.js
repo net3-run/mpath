@@ -219,7 +219,6 @@ const BBB_DIR = import.meta.dirname,
       remote_mpath = src_base + '/net/mpath',
       remote_qio = src_base + '/io/qio',
       bin_name = hostBinName(target),
-      rel_bin = target ? 'target/' + target + '/release/' + bin_name : 'target/release/' + bin_name,
       cache_bin = join(CACHE_DIR, builder.name + '_' + (target || 'native') + '_' + bin_name)
     console.log('[build:' + builder.name + '] target=' + (target || 'native'))
     await treeTarZstSync(QIO_ROOT, builder, remote_qio)
@@ -234,14 +233,26 @@ const BBB_DIR = import.meta.dirname,
         'cd ' + shQuote(remote_mpath),
         'env -u RUSTC_WRAPPER cargo +nightly build --release ' +
           (target ? '--target ' + shQuote(target) + ' ' : '') +
-          '-p bbb --bin bbb'
+          '-p bbb --bin bbb',
+        // The builder may redirect target-dir (e.g. via CARGO_HOME config), so
+        // ask cargo where the artifact actually lives instead of assuming.
+        `cargo +nightly metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\\([^"]*\\)".*/\\1/p'`
       ].join('\n'),
       [b_code, b_out, b_err] = await sshRun(builder, build_script)
     if (b_code !== 0) {
       throw [ERR_BUILD, builder.name, target || 'native', b_code, b_err || b_out]
     }
+    const target_dir = b_out.split(/\r?\n/).filter(Boolean).pop()
+    if (!target_dir) {
+      throw [ERR_BUILD, builder.name, 'target-dir', b_code, b_err || b_out]
+    }
     await mkdir(CACHE_DIR, { recursive: true })
-    const remote_art = remote_mpath + '/' + rel_bin,
+    const remote_art =
+        target_dir.replace(/[\\/]+$/, '') +
+        '/' +
+        (target ? target + '/' : '') +
+        'release/' +
+        bin_name,
       pull_cmd =
         'ssh ' +
         SSH_OPT_STR +

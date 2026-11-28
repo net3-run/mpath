@@ -1,6 +1,6 @@
 # Issue 034: `msync` 安全闭环、扁平静态索引、单遍并行 FastCDC 与真零拷贝 `io_uring` 流水线
 
-状态：Todo
+状态：进行中（安全/索引/单遍 CDC 已完成）
 优先级：P0
 依赖：`031`、`032`、`033`
 正交修改范围：`msync/`
@@ -79,3 +79,11 @@
 ## 代码规范与工程门禁
 
 - 严格遵守 `clippy.toml` 与 `./skill/rust.md`，验证 `./sh/clippy.sh` 0 警告、`./test.sh` 全绿、`cargo shear` 无未用依赖、`msync` 不再包含 `regex-automata` / `fastcdc`。
+
+## 本轮进展（2026-11-28）
+
+- 非 SSH 链路强制共享密钥，方向性 AES-256-GCM，`Debug` 脱敏与 `Drop` 清零，`--insecure-dev-secret` 显式降级。
+- 路径解析使用 `openat2(RESOLVE_BENEATH|NO_SYMLINKS)`，其它平台逐级 `O_NOFOLLOW` 拒绝符号链接逃逸。
+- 扁平有序索引加前缀和，`from_entry_li` 去重，修复换序 `put/remove` 后前缀和失步与空索引越界。
+- 内联 FastCDC 单遍读盘完成分块、`ihash128` 与整文件 BLAKE3；长度变化返回错误。
+- 64/64 测试通过。剩余：`io_uring` 零拷贝 TX/RX 与 qio fs 集成、全 fd 相对 IO 消除 TOCTOU。

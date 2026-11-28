@@ -8,8 +8,10 @@ use crate::{
 
 const MAX_STREAM_BUF_BYTES: usize = MAX_FRAME_LEN * 2;
 const MAX_MUX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-const STREAM_BUF_RETAIN_CAP: usize = 64 * 1024;
-const MAX_RETAINED_STREAM_CNT: usize = 16;
+/// Retain up to one 4 MiB frame worth of reassembly buffer per stream to avoid
+/// repeated `mmap`/`munmap` churn on large fragmented frames.
+const STREAM_BUF_RETAIN_CAP: usize = 4 * 1024 * 1024;
+const MAX_RETAINED_STREAM_CNT: usize = 8;
 
 /// Pending bytes of one stream waiting for its terminating frame boundary.
 #[derive(Default)]

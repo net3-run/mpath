@@ -1,6 +1,6 @@
 # Issue 031: `mpath-obfs` SOTA 单遍硬件 AEAD/AEGIS、2048-bit 防重放与 `mpath-codec`/`mpath-link` 零拷贝 VarInt
 
-状态：Todo
+状态：进行中（AEAD/防重放/VarInt 已完成）
 优先级：P0
 依赖：无
 正交修改范围：`.cargo/config.toml`、`mpath-obfs/`、`mpath-codec/`、`mpath-link/`
@@ -81,3 +81,11 @@
 - 严禁引入 `Arc`/`Mutex`/`RwLock`/`Atomic*`/`std::collections::{HashMap, HashSet}`（遵守 `clippy.toml`）；跨作用域共享密钥在单核内使用 `Rc`。
 - 所有内联测试置于 `tests/`，英文复数命名（如 `recv_meta_li` / `decode_varint_slice`）按 `./skill/rust.md` §5 对齐。
 - 完成后运行 `./sh/clippy.sh`（0 警告）、`./test.sh` 全绿、`cargo shear --color never` 无冗余依赖。
+
+## 本轮进展（2026-11-28）
+
+- `ReplayWindow` 扩为 RFC 6479 2048 位滑动位图，`peek_fresh` + `commit` 两段式，重放包在 AEAD 之前拒绝；`ReplayTable` 支持多发送者。
+- 每链路 sender id 由 `getrandom` 播种，`with_tx_ctr` 只写 40 位序号；`next_ctr` 溢出返回 `LinkError::NonceExhausted`。
+- 新增 `ObfsLink::new_aead256_shared` 与 AEGIS-128L 原地 `seal_aegis_in_place` / `open_aegis_in_place`。
+- `mpath-codec` 增加 RFC 9000 QUIC VarInt，快速路径移位加掩码；`mpath-core` 复用同一实现。
+- 测试：2048 位乱序突发、nonce 耗尽、AEGIS 往返/篡改、QUIC VarInt 边界全部通过。

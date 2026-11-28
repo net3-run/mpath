@@ -185,15 +185,19 @@ pub async fn watch_client_signals(tx: MAsyncTx<mpsc::Ring<ClientSignal>>) {
         sleep(Duration::from_millis(150)).await;
       }
       let cur = local_tty_info();
-      if (cur.col, cur.row) != (last.col, last.row)
-        && cur.col > 0
-        && cur.row > 0
-        && tx
-          .send(ClientSignal::Resize(cur.col, cur.row))
-          .await
-          .is_err()
-      {
-        break;
+      if (cur.col, cur.row) != (last.col, last.row) {
+        // Record the new size before emitting, otherwise every poll re-sends
+        // the same `Resize` forever and floods the peer with full repaints.
+        last = cur;
+        if cur.col > 0
+          && cur.row > 0
+          && tx
+            .send(ClientSignal::Resize(cur.col, cur.row))
+            .await
+            .is_err()
+        {
+          break;
+        }
       }
     }
   }

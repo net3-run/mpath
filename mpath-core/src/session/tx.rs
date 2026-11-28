@@ -134,6 +134,7 @@ pub(crate) fn poll_transmit<S: TxSink>(
   flush_pending_skip(session, &mut txo, now, now_ns);
   flush_ack_li(session, &mut txo, now, now_ns);
   flush_probe(session, &mut txo, now, now_ns);
+  flush_pmtud_confirm(session, &mut txo, now, now_ns);
   flush_activate(session, &mut txo, now, now_ns);
   let mut budget = LaneBudget::new(session.path_li.len());
   flush_keepalive(session, &mut txo, now, now_ns, &mut budget);
@@ -185,7 +186,7 @@ fn flush_pending_skip<S: TxSink>(
       batch[cnt] = skip;
       cnt += 1;
     }
-    if !session.send_ack_packet(path_id, &ack, &batch[..cnt], now, txo) {
+    if !session.send_ack_packet(path_id, &mut ack, &batch[..cnt], now, txo) {
       for &skip in batch[..cnt].iter().rev() {
         session.pending_skip.push_front(skip);
       }
@@ -246,7 +247,7 @@ fn flush_ack_li<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Ins
     if has_holes {
       let (primary, secondary) = best_ack_path(session, path_id, now);
       let send_sec = fresh_snack && secondary.is_some() && (multi_hole || high_loss);
-      if !session.send_ack_packet(primary, &ack, &[], now, txo) {
+      if !session.send_ack_packet(primary, &mut ack, &[], now, txo) {
         break;
       }
       session.note_ack_sent(path_id, has_holes, now_ns);
@@ -254,7 +255,7 @@ fn flush_ack_li<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Ins
         && let Some(sec) = secondary
         && !txo.blocked()
       {
-        let _ = session.send_ack_packet(sec, &ack, &[], now, txo);
+        let _ = session.send_ack_packet(sec, &mut ack, &[], now, txo);
       }
     } else {
       let src_srtt = p.sensor.srtt();
@@ -278,7 +279,7 @@ fn flush_ack_li<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Ins
       } else {
         path_id
       };
-      if !session.send_ack_packet(send_id, &ack, &[], now, txo) {
+      if !session.send_ack_packet(send_id, &mut ack, &[], now, txo) {
         break;
       }
       if let Some(sp) = session.path_li.get_mut(path_id) {
@@ -387,6 +388,41 @@ fn flush_probe<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Inst
       return;
     }
     session.path_li[path_id].pmtud.on_sent(size, token, now_ns);
+  }
+}
+
+fn flush_pmtud_confirm<S: TxSink>(
+  session: &mut MpSession,
+  txo: &mut TxOut<S>,
+  now: Instant,
+  now_ns: u64,
+) {
+  if !session.is_active() {
+    return;
+  }
+  let now_us = (u32::try_from(now_ns / 1_000).unwrap_or(u32::MAX)) & !PING_ECHO_BIT;
+  for path_id in 0..session.path_li.len() {
+    if txo.blocked() {
+      return;
+    }
+    let need = session.path_li.get(path_id).is_some_and(|path| {
+      path.state == PathState::Active
+        && !path.reliable
+        && path.pmtud.needs_small_probe(now_ns, now_us)
+    });
+    if !need {
+      continue;
+    }
+    let ts = session.ts_us(now) & !PING_ECHO_BIT;
+    if ts == 0 {
+      continue;
+    }
+    let frame_li = [Frame::Ping(ts)];
+    if session.send_control_packet(path_id, PacketKind::Ping, &frame_li, now, Some(txo))
+      && let Some(path) = session.path_li.get_mut(path_id)
+    {
+      path.pmtud.note_small_probe_sent(ts);
+    }
   }
 }
 

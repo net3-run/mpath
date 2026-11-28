@@ -6,8 +6,9 @@ use std::{
 use unicode_width::UnicodeWidthChar;
 
 use crate::{
+  bufencode::{Utf8Acc, Utf8Step},
   cell::{Cell, Color, attr},
-  grid::{Screen, term_mode},
+  grid::{Screen, term_mode, width_bucket},
 };
 
 const SRTT_TRIGGER_LOW: Duration = Duration::from_millis(20);
@@ -79,6 +80,7 @@ struct PredictedCell {
 struct PredictedCursor {
   row: u16,
   col: u16,
+  wrap_pending: bool,
   expire_seq: u64,
   epoch: u64,
   created_at: Instant,
@@ -93,9 +95,7 @@ pub struct StatusBanner {
 /// Bounded O(1)-amortized local echo prediction engine and network status overlay.
 pub struct PredictionEngine {
   mode: PredictMode,
-  utf8_buf: [u8; 4],
-  utf8_len: u8,
-  utf8_need: u8,
+  utf8: Utf8Acc,
   esc_pending: bool,
   csi_pending: bool,
   csi_has_param: bool,
@@ -116,9 +116,7 @@ impl PredictionEngine {
   pub fn new(mode: PredictMode) -> Self {
     Self {
       mode,
-      utf8_buf: [0; 4],
-      utf8_len: 0,
-      utf8_need: 0,
+      utf8: Utf8Acc::default(),
       esc_pending: false,
       csi_pending: false,
       csi_has_param: false,
@@ -170,16 +168,20 @@ impl PredictionEngine {
     self.esc_pending = false;
     self.csi_pending = false;
     self.csi_has_param = false;
-    self.utf8_len = 0;
-    self.utf8_need = 0;
+    self.utf8.reset();
     self.prediction_epoch = self.confirmed_epoch.saturating_add(1);
   }
 
+  fn current_cursor_state(&self, base: &Screen) -> (u16, u16, bool) {
+    self.cursor_li.back().map_or(
+      (base.cursor.row, base.cursor.col, base.cursor.wrap_pending),
+      |c| (c.row, c.col, c.wrap_pending),
+    )
+  }
+
   fn current_cursor(&self, base: &Screen) -> (u16, u16) {
-    self
-      .cursor_li
-      .back()
-      .map_or((base.cursor.row, base.cursor.col), |c| (c.row, c.col))
+    let (row, col, _) = self.current_cursor_state(base);
+    (row, col)
   }
 
   fn push_cell(&mut self, pred: PredictedCell) {
@@ -197,10 +199,8 @@ impl PredictionEngine {
   }
 
   fn become_tentative(&mut self) {
-    let tentative = self.confirmed_epoch.saturating_add(2);
-    if self.prediction_epoch < tentative {
-      self.prediction_epoch = tentative;
-    }
+    let base_epoch = self.prediction_epoch.max(self.confirmed_epoch);
+    self.prediction_epoch = base_epoch.saturating_add(2);
   }
 
   fn base_char_at(base: &Screen, row: u16, col: u16) -> char {
@@ -235,7 +235,7 @@ impl PredictionEngine {
   }
 
   /// Processes newly typed local bytes against `base` screen and `user_seq`.
-  pub fn on_user_bytes(&mut self, bytes: &[u8], base: &Screen, user_seq: u64, now: Instant) {
+  pub fn on_user_bytes(&mut self, byte_li: &[u8], base: &Screen, user_seq: u64, now: Instant) {
     if self.mode == PredictMode::Never {
       return;
     }
@@ -249,26 +249,18 @@ impl PredictionEngine {
       return;
     }
 
-    for &b in bytes {
-      if self.utf8_need > 0 {
-        if (b & 0xC0) == 0x80 {
-          let idx = usize::from(self.utf8_len);
-          self.utf8_buf[idx] = b;
-          self.utf8_len += 1;
-          if self.utf8_len == self.utf8_need {
-            let len = usize::from(self.utf8_len);
-            self.utf8_len = 0;
-            self.utf8_need = 0;
-            if let Ok(s) = str::from_utf8(&self.utf8_buf[..len])
-              && let Some(ch) = s.chars().next()
-            {
+    for &b in byte_li {
+      if self.utf8.is_pending() {
+        match self.utf8.push_cont(b) {
+          Utf8Step::Pending => continue,
+          Utf8Step::Complete(ch_opt) => {
+            if let Some(ch) = ch_opt {
               self.predict_char(ch, base, user_seq, now);
             }
+            continue;
           }
-          continue;
+          Utf8Step::InvalidLead => {}
         }
-        self.utf8_len = 0;
-        self.utf8_need = 0;
       }
 
       if self.csi_pending {
@@ -288,6 +280,7 @@ impl PredictionEngine {
             self.push_cursor(PredictedCursor {
               row: r,
               col: c,
+              wrap_pending: false,
               expire_seq: user_seq,
               epoch: self.prediction_epoch,
               created_at: now,
@@ -298,6 +291,7 @@ impl PredictionEngine {
             self.push_cursor(PredictedCursor {
               row: r,
               col: c,
+              wrap_pending: false,
               expire_seq: user_seq,
               epoch: self.prediction_epoch,
               created_at: now,
@@ -333,6 +327,7 @@ impl PredictionEngine {
           self.push_cursor(PredictedCursor {
             row: next_r,
             col: 0,
+            wrap_pending: false,
             expire_seq: user_seq,
             epoch: self.prediction_epoch,
             created_at: now,
@@ -358,6 +353,7 @@ impl PredictionEngine {
             self.push_cursor(PredictedCursor {
               row: r,
               col: target_col,
+              wrap_pending: false,
               expire_seq: user_seq,
               epoch: self.prediction_epoch,
               created_at: now,
@@ -366,16 +362,9 @@ impl PredictionEngine {
         }
         0x20..=0x7E => self.predict_char(char::from(b), base, user_seq, now),
         0xC0..=0xF7 => {
-          let need = if (b & 0xE0) == 0xC0 {
-            2
-          } else if (b & 0xF0) == 0xE0 {
-            3
-          } else {
-            4
-          };
-          self.utf8_buf[0] = b;
-          self.utf8_len = 1;
-          self.utf8_need = need;
+          if !self.utf8.start(b) {
+            self.become_tentative();
+          }
         }
         _ => self.become_tentative(),
       }
@@ -383,13 +372,17 @@ impl PredictionEngine {
   }
 
   fn predict_char(&mut self, ch: char, base: &Screen, user_seq: u64, now: Instant) {
-    let w = ch.width().unwrap_or(0);
+    let w = width_bucket(ch);
     if w == 0 {
       return;
     }
     let width = if w >= 2 { 2u8 } else { 1u8 };
-    let (mut r, mut c) = self.current_cursor(base);
-    if usize::from(c) + usize::from(width) > usize::from(base.cols) {
+    if usize::from(width) > usize::from(base.cols) {
+      self.become_tentative();
+      return;
+    }
+    let (mut r, mut c, wrap_pending) = self.current_cursor_state(base);
+    if wrap_pending || usize::from(c) + usize::from(width) > usize::from(base.cols) {
       if r + 1 < base.rows {
         r += 1;
         c = 0;
@@ -410,10 +403,16 @@ impl PredictionEngine {
       created_at: now,
       blank: false,
     });
-    let next_c = (c + u16::from(width)).min(base.cols - 1);
+    let end_col = usize::from(c) + usize::from(width);
+    let (next_c, wrap_after) = if end_col >= usize::from(base.cols) {
+      (base.cols - 1, true)
+    } else {
+      (end_col as u16, false)
+    };
     self.push_cursor(PredictedCursor {
       row: r,
       col: next_c,
+      wrap_pending: wrap_after,
       expire_seq: user_seq,
       epoch: self.prediction_epoch,
       created_at: now,
@@ -423,6 +422,16 @@ impl PredictionEngine {
   /// Reconciles pending predictions in O(1) amortized `pop_front` order against
   /// the newly confirmed host screen and `echo_ack`.
   pub fn cull(&mut self, base: &Screen, echo_ack: u64, now: Instant) {
+    if self.mode != PredictMode::Experimental && !echo_visible(base) {
+      self.reset();
+      return;
+    }
+    if base.rows != self.last_height || base.cols != self.last_width {
+      self.last_height = base.rows;
+      self.last_width = base.cols;
+      self.reset();
+      return;
+    }
     if self.cell_li.is_empty() && self.cursor_li.is_empty() {
       return;
     }
@@ -484,16 +493,15 @@ impl PredictionEngine {
       confirmed_cursor_opt = Some((cur.row, cur.col, cur.epoch));
     }
 
-    if let Some((row, col, cur_epoch)) = confirmed_cursor_opt {
-      // A cursor that happens to match proves nothing when a cell already mismatched: a password
-      // prompt keeps the cursor exactly where we predicted while showing none of the text.
+    if let Some((row, col, _cur_epoch)) = confirmed_cursor_opt {
+      // Cursor-only position matches prove nothing about echo state (an intermediate shell redraw
+      // like fish pre-prompt `\r\n...\x1b[K` before `\x1b[6n`, or a no-echo password prompt, parks
+      // at the predicted coordinate without confirming queued Enters or future text). Only real
+      // content-changing cell echoes in `max_confirmed_cell_epoch` advance `confirmed_epoch`.
       if row != base.cursor.row || col != base.cursor.col || mismatch {
         mismatch = true;
       } else {
-        self.confirmed_epoch = self
-          .confirmed_epoch
-          .max(max_confirmed_cell_epoch)
-          .max(cur_epoch);
+        self.confirmed_epoch = self.confirmed_epoch.max(max_confirmed_cell_epoch);
       }
     } else if !mismatch {
       self.confirmed_epoch = self.confirmed_epoch.max(max_confirmed_cell_epoch);
@@ -521,34 +529,37 @@ impl PredictionEngine {
     }
   }
 
-  fn can_overlay_predictions(&self, screen: &Screen) -> bool {
-    self.is_active() && (self.mode == PredictMode::Experimental || echo_visible(screen))
+  fn can_overlay_pred(&self, screen: &Screen) -> bool {
+    self.is_active()
+      && (self.last_width == 0
+        || (screen.cols == self.last_width && screen.rows == self.last_height))
+      && (self.mode == PredictMode::Experimental || echo_visible(screen))
   }
 
   /// Returns whether applying predictions or status banner would mutate `base`.
   #[must_use]
   pub fn has_overlay(&self, base: &Screen, banner_opt: Option<&StatusBanner>) -> bool {
     banner_opt.is_some()
-      || (self.can_overlay_predictions(base)
-        && (!self.cell_li.is_empty() || !self.cursor_li.is_empty()))
+      || (self.can_overlay_pred(base) && (!self.cell_li.is_empty() || !self.cursor_li.is_empty()))
   }
 
   /// Renders active confirmed-epoch predictions and optional network status bar onto `view`.
   pub fn apply_overlay(&self, view: &mut Screen, banner_opt: Option<&StatusBanner>, now: Instant) {
-    if self.can_overlay_predictions(view) {
+    if self.can_overlay_pred(view) {
       let cols = view.cols;
-      let rows_len = view.rows;
+      let row_cnt = view.rows;
       let confirmed_epoch = self.confirmed_epoch;
       let rev = if self.cell_li.is_empty() {
         0
       } else {
         view.next_gen()
       };
+      let mut dirty_row_li: Vec<u16> = Vec::new();
       for pred in &self.cell_li {
         if pred.epoch > confirmed_epoch.saturating_add(1) {
           continue;
         }
-        if pred.row >= rows_len || pred.col >= cols {
+        if pred.row >= row_cnt || pred.col >= cols {
           continue;
         }
         let underline =
@@ -556,33 +567,46 @@ impl PredictionEngine {
         let row = view.row_mut(usize::from(pred.row));
         let c = usize::from(pred.col);
         let cur_cell = row.cell_li[c];
-        let mut new_attr = cur_cell.attr & !attr::WIDE_CONT;
+        let sid = cur_cell.style_id;
+        let mut new_attr = cur_cell.attr & !(attr::WIDE_CONT | attr::WIDE | attr::HAS_GRAPHEME);
         if underline && !pred.blank {
           new_attr |= attr::UNDERLINE;
         }
         if pred.blank {
-          row.set_cell(c, Cell::blank_with(cur_cell.fg, cur_cell.bg, new_attr));
+          row.set_cell(c, Cell::BLANK);
           if pred.width == 2 && c + 1 < usize::from(cols) {
-            row.set_cell(c + 1, Cell::blank_with(cur_cell.fg, cur_cell.bg, new_attr));
+            row.set_cell(c + 1, Cell::BLANK);
           }
         } else if pred.width == 2 && c + 1 < usize::from(cols) {
-          row.set_cell(c, Cell::new(pred.ch, cur_cell.fg, cur_cell.bg, new_attr, 2));
-          row.set_cell(
-            c + 1,
-            Cell::new(' ', cur_cell.fg, cur_cell.bg, new_attr | attr::WIDE_CONT, 0),
+          row.set_wide_pair(
+            c,
+            Cell::wide(pred.ch, sid, new_attr),
+            Cell::wide_cont(sid, new_attr),
           );
         } else {
-          row.set_cell(c, Cell::new(pred.ch, cur_cell.fg, cur_cell.bg, new_attr, 1));
+          row.set_cell(c, Cell::new(pred.ch, sid, new_attr));
         }
+        if !dirty_row_li.contains(&pred.row) {
+          dirty_row_li.push(pred.row);
+        }
+      }
+      for r in dirty_row_li {
+        let row = view.row_mut(usize::from(r));
+        row.repair_wide_pair(Cell::BLANK);
+        row.trim_occ();
         row.mark_dirty(rev);
       }
-      if let Some(cur) = self.cursor_li.back()
-        && cur.epoch <= confirmed_epoch.saturating_add(1)
-        && cur.row < rows_len
+      if let Some(cur) = self
+        .cursor_li
+        .iter()
+        .rev()
+        .find(|c| c.epoch <= confirmed_epoch.saturating_add(1))
+        && cur.row < row_cnt
         && cur.col < cols
       {
         view.cursor.row = cur.row;
         view.cursor.col = cur.col;
+        view.cursor.wrap_pending = false;
       }
     }
 
@@ -595,8 +619,9 @@ impl PredictionEngine {
       let bg = Color::indexed(BANNER_BG).0;
       let bar_attr = attr::NONE;
       let rev = view.next_gen();
+      let sid = view.style_tab.intern_fg_bg(fg, bg);
       let row = view.row_mut(0);
-      row.reset(Cell::blank_with(fg, bg, bar_attr), rev);
+      row.reset(Cell::blank_with(sid, bar_attr), rev);
       let mut col = 0usize;
       for ch in banner.text.chars() {
         let w = ch.width().unwrap_or(0);
@@ -607,13 +632,10 @@ impl PredictionEngine {
           break;
         }
         if w == 2 && col + 1 < cols {
-          row.set_cell(col, Cell::new(ch, fg, bg, bar_attr, 2));
-          row.set_cell(
-            col + 1,
-            Cell::new(' ', fg, bg, bar_attr | attr::WIDE_CONT, 0),
-          );
+          row.set_cell(col, Cell::wide(ch, sid, bar_attr));
+          row.set_cell(col + 1, Cell::wide_cont(sid, bar_attr));
         } else {
-          row.set_cell(col, Cell::new(ch, fg, bg, bar_attr, 1));
+          row.set_cell(col, Cell::new(ch, sid, bar_attr));
         }
         col += w;
       }

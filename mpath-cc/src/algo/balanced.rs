@@ -6,25 +6,26 @@ use crate::{
 };
 
 /// Byte-scaled RFC 9438 CUBIC `C = 0.4 * MSS_BYTE = 2 * MSS_BYTE / 5`.
-const CUBIC_C_NUM: u128 = 2 * (MSS_BYTE as u128);
-const CUBIC_C_DEN_MS3: u128 = 5 * 1_000_000_000;
+const CUBIC_C_NUM: u64 = 2 * MSS_BYTE;
+const CUBIC_C_DEN_MS3: u64 = 5 * 1_000_000_000;
 const LOSS_BETA_NUM: u64 = 1;
 const LOSS_BETA_DEN: u64 = 2;
 const MIN_COOLDOWN_US: u64 = 10_000;
 const MIN_CURVE_MS: u64 = 1;
 
-/// Exact floor integer cube root `floor(cbrt(n))` without floating-point ops.
+/// Exact floor integer cube root `floor(cbrt(n))` using hardware 64-bit
+/// division only, so the ACK path never calls `__udivti3`.
 #[inline]
-const fn icbrt_u128(n: u128) -> u64 {
+const fn icbrt_u64(n: u64) -> u64 {
   if n == 0 {
     return 0;
   }
-  let mut x = 1u128 << ((128 - n.leading_zeros()).div_ceil(3));
+  let mut x = 1u64 << ((64 - n.leading_zeros()).div_ceil(3));
   loop {
     let x2 = x.saturating_mul(x);
     let next = (2 * x + n / x2) / 3;
     if next >= x {
-      return x as u64;
+      return x;
     }
     x = next;
   }
@@ -181,7 +182,7 @@ impl BalancedState {
     let w_max = self.w_max.max(min);
     let start = self.epoch_cwnd.max(min);
     self.k_ms = if w_max > start {
-      icbrt_u128(u128::from(w_max - start) * CUBIC_C_DEN_MS3 / CUBIC_C_NUM)
+      icbrt_u64(mul_div(w_max - start, CUBIC_C_DEN_MS3, CUBIC_C_NUM))
     } else {
       0
     };
@@ -213,17 +214,13 @@ impl BalancedState {
       now_us.saturating_sub(self.epoch_start_us) / 1_000
     };
     let t_ms = elapsed_ms.saturating_add(srtt_ms);
-    let diff = u128::from(t_ms.abs_diff(self.k_ms));
-    let delta = diff
-      .saturating_mul(diff)
-      .saturating_mul(diff)
-      .saturating_mul(CUBIC_C_NUM)
-      / CUBIC_C_DEN_MS3;
-    let delta_u64 = u64::try_from(delta).unwrap_or(u64::MAX);
+    let diff = t_ms.abs_diff(self.k_ms);
+    let cube = diff.saturating_mul(diff).saturating_mul(diff);
+    let delta = mul_div(cube, CUBIC_C_NUM, CUBIC_C_DEN_MS3);
     let value = if t_ms < self.k_ms {
-      w_max.saturating_sub(delta_u64)
+      w_max.saturating_sub(delta)
     } else {
-      w_max.saturating_add(delta_u64)
+      w_max.saturating_add(delta)
     };
     value.clamp(min, max)
   }

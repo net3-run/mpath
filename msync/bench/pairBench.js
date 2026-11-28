@@ -73,7 +73,7 @@ const jsonLastParse = (txt) => {
       label = 'msync ' + src_id + '->' + dst_id + ' ' + basename(src_path),
       cmd =
         shQuote(src_root + '/bin/msync') +
-        ' push ' +
+        ' push --insecure-dev-secret ' +
         shQuote(src_path) +
         ' ' +
         shQuote(ip + ':' + udp_port) +
@@ -391,6 +391,11 @@ const jsonLastParse = (txt) => {
           '[step] ' + src + '->' + dst + ' ' + key + ' n3=' + n3.wall_s + 's ra=' + rsyncStepFmt(ra)
         )
       }
+    } catch (err) {
+      if (err && typeof err === 'object') {
+        err.scenarios = scenario_map
+      }
+      throw err
     } finally {
       // Reclaim both ends on success, failure and timeout before another pair
       // is scheduled onto either host.
@@ -441,7 +446,7 @@ const jsonLastParse = (txt) => {
       label = 'msync pull ' + cli_host.id + '<-' + srv_host.id,
       cmd =
         shQuote(cli_root + '/bin/msync') +
-        ' pull ' +
+        ' pull --insecure-dev-secret ' +
         shQuote(srv_host.ip + ':' + udp_port) +
         ' ' +
         shQuote(dst_dir) +

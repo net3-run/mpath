@@ -2,7 +2,7 @@ use bytes::Bytes;
 use mpath_cc::CongestionMode;
 use mpath_core::{Chunk, Error, Result, StreamClass, wire::CloseReason};
 use qio::chan::{
-  AsyncRx, CloseHandle, MAsyncRx, MAsyncTx, MTx, OneshotTx, Rx, mpmc, mpsc, oneshot,
+  AsyncRx, CloseHandle, MAsyncRx, MAsyncTx, MTx, OneshotTx, Rx, TrySendErr, mpmc, mpsc, oneshot,
 };
 
 /// Cross-core command for the `qio` reactor thread.
@@ -36,6 +36,13 @@ pub(crate) type SigTx = MTx<mpsc::Ring<u64>>;
 pub(crate) type SigRx = AsyncRx<mpsc::Ring<u64>>;
 pub(crate) type CloseTx = CloseHandle<mpmc::Null>;
 pub(crate) type CloseRx = MAsyncRx<mpmc::Null>;
+
+fn map_try_send_err<T>(err: TrySendErr<T>) -> Error {
+  match err {
+    TrySendErr::Full(_) => Error::WindowFull,
+    TrySendErr::Closed(_) => Error::Closed(CloseReason::Normal),
+  }
+}
 
 /// Handle handed to worker tasks: sends `Bytes` chunks, unreliable datagrams,
 /// and lane-switch commands by value with hard backpressure and receives delivered data.
@@ -184,7 +191,7 @@ impl MpShardHandle {
     self
       .cmd_tx()?
       .try_send(ShardCmd::Send { stream, data, fin })
-      .map_err(|_| Error::WindowFull)?;
+      .map_err(map_try_send_err)?;
     self.wake();
     Ok(())
   }
@@ -214,7 +221,7 @@ impl MpShardHandle {
     self
       .cmd_tx()?
       .try_send(ShardCmd::SendDgram(data))
-      .map_err(|_| Error::WindowFull)?;
+      .map_err(map_try_send_err)?;
     self.wake();
     Ok(())
   }

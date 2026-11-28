@@ -15,6 +15,26 @@ const DEFAULT_MIN_CWND: u64 = 2 * MSS_BYTE;
 const DEFAULT_MAX_CWND: u64 = 64 * 1024 * 1024;
 const DEFAULT_PACING_GAIN_PPM: u32 = 1_000_000;
 const DEFAULT_TARGET_QUEUE_DELAY: Duration = Duration::from_millis(10);
+/// Upper bound on a decoded congestion window (1 GiB) to keep a hostile peer
+/// from disabling the window ceiling entirely.
+const MAX_CWND_SANE: u64 = 1 << 30;
+/// Bounds for a decoded `Smooth` target queue delay.
+const MIN_TARGET_QUEUE_DELAY: Duration = Duration::from_micros(100);
+const MAX_TARGET_QUEUE_DELAY: Duration = Duration::from_secs(1);
+
+/// Normalizes a value that is consumed as a ppm gain by non-Fixed modes.
+///
+/// `Fixed` stores an absolute bytes/second rate in the same field, and reliable
+/// links use `u32::MAX` there to disable pacing. A switch out of Fixed must not
+/// let that sentinel become a 4295x multiplicative gain.
+#[must_use]
+pub(crate) const fn gain_ppm_sane(ppm: u32) -> u32 {
+  if ppm == 0 || ppm > 10_000_000 {
+    1_000_000
+  } else {
+    ppm
+  }
+}
 
 /// Loss, gain and backoff knobs for the `Highspeed` controller (`mpath-cc-highspeed`),
 /// defaulting to BBRv3 reference values that survive long fat pipes with
@@ -140,6 +160,22 @@ impl Default for CongestionConfig {
   }
 }
 
+impl CongestionConfig {
+  /// Clamps wire-supplied or caller-supplied bounds into ranges the controllers
+  /// assume. The ppm field is intentionally left alone because `Fixed`
+  /// interprets it as an absolute rate.
+  #[must_use]
+  pub fn sanitized(mut self) -> Self {
+    self.max_cwnd = self.max_cwnd.clamp(1, MAX_CWND_SANE);
+    self.min_cwnd = self.min_cwnd.min(self.max_cwnd);
+    self.initial_cwnd = self.initial_cwnd.clamp(self.min_cwnd, self.max_cwnd);
+    self.target_queue_delay = self
+      .target_queue_delay
+      .clamp(MIN_TARGET_QUEUE_DELAY, MAX_TARGET_QUEUE_DELAY);
+    self
+  }
+}
+
 impl Encode for CongestionConfig {
   fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
     w.u64_be(self.initial_cwnd)?;
@@ -153,14 +189,17 @@ impl Encode for CongestionConfig {
 
 impl<'de> Decode<'de> for CongestionConfig {
   fn decode(r: &mut Reader<'de>) -> Result<Self> {
-    Ok(Self {
-      initial_cwnd: r.u64_be()?,
-      min_cwnd: r.u64_be()?,
-      max_cwnd: r.u64_be()?,
-      pacing_gain_ppm: r.u32_be()?,
-      burst_byte_max: r.u32_be()?,
-      target_queue_delay: read_micro(r)?,
-      tuning: HighspeedTuning::default(),
-    })
+    Ok(
+      Self {
+        initial_cwnd: r.u64_be()?,
+        min_cwnd: r.u64_be()?,
+        max_cwnd: r.u64_be()?,
+        pacing_gain_ppm: r.u32_be()?,
+        burst_byte_max: r.u32_be()?,
+        target_queue_delay: read_micro(r)?,
+        tuning: HighspeedTuning::default(),
+      }
+      .sanitized(),
+    )
   }
 }

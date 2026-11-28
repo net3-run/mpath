@@ -196,6 +196,10 @@ impl LinkPath {
       record_ack!(seq, sent);
     });
     if !self.flight.is_empty() {
+      // Walk each covered wire seq at most once. Valid SACK ranges are sorted
+      // and disjoint; clamping to the previous end also neutralizes a hostile
+      // ACK that repeats one range 250 times across the whole window.
+      let mut covered_end = una;
       for range in sack_li {
         let Some((head, tail)) = self.flight.ring_span() else {
           break;
@@ -213,7 +217,15 @@ impl LinkPath {
         } else {
           head
         };
+        let start = if seq_ahead(start, covered_end) {
+          start
+        } else {
+          covered_end
+        };
         let end = if seq_ahead(tail, r_end) { r_end } else { tail };
+        if !seq_ahead(end, start) {
+          continue;
+        }
         let clamped_len = end.wrapping_sub(start);
         for off in 0..clamped_len {
           let seq = start.wrapping_add(off);
@@ -221,6 +233,7 @@ impl LinkPath {
             record_ack!(seq, &sent);
           }
         }
+        covered_end = end;
       }
       self.flight.drain_overflow_sack(sack_li, |seq, sent| {
         record_ack!(seq, sent);

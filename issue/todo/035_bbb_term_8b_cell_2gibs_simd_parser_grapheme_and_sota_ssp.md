@@ -1,6 +1,6 @@
 # Issue 035: `bbb-term` 8B `Cell`、2+ GiB/s SIMD 解析器、字素簇保真、无花屏极简 ANSI 与 SOTA SSP
 
-状态：进行中（§1 已完成，§2–§4 待做）
+状态：进行中（§2 完成；§3/§4 部分完成）
 优先级：P0
 依赖：无
 正交修改范围：`bbb-term/`
@@ -93,13 +93,13 @@
 先用一次性探针把 `vt_parse` 拆成可控 workload（每类 4000 行、60 行屏）定位真实热点，
 结论与直觉相反：**不是 SGR 解析，也不是滚屏平移本身**。
 
-| workload | 内容 | 修复前 | 修复后 |
-| --- | --- | --- | --- |
-| 单字符行 | `a\r\n` ×4000 | 484 µs (121 ns/行) | 236 µs (59 ns/行) |
-| 16 字符行 | `abcdefghijklmnop\r\n` ×4000 | 549 µs (137 ns/行) | 318 µs (80 ns/行) |
-| 纯 `\r\n` | `\r\n` ×4000 | 40 µs (10 ns/行) | 40 µs |
-| 仅 SGR(0) | `\x1b[0m` ×4000 | 43 µs (11 ns/序列) | 43 µs |
-| 纯 CJK | `中文日志`×3 ×4000 | 788 µs (16.4 ns/汉字) | 697 µs (14.5 ns/汉字) |
+| workload  | 内容                         | 修复前                | 修复后                |
+| --------- | ---------------------------- | --------------------- | --------------------- |
+| 单字符行  | `a\r\n` ×4000                | 484 µs (121 ns/行)    | 236 µs (59 ns/行)     |
+| 16 字符行 | `abcdefghijklmnop\r\n` ×4000 | 549 µs (137 ns/行)    | 318 µs (80 ns/行)     |
+| 纯 `\r\n` | `\r\n` ×4000                 | 40 µs (10 ns/行)      | 40 µs                 |
+| 仅 SGR(0) | `\x1b[0m` ×4000              | 43 µs (11 ns/序列)    | 43 µs                 |
+| 纯 CJK    | `中文日志`×3 ×4000           | 788 µs (16.4 ns/汉字) | 697 µs (14.5 ns/汉字) |
 
 1. **滚屏每行克隆 3.2 KiB 空行模板（真实主因）**：全屏 `scroll_up`/`scroll_down` 给新滚入行
    挂的是 `shared_blank_row` 的又一份 `Rc`，因此第一次写这一行时 `Rc::make_mut` 必须克隆整行
@@ -118,6 +118,24 @@
 距 §2/§3 的 2 GiB/s 目标仍差 5 倍，剩下的大头是每字节成本本身（`put_ascii_run` 逐格 `Cell::new`、
 每字符一次 `row_mut`、SGR 数字解析），需要 8 B `Cell` + 模板化批量填充 + LUT DFA 才能跨过。
 
+### 已完成（审查回合：回收路径的正确性验证与基准补测）
+
+子代理逐条核对了 `take_owned_li`/`width_bucket`/`set_wide_pair`，结论与实测：
+
+- **正确性**：`scroll_up` 先取后转 head、`scroll_down` 先转 head 后取，两处槽位一致；`shift == 0/n`、
+  非空 `fill`（带背景 `erase`）、行宽不符均正确回退；`[occ..]` 恒为 BLANK 的不变式成立（模糊测试通过）。
+  `rows_equal_rc` **没有**“同 rev 即相等”快路径（rev 只喂 `changed_cnt >= 2` 启发式），
+  所以回收行把 `rev` 置为当前 gen 不会误判两行相同。
+- **宽度快路径**：对全部 `0..=0x10FFFF` 码点与 `unicode-width 0.2.3` 逐一对比，桶差异为 0。
+- **测试加固**：测试开头钉住 `shared_blank_row(8)`，否则缓存被别的宽度替换后模板可能自身唯一，
+  断言会空转通过；同时断言模板确实被共享。临时禁用回收后测试仍会在 `left: 3, right: 1` 处失败。
+- **`ssp.rs` 在途快照不影响收益**（补测排除的疑问）：`SspHost::sent_li` 持有 `screen.clone()` 的浅拷贝，
+  但那只让“快照时刻存在的行”计数 ≥ 2；一屏之内的输出就会把它们全部滚出，稳态回收照常生效。
+  新增基准 `vt_parse/mixed_ansi_utf8_snapshot_held_200x60`（每次 `b.iter` 前持有一个 `screen.clone()`）：
+  **672 µs，与无快照的 678 µs 持平**。
+- **试过但撤回**：把 CSI 数字串改成“寄存器内整段累加、末尾写回”反而慢 5%（短数字串上双循环的
+  分支预测代价更高），已回退，保持原逐字节实现。
+
 ### 已完成（§4 的清理与 ANSI/SSP 极简部分，已完成项）
 
 - **删除死代码约 500 行**：`CellRun`/`RowPatch`/`FrameDiff`/`diff_screen`/`apply_diff` 及其专属辅助已移除
@@ -126,6 +144,42 @@
   `bbb-term/src/bufencode.rs` 抽出共用的 grow-on-`BufferFull` 编码助手，SSP 与 diff 不再各写一份。
 - **帧间光标继承**：增量帧从上一帧停靠的 `prev.cursor` 起算，打字时不再先付一次 `CUP`/`CUB`。
 - **Resize 风暴合并**：拖拽窗口产生的连续 `SIGWINCH` 只保留最后一次绝对尺寸。
+
+### 已完成（本轮：§2 收尾、§3 兼容与热路径、§4 部分）
+
+- **8 字节 `Cell` + `StyleTable`**：`Cell { ch: char, attr: u16, style_id: u16 }`，编译期断言
+  `size_of::<Cell>() == 8`；前景/背景/下划线色按屏 intern，200×60 屏幕由 192 KiB 降到 96 KiB。
+  新增 `SGR 58/59` 下划线颜色，差分量与 ANSI 渲染都能往返；`Row::fp_cache` 改为 8 字节 `StdCell<u64>`。
+- **UAX #29 字素簇端到端**：`Row::extra` 为纯文本行保持 `None`；组合音标、VS16 升宽、肤色修饰、
+  `U+200D` ZWJ 家庭 Emoji、区域旗帜在解析、`encode_diff_into` / `decode_apply_diff`、`render_ansi`
+  全链路保真，单格上限 16 码点。DCH/ICH/擦除/resize 同步搬移或清理簇映射。
+- **VT500 补齐**：`ESC ( 0` / `ESC ) 0` / `SO` / `SI` DEC 制表符、`IRM` 插入模式、自定义制表位
+  (`HTS` / `TBC` / `CHT` / `CBT`)、`?5`、`?1007`、`?1048`、ANSI `DECRQM`、`OSC 10/11` 查询，
+  `XTVERSION` 改用 `CARGO_PKG_VERSION`。
+- **解析热路径**：`find_non_printable_ascii` 增加 `u8x16` 回退；`try_fast_csi` 对 `SGR 0/m`、`EL 0`、
+  `ED 2`、`CUP` 直接短路；带 SGR 的 ASCII 填充去掉逐字节空格判断。
+- **ANSI 更省字节**：相同字形长串使用 `REP (CSI n b)`。**SSP**：新增 Mosh 式 prospective resend，
+  当“已确认基线的差分”只比乐观差分大 256 B 以内时改用前者，单帧丢失不再等满 RTO。
+- **滚屏真零分配**：`RowBuf` 的 `take_owned_li`（临时 `Vec` + `Rc::try_unwrap` + `Rc::new`）换成
+  `recycle_slot`：滚出区域恰好就是滚屏后的空行槽位，直接在原槽位 `Rc::get_mut` + `reset`，
+  不再分配 `Vec`/`Rc`，也不再搬运行。整屏与局部滚动（`IL`/`DL`）都走这条路径。
+- 测试新增：8 B 断言与同风格共享 id、字素簇解析/差分/ANSI 往返、簇上限、DEC 制表符/SO-SI/IRM/
+  制表位/DECRQM/XTVERSION/OSC 查询、`REP` 重放、丢帧后的 prospective 恢复（共 29 项全绿）。
+
+**本轮实测（criterion `--quick`，主机 load average 33–43，并行编译 qio 使绝对值整体偏高，
+仅同机同轮比较有意义）**：`pure_ascii_200x60` 340 → 288 µs、`pure_cjk_200x60` 795 → 609 µs、
+`mixed_ansi_utf8_200x60` 973 → 843 µs（335 MiB/s）、持快照版本 972 → 716 µs、`diff_encode` 28.5 →
+24.8 µs、`diff_decode` 38.0 → 33.0 µs；滚屏零分配前后分别为一轮 −13%~−26%。这些数字距 2 GiB/s
+目标仍远，且受负载污染，不能作为验收依据。
+
+### 未完成（本轮未做）
+
+- §3 的编译期 4 KiB Paul Williams DFA 与 2 GiB/s 目标：本机 load average 长期 35–40（并行会话
+  编译 qio），criterion 计时被系统性抬高约 2 倍，无法给出可信的吞吐对比；当前仅完成上述
+  结构性优化，未做 DFA 表化重写。
+- §4 的 16 KiB 静态 Zstd 字典：`autozstd` / `mzstd` 均未暴露字典编解码 API，需要新增依赖并改帧格式。
+- §4 的预测器按行内插、`kill_epoch`、左侧样式继承与滞回关闭；以及全 crate 复数命名清理
+  （`cell_li` 等字段被 `bbb` 外部读取，需跨 crate 同步）。
 
 ### 附带修复
 
@@ -150,3 +204,35 @@
 ## 代码规范与工程门禁
 
 - 严格遵守 `clippy.toml` 与 `./skill/rust.md`（使用 `itoa`/`ihash`/`fearless_simd`/`memchr`），拆分超过 600 行文件，0 警告通过 `./sh/clippy.sh`、`./test.sh`、`cargo shear`。
+
+## 本轮进展（2026-11-28）
+
+- 8 字节 `Cell` 与按屏 `StyleTable`，200×60 屏幕 192 KiB 降到 96 KiB；支持 `SGR 58/59` 下划线颜色。
+- UAX #29 字素簇在解析、差分与 ANSI 渲染全链路保真，纯文本行不额外分配。
+- DEC 制表符/`IRM`/制表位/`?5`/`?1007`/`?1048`/`DECRQM`/`OSC 10/11`/真实版本 `XTVERSION`。
+- 滚屏改为原地 `recycle_slot`，去掉临时 `Vec`、`Rc::try_unwrap` 与 `Rc::new`；`REP` 压缩重复字形，SSP 增加 Mosh 式 prospective resend。
+- 29/29 测试通过。剩余：4 KiB 编译期 DFA 与 2 GiB/s 目标、Zstd 字典、预测器行内插与命名清理。
+- 复核修复：VS16 升宽与 `IRM` 插入后调用 `repair_wide_pair`，`TBC 3` 清空制表位后 `resize` 不再重建默认值，行指纹对 `gr_map` 迭代顺序不敏感，解码列宽与解析端统一使用 `width_bucket`。
+
+### 渲染残影专项（2026-11-28）
+
+- **末列宽字符换行**：原实现把光标所在末列直接清空。若该列是已有宽字符的续格，会留下孤立宽头，渲染成半字残影；tmux/xterm 的真实行为是保留末列内容并换行。现仅置 `wrapped` 与脏标记，不清内容。
+- **ICH/DCH 半格修复顺序**：`Row::repair_wide_pair` 的早退只扫描 `[..occ]`，而右移会把宽头移出旧 `occ`，随后 `occ = cols` 才暴露孤立宽头。现先把 `occ` 扩到整行再修复。
+- **非全屏滚动区下溢**：`top = 0` 且 `shift > bottom` 时 `bottom - shift` 下溢（debug panic，release 巨大循环）。现仅在 `shift <= bottom` 时拷贝。
+- **验证**：`render_ansi` 回放差分 fuzz（40×10/80×24/23×7/132×40/100×30，数千种子）与 tmux 3.8 真实终端对拍全部一致；新增回归测试 `wide_wrap_at_last_column_keeps_previous_content`、`scroll_up_region_anchored_at_top_full_shift`。
+
+**与 mosh 的差异**：mosh 的 `Cell` 用单个 `wide` 位加 `get_width() == 2`，续列只是间隔格，`put_row` 按宽度跨过，因此模型里不存在可被孤立的续格，擦除也永远不会从半格开始；bbb 为 8 B/cell 的紧凑布局显式存 `WIDE` + `WIDE_CONT` 两格，必须在每条边界编辑路径维护配对不变量。mosh 还会按 terminfo 的 `ech`/`bce` 能力保守降级，bbb 目前无条件使用 `REP`/`ECH`；在缺少这些扩展的终端上也可能出现旧字残留，属于后续可选加固。
+
+### 客户端日志污染终端（2026-11-28）
+
+- `log_init` 默认使用 stdout appender，而客户端 stdout 正是渲染字节流。用户环境常设 `RUST_LOG=debug`，漫游/重连日志会直接插进正在绘制的提示符，把内容顶起、留下残行，表现为“光标比最后一行高一行”的偶发残留。
+- 现在除 `--daemon` 外的模式统一 `set_max_level(LevelFilter::Off)`（与 `--serve-session` 原有逻辑一致）；daemon 的 stdio 已重定向到 `/dev/null`。
+- 用 `tmux pipe-pane` 抓取 Tide/fish 原始输出，分别回放到 tmux 与 `VtParser`，逐格与光标一致，确认解析与差分本身没有偏移。
+
+### clear 后高 CPU 自旋与 Tide 瞬时提示符残留（2026-11-28）
+
+- **现象**：连按几次 Enter 再执行 `clear`，客户端与远端 daemon 同时长时间占满 CPU（实测 10+ 分钟），画面停在旧提示符且不再响应；`--predict` 开关无关。
+- **根因**：`tide_prompt_transient_enabled=true` 时 Tide 每次执行命令都会重绘 `❯` 瞬时提示符，`clear` 前后的屏幕差分包含大量重复 prompt 行。`autozstd::Adaptive` 依据 `NetSignal::low_latency` 可能为这类重复 diff 选择较高的 mzstd 级别；mzstd 的 lazy/bt match finder 在该输入上退化到分钟级 CPU，帧发不出去，客户端与 daemon 都卡在压缩/解压路径（`sample` 栈落在 `mzstd` 的 `bt_find_best_match` / `compress_block_mls`）。
+- **修复**：SSP 屏幕帧固定使用 `Level::Fastest`（线性压缩），不再让自适应选择高等级；`bw_bps` 参数保留给调用方但不再参与屏幕帧压缩。修复后同一慢速序列 CPU 降到约 1%，会话不再卡死。
+- **残留画面**：Tide 的瞬时提示符可能在 `clear` 后把旧 prompt 画回旧行（远端屏幕本身如此；plain ssh 因时序不同常看不到）。禁用 `set -U tide_prompt_transient_enabled false` 后 bbb 屏幕干净，属于 fish/Tide 环境行为，不是 bbb 的解析或差分错误。
+- **验证**：新增 `ssp_diff_roundtrip_fuzz`（5000 例）、`ssp_diff_roundtrip_after_clear`、`ssp_diff_roundtrip_slow_clear_residue`、`ssp_dense_clear_frame_applies_exactly`、`vt_parser_clear_split_across_feeds`；`bbb` + `bbb-term` 共 60/60 测试通过。

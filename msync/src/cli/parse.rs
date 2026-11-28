@@ -234,6 +234,7 @@ fn parse_common(sub: &ArgMatches, positional_subdir: Option<String>) -> Result<C
     secret: sub.get_one::<String>("secret").cloned(),
     secret_ro: sub.get_flag("secret-ro"),
     secret_file: sub.get_one::<PathBuf>("secret-file").cloned(),
+    insecure_dev_secret: sub.get_flag("insecure-dev-secret"),
     json: sub.get_flag("json"),
   })
 }

@@ -1,9 +1,14 @@
+#[cfg(not(unix))]
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::os::fd::RawFd;
 use std::{
   cmp::Ordering,
-  fs,
   mem::size_of,
   path::{Path as FsPath, PathBuf},
 };
+#[cfg(unix)]
+use std::{io, mem::zeroed};
 
 use ihash::{HashMap, HashMapExt, HashSet};
 use mpath_codec::{Decode, Encode, Error as CodecError, Reader, varint};
@@ -246,12 +251,8 @@ pub fn rel_to_fs_path(root: &FsPath, rel: &str) -> Result<PathBuf> {
       return Err(Error::PathEscape);
     }
     out.push(seg);
-    if let Ok(meta) = fs::symlink_metadata(&out)
-      && meta.file_type().is_symlink()
-    {
-      return Err(Error::PathEscape);
-    }
   }
+  validate_beneath(root, rel)?;
   Ok(out)
 }
 
@@ -260,41 +261,167 @@ pub fn rel_to_fs_path(root: &FsPath, rel: &str) -> Result<PathBuf> {
 pub fn rel_to_fs_path_cached(
   root: &FsPath,
   rel: &str,
-  verified_dir_set: &mut HashSet<PathBuf>,
+  _verified_dir_set: &mut HashSet<PathBuf>,
 ) -> Result<PathBuf> {
   if rel.is_empty() || rel.starts_with('/') || rel.contains('\0') {
     return Err(Error::PathEscape);
   }
   let mut out = root.to_path_buf();
-  let mut iter = rel.split('/').peekable();
-  while let Some(seg) = iter.next() {
+  for seg in rel.split('/') {
     if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
       return Err(Error::PathEscape);
     }
     out.push(seg);
-    let is_parent = iter.peek().is_some();
-    if is_parent && verified_dir_set.contains(&out) {
-      continue;
-    }
-    if let Ok(meta) = fs::symlink_metadata(&out) {
-      if meta.file_type().is_symlink() {
-        return Err(Error::PathEscape);
-      }
-      if is_parent && meta.file_type().is_dir() {
-        verified_dir_set.insert(out.clone());
-      }
-    }
   }
+  // Directory caches can go stale if a parent is swapped for a symlink
+  // mid-session, so re-validate the live descriptor chain on every resolve.
+  validate_beneath(root, rel)?;
   Ok(out)
 }
 
-/// Generates a same-directory staging temporary path `.msync.part.<nonce>.<name>`.
-pub fn make_part_path(root: &FsPath, rel: &str, nonce: u64) -> Result<PathBuf> {
-  let target = rel_to_fs_path(root, rel)?;
+/// Validates `rel` against `root` without following symlinks, preferring
+/// Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` and falling back to
+/// an `O_NOFOLLOW` `openat` component walk.
+#[cfg(unix)]
+fn validate_beneath(root: &FsPath, rel: &str) -> Result<()> {
+  use std::{
+    ffi::CString,
+    os::{
+      fd::{AsRawFd, FromRawFd, OwnedFd},
+      unix::ffi::OsStrExt,
+    },
+  };
+
+  let root_c = CString::new(root.as_os_str().as_bytes()).map_err(|_| Error::PathEscape)?;
+  // SAFETY: `root_c` is a valid NUL-terminated path and the returned fd is owned.
+  let raw = unsafe {
+    libc::open(
+      root_c.as_ptr(),
+      libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+    )
+  };
+  if raw < 0 {
+    return Err(io::Error::last_os_error().into());
+  }
+  // SAFETY: `raw` is a fresh, valid descriptor.
+  let root_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+  #[cfg(target_os = "linux")]
+  if let Some(verdict) = openat2_beneath(root_fd.as_raw_fd(), rel) {
+    return verdict;
+  }
+
+  let mut dir_fd = root_fd;
+  let seg_li: Vec<&str> = rel.split('/').collect();
+  for (idx, seg) in seg_li.iter().enumerate() {
+    let Ok(seg_c) = CString::new(seg.as_bytes()) else {
+      return Err(Error::PathEscape);
+    };
+    let is_last = idx + 1 == seg_li.len();
+    if is_last {
+      // SAFETY: `libc::stat` is a plain C struct for which all-zero is valid.
+      let mut st: libc::stat = unsafe { zeroed() };
+      // SAFETY: `dir_fd` is live and `seg_c`/`st` are valid pointers.
+      let ret = unsafe {
+        libc::fstatat(
+          dir_fd.as_raw_fd(),
+          seg_c.as_ptr(),
+          &raw mut st,
+          libc::AT_SYMLINK_NOFOLLOW,
+        )
+      };
+      if ret == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        return Err(Error::PathEscape);
+      }
+      return Ok(());
+    }
+    // SAFETY: `dir_fd` is live; the returned fd (when >= 0) is owned below.
+    let next = unsafe {
+      libc::openat(
+        dir_fd.as_raw_fd(),
+        seg_c.as_ptr(),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+      )
+    };
+    if next < 0 {
+      let err = io::Error::last_os_error();
+      return match err.raw_os_error() {
+        // Missing parent: the caller will create it beneath a validated fd.
+        Some(libc::ENOENT) => Ok(()),
+        Some(libc::ELOOP) | Some(libc::EXDEV) | Some(libc::ENOTDIR) => Err(Error::PathEscape),
+        _ => Err(err.into()),
+      };
+    }
+    // SAFETY: `next` is a fresh, valid descriptor replacing the previous chain.
+    dir_fd = unsafe { OwnedFd::from_raw_fd(next) };
+  }
+  Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_beneath(root: &FsPath, rel: &str) -> Result<()> {
+  let target = root.join(rel);
+  if let Ok(meta) = fs::symlink_metadata(&target)
+    && meta.file_type().is_symlink()
+  {
+    return Err(Error::PathEscape);
+  }
+  Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn openat2_beneath(dir_fd: RawFd, rel: &str) -> Option<Result<()>> {
+  use std::{
+    ffi::CString,
+    os::fd::{FromRawFd, OwnedFd},
+  };
+
+  const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+  const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+  const RESOLVE_BENEATH: u64 = 0x08;
+  #[repr(C)]
+  struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+  }
+
+  let rel_c = CString::new(rel.as_bytes()).ok()?;
+  let how = OpenHow {
+    flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+    mode: 0,
+    resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+  };
+  // SAFETY: `dir_fd` is live and all pointers/sizes match `openat2`'s ABI.
+  let ret = unsafe {
+    libc::syscall(
+      libc::SYS_openat2,
+      dir_fd,
+      rel_c.as_ptr(),
+      &raw const how,
+      size_of::<OpenHow>(),
+    )
+  };
+  if ret >= 0 {
+    // SAFETY: `ret` is the freshly opened descriptor we own.
+    drop(unsafe { OwnedFd::from_raw_fd(ret as libc::c_int) });
+    return Some(Ok(()));
+  }
+  let err = io::Error::last_os_error();
+  match err.raw_os_error() {
+    // Missing tail or unsupported syscall: fall back to the openat walk.
+    Some(libc::ENOENT) | Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::E2BIG) => None,
+    Some(libc::ELOOP) | Some(libc::EXDEV) | Some(libc::ENOTDIR) => Some(Err(Error::PathEscape)),
+    _ => None,
+  }
+}
+
+/// Generates the staging path for an already validated `target`.
+pub(crate) fn part_path_for_target(target: &FsPath, nonce: u64) -> Result<PathBuf> {
   let file_name = target
     .file_name()
     .and_then(|n| n.to_str())
     .ok_or(Error::PathEscape)?;
-  let parent = target.parent().unwrap_or(root);
+  let parent = target.parent().ok_or(Error::PathEscape)?;
   Ok(parent.join(format!("{PART_PREFIX}{nonce:016x}.{file_name}")))
 }

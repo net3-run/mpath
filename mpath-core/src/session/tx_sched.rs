@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use mpath_cc::MSS_BYTE;
+use mpath_cc::{MSS_BYTE, mul_div};
 
 use super::{
   handshake::{HELLO_RTX_MAX, HELLO_RTX_NS},
@@ -172,17 +172,17 @@ pub(crate) fn best_path(
     if skewed || lagging {
       let queued = session.pending_tx_byte(class);
       let avail_wnd = session.peer_wnd.saturating_sub(session.peer_wnd_used);
-      let fast_bdp =
-        u128::from(fast_bw).saturating_mul(u128::from(fastest_srtt.as_micros() as u64)) / 1_000_000;
-      let bdp_cap = u64::try_from(fast_bdp.saturating_mul(2))
-        .unwrap_or(HOL_CAP_BYTE_MAX)
+      let fast_bdp = mul_div(
+        fast_bw,
+        u64::try_from(fastest_srtt.as_micros()).unwrap_or(u64::MAX),
+        1_000_000,
+      );
+      let bdp_cap = fast_bdp
+        .saturating_mul(2)
         .clamp(HOL_CAP_BYTE_MIN, HOL_CAP_BYTE_MAX);
       let cap = (avail_wnd / 4).min(bdp_cap);
-      let hol_byte = (u128::from(fast_bw)
-        .saturating_mul(u128::from(chosen_eta.saturating_sub(fast_eta)))
-        / 1_000_000)
-        .min(u128::from(queued));
-      if hol_byte > u128::from(cap) {
+      let hol_byte = mul_div(fast_bw, chosen_eta.saturating_sub(fast_eta), 1_000_000).min(queued);
+      if hol_byte > cap {
         return None;
       }
     }
@@ -397,6 +397,9 @@ fn rtx_next_deadline(session: &MpSession, now: Instant) -> Option<Instant> {
 }
 
 pub(crate) fn next_timer(session: &MpSession, now: Instant) -> Option<Instant> {
+  if session.is_closed() && !session.close_pending() {
+    return None;
+  }
   let mut best: Option<Instant> = None;
   let ack_delay_ns = u64::try_from(session.cfg.ack_delay.as_nanos()).unwrap_or(u64::MAX);
   let refresh_ns =
@@ -523,25 +526,59 @@ pub(crate) fn next_timer(session: &MpSession, now: Instant) -> Option<Instant> {
           let rate = path.lane_of(class).pacing_rate();
           if burst < payload_floor && rate > 0 {
             let deficit = payload_floor.saturating_sub(burst);
-            let wait_ns = u128::from(deficit).saturating_mul(1_000_000_000) / u128::from(rate);
-            let wait = Duration::from_nanos(
-              u64::try_from(wait_ns)
-                .unwrap_or(1_000_000)
-                .clamp(PACING_WAKE_FLOOR_NS, 5_000_000),
-            );
+            let wait_ns = mul_div(deficit, 1_000_000_000, rate);
+            let wait = Duration::from_nanos(wait_ns.clamp(PACING_WAKE_FLOOR_NS, 5_000_000));
             push!(now + wait);
           }
         }
       }
     }
   }
-  if session.is_active() && !session.pending_dgram.is_empty() {
-    push!(now);
+  if session.is_active()
+    && let Some(at) = dgram_wake(session, now)
+  {
+    push!(at);
   }
   if session.is_active() && !session.cfg.idle_timeout.is_zero() {
     let idle_at = session.last_recv + session.cfg.idle_timeout;
     if idle_at > now {
       push!(idle_at);
+    }
+  }
+  best
+}
+
+/// Earliest wake that can release a queued datagram.
+///
+/// Returning `Some(now)` unconditionally made `next_timer` spin while every path
+/// was pacing-, cwnd- or anti-amplification-blocked. Instead, only an eligible
+/// path wakes immediately; a pacing debt schedules its release time, and a cwnd
+/// or anti-amplification block waits for inbound packets (ACKs) to wake the loop.
+fn dgram_wake(session: &MpSession, now: Instant) -> Option<Instant> {
+  let data = session.pending_dgram.front()?;
+  let need = HEADER_LEN + 3 + data.len();
+  let need_u64 = u64::try_from(need).unwrap_or(u64::MAX);
+  let mut best: Option<Instant> = None;
+  for (idx, path) in session.path_li.iter().enumerate() {
+    if !path.state.is_live() {
+      continue;
+    }
+    let budget = session.path_payload_budget(idx);
+    let max_need = u64::try_from(DATA_HEAD_LEN + budget).unwrap_or(u64::MAX);
+    if !path.ctl_afford(max_need) || !anti_amp_ok(session, path, need_u64) {
+      continue;
+    }
+    let lane = path.lane_of(StreamClass::Control);
+    let decision = lane.decision(now);
+    if decision.can_send && decision.cwnd.saturating_sub(decision.inflight) >= need_u64 {
+      return Some(now);
+    }
+    let wait = lane.pacing_wait_for(need_u64, now);
+    if wait > Duration::ZERO {
+      let at = now + wait.max(PACING_WAKE_FLOOR);
+      if best.is_none_or(|cur| at < cur) {
+        best = Some(at);
+      }
     }
   }
   best

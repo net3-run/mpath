@@ -25,6 +25,8 @@ const TCP_CONNECT_TIMEOUT_MAX: Duration = Duration::from_secs(3);
 const TCP_BACKOFF_MIN_MS: u64 = 10;
 /// Upper bound of the randomised micro-backoff between connect attempts.
 const TCP_BACKOFF_MAX_MS: u64 = 100;
+/// Budget for draining the peer's trailing `Pong` after our simultaneous open.
+const TCP_PONG_DRAIN: Duration = Duration::from_millis(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TcpSync {
@@ -191,6 +193,11 @@ impl TcpPuncher {
           ctx.host.recycle_buf(rbuf);
           return Err(Error::PacketMagic);
         };
+        // Reject our own packet reflected back: a genuine peer uses its own nonce.
+        if pkt.sender_nonce == ctx.local.nonce {
+          ctx.host.recycle_buf(rbuf);
+          return Err(Error::PacketMagic);
+        }
         // A peer `Ping` is answered to prove the reverse direction opened too.
         if pkt.kind == PunchProbeKind::Ping {
           let mut pong_buf = ctx.host.alloc_buf();
@@ -205,6 +212,46 @@ impl TcpPuncher {
           }
         }
         ctx.host.recycle_buf(rbuf);
+        // Both directions send a `Pong`; the peer's copy is still queued on this
+        // fresh stream and would otherwise be decoded as the first session frame.
+        let drain_until = ctx.host.now() + TCP_PONG_DRAIN;
+        loop {
+          let now = ctx.host.now();
+          if now >= drain_until {
+            break;
+          }
+          let buf = ctx.host.alloc_buf();
+          let remain = drain_until.saturating_duration_since(now);
+          match select2(link.recv_from(buf), ctx.host.sleep(remain)).await {
+            Either::Left((Ok((len, src)), rbuf)) => {
+              let pkt = ctx.match_probe(&rbuf.as_slice()[..len], None);
+              ctx.host.recycle_buf(rbuf);
+              let Some(pkt) = pkt else {
+                continue;
+              };
+              if pkt.sender_nonce == ctx.local.nonce {
+                continue;
+              }
+              if pkt.kind == PunchProbeKind::Ping {
+                let mut pong_buf = ctx.host.alloc_buf();
+                if ctx
+                  .fill_probe_buf(&mut pong_buf, &pkt.pong(ctx.local.nonce))
+                  .is_ok()
+                {
+                  let (_, returned) = link.send_to(&src, pong_buf).await;
+                  ctx.host.recycle_buf(returned);
+                } else {
+                  ctx.host.recycle_buf(pong_buf);
+                }
+              }
+            }
+            Either::Left((Err(_), rbuf)) => {
+              ctx.host.recycle_buf(rbuf);
+              break;
+            }
+            Either::Right(()) => break,
+          }
+        }
         let rtt = ctx.host.now().saturating_duration_since(start);
         Ok(PunchedPath { link, remote, rtt })
       }

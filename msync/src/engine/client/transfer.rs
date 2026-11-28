@@ -37,6 +37,9 @@ const CLIENT_WAIT_SLICE: Duration = Duration::from_secs(2);
 const PACK_NEED_BATCH_MAX: usize = 512;
 const PROGRESS_STEP_BYTE: u64 = 32 * 1024;
 const EAGER_SUPPRESS_MIN: Duration = Duration::from_millis(250);
+/// Below this smoothed RTT, trading one control round trip for an authenticated
+/// chunk signature is cheaper than re-reading the whole file after download.
+const SIG_FIRST_SRTT_MAX: Duration = Duration::from_millis(20);
 
 /// Control and data stream identifiers opened by the client sync session.
 #[derive(Clone, Copy)]
@@ -61,16 +64,19 @@ struct ClientPullState {
   decompress_inflight: HashSet<u64>,
   next_large_idx: usize,
   next_need_id: u32,
+  /// Fetch the chunk signature before the payload on low-latency paths.
+  sig_first: bool,
 }
 
 impl ClientPullState {
-  fn new() -> Self {
+  fn new(sig_first: bool) -> Self {
     Self {
       pending_small_pull_set: HashSet::new(),
       pending_sig_map: HashMap::new(),
       decompress_inflight: HashSet::new(),
       next_large_idx: 0,
       next_need_id: 1,
+      sig_first,
     }
   }
 
@@ -150,7 +156,13 @@ async fn pump_large_pulls(
     if plan.conflict_remap.contains_key(&path) {
       staged_remote.lengthy.entry.path = WillowPath::parse(&target_rel)?;
     }
-    if has_local_baseline {
+    if has_local_baseline || pull_state.sig_first {
+      // The authenticated chunk signature lets every chunk digest be checked
+      // against an authenticated list, so a full download needs no post-write
+      // whole-file BLAKE3 re-read. On a low-latency path this trades one
+      // control RTT for a second full read + hash on the receiver. A local
+      // baseline always takes this path because chunk-level reuse needs the
+      // signature, regardless of RTT.
       pull_state.pending_sig_map.insert(
         file_id,
         PendingSig {
@@ -416,7 +428,8 @@ pub(crate) async fn execute_sync<L: AsyncLink<SlabPage> + 'static>(
     plan.push_large_map.len()
   );
 
-  let mut pull_state = ClientPullState::new();
+  let srtt = conn.srtt();
+  let mut pull_state = ClientPullState::new(!srtt.is_zero() && srtt < SIG_FIRST_SRTT_MAX);
   send_small_pack_need_batches(
     ctx,
     handle,
@@ -643,6 +656,7 @@ pub(crate) async fn execute_sync<L: AsyncLink<SlabPage> + 'static>(
         }
         SyncFrame::ChunkSig {
           file_id,
+          root_digest,
           chunk_avg_len,
           comp_type,
           payload,
@@ -654,6 +668,7 @@ pub(crate) async fn execute_sync<L: AsyncLink<SlabPage> + 'static>(
               streams.ctrl_tx,
               InboundChunkSig {
                 file_id,
+                root_digest,
                 chunk_avg_len,
                 comp_type,
                 payload,

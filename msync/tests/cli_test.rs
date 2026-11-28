@@ -15,14 +15,13 @@ use autozstd::Level;
 use bytes::Bytes;
 use clap_args::{ArgAction, arg, clap::Command};
 use mpath_cc::CongestionMode;
-use mpath_core::{MpConfig, StreamClass};
+use mpath_core::StreamClass;
 use mpath_link::LinkAddr;
-use mpath_qio::QioMpListener;
 use mpath_ssh::HostKeyPolicy;
 use msync::{
   CatalogEntry, ConflictPolicy, Entry, Error, PROTO_VERSION, Path as WillowPath, PayloadDigest,
   Result as MsyncResult, SeedPolicy, StandaloneSecretAuth, StreamFrameMux, SyncAuth, SyncConfig,
-  SyncFrame, SyncStats, Timestamp, build_io_runtime, chunk_bytes,
+  SyncFrame, SyncStats, Timestamp, bind_listener, build_io_runtime, chunk_bytes,
   cli::{CommandOpt, CommonOpt, CompressMode, PushOpt, ServeOpt, build_cli, parse_match},
   encode_manifest_list, encode_wire_frame,
   json::format_stat_json,
@@ -183,6 +182,7 @@ fn default_common() -> CommonOpt {
     secret: Some("cli-test-secret".to_owned()),
     secret_ro: false,
     secret_file: None,
+    insecure_dev_secret: false,
     json: false,
   }
 }
@@ -687,7 +687,7 @@ fn json_formatter_contains_all_required_fields() -> Void {
     "\"wire_bytes\":512",
     "\"compressed_bytes\":400",
     "\"reused_bytes\":256",
-    "\"throughput_mbps\":12.500",
+    "\"throughput_mbps\":12.5",
     "\"cc_mode\":\"highspeed\"",
     "\"ports_used\":4",
     "\"loss_retransmits\":1",
@@ -772,13 +772,10 @@ fn stall_watchdog_aborts_frozen_transfer() -> Void {
   let started = Instant::now();
 
   let res = rt.block_on(async {
-    let listener = QioMpListener::plan(
-      "127.0.0.1:0".parse().expect("valid"),
-      1,
-      MpConfig::default(),
-    )
-    .accept()
-    .await?;
+    let mut srv_cfg = SyncConfig::new(dst_dir.path().to_path_buf());
+    srv_cfg.pin_cpu = false;
+    srv_cfg.port_cnt = 1;
+    let listener = bind_listener("127.0.0.1:0".parse().expect("valid"), &srv_cfg).await?;
     let bound = listener
       .local_addr_li()
       .first()

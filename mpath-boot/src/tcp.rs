@@ -143,10 +143,15 @@ pub async fn prepare_tcp_punch(peer_ip: IpAddr, _nonce: u64) -> PreparedTcpPunch
   }
 }
 
-fn to_punch_profile(cand_li: &[LinkAddr], nonce: u64) -> PunchProfile {
+/// Builds the local punch profile.
+///
+/// The reflected (STUN-mapped) candidates must stay `reflexive` so
+/// `TcpPuncher::pick_local_bind` never tries to bind a public NAT address; only
+/// the real local endpoint is bindable.
+fn to_punch_profile(cand_li: &[LinkAddr], local_bind: LinkAddr, nonce: u64) -> PunchProfile {
   let mut cands = Vec::with_capacity(cand_li.len());
   for &addr in cand_li {
-    push_cand(&mut cands, addr, 100, false);
+    push_cand(&mut cands, addr, 100, addr != local_bind);
   }
   PunchProfile::new(NatType::FullCone, 0, nonce, cands)
 }
@@ -164,7 +169,7 @@ pub async fn client_tcp_punch<Ctl: ControlChannel, C: BootCarrier>(
     .send(&ControlMsg::new(MSG_TCP_PUNCH_REQ, 1, Vec::new()))
     .await?;
   let prep = prepare_tcp_punch(peer_ip, CLIENT_GLARE_NONCE).await;
-  let local_prof = to_punch_profile(&prep.cand.addr_li, CLIENT_GLARE_NONCE);
+  let local_prof = to_punch_profile(&prep.cand.addr_li, prep.local_bind, CLIENT_GLARE_NONCE);
   let mut remote_cand = Vec::with_capacity(1);
   if peer_tcp_port != 0 {
     push_cand(
@@ -197,7 +202,7 @@ pub async fn server_tcp_punch<Ctl: ControlChannel, C: BootCarrier>(
   io_timeout: Duration,
 ) -> Result<Vec<PunchedPath<C::Link>>> {
   let prep = prepare_tcp_punch(peer_ip, SERVER_GLARE_NONCE).await;
-  let local_prof = to_punch_profile(&prep.cand.addr_li, SERVER_GLARE_NONCE);
+  let local_prof = to_punch_profile(&prep.cand.addr_li, prep.local_bind, SERVER_GLARE_NONCE);
   let remote_prof = PunchProfile::new(NatType::FullCone, 0, CLIENT_GLARE_NONCE, Vec::new());
   let host = carrier.make_host();
   let signal = CtlPunchSignal::new(ctl);

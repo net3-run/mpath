@@ -298,6 +298,8 @@ pub fn default_sock_path(override_opt: Option<&Path>) -> PathBuf {
   #[cfg(unix)]
   {
     // SAFETY: `geteuid()` is a pure process credential query.
+    // SAFETY: `geteuid` takes no arguments and cannot fail; it only reads the
+    // process credential.
     let uid = unsafe { libc::geteuid() };
     if let Some(xdg) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
       PathBuf::from(xdg).join(format!("bbb-p{DAEMON_PROTO_VER}-{uid}.sock"))
@@ -330,13 +332,52 @@ pub fn prepare_sock_dir(sock_path: &Path) -> Result<()> {
   if let Some(parent) = sock_path.parent()
     && !parent.as_os_str().is_empty()
   {
-    fs::create_dir_all(parent)?;
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::PermissionsExt;
-      let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
+    secure_dir(parent)?;
   }
+  Ok(())
+}
+
+/// Creates or verifies a private directory owned by this user.
+///
+/// A predictable `/tmp/bbb-<uid>` path can be pre-created by another local user
+/// (or replaced with a symlink), so an existing directory is only trusted when
+/// it is a real directory owned by us with no group or world permissions.
+#[cfg(unix)]
+fn secure_dir(path: &Path) -> Result<()> {
+  use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+  // SAFETY: `geteuid` takes no arguments and cannot fail; it only reads the
+  // process credential.
+  let uid = unsafe { libc::geteuid() };
+  if !path.exists() {
+    fs::create_dir_all(path)?;
+  }
+  // Resolve symlinks first: `/tmp` itself is a symlink on macOS, so only the
+  // final target's owner and mode decide whether the directory is trusted.
+  let real = fs::canonicalize(path)?;
+  let md = fs::metadata(&real)?;
+  if !md.is_dir() {
+    return Err(Error::Ipc(format!(
+      "socket directory {} is not a directory",
+      real.display()
+    )));
+  }
+  if md.uid() != uid {
+    return Err(Error::Ipc(format!(
+      "socket directory {} is owned by uid {}, expected {uid}",
+      real.display(),
+      md.uid()
+    )));
+  }
+  if md.mode() & 0o077 != 0 {
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700))?;
+  }
+  Ok(())
+}
+
+#[cfg(windows)]
+fn secure_dir(path: &Path) -> Result<()> {
+  fs::create_dir_all(path)?;
   Ok(())
 }
 
@@ -522,7 +563,7 @@ pub fn purge_daemon_file(sock_path: &Path) {
 }
 
 /// Outcome of probing the daemon UDS control socket.
-enum PingProbe {
+pub(crate) enum PingProbe {
   /// A daemon answered with its pid.
   Alive(u32),
   /// Nothing accepts connections on the socket (missing or stale file).
@@ -531,7 +572,7 @@ enum PingProbe {
   Unresponsive,
 }
 
-async fn probe_daemon(sock_path: &Path) -> PingProbe {
+pub(crate) async fn probe_daemon(sock_path: &Path) -> PingProbe {
   let connect = UnixStream::connect(current_net_core(), sock_path);
   let Ok(Ok(mut stream)) = timeout(PING_TIMEOUT, connect).await else {
     return PingProbe::Unreachable;
@@ -609,7 +650,44 @@ fn daemon_kill(pid: u32) {
 
 /// True when a command line is a `bbb --daemon` bound to `sock`.
 fn cmd_is_daemon(cmd: &str, sock: &str) -> bool {
-  cmd.split_whitespace().any(|tok| tok == "--daemon") && cmd.contains(sock)
+  let mut is_daemon = false;
+  let mut it = cmd.split_whitespace();
+  while let Some(tok) = it.next() {
+    if unquote(tok) == "--daemon" {
+      is_daemon = true;
+    } else if unquote(tok) == "--sock" {
+      if it.next().map(unquote) != Some(sock) {
+        return false;
+      }
+    } else if let Some(val) = unquote(tok).strip_prefix("--sock=")
+      && val != sock
+    {
+      return false;
+    }
+  }
+  is_daemon
+}
+
+/// Strips the quotes `shell_quote` adds around paths that contain spaces.
+fn unquote(tok: &str) -> &str {
+  tok.trim_matches('"').trim_matches('\'')
+}
+
+/// Reads the effective uid of `pid` without leaving the current thread blocked for long.
+#[cfg(target_os = "linux")]
+fn pid_uid(pid: u32) -> Option<u32> {
+  let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+  let line = status.lines().find(|l| l.starts_with("Uid:"))?;
+  line.split_whitespace().nth(2)?.parse().ok()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn pid_uid(pid: u32) -> Option<u32> {
+  let out = Command::new("ps")
+    .args(["-p", &pid.to_string(), "-o", "uid="])
+    .output()
+    .ok()?;
+  String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 /// Verifies a recorded pid still belongs to the daemon bound to `sock_path` before signalling it.
@@ -617,6 +695,10 @@ fn pid_is_daemon(pid: u32, sock_path: &Path) -> bool {
   let sock = sock_path.to_string_lossy();
   #[cfg(target_os = "linux")]
   {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    if pid_uid(pid) != Some(unsafe { libc::geteuid() }) {
+      return false;
+    }
     let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else {
       return false;
     };
@@ -627,6 +709,10 @@ fn pid_is_daemon(pid: u32, sock_path: &Path) -> bool {
   }
   #[cfg(all(unix, not(target_os = "linux")))]
   {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    if pid_uid(pid) != Some(unsafe { libc::geteuid() }) {
+      return false;
+    }
     let Ok(out) = Command::new("ps")
       .args(["-p", &pid.to_string(), "-o", "command="])
       .output()

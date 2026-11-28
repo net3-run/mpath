@@ -294,6 +294,9 @@ impl DhtProber {
     }
 
     let mut out = Vec::with_capacity(target_li.len());
+    // One bit per queried node. A source may answer only once so a forged
+    // replay cannot fill the vote list with duplicates or end the wait early.
+    let mut answered_mask = 0u64;
     let deadline = Instant::now() + wait;
     while out.len() < target_li.len() {
       let rem = deadline.saturating_duration_since(Instant::now());
@@ -311,7 +314,15 @@ impl DhtProber {
         continue;
       };
       let rtt_us = (sent_at.elapsed().as_micros() as u32).max(1);
-      if let Some(entry) = target_li.iter().find(|e| e.addr == src) {
+      if let Some(idx) = target_li.iter().position(|e| e.addr == src) {
+        let Some(bit) = 1u64.checked_shl(idx as u32) else {
+          continue;
+        };
+        if answered_mask & bit != 0 {
+          continue;
+        }
+        answered_mask |= bit;
+        let entry = &target_li[idx];
         debug!(
           "dht {:?} reply from {src} in {}ms (ip={:?})",
           family,

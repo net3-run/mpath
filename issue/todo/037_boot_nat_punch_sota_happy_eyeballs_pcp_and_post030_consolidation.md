@@ -1,6 +1,6 @@
 # Issue 037: `mpath-boot` Happy Eyeballs、NAT/PCP 穿透闭环、依赖去重与 Post-030 遗留收敛
 
-状态：Todo
+状态：进行中（关键 NAT/Happy Eyeballs 已完成）
 优先级：P0/P1
 依赖：`030`、`031`、`033`
 正交修改范围：`mpath-boot/`、`mpath-punch/`、`mpath-nat/`、`mpath-pubip/`、`mpath-doh/`、`mpath-ssh/`（仅 Post-030 遗留项）
@@ -76,3 +76,13 @@
 ## 代码规范与工程门禁
 
 - 严格遵守 `clippy.toml` 与 `./skill/rust.md`，验证 `./sh/clippy.sh` 0 警告、`./test.sh` 全绿、`cargo shear` 无未用依赖。
+
+## 本轮进展（2026-11-28）
+
+- TCP 打洞候选区分 `(addr, reflexive)`，只绑定显式本地地址；校验对端 `Pong` 并排空尾包后再移交会话，补全 `sender_nonce` 防自环。
+- mux 喷射按 socket 轮转覆盖全部目标端口；探测共用 V4/V6 两份目标切片，每 tick 发满突发。
+- 候选画像先扫描网卡，无公网/ULA IPv6 时跳过 v6 STUN，并 `mem::take` 池内列表减少克隆。
+- 客户端按 RFC 8305 在 UDP 起跑 200 ms 后并发拨 TCP，UDP 被阻断时不再等满打洞窗口。
+- `mpath-ssh` 嵌套 `direct-tcpip` 写任务在会话析构时中止，重协商 mock 保留并重放 KEX 期间的应用数据，`ProxyJump`/`server-initiated rekey` 用例恢复通过。
+- `mpath-nat` 新增无状态 NAT-PMP（RFC 6886）/ PCP（RFC 6887）编解码、续约与结果码辅助；`NoPat` 判定恢复，专用顺序探测允许 CGNAT `+16..+100` 步长并过滤单个噪声离群点。
+- 剩余：PCP/NAT-PMP 网关租约接入 `SharedBootPool`、UPnP、`SymToCone` 定向喷射与三轮生日悖论、`pubip` feature gate 裁剪、`mpath-ssh` 多跳栈/1 GiB rekey 上限与测试去重、`Cargo.lock` 加密栈双版本收敛。

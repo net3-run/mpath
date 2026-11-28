@@ -40,8 +40,12 @@ impl<'a> Reader<'a> {
   #[inline]
   pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
     let start = self.pos;
-    let end = start.checked_add(n).ok_or(Error::Truncated)?;
-    let slot = self.buf.get(start..end).ok_or(Error::Truncated)?;
+    if n > self.buf.len() - start {
+      return Err(Error::Truncated);
+    }
+    let end = start + n;
+    // SAFETY: `start <= len` and `end <= len` were just proven.
+    let slot = unsafe { self.buf.get_unchecked(start..end) };
     self.pos = end;
     Ok(slot)
   }

@@ -41,6 +41,19 @@ type DirectTxQueue = MAsyncTx<mpsc::Ring<DirectTxItem>>;
 /// Channel-decoupled write half for an SSHv2 session layered inside `"direct-tcpip"`.
 pub(crate) struct DirectPipeWrite {
   tx: DirectTxQueue,
+  task: Option<JoinHandle<()>>,
+}
+
+impl Drop for DirectPipeWrite {
+  fn drop(&mut self) {
+    // The writer task owns the last reference to the jump transport. Abort it
+    // when the nested session is dropped: waiting for the graceful channel
+    // close keeps a detached task (and the proxy connection) alive, because
+    // the task's sender is only released during unwinding.
+    if let Some(task) = self.task.take() {
+      task.abort();
+    }
+  }
 }
 
 /// Underlying readable byte stream for an SSHv2 transport.
@@ -92,7 +105,7 @@ impl SshByteStream {
           }
         });
 
-        spawn_local(async move {
+        let tx_task = spawn_local(async move {
           while let Ok((chunk, ack)) = out_rx.recv().await {
             let res = chan_wr.write_stdin(&chunk).await;
             let stop = res.is_err();
@@ -106,15 +119,17 @@ impl SshByteStream {
             let _ = chan_wr.close().await;
           })
           .await;
-        })
-        .detach();
+        });
 
         (
           SshByteRead::Direct(DirectPipeRead {
             rx: in_rx,
             task: Some(rx_task),
           }),
-          SshByteWrite::Direct(DirectPipeWrite { tx: out_tx }),
+          SshByteWrite::Direct(DirectPipeWrite {
+            tx: out_tx,
+            task: Some(tx_task),
+          }),
         )
       }
     }
