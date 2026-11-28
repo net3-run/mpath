@@ -3,7 +3,7 @@ use std::{collections::VecDeque, rc::Rc};
 use unicode_width::UnicodeWidthChar;
 
 use crate::{
-  cell::{Cell, Row, attr, shared_blank_row},
+  cell::{Cell, Color, Row, attr, shared_blank_row},
   grapheme::{is_cluster_extend_parts, is_extend_candidate, upgrades_width},
   style::{STYLE_DEFAULT, Style, StyleTable},
 };
@@ -123,6 +123,17 @@ pub struct Cursor {
   pub wrap_pending: bool,
 }
 
+impl Cursor {
+  /// Resets foreground/background/underline colors and text attributes to default.
+  #[inline]
+  pub fn reset_sgr(&mut self) {
+    self.fg = Color::DEFAULT.0;
+    self.bg = Color::DEFAULT.0;
+    self.ul = Color::DEFAULT.0;
+    self.attr = 0;
+  }
+}
+
 /// Copy-on-write ring buffer of shared terminal rows providing O(1) full-screen scrolling
 /// and O(R) `Rc` pointer screen snapshots.
 #[derive(Clone, Debug)]
@@ -237,12 +248,37 @@ impl RowBuf {
     }
   }
 
-  pub fn reset_all(&mut self, cols: u16, fill: Cell, rev: u64) {
-    let replacement = if fill.is_blank() {
+  #[inline]
+  fn fill_row_rc(cols: u16, fill: Cell, rev: u64) -> Rc<Row> {
+    if fill.is_blank() {
       shared_blank_row(cols)
     } else {
       Rc::new(Row::filled(cols, fill, rev))
-    };
+    }
+  }
+
+  fn clear_logical_range(
+    &mut self,
+    from: usize,
+    to: usize,
+    cols: u16,
+    fill: Cell,
+    rev: u64,
+    replacement: &Rc<Row>,
+  ) {
+    let blank = fill.is_blank();
+    for logical in from..to {
+      if blank {
+        self.recycle_slot(logical, cols, rev, replacement);
+      } else {
+        let p = self.phys(logical);
+        self.row_li[p] = Rc::clone(replacement);
+      }
+    }
+  }
+
+  pub fn reset_all(&mut self, cols: u16, fill: Cell, rev: u64) {
+    let replacement = Self::fill_row_rc(cols, fill, rev);
     self.row_li.fill(replacement);
     self.head = 0;
   }
@@ -257,22 +293,11 @@ impl RowBuf {
     rev: u64,
   ) {
     let n = self.row_li.len();
-    let replacement = if fill.is_blank() {
-      shared_blank_row(cols)
-    } else {
-      Rc::new(Row::filled(cols, fill, rev))
-    };
+    let replacement = Self::fill_row_rc(cols, fill, rev);
     if top == 0 && bottom + 1 == n {
       self.head = self.phys(shift);
       // The rows that just scrolled out now occupy logical `n-shift..n`; reset them in place.
-      for logical in n - shift..n {
-        if fill.is_blank() {
-          self.recycle_slot(logical, cols, rev, &replacement);
-        } else {
-          let p = self.phys(logical);
-          self.row_li[p] = Rc::clone(&replacement);
-        }
-      }
+      self.clear_logical_range(n - shift, n, cols, fill, rev, &replacement);
       return;
     }
     // A partial region anchored at row 0 can shift every one of its rows out at once
@@ -284,14 +309,14 @@ impl RowBuf {
         self.row_li[dst] = Rc::clone(&self.row_li[src]);
       }
     }
-    for logical in (bottom + 1 - shift)..=bottom {
-      if fill.is_blank() {
-        self.recycle_slot(logical, cols, rev, &replacement);
-      } else {
-        let dst = self.phys(logical);
-        self.row_li[dst] = Rc::clone(&replacement);
-      }
-    }
+    self.clear_logical_range(
+      bottom + 1 - shift,
+      bottom + 1,
+      cols,
+      fill,
+      rev,
+      &replacement,
+    );
   }
 
   pub fn scroll_down(
@@ -304,21 +329,10 @@ impl RowBuf {
     rev: u64,
   ) {
     let n = self.row_li.len();
-    let replacement = if fill.is_blank() {
-      shared_blank_row(cols)
-    } else {
-      Rc::new(Row::filled(cols, fill, rev))
-    };
+    let replacement = Self::fill_row_rc(cols, fill, rev);
     if top == 0 && bottom + 1 == n {
       self.head = (self.head + n - shift) % n;
-      for logical in 0..shift {
-        if fill.is_blank() {
-          self.recycle_slot(logical, cols, rev, &replacement);
-        } else {
-          let p = self.phys(logical);
-          self.row_li[p] = Rc::clone(&replacement);
-        }
-      }
+      self.clear_logical_range(0, shift, cols, fill, rev, &replacement);
       return;
     }
     for logical in (top + shift..=bottom).rev() {
@@ -326,14 +340,7 @@ impl RowBuf {
       let src = self.phys(logical - shift);
       self.row_li[dst] = Rc::clone(&self.row_li[src]);
     }
-    for logical in top..(top + shift) {
-      if fill.is_blank() {
-        self.recycle_slot(logical, cols, rev, &replacement);
-      } else {
-        let dst = self.phys(logical);
-        self.row_li[dst] = Rc::clone(&replacement);
-      }
-    }
+    self.clear_logical_range(top, top + shift, cols, fill, rev, &replacement);
   }
 
   pub fn resize(
@@ -761,15 +768,25 @@ impl Screen {
     self.active_buf_mut().row_mut(idx)
   }
 
+  /// Commits a pending/wide autowrap: marks the current row wrapped and linefeeds to col 0.
+  fn commit_wrap(&mut self, rev: u64) {
+    let row_idx = usize::from(self.cursor.row);
+    let row = self.row_mut(row_idx);
+    row.wrapped = true;
+    row.mark_dirty(rev);
+    self.cursor.col = 0;
+    self.linefeed();
+  }
+
   /// Writes a contiguous slice of printable ASCII bytes (`0x20..=0x7E`),
   /// preserving exact wide-cell boundary cleanup and autowrap semantics.
-  pub fn put_ascii_run(&mut self, mut bytes: &[u8]) {
-    if bytes.is_empty() {
+  pub fn put_ascii_run(&mut self, mut byte_li: &[u8]) {
+    if byte_li.is_empty() {
       return;
     }
     // Insert mode and DEC Special Graphics need per-scalar handling; both are rare.
     if self.has_mode(term_mode::INSERT) || self.gl_graphics() {
-      for &b in bytes {
+      for &b in byte_li {
         let ch = self.map_gl(b);
         self.put_char(ch);
       }
@@ -781,16 +798,11 @@ impl Screen {
     let cur_attr = self.cursor.attr & !(attr::WIDE_CONT | attr::WIDE | attr::HAS_GRAPHEME);
     let has_sgr = sid != STYLE_DEFAULT || cur_attr != 0;
 
-    while !bytes.is_empty() {
+    while !byte_li.is_empty() {
       if self.cursor.wrap_pending {
         if autowrap {
           let rev = self.next_gen();
-          let row_idx = usize::from(self.cursor.row);
-          let row = self.row_mut(row_idx);
-          row.wrapped = true;
-          row.mark_dirty(rev);
-          self.cursor.col = 0;
-          self.linefeed();
+          self.commit_wrap(rev);
         } else {
           self.cursor.wrap_pending = false;
         }
@@ -799,8 +811,8 @@ impl Screen {
       let col = usize::from(self.cursor.col);
       let row_idx = usize::from(self.cursor.row);
       let avail = cols - col;
-      let take = bytes.len().min(avail);
-      let chunk = &bytes[..take];
+      let take = byte_li.len().min(avail);
+      let chunk = &byte_li[..take];
       let end = col + take;
 
       let rev = self.next_gen();
@@ -814,25 +826,29 @@ impl Screen {
         row.cell_li[end] = Cell::BLANK;
         row.clear_gr(end as u16);
       }
-      let mut any_visible = has_sgr;
       let dst_li = &mut row.cell_li[col..end];
       if has_sgr {
         // Styled runs are visible regardless of spaces, so skip the per-byte test.
         for (dst, &b) in dst_li.iter_mut().zip(chunk) {
           *dst = Cell::new(char::from(b), sid, cur_attr);
         }
+        row.occ = row.occ.max(end as u16);
+        if usize::from(row.occ) > end && row.cell_li[usize::from(row.occ) - 1].is_blank() {
+          row.trim_occ();
+        }
       } else {
-        for (dst, &b) in dst_li.iter_mut().zip(chunk) {
+        let mut last_vis = 0usize;
+        for (idx, (dst, &b)) in dst_li.iter_mut().zip(chunk).enumerate() {
           if b != b' ' {
-            any_visible = true;
+            last_vis = col + idx + 1;
           }
           *dst = Cell::new(char::from(b), sid, cur_attr);
         }
-      }
-      if any_visible {
-        row.occ = row.occ.max(end as u16);
-      } else if end >= usize::from(row.occ) {
-        row.trim_occ();
+        if last_vis > usize::from(row.occ) {
+          row.occ = last_vis as u16;
+        } else if end + 1 >= usize::from(row.occ) {
+          row.trim_occ();
+        }
       }
       row.mark_dirty(rev);
       self.last_ch = char::from(chunk[take - 1]);
@@ -840,8 +856,8 @@ impl Screen {
       if end >= cols {
         self.cursor.col = (cols - 1) as u16;
         self.cursor.wrap_pending = autowrap;
-        if !autowrap && bytes.len() > take {
-          let last = bytes[bytes.len() - 1];
+        if !autowrap && byte_li.len() > take {
+          let last = byte_li[byte_li.len() - 1];
           let rev_last = self.next_gen();
           let row_tail = self.row_mut(row_idx);
           row_tail.set_cell(cols - 1, Cell::new(char::from(last), sid, cur_attr));
@@ -852,7 +868,7 @@ impl Screen {
       } else {
         self.cursor.col = end as u16;
       }
-      bytes = &bytes[take..];
+      byte_li = &byte_li[take..];
     }
   }
 
@@ -867,8 +883,8 @@ impl Screen {
     let cur_attr = self.cursor.attr & !(attr::WIDE_CONT | attr::WIDE | attr::HAS_GRAPHEME);
     let mut rev = 0u64;
     let mut dirty_row: Option<usize> = None;
-    // A scalar directly after an attached ZWJ always continues the emoji sequence.
-    let mut after_zwj = false;
+    // Preserve ZWJ state across chunk boundaries when preceded immediately by U+200D.
+    let mut after_zwj = self.last_ch == '\u{200D}';
 
     for ch in text.chars() {
       // Combining marks, variation selectors, ZWJ sequences and flag halves join the cell to the
@@ -896,12 +912,7 @@ impl Screen {
             self.next_gen()
           };
           dirty_row = None;
-          let row_idx = usize::from(self.cursor.row);
-          let row = self.row_mut(row_idx);
-          row.wrapped = true;
-          row.mark_dirty(r);
-          self.cursor.col = 0;
-          self.linefeed();
+          self.commit_wrap(r);
         } else {
           self.cursor.wrap_pending = false;
         }
@@ -914,15 +925,8 @@ impl Screen {
             self.next_gen()
           };
           dirty_row = None;
-          let row_idx = usize::from(self.cursor.row);
-          let row = self.row_mut(row_idx);
-          // A wide glyph that does not fit wraps before being stored. Terminals leave the last
-          // column untouched (it may be half of an existing wide pair, or a normal glyph), so the
-          // row keeps its content and only the wrap flag changes.
-          row.wrapped = true;
-          row.mark_dirty(r);
-          self.cursor.col = 0;
-          self.linefeed();
+          // A wide glyph that does not fit wraps before being stored, keeping the last column.
+          self.commit_wrap(r);
         } else {
           continue;
         }
@@ -978,11 +982,15 @@ impl Screen {
   /// upgrades a narrow base to emoji presentation and the cell grows to two columns.
   pub fn try_attach_cluster(&mut self, ch: char) -> bool {
     let col = usize::from(self.cursor.col);
-    if col == 0 {
+    if col == 0 && !self.cursor.wrap_pending {
       return false;
     }
     let row_idx = usize::from(self.cursor.row);
-    let mut head = col - 1;
+    let mut head = if self.cursor.wrap_pending {
+      col
+    } else {
+      col - 1
+    };
     {
       let row = self.row(row_idx);
       if row.cell_li[head].is_wide_cont() {
@@ -1017,8 +1025,9 @@ impl Screen {
         row.cell_li[head + 1] = Cell::wide_cont(sid, cont_attr);
         row.occ = row.occ.max((head + 2) as u16);
         // `head + 1` may have been a wide head whose continuation now has no
-        // lead; repair it before the row is reused.
+        // lead; repair it and trim `occ` in case that was the row's last cell.
         row.repair_wide_pair(Cell::BLANK);
+        row.trim_occ();
         cursor_after = Some(if head + 2 >= cols {
           ((cols - 1) as u16, wrapped)
         } else {
@@ -1053,14 +1062,22 @@ impl Screen {
     }
     let rev = self.next_gen();
     let is_alt = self.is_alt_screen();
-    let mut cur_row = self.cursor.row;
+    let mut pri_row = if is_alt {
+      self.saved_primary.row.min(self.rows - 1)
+    } else {
+      self.cursor.row
+    };
+    let mut alt_row = self.cursor.row;
     self
       .primary_buf
-      .resize(cols, rows, &mut cur_row, rev, !is_alt);
+      .resize(cols, rows, &mut pri_row, rev, !is_alt);
     if let Some(ref mut alt) = self.alt_buf {
-      alt.resize(cols, rows, &mut cur_row, rev, is_alt);
+      alt.resize(cols, rows, &mut alt_row, rev, is_alt);
     }
-    self.cursor.row = cur_row;
+    self.cursor.row = if is_alt { alt_row } else { pri_row };
+    if is_alt {
+      self.saved_primary.row = pri_row;
+    }
     self.cols = cols;
     self.rows = rows;
     self.tab_stop_li.retain(|&c| c < cols);
@@ -1269,7 +1286,7 @@ impl Screen {
     row.clear_gr_range(start, end);
     row.repair_wide_pair(blank);
     if blank.is_blank() {
-      if end >= usize::from(row.occ) {
+      if end + 1 >= usize::from(row.occ) {
         row.trim_occ();
       }
     } else {
@@ -1289,11 +1306,7 @@ impl Screen {
       0 => {
         self.erase_row_range(c_row, c_col, cols);
         let rev = self.next_gen();
-        let template = if blank.is_blank() {
-          shared_blank_row(cols)
-        } else {
-          Rc::new(Row::filled(cols, blank, rev))
-        };
+        let template = RowBuf::fill_row_rc(cols, blank, rev);
         let buf = self.active_buf_mut();
         for r in usize::from(c_row + 1)..rows {
           buf.set_rc(r, Rc::clone(&template));
@@ -1301,11 +1314,7 @@ impl Screen {
       }
       1 => {
         let rev = self.next_gen();
-        let template = if blank.is_blank() {
-          shared_blank_row(cols)
-        } else {
-          Rc::new(Row::filled(cols, blank, rev))
-        };
+        let template = RowBuf::fill_row_rc(cols, blank, rev);
         {
           let buf = self.active_buf_mut();
           for r in 0..usize::from(c_row) {
@@ -1333,15 +1342,8 @@ impl Screen {
       2 => {
         let blank = self.erase_cell();
         let rev = self.next_gen();
-        if blank.is_blank() {
-          self
-            .active_buf_mut()
-            .set_rc(usize::from(r), shared_blank_row(cols));
-        } else {
-          self
-            .active_buf_mut()
-            .set_rc(usize::from(r), Rc::new(Row::filled(cols, blank, rev)));
-        }
+        let row = RowBuf::fill_row_rc(cols, blank, rev);
+        self.active_buf_mut().set_rc(usize::from(r), row);
       }
       _ => {}
     }

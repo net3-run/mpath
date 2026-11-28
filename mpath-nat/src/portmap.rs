@@ -5,7 +5,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use mpath_codec::{Reader, Writer};
+use mpath_codec::{Error as MpathCodecError, Reader, Writer};
 
 use crate::{
   error::{Error, Result},
@@ -161,18 +161,18 @@ pub struct PcpMapResponse {
 /// non-zero result codes ([`Error::NatPmpStatus`]), and unknown protocols.
 pub fn decode_natpmp_map(buf: &[u8]) -> Result<MapLease> {
   if buf.len() < 16 {
-    return Err(Error::Codec(mpath_codec::Error::Truncated));
+    return Err(Error::Codec(MpathCodecError::Truncated));
   }
   let mut r = Reader::new(buf);
   let version = r.u8()?;
   if version != NATPMP_VERSION {
-    return Err(Error::Codec(mpath_codec::Error::Enum));
+    return Err(Error::Codec(MpathCodecError::Enum));
   }
   let opcode = r.u8()?;
   let protocol = MapProtocol::from_natpmp(opcode & !NATPMP_RESP_FLAG)
-    .ok_or(Error::Codec(mpath_codec::Error::Enum))?;
+    .ok_or(Error::Codec(MpathCodecError::Enum))?;
   if opcode & NATPMP_RESP_FLAG == 0 {
-    return Err(Error::Codec(mpath_codec::Error::Enum));
+    return Err(Error::Codec(MpathCodecError::Enum));
   }
   let status = r.u16_be()?;
   if status != 0 {
@@ -198,14 +198,14 @@ pub fn decode_natpmp_map(buf: &[u8]) -> Result<MapLease> {
 /// Rejects truncated frames, a wrong opcode, and non-zero result codes.
 pub fn decode_natpmp_public(buf: &[u8]) -> Result<(Ipv4Addr, u32)> {
   if buf.len() < 12 {
-    return Err(Error::Codec(mpath_codec::Error::Truncated));
+    return Err(Error::Codec(MpathCodecError::Truncated));
   }
   let mut r = Reader::new(buf);
   if r.u8()? != NATPMP_VERSION {
-    return Err(Error::Codec(mpath_codec::Error::Enum));
+    return Err(Error::Codec(MpathCodecError::Enum));
   }
   if r.u8()? != (NATPMP_OP_PUBLIC | NATPMP_RESP_FLAG) {
-    return Err(Error::Codec(mpath_codec::Error::Enum));
+    return Err(Error::Codec(MpathCodecError::Enum));
   }
   let status = r.u16_be()?;
   if status != 0 {
@@ -223,15 +223,15 @@ pub fn decode_natpmp_public(buf: &[u8]) -> Result<(Ipv4Addr, u32)> {
 /// version/opcode, and unknown protocols on success responses.
 pub fn decode_pcp_map(buf: &[u8]) -> Result<PcpMapResponse> {
   if buf.len() < PCP_HEAD_LEN {
-    return Err(Error::Codec(mpath_codec::Error::Truncated));
+    return Err(Error::Codec(MpathCodecError::Truncated));
   }
   let mut r = Reader::new(buf);
   if r.u8()? != PCP_VERSION {
-    return Err(Error::Codec(mpath_codec::Error::Enum));
+    return Err(Error::Codec(MpathCodecError::Enum));
   }
   let opcode = r.u8()?;
   if opcode != (PCP_OP_MAP | PCP_RESP_FLAG) {
-    return Err(Error::Codec(mpath_codec::Error::Enum));
+    return Err(Error::Codec(MpathCodecError::Enum));
   }
   r.u8()?;
   let result = r.u8()?;
@@ -245,11 +245,11 @@ pub fn decode_pcp_map(buf: &[u8]) -> Result<PcpMapResponse> {
     });
   }
   if buf.len() < PCP_MAP_RESP_LEN {
-    return Err(Error::Codec(mpath_codec::Error::Truncated));
+    return Err(Error::Codec(MpathCodecError::Truncated));
   }
   let nonce = r.array::<12>()?;
   let _ = nonce;
-  let protocol = MapProtocol::from_pcp(r.u8()?).ok_or(Error::Codec(mpath_codec::Error::Enum))?;
+  let protocol = MapProtocol::from_pcp(r.u8()?).ok_or(Error::Codec(MpathCodecError::Enum))?;
   r.skip(3)?;
   let internal_port = r.u16_be()?;
   let external_port = r.u16_be()?;

@@ -1,6 +1,7 @@
 use std::{
   mem::size_of,
   rc::Rc,
+  slice::from_ref,
   time::{Duration, Instant},
 };
 
@@ -28,6 +29,47 @@ fn row_text(screen: &Screen, row_idx: usize) -> String {
     .collect::<String>()
     .trim_end()
     .to_string()
+}
+
+fn assert_render_roundtrip(prev: &Screen, next: &Screen, label: &str) {
+  let mut ansi = Vec::new();
+  render_ansi(None, prev, &mut ansi);
+  render_ansi(Some(prev), next, &mut ansi);
+  let mut got = Screen::new(next.cols, next.rows);
+  let mut rep = Vec::new();
+  VtParser::new().feed(&ansi, &mut got, &mut rep);
+  for r in 0..usize::from(next.rows) {
+    let got_row = got.row(r);
+    let next_row = next.row(r);
+    for c in 0..usize::from(next.cols) {
+      let gc = got_row.cell_li[c];
+      let nc = next_row.cell_li[c];
+      assert_eq!(
+        (gc.ch, gc.attr, got.style_tab.get(gc.style_id)),
+        (nc.ch, nc.attr, next.style_tab.get(nc.style_id)),
+        "{label} row {r} col {c} ({}x{})\nansi: {:?}",
+        next.cols,
+        next.rows,
+        String::from_utf8_lossy(&ansi)
+      );
+    }
+    assert_eq!(
+      got_row.extra,
+      next_row.extra,
+      "{label} extra row {r} ({}x{})\nansi: {:?}",
+      next.cols,
+      next.rows,
+      String::from_utf8_lossy(&ansi)
+    );
+  }
+  assert_eq!(
+    (got.cursor.row, got.cursor.col),
+    (next.cursor.row, next.cursor.col),
+    "{label} cursor ({}x{})\nansi: {:?}",
+    next.cols,
+    next.rows,
+    String::from_utf8_lossy(&ansi)
+  );
 }
 
 #[test]
@@ -1055,7 +1097,7 @@ fn resize_storm_collapses_to_latest_size() -> Result<()> {
   for (c, r) in [(81u16, 24u16), (90, 30), (100, 40), (120, 50)] {
     let _ = cli.queue_resize(c, r);
   }
-  let _ = cli.queue_key(b"b");
+  let last_seq = cli.queue_key(b"b");
 
   let msg_bytes = cli.build_user_msg(false, t0).expect("msg");
   let msg = UserMsg::decode(&mut Reader::new(&msg_bytes))?;
@@ -1070,7 +1112,7 @@ fn resize_storm_collapses_to_latest_size() -> Result<()> {
     row_cnt: 50
   }));
 
-  // The host must see both keystrokes exactly once and acknowledge the whole batch.
+  // The host must see both keystrokes exactly once and acknowledge the whole contiguous batch.
   let action_li = host.on_user_msg(&msg, t0);
   let input_li: Vec<&UserAction> = action_li
     .iter()
@@ -1084,6 +1126,20 @@ fn resize_storm_collapses_to_latest_size() -> Result<()> {
     ],
     "keystrokes must survive the resize collapse in order"
   );
+
+  for pkt in host.poll_frame_li(t0 + Duration::from_millis(50), 1200, true) {
+    let _ = cli.on_wire_fragment(&pkt)?;
+  }
+  assert_eq!(cli.echo_ack(), last_seq);
+  assert!(!cli.needs_resend(t0 + Duration::from_secs(1), Duration::ZERO));
+
+  let _ = cli.queue_key(b"c");
+  let next_bytes = cli
+    .build_user_msg(false, t0 + Duration::from_secs(1))
+    .expect("msg");
+  let next_msg = UserMsg::decode(&mut Reader::new(&next_bytes))?;
+  let next_action_li = host.on_user_msg(&next_msg, t0 + Duration::from_secs(1));
+  assert_eq!(next_action_li, vec![UserAction::Input(b"c".to_vec())]);
   OK
 }
 
@@ -1824,9 +1880,569 @@ fn vt_parser_clear_split_across_feeds() -> Result<()> {
     let mut scr = base.clone();
     let mut parser = VtParser::new();
     for b in data {
-      parser.feed(std::slice::from_ref(b), &mut scr, &mut reply);
+      parser.feed(from_ref(b), &mut scr, &mut reply);
     }
     expected_tail(&scr);
   }
+  OK
+}
+
+#[test]
+fn render_ansi_roundtrip_fuzz_with_full_width_prompts() -> Result<()> {
+  const ROW_TEXT_LI: [&str; 8] = [
+    "~ ❮                                                                     root@c-us-01 16:45",
+    "~ ❮                                                                     root@c-us-01 16:44",
+    "❯",
+    "",
+    "❯ clear",
+    "~ ❮",
+    "abc中文def",
+    "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789",
+  ];
+  let mut seed = 0x1234_5678_9abc_def0_u64;
+  let mut rnd = || {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    seed
+  };
+
+  for case in 0..5000u32 {
+    let rows = 3 + (rnd() % 24) as u16;
+    let cols = 20 + (rnd() % 75) as u16;
+    let mut prev = Screen::new(cols, rows);
+    let mut p = VtParser::new();
+    let mut rep = Vec::new();
+    for r in 0..usize::from(rows) {
+      let txt = ROW_TEXT_LI[(rnd() % 8) as usize];
+      prev.move_to(0, r as u16, false);
+      p.feed(txt.as_bytes(), &mut prev, &mut rep);
+      prev.row_mut(r).wrapped = (rnd() % 5) == 0;
+    }
+    prev.cursor.row = (rnd() % u64::from(rows)) as u16;
+    prev.cursor.col = (rnd() % u64::from(cols)) as u16;
+
+    let mut next = prev.clone();
+    let step_cnt = 1 + (rnd() % 5);
+    for _ in 0..step_cnt {
+      match rnd() % 7 {
+        0 => {
+          for r in 0..usize::from(rows) {
+            next.erase_row_range(r as u16, 0, cols);
+            next.row_mut(r).wrapped = false;
+          }
+          next.move_to(0, 0, false);
+          p.feed(
+            ROW_TEXT_LI[(rnd() % 8) as usize].as_bytes(),
+            &mut next,
+            &mut rep,
+          );
+        }
+        1 => next.scroll_up_range(0, rows - 1, 1 + (rnd() % 3) as u16),
+        2 => next.scroll_down_range(0, rows - 1, 1 + (rnd() % 3) as u16),
+        3 => {
+          let top = (rnd() % u64::from(rows - 1)) as u16;
+          let bot = top + 1 + (rnd() % u64::from(rows - 1 - top)) as u16;
+          next.scroll_up_range(top, bot, 1);
+        }
+        4 => {
+          let r = (rnd() % u64::from(rows)) as u16;
+          next.erase_row_range(r, 0, cols);
+          next.move_to(0, r, false);
+          p.feed(
+            ROW_TEXT_LI[(rnd() % 8) as usize].as_bytes(),
+            &mut next,
+            &mut rep,
+          );
+          next.row_mut(usize::from(r)).wrapped = (rnd() % 3) == 0;
+        }
+        5 => {
+          let r = (rnd() % u64::from(rows)) as u16;
+          let c = (rnd() % u64::from(cols)) as u16;
+          next.move_to(c, r, false);
+          next.put_char('Z');
+        }
+        _ => {
+          let r = (rnd() % u64::from(rows)) as u16;
+          let c = (rnd() % u64::from(cols)) as u16;
+          next.move_to(c, r, false);
+          next.put_char(' ');
+        }
+      }
+    }
+    next.cursor.row = (rnd() % u64::from(rows)) as u16;
+    next.cursor.col = (rnd() % u64::from(cols)) as u16;
+    assert_render_roundtrip(&prev, &next, &format!("case {case}"));
+  }
+  OK
+}
+
+#[test]
+fn rapid_enter_tide_prompt_ssp_and_diff_roundtrip() -> Result<()> {
+  let cols = 80u16;
+  let rows = 11u16;
+  let pre_dsr: &[u8] = b"\x1b[?2004l\x1b[?2031l\x1b[>4;0m\x1b>\r\n\x1b[m\x1b[2m\xe2\x8f\x8e\x1b[m                                                                               \r\xe2\x8f\x8e \r\x1b[K\x1b]7;file://c-us-01/root\x07\x1b]0;[c-us-01] ~\x1b\\\x1b[m\x1b]11;?\x1b\\\x1b[6n\x1b[0c";
+  let post_dsr: &[u8] = b"\x1b[?2004h\x1b[?2031h\x1b[>4;1m\x1b=\x1b]133;A;click_events=1\x1b\\\x1b[m\x1b[49m\x1b[m\x1b[38;2;0;135;175m\x1b[38;2;0;175;255;1m~\x1b[38;2;95;215;0m \xe2\x9d\xae\x1b[m\x1b[m \x1b]133;B\x1b\\\x1b[K\r\x1b[61C\x1b[m \x1b[38;2;215;175;135;49mroot@c-us-01\x1b[38;2;148;148;148m \x1b[38;2;95;135;135;49m17:16\x1b[m\x1b[m\r\x1b[61C\r\x1b[4C";
+
+  let mut host = SspHost::new(cols, rows);
+  let mut client = SspClient::new(cols, rows);
+  let mut pred = PredictionEngine::new(PredictMode::Always);
+  let mut prev_view = Screen::new(cols, rows);
+  let mut has_prev = false;
+  let mut term_screen = Screen::new(cols, rows);
+  let mut term_parser = VtParser::new();
+  let mut now = Instant::now();
+
+  let pump_host_to_client = |host: &mut SspHost,
+                             client: &mut SspClient,
+                             pred: &mut PredictionEngine,
+                             prev_view: &mut Screen,
+                             has_prev: &mut bool,
+                             term_screen: &mut Screen,
+                             term_parser: &mut VtParser,
+                             now: Instant,
+                             step: &str|
+   -> Result<()> {
+    let frag_li = host.poll_frame_li_with_net(now, 1200, true, 1_000_000, 250_000);
+    for pkt in &frag_li {
+      if let Some(upd) = client.on_wire_fragment(pkt)? {
+        pred.cull(client.screen(), upd.echo_ack, now);
+        let mut view = client.screen().clone();
+        if pred.has_overlay(client.screen(), None) {
+          pred.apply_overlay(&mut view, None, now);
+        }
+        let mut ansi = Vec::new();
+        render_ansi(has_prev.then_some(&*prev_view), &view, &mut ansi);
+        *prev_view = view.clone();
+        *has_prev = true;
+        let mut rep = Vec::new();
+        term_parser.feed(&ansi, term_screen, &mut rep);
+        for r in 0..usize::from(rows) {
+          assert_eq!(
+            term_screen.row(r).cell_li,
+            view.row(r).cell_li,
+            "step {step} row {r}"
+          );
+        }
+        assert_eq!(
+          (term_screen.cursor.row, term_screen.cursor.col),
+          (view.cursor.row, view.cursor.col),
+          "step {step} cursor mismatch"
+        );
+      }
+    }
+    OK
+  };
+
+  let _ = host.push_pty_bytes(post_dsr, now);
+  pump_host_to_client(
+    &mut host,
+    &mut client,
+    &mut pred,
+    &mut prev_view,
+    &mut has_prev,
+    &mut term_screen,
+    &mut term_parser,
+    now,
+    "init",
+  )?;
+  now += Duration::from_millis(20);
+  if let Some(pkt) = client.build_user_msg(true, now)
+    && let Ok(msg) = mpath_codec::decode_exact::<UserMsg>(&pkt)
+  {
+    let _ = host.on_user_msg(&msg, now);
+  }
+
+  let mut in_flight: Vec<UserMsg> = Vec::new();
+  for _ in 0..6 {
+    now += Duration::from_millis(30);
+    let seq = client.queue_key(b"\r");
+    pred.on_user_bytes(b"\r", client.screen(), seq, now);
+    if let Some(pkt) = client.build_user_msg(false, now)
+      && let Ok(msg) = mpath_codec::decode_exact::<UserMsg>(&pkt)
+    {
+      in_flight.push(msg);
+    }
+    let mut view = client.screen().clone();
+    if pred.has_overlay(client.screen(), None) {
+      pred.apply_overlay(&mut view, None, now);
+    }
+    assert_eq!(
+      (view.cursor.row, view.cursor.col),
+      (client.screen().cursor.row, client.screen().cursor.col),
+      "unconfirmed Enter must not jump local cursor ahead"
+    );
+  }
+
+  // Host receives Enter #1, emits intermediate pre-DSR blank cursor at (1, 0).
+  let _ = host.on_user_msg(&in_flight[0], now);
+  now += Duration::from_millis(20);
+  let rep = host.push_pty_bytes(pre_dsr, now);
+  assert!(!rep.is_empty());
+  pump_host_to_client(
+    &mut host,
+    &mut client,
+    &mut pred,
+    &mut prev_view,
+    &mut has_prev,
+    &mut term_screen,
+    &mut term_parser,
+    now,
+    "pre_dsr_1",
+  )?;
+  assert_eq!(
+    pred.confirmed_epoch(),
+    0,
+    "pre-DSR cursor-only match must not advance confirmed_epoch"
+  );
+  let mut check_view = client.screen().clone();
+  if pred.has_overlay(client.screen(), None) {
+    pred.apply_overlay(&mut check_view, None, now);
+  }
+  assert_eq!(
+    (check_view.cursor.row, check_view.cursor.col),
+    (1, 0),
+    "queued Enters must not jump cursor down after pre_dsr_1"
+  );
+
+  now += Duration::from_millis(5);
+  let _ = host.push_pty_bytes(post_dsr, now);
+  pump_host_to_client(
+    &mut host,
+    &mut client,
+    &mut pred,
+    &mut prev_view,
+    &mut has_prev,
+    &mut term_screen,
+    &mut term_parser,
+    now,
+    "post_dsr_1",
+  )?;
+
+  // Drain queued Enters plus extra Enters past bottom scroll boundary.
+  for msg in in_flight.drain(1..) {
+    let act_li = host.on_user_msg(&msg, now);
+    for _ in act_li {
+      let _ = host.push_pty_bytes(pre_dsr, now);
+      let _ = host.push_pty_bytes(post_dsr, now);
+    }
+  }
+  for idx in 0..15u32 {
+    now += Duration::from_millis(25);
+    let seq = client.queue_key(b"\r");
+    pred.on_user_bytes(b"\r", client.screen(), seq, now);
+    if let Some(pkt) = client.build_user_msg(false, now)
+      && let Ok(msg) = mpath_codec::decode_exact::<UserMsg>(&pkt)
+    {
+      let act_li = host.on_user_msg(&msg, now);
+      for _ in act_li {
+        let _ = host.push_pty_bytes(pre_dsr, now);
+        if idx % 2 == 0 {
+          pump_host_to_client(
+            &mut host,
+            &mut client,
+            &mut pred,
+            &mut prev_view,
+            &mut has_prev,
+            &mut term_screen,
+            &mut term_parser,
+            now,
+            "scroll_pre",
+          )?;
+        }
+        let _ = host.push_pty_bytes(post_dsr, now);
+        pump_host_to_client(
+          &mut host,
+          &mut client,
+          &mut pred,
+          &mut prev_view,
+          &mut has_prev,
+          &mut term_screen,
+          &mut term_parser,
+          now,
+          "scroll_post",
+        )?;
+      }
+    }
+  }
+  OK
+}
+
+#[test]
+fn csi_h_fast_path_respects_origin_mode() -> Result<()> {
+  let mut scr_fast = Screen::new(40, 10);
+  let mut scr_split = Screen::new(40, 10);
+  let mut p_fast = VtParser::new();
+  let mut p_split = VtParser::new();
+  let mut rep_fast = Vec::new();
+  let mut rep_split = Vec::new();
+  let seq = b"\x1b[3;7r\x1b[?6h\x1b[5;8H\x1b[H";
+
+  p_fast.feed(seq, &mut scr_fast, &mut rep_fast);
+  for &b in seq {
+    p_split.feed(&[b], &mut scr_split, &mut rep_split);
+  }
+  assert_eq!((scr_fast.cursor.row, scr_fast.cursor.col), (2, 0));
+  assert_eq!(scr_fast.cursor, scr_split.cursor);
+  OK
+}
+
+#[test]
+fn render_ansi_updates_changed_grapheme_on_same_base_cell() -> Result<()> {
+  let mut prev = Screen::new(20, 3);
+  let mut next = Screen::new(20, 3);
+  let mut p = VtParser::new();
+  let mut rep = Vec::new();
+
+  p.feed("e\u{0301}x".as_bytes(), &mut prev, &mut rep);
+  p.feed("e\u{0300}y".as_bytes(), &mut next, &mut rep);
+
+  let mut ansi = Vec::new();
+  render_ansi(None, &prev, &mut ansi);
+  render_ansi(Some(&prev), &next, &mut ansi);
+
+  let mut got = Screen::new(20, 3);
+  VtParser::new().feed(&ansi, &mut got, &mut rep);
+  assert_eq!(got.row(0).gr_at(0), Some("\u{0300}"));
+  assert_eq!(got.row(0).cell_li[1].ch, 'y');
+
+  let mut diff = Vec::new();
+  encode_diff_to_vec(Some(&prev), &next, &mut diff)?;
+  let mut decoded = prev.clone();
+  let mut rd = Reader::new(&diff);
+  decode_apply_diff(&mut decoded, &mut rd)?;
+  assert_eq!(decoded.row(0).gr_at(0), Some("\u{0300}"));
+  assert_eq!(decoded.row(0).cell_li[1].ch, 'y');
+  OK
+}
+
+#[test]
+fn encode_diff_decode_roundtrip_fuzz() -> Result<()> {
+  const SAMPLE_LI: [&str; 6] = [
+    "~ ❮                                                                     root@c-us-01 16:45",
+    "e\u{0301}中👨\u{200d}💻!",
+    "e\u{0300}中👨\u{200d}🔧!",
+    "❯ ",
+    "",
+    "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+  ];
+  let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+  let mut rnd = || {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    seed
+  };
+  let mut rep = Vec::new();
+  let mut p = VtParser::new();
+
+  for case in 0..2500u32 {
+    let rows = 3 + (rnd() % 18) as u16;
+    let cols = 20 + (rnd() % 70) as u16;
+    let mut prev = Screen::new(cols, rows);
+    for r in 0..usize::from(rows) {
+      prev.move_to(0, r as u16, false);
+      p.feed(
+        SAMPLE_LI[(rnd() % 6) as usize].as_bytes(),
+        &mut prev,
+        &mut rep,
+      );
+    }
+    prev.cursor.row = (rnd() % u64::from(rows)) as u16;
+    prev.cursor.col = (rnd() % u64::from(cols)) as u16;
+
+    let mut next = prev.clone();
+    let step_cnt = 1 + (rnd() % 4);
+    for _ in 0..step_cnt {
+      match rnd() % 6 {
+        0 => next.scroll_up_range(0, rows - 1, 1 + (rnd() % 2) as u16),
+        1 => next.scroll_down_range(0, rows - 1, 1 + (rnd() % 2) as u16),
+        2 => {
+          let top = (rnd() % u64::from(rows - 1)) as u16;
+          let bot = top + 1 + (rnd() % u64::from(rows - 1 - top)) as u16;
+          next.scroll_up_range(top, bot, 1);
+        }
+        3 => {
+          let r = (rnd() % u64::from(rows)) as u16;
+          next.erase_row_range(r, 0, cols);
+          next.move_to(0, r, false);
+          p.feed(
+            SAMPLE_LI[(rnd() % 6) as usize].as_bytes(),
+            &mut next,
+            &mut rep,
+          );
+        }
+        4 => {
+          let r = (rnd() % u64::from(rows)) as u16;
+          let c = (rnd() % u64::from(cols)) as u16;
+          next.move_to(c, r, false);
+          next.put_char(' ');
+        }
+        _ => next.set_alt_screen((rnd() % 2) == 0, true),
+      }
+    }
+    next.cursor.row = (rnd() % u64::from(rows)) as u16;
+    next.cursor.col = (rnd() % u64::from(cols)) as u16;
+
+    let mut wire = Vec::new();
+    encode_diff_to_vec(Some(&prev), &next, &mut wire)?;
+    let mut decoded = prev.clone();
+    let mut r = Reader::new(&wire);
+    decode_apply_diff(&mut decoded, &mut r)?;
+
+    for idx in 0..usize::from(rows) {
+      assert_eq!(
+        decoded.row(idx),
+        next.row(idx),
+        "decode case {case} row {idx}"
+      );
+    }
+    assert_render_roundtrip(&prev, &decoded, &format!("render case {case}"));
+  }
+  OK
+}
+
+#[test]
+fn prediction_tentative_enter_and_wide_split_occ_trim() -> Result<()> {
+  let mut pred = PredictionEngine::new(PredictMode::Always);
+  let mut host_scr = Screen::new(40, 6);
+  let t0 = Instant::now();
+  // Trigger mismatch so prediction_epoch jumps to confirmed_epoch + 2 = 2.
+  pred.on_user_bytes(b"p", &host_scr, 1, t0);
+  pred.cull(&host_scr, 1, t0 + Duration::from_millis(10));
+
+  // Type tentative 'a' (epoch 2) then press Enter (must step epoch beyond 2 so 'a' echo
+  // confirming epoch 2 does not reveal the unconfirmed Enter cursor).
+  pred.on_user_bytes(b"a", &host_scr, 2, t0 + Duration::from_millis(20));
+  pred.on_user_bytes(b"\r", &host_scr, 3, t0 + Duration::from_millis(30));
+
+  host_scr.put_char('a');
+  pred.cull(&host_scr, 2, t0 + Duration::from_millis(40));
+  assert_eq!(pred.confirmed_epoch(), 2);
+
+  let mut view = host_scr.clone();
+  pred.apply_overlay(&mut view, None, t0 + Duration::from_millis(40));
+  assert_eq!(
+    (view.cursor.row, view.cursor.col),
+    (0, 1),
+    "confirming 'a' must not reveal unconfirmed Enter cursor"
+  );
+
+  // put_ascii_run clearing a wide-cell continuation tail must trim occ back to blank boundary.
+  let mut scr = Screen::new(20, 2);
+  let mut p = VtParser::new();
+  let mut rep = Vec::new();
+  p.feed("ab中".as_bytes(), &mut scr, &mut rep);
+  assert_eq!(scr.row(0).occ, 4);
+  p.feed(b"\x1b[1;3H ", &mut scr, &mut rep);
+  assert_eq!(scr.row(0).occ, 2);
+  p.feed(b"\x1b[1;1H  ", &mut scr, &mut rep);
+  assert_eq!(scr.row(0).occ, 0);
+  assert!(scr.row(0).is_blank_cells());
+  OK
+}
+
+#[test]
+fn render_ansi_status_banner_style_id_collision_roundtrip() -> Result<()> {
+  let pred = PredictionEngine::new(PredictMode::Always);
+  let host_base = Screen::new(40, 4);
+  let mut prev = host_base.clone();
+  let banner = StatusBanner {
+    text: "roam reconnect 3s".to_string(),
+  };
+  pred.apply_overlay(&mut prev, Some(&banner), Instant::now());
+
+  // Next frame removes banner and interns a host SGR style onto row 0 with the same style_id.
+  let mut next = host_base;
+  let mut rep = Vec::new();
+  VtParser::new().feed(b"\x1b[31;44mhost-text", &mut next, &mut rep);
+  assert!(!prev.style_tab.is_prefix_of(&next.style_tab));
+  assert_render_roundtrip(&prev, &next, "banner style_id aliasing");
+  OK
+}
+
+#[test]
+fn decode_apply_diff_hdr_scroll_with_colored_cursor_bg() -> Result<()> {
+  let mut p = VtParser::new();
+  let mut rep = Vec::new();
+  let mut prev = Screen::new(20, 5);
+  for r in 0..5u16 {
+    prev.move_to(0, r, false);
+    p.feed(format!("line-{r}").as_bytes(), &mut prev, &mut rep);
+  }
+  let mut next = prev.clone();
+  next.scroll_up_range(0, 4, 2);
+  next.move_to(0, 4, false);
+  p.feed(b"tail", &mut next, &mut rep);
+
+  let mut wire = Vec::new();
+  encode_diff_to_vec(Some(&prev), &next, &mut wire)?;
+  let mut decoded = prev.clone();
+  decoded.cursor.bg = Color::indexed(1).0;
+  decode_apply_diff(&mut decoded, &mut Reader::new(&wire))?;
+  for r in 0..5 {
+    assert_eq!(decoded.row(r), next.row(r), "hdr scroll row {r}");
+  }
+  OK
+}
+
+#[test]
+fn prediction_right_margin_wrap_and_alt_screen_reset() -> Result<()> {
+  let mut pred = PredictionEngine::new(PredictMode::Always);
+  let mut host = Screen::new(5, 3);
+  host.cursor.row = 0;
+  host.cursor.col = 4;
+  let t0 = Instant::now();
+  // First char sits at cols - 1 with wrap_pending; second char wraps to (1, 0) and sits at (1, 1).
+  pred.on_user_bytes(b"xy", &host, 1, t0);
+  let mut view = host.clone();
+  pred.apply_overlay(&mut view, None, t0);
+  assert_eq!(row_text(&view, 0), "    x");
+  assert_eq!(row_text(&view, 1), "y");
+  assert_eq!((view.cursor.row, view.cursor.col), (1, 1));
+
+  // Entering alternate screen must flush pending predictions in cull.
+  host.set_alt_screen(true, true);
+  pred.cull(&host, 0, t0 + Duration::from_millis(10));
+  let mut alt_view = host.clone();
+  assert!(!pred.has_overlay(&host, None));
+  pred.apply_overlay(&mut alt_view, None, t0 + Duration::from_millis(10));
+  assert_eq!(row_text(&alt_view, 0), "");
+  OK
+}
+
+#[test]
+fn screen_wide_tail_trim_zwj_split_and_origin_mode_csi() -> Result<()> {
+  let mut p = VtParser::new();
+  let mut rep = Vec::new();
+
+  // SGR ASCII overwrite and ECH onto a wide glyph tail both trim trailing blanks in `occ`.
+  let mut scr = Screen::new(12, 2);
+  p.feed("ab中".as_bytes(), &mut scr, &mut rep);
+  p.feed(b"\x1b[1;3H\x1b[32m ", &mut scr, &mut rep);
+  assert_eq!(scr.row(0).occ, 3);
+  p.feed(b"\x1b[m\x1b[1;3H\x1b[X", &mut scr, &mut rep);
+  assert_eq!(scr.row(0).occ, 2);
+
+  // Combining mark after wrap_pending attaches to previous row col - 1, not next row.
+  let mut scr_wrap = Screen::new(4, 2);
+  p.feed(b"abcd\xcc\x81", &mut scr_wrap, &mut rep);
+  assert_eq!(scr_wrap.row(0).gr_at(3), Some("\u{0301}"));
+  assert!(scr_wrap.cursor.wrap_pending);
+  assert_eq!((scr_wrap.cursor.row, scr_wrap.cursor.col), (0, 3));
+
+  // Split ZWJ across two feed chunks keeps the following emoji in the same cluster.
+  let mut scr_zwj = Screen::new(10, 2);
+  p.feed("\u{1F468}\u{200D}".as_bytes(), &mut scr_zwj, &mut rep);
+  p.feed("\u{1F469}".as_bytes(), &mut scr_zwj, &mut rep);
+  assert_eq!(scr_zwj.row(0).gr_at(0), Some("\u{200D}\u{1F469}"));
+
+  // ORIGIN mode offsets CSI E/F targets and CSI 6n / ?6n reports.
+  let mut scr_ori = Screen::new(10, 6);
+  p.feed(b"\x1b[2;5r\x1b[?6h\x1b[1E", &mut scr_ori, &mut rep);
+  assert_eq!((scr_ori.cursor.row, scr_ori.cursor.col), (2, 0));
+  rep.clear();
+  p.feed(b"\x1b[6n\x1b[?6n", &mut scr_ori, &mut rep);
+  assert_eq!(rep, b"\x1b[2;1R\x1b[?2;1R");
   OK
 }

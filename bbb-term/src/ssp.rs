@@ -809,10 +809,13 @@ impl SspClient {
     let seq = self.next_user_seq;
     self.next_user_seq = self.next_user_seq.saturating_add(1);
     // A resize carries an absolute size, so a drag storm collapses to its latest value instead
-    // of replaying dozens of intermediate sizes (and their acks) through the session.
-    self
-      .pending_li
-      .retain(|(_, ev)| !matches!(ev, UserEvent::Resize { .. }));
+    // of replaying dozens of intermediate sizes; keep a no-op placeholder so sequence numbers
+    // stay contiguous with `SspHost::on_user_msg` (`base_seq + idx`).
+    for (_, ev) in &mut self.pending_li {
+      if matches!(ev, UserEvent::Resize { .. }) {
+        *ev = UserEvent::Key(Vec::new());
+      }
+    }
     self
       .pending_li
       .push_back((seq, UserEvent::Resize { col_cnt, row_cnt }));

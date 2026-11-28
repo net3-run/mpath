@@ -2,6 +2,7 @@ use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x16, u8x32};
 use memchr::memchr2;
 
 use crate::{
+  bufencode::{Utf8Acc, Utf8Step, push_u16_dec},
   cell::{Color, attr},
   grid::{Screen, term_mode},
 };
@@ -92,9 +93,7 @@ enum VtState {
 pub struct VtParser {
   simd_level: Level,
   state: VtState,
-  utf8_buf: [u8; 4],
-  utf8_len: u8,
-  utf8_need: u8,
+  utf8: Utf8Acc,
   param_li: [CsiParam; MAX_PARAM_CNT],
   param_cnt: usize,
   cur_param: u16,
@@ -119,9 +118,7 @@ impl VtParser {
     Self {
       simd_level: Level::new(),
       state: VtState::Ground,
-      utf8_buf: [0; 4],
-      utf8_len: 0,
-      utf8_need: 0,
+      utf8: Utf8Acc::default(),
       param_li: [CsiParam::default(); MAX_PARAM_CNT],
       param_cnt: 0,
       cur_param: 0,
@@ -140,7 +137,7 @@ impl VtParser {
     let mut i = 0usize;
     while i < data.len() {
       // Fast SIMD batch paths while cleanly in Ground state without pending UTF-8 bytes.
-      if self.state == VtState::Ground && self.utf8_need == 0 {
+      if self.state == VtState::Ground && !self.utf8.is_pending() {
         let ascii_len = find_non_printable_ascii(self.simd_level, &data[i..]);
         if ascii_len > 0 {
           screen.put_ascii_run(&data[i..i + ascii_len]);
@@ -191,44 +188,22 @@ impl VtParser {
       let b = data[i];
       i += 1;
       // Incremental UTF-8 continuation bytes in Ground state.
-      if self.state == VtState::Ground && self.utf8_need > 0 {
-        if (b & 0xC0) == 0x80 {
-          let idx = usize::from(self.utf8_len);
-          self.utf8_buf[idx] = b;
-          self.utf8_len += 1;
-          if self.utf8_len == self.utf8_need {
-            let len = usize::from(self.utf8_len);
-            self.utf8_len = 0;
-            self.utf8_need = 0;
-            if let Ok(s) = str::from_utf8(&self.utf8_buf[..len])
-              && let Some(ch) = s.chars().next()
-            {
+      if self.state == VtState::Ground && self.utf8.is_pending() {
+        match self.utf8.push_cont(b) {
+          Utf8Step::Pending => continue,
+          Utf8Step::Complete(ch_opt) => {
+            if let Some(ch) = ch_opt {
               screen.put_char(ch);
             }
+            continue;
           }
-          continue;
+          Utf8Step::InvalidLead => {}
         }
-        self.utf8_len = 0;
-        self.utf8_need = 0;
       }
 
       if self.state == VtState::Ground && b >= 0x80 {
-        let need = if (b & 0xE0) == 0xC0 {
-          2
-        } else if (b & 0xF0) == 0xE0 {
-          3
-        } else if (b & 0xF8) == 0xF0 {
-          4
-        } else {
-          0
-        };
-        if need > 0 {
-          self.utf8_buf[0] = b;
-          self.utf8_len = 1;
-          self.utf8_need = need;
-          continue;
-        }
-        // C1 8-bit controls or invalid bytes are ignored/resynced cleanly.
+        // Invalid C1 8-bit control / bare byte is skipped cleanly to resync.
+        let _ = self.utf8.start(b);
         continue;
       }
 
@@ -304,13 +279,10 @@ impl VtParser {
             self.trailing_sep = false;
             self.state = VtState::CsiParam;
           } else if b == b';' {
-            self.push_param(0, false);
-            self.trailing_sep = true;
+            self.push_sep_param(false);
             self.state = VtState::CsiParam;
           } else if b == b':' {
-            self.push_param(0, false);
-            self.cur_is_sub = true;
-            self.trailing_sep = true;
+            self.push_sep_param(true);
             self.state = VtState::CsiParam;
           } else if (0x3C..=0x3F).contains(&b) {
             self.private_prefix = b;
@@ -337,27 +309,9 @@ impl VtParser {
             self.has_cur_param = true;
             self.trailing_sep = false;
           } else if b == b';' {
-            let val = if self.has_cur_param {
-              self.cur_param
-            } else {
-              0
-            };
-            self.push_param(val, self.cur_is_sub);
-            self.cur_param = 0;
-            self.has_cur_param = false;
-            self.cur_is_sub = false;
-            self.trailing_sep = true;
+            self.push_sep_param(false);
           } else if b == b':' {
-            let val = if self.has_cur_param {
-              self.cur_param
-            } else {
-              0
-            };
-            self.push_param(val, self.cur_is_sub);
-            self.cur_param = 0;
-            self.has_cur_param = false;
-            self.cur_is_sub = true;
-            self.trailing_sep = true;
+            self.push_sep_param(true);
           } else if (0x20..=0x2F).contains(&b) {
             self.flush_cur_param();
             self.interm = b;
@@ -481,10 +435,7 @@ impl VtParser {
     match &data[esc_idx..] {
       [0x1B, b'[', b'0', b'm', ..] | [0x1B, b'[', b'm', ..] => {
         let len = if data[esc_idx + 2] == b'0' { 4 } else { 3 };
-        screen.cursor.fg = Color::DEFAULT.0;
-        screen.cursor.bg = Color::DEFAULT.0;
-        screen.cursor.ul = Color::DEFAULT.0;
-        screen.cursor.attr = 0;
+        screen.cursor.reset_sgr();
         return Some(esc_idx + len);
       }
       [0x1B, b'[', b'K', ..] => {
@@ -496,7 +447,7 @@ impl VtParser {
         return Some(esc_idx + 4);
       }
       [0x1B, b'[', b'H', ..] => {
-        screen.move_to(0, 0, false);
+        screen.move_to(0, 0, true);
         return Some(esc_idx + 3);
       }
       _ => {}
@@ -522,28 +473,10 @@ impl VtParser {
         self.trailing_sep = false;
         j += 1;
       } else if b == b';' {
-        let val = if self.has_cur_param {
-          self.cur_param
-        } else {
-          0
-        };
-        self.push_param(val, self.cur_is_sub);
-        self.cur_param = 0;
-        self.has_cur_param = false;
-        self.cur_is_sub = false;
-        self.trailing_sep = true;
+        self.push_sep_param(false);
         j += 1;
       } else if b == b':' {
-        let val = if self.has_cur_param {
-          self.cur_param
-        } else {
-          0
-        };
-        self.push_param(val, self.cur_is_sub);
-        self.cur_param = 0;
-        self.has_cur_param = false;
-        self.cur_is_sub = true;
-        self.trailing_sep = true;
+        self.push_sep_param(true);
         j += 1;
       } else {
         break;
@@ -579,6 +512,20 @@ impl VtParser {
       self.param_li[self.param_cnt] = CsiParam { val, is_sub };
       self.param_cnt += 1;
     }
+  }
+
+  #[inline]
+  fn push_sep_param(&mut self, next_is_sub: bool) {
+    let val = if self.has_cur_param {
+      self.cur_param
+    } else {
+      0
+    };
+    self.push_param(val, self.cur_is_sub);
+    self.cur_param = 0;
+    self.has_cur_param = false;
+    self.cur_is_sub = next_is_sub;
+    self.trailing_sep = true;
   }
 
   #[inline]
@@ -740,9 +687,12 @@ impl VtParser {
         b'n' => match self.param_raw(0) {
           5 => reply.extend_from_slice(b"\x1b[?0n"),
           6 => {
-            let r = screen.cursor.row + 1;
-            let c = screen.cursor.col + 1;
-            push_dec_pair(reply, b"\x1b[?", r, c, b"R");
+            let base_row = if screen.has_mode(term_mode::ORIGIN) {
+              screen.cursor.row.saturating_sub(screen.scroll_top)
+            } else {
+              screen.cursor.row
+            };
+            push_dec_pair(reply, b"\x1b[?", base_row + 1, screen.cursor.col + 1, b"R");
           }
           _ => {}
         },
@@ -901,14 +851,24 @@ impl VtParser {
       b'E' => {
         screen.cursor.wrap_pending = false;
         let n = self.param_or(0, 1);
+        let ceil = if screen.has_mode(term_mode::ORIGIN) {
+          screen.scroll_bottom
+        } else {
+          screen.rows - 1
+        };
         screen.cursor.col = 0;
-        screen.cursor.row = screen.cursor.row.saturating_add(n).min(screen.rows - 1);
+        screen.cursor.row = screen.cursor.row.saturating_add(n).min(ceil);
       }
       b'F' => {
         screen.cursor.wrap_pending = false;
         let n = self.param_or(0, 1);
+        let floor = if screen.has_mode(term_mode::ORIGIN) {
+          screen.scroll_top
+        } else {
+          0
+        };
         screen.cursor.col = 0;
-        screen.cursor.row = screen.cursor.row.saturating_sub(n);
+        screen.cursor.row = screen.cursor.row.saturating_sub(n).max(floor);
       }
       b'G' | b'`' => {
         let col = self.param_or(0, 1).saturating_sub(1);
@@ -1012,9 +972,12 @@ impl VtParser {
       b'n' => match self.param_raw(0) {
         5 => reply.extend_from_slice(b"\x1b[0n"),
         6 => {
-          let r = screen.cursor.row + 1;
-          let c = screen.cursor.col + 1;
-          push_dec_pair(reply, b"\x1b[", r, c, b"R");
+          let base_row = if screen.has_mode(term_mode::ORIGIN) {
+            screen.cursor.row.saturating_sub(screen.scroll_top)
+          } else {
+            screen.cursor.row
+          };
+          push_dec_pair(reply, b"\x1b[", base_row + 1, screen.cursor.col + 1, b"R");
         }
         _ => {}
       },
@@ -1024,10 +987,7 @@ impl VtParser {
 
   fn apply_sgr(&self, screen: &mut Screen) {
     if self.param_cnt == 0 {
-      screen.cursor.fg = Color::DEFAULT.0;
-      screen.cursor.bg = Color::DEFAULT.0;
-      screen.cursor.ul = Color::DEFAULT.0;
-      screen.cursor.attr = 0;
+      screen.cursor.reset_sgr();
       return;
     }
     let mut i = 0usize;
@@ -1041,12 +1001,7 @@ impl VtParser {
       let mut next_i = sub_end;
 
       match p {
-        0 => {
-          screen.cursor.fg = Color::DEFAULT.0;
-          screen.cursor.bg = Color::DEFAULT.0;
-          screen.cursor.ul = Color::DEFAULT.0;
-          screen.cursor.attr = 0;
-        }
+        0 => screen.cursor.reset_sgr(),
         1 => screen.cursor.attr |= attr::BOLD,
         2 => screen.cursor.attr |= attr::DIM,
         3 => screen.cursor.attr |= attr::ITALIC,
@@ -1143,20 +1098,6 @@ impl VtParser {
       i = next_i;
     }
   }
-}
-
-fn push_u16_dec(out: &mut Vec<u8>, mut val: u16) {
-  let mut buf = [0u8; 5];
-  let mut idx = buf.len();
-  loop {
-    idx -= 1;
-    buf[idx] = b'0' + (val % 10) as u8;
-    val /= 10;
-    if val == 0 {
-      break;
-    }
-  }
-  out.extend_from_slice(&buf[idx..]);
 }
 
 fn push_dec_pair(out: &mut Vec<u8>, prefix: &[u8], first: u16, second: u16, suffix: &[u8]) {

@@ -112,4 +112,12 @@ impl StyleTable {
   pub fn is_empty(&self) -> bool {
     self.style_li.len() <= 1
   }
+
+  /// Returns whether every `style_id` valid in `self` maps to the exact same `Style` in `other`.
+  #[must_use]
+  #[inline]
+  pub fn is_prefix_of(&self, other: &Self) -> bool {
+    self.style_li.len() <= other.style_li.len()
+      && self.style_li.as_slice() == &other.style_li[..self.style_li.len()]
+  }
 }

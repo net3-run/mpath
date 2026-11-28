@@ -86,7 +86,7 @@ bbb --status --json
 - `-i`, `--identity <PATH>`：指定 SSH 私钥路径。
 - `--ssh-host-key <POLICY>`：SSH 主机密钥校验策略，可选 `strict`、`accept-new`（默认）、`no`。
 - `--remote-bin <BIN>`：远端通过 SSH 拉起的 `bbb` 可执行文件名，默认 `bbb`。
-- `--predict <MODE>`：本地回显预测模式，可选 `adaptive`（默认）、`always`、`never`、`experimental`。
+- `--predict <MODE>`：本地回显预测模式，可选 `always`（默认）、`adaptive`、`never`、`experimental`。
 - `--ports <N>`：每个地址族并发绑定的 UDP 端口数，默认 `4`（范围 `1..=8`）。
 - `--tcp-only`：禁用 UDP 打洞，直接使用共享 TCP 通道连接。
 - `--timeout <SEC>`：零心跳与零数据包联系后回收远端会话 PTY 的超时秒数，默认 `86400`（`0` 表示不超时回收）。
