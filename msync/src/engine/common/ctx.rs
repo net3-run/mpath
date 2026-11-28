@@ -363,7 +363,7 @@ impl TransferCtx {
                   entry,
                   file.size,
                   cached.chunk_avg_len,
-                  Rc::clone(&cached.chunk_li),
+                  cached.chunk_li,
                 ),
               });
               continue;

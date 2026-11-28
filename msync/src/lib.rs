@@ -5,6 +5,7 @@
 
 mod auth;
 mod bootstrap;
+mod cache_store;
 mod catalog;
 mod chunk;
 mod engine;
@@ -32,11 +33,12 @@ pub use auth::{AuthSession, SeedPolicy, StandaloneSecretAuth, SyncAuth};
 pub use bootstrap::{
   SyncSetupReq, bootstrap_client_over_ctl, bootstrap_server_over_ctl, resolve_server_root,
 };
+pub use cache_store::GcStats;
 pub use catalog::{CatalogEntry, SyncCatalog};
 pub use chunk::{
-  CHUNK_HARD_MAX, ChunkMeta, adaptive_chunk_spec, chunk_bytes, chunk_bytes_with_avg, chunk_digest,
-  chunk_file_streaming, chunk_file_with_avg, chunk_offset_li, empty_chunk_li, hash_file_blake3,
-  verify_file_blake3,
+  CHUNK_HARD_MAX, ChunkCache, ChunkMeta, FileChunkIndex, adaptive_chunk_spec, chunk_bytes,
+  chunk_bytes_with_avg, chunk_digest, chunk_file_streaming, chunk_file_with_avg, chunk_offset_li,
+  empty_chunk_li, hash_file_blake3, verify_file_blake3,
 };
 pub use engine::{
   SubscriptionSession, SyncConfig, SyncStats, bind_listener, bind_listener_addr_li, run_bidi_sync,
