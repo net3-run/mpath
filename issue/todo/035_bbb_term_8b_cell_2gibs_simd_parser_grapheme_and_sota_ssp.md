@@ -276,3 +276,10 @@
 - **缓冲复用**：zstd/frag/user_msg 缓冲与帧列表复用，resize 风暴在客户端与 `SspHost` 双侧合并，PTY 只收一次 ioctl 且键击保持顺序。
 - 测试：新增 7 个单元测试 + `prospective_resend_heals_lost_frame_without_rto`、`host_merges_consecutive_resize_actions`；`bbb-term`+`bbb` 86/86。
 - 剩余：链路层批量发送与渲染脏格差分（下一轮 r3-bbb）。
+
+## loop round 3（子代理 r3-bbb，2026-11-28）
+
+- **链路层批量写**：新增 `bbb/src/batch.rs`，`flush_batch` 用栈上 `[IoSlice; 16]` 按 MTU（64 KiB）合并 `writev`，只消费真实写入字节并保持顺序与 drain/flush 语义，不跨 tick 缓冲；接入 pty 键击、子进程 stdin 与 daemon 单 datagram 的连续 `Input`（Resize 前强制 flush 保序）。插桩测试：10×100 B @MTU 400 → 3 次写；单帧 → 1 次写且空 flush 0 次；`WouldBlock` 保留余量不丢不重不乱序。
+- **渲染脏行/脏格差分**：用测试锁定已有跳过逻辑：整屏/DECSTBM 滚动不再重打移动行，IL/DL 只重绘暴露行，仅属性变化只重编一格，相同屏幕输出空 ANSI；新增 `diff_encode_one_cell` 0.42 µs、`render_ansi_one_cell` 0.41 µs、scroll 1.34/1.14 µs 基准。
+- 测试：`bbb-term`+`bbb` 96/96（并行即可，e2e 无需串行）。
+- 剩余：§3 的 4 KiB DFA / 2 GiB/s 解析器重写与 Zstd 字典（未在本次范围）。

@@ -105,3 +105,11 @@
 - **帧布局**：`FecParityFrame`/`HelloAck` 装箱，`size_of::<Frame>()` 112 → 64 B；`DataFrame` 内联 `Bytes`(32 B) + 21 B 头是 56 B 地板，距 48 B 目标还需拆分控制/数据帧（下一轮 r3-frame）。
 - 回归：`fec_parity_never_consumes_reliable_seq`（600 KiB、每数据包 1 parity、>SACK_MAX 帧）、`ecn_*`；`mpath-core`/`mpath-cc`/`mpath-sim` 147 通过。
 - 剩余：`AckFrame.fec_recovered_cnt` 反馈与自适应 (K,R)、GFNI 内核、Frame 48 B、BBRv3 多流公平仿真收尾。
+
+## loop round 3（子代理 r3-frame / r3-fec，2026-11-28）
+
+- **Frame 48 B 达成**：`Frame` 收窄为纯控制帧（`Hello` 装箱，最宽变体为 `Datagram(Bytes)`），64 → **40 B**；数据帧改由 `Inbound { Ctl(Frame), Data(DataFrame) }` 解码，rx 快路径仍走 `DataFrame::decode_bytes` 零拷贝切片，线格式与 tag 完全不变。新增 13 种 tag 的全量往返、截断/超长负载、零拷贝指针相等与 `Frame <= 48`/`DataFrame <= 56` 编译期断言；loopback 1k 包 ~1.15 ms → 1.03-1.06 ms。
+- **FEC 反馈闭环**：`AckFrame.fec_recovered_cnt`（累计、varint、参与 `encoded_len`/`trim_sack_to_fit`）只统计新修复的空洞；发送端 `FecEncoder` 阶梯按反馈升档（P1，必要时 K 减半）并在无修复时按 1024·level 个已确认包降档，块边界 `apply_ratio`，parity 仍为 seq 0 且不进 flight。600 KiB/1-in-5 丢包下全部字节送达，档位升到 (K,R)=(2,2)；无丢包的 >SACK_MAX 回归仍通过。
+- **GFNI 跳过理由**：现有 split-nibble `fearless_simd` 内核已向量化（约 2× 标量），GFNI 需 unsafe intrinsics + 运行时分发，对 R/K 开销路径收益边际，改为记录结论。
+- 测试：`mpath-core`/`mpath-cc`/`mpath-sim` 152 通过（新增 ack/FEC 阶梯/自适应/线格式 8 个）。
+- 剩余：BBRv3 多流公平仿真的 JFI 门禁收紧、FEC 自适应策略在 `mpath-sim` 的真实丢包模型下验证（当前无 FEC sim harness）。

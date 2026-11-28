@@ -103,3 +103,11 @@
 - **review 修复**（另一会话审计发现）：空 `IndexList`/全零 bitmask 不再退化成整文件重传；`PendingSig` 增加 `sent_at`/`retry_cnt`，丢失的 `ChunkSig` 指数退避重发 `GetSig`，耗尽后返回 `SigExpired`；重试控制帧不再刷新进度看门狗，冻结传输仍按 `stall_timeout` 中止。
 - 测试：`msync` 83/83，含空索引、全零位图、`FullFile` 全分块、GetSig 退避/耗尽、finalize 损坏拒绝。
 - 剩余：WAL/journal 与懒加载 catalog、陈旧分块 GC、`io_uring` 零拷贝 TX/RX。
+
+## loop round 3（子代理 r3-msync，2026-11-28）
+
+- **崩溃一致的分块缓存日志**：新增 `cache_store.rs`，每条记录 `u32 len | body | ihash128` 追加写并 `fsync`，重放遇到撕裂尾帧即停在最后完整记录，随后原子 checkpoint 并截断日志；chunk blob 以 BLAKE3 内容寻址分片写入且在日志记录之前落盘，重放不会指向半写数据。
+- **懒加载**：`ChunkCache` 扁平索引只保留每文件元数据（mtime/size/avg/root digest/blob key/count），分块列表按需经有界 LRU 水合；`get_entry`/`get_if_fresh` 返回 owned `FileChunkIndex`，GetSig/NeedPack 语义不变。
+- **GC**：`gc(root, dry_run)` 删除无引用 blob 并返回统计，`save_local_state` 在 checkpoint 后做非致命清扫。
+- 测试：`tests/cache_wal.rs` + 单元测试共 7 个（撕裂尾帧重放得 a+b 丢 c、校验和损坏停在最后好记录、二次打开幂等、LRU 水合等价、GC 保留存活块），`msync` 90/90。
+- 已知边界（下一轮）：macOS 用 `fsync` 而非 `F_BARRIERFSYNC`（掉电不保证刷盘，进程被杀安全）；`SyncCatalog` 仍按会话重建未持久化、`BaselineMap` 仍整文件原子写；`ChunkCache::open` 自愈未持 `.msync/state.lock`；GC 每次保存全分片目录扫描。
