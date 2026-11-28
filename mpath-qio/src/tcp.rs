@@ -211,7 +211,7 @@ where
       .unwrap_or_else(|| Box::new([0u8; 2]));
     *hdr = frame_len.to_be_bytes();
     let mut wr = &self.wr;
-    let (res, pair) = wr.write_vec_all(IoPair(hdr, buf)).await;
+    let (res, _, pair) = wr.write_vec_all(IoPair(hdr, buf)).await;
     let (hdr, buf) = pair.into_inner();
     *self.hdr_tx.borrow_mut() = Some(hdr);
     match res {
@@ -246,8 +246,7 @@ where
                 max: buf.capacity(),
                 got: frame_len,
               }))
-            } else {
-              buf.copy_from(&rx_buf[off + 2..off + 2 + frame_len]);
+            } else if buf.try_copy_from(&rx_buf[off + 2..off + 2 + frame_len]) {
               let next_off = off + 2 + frame_len;
               if next_off >= rx_buf.len() {
                 rx_buf.clear();
@@ -256,6 +255,12 @@ where
                 self.rx_off.set(next_off);
               }
               Some(Ok((frame_len, self.remote)))
+            } else {
+              self.rx_closed.set(true);
+              Some(Err(LinkError::MsgTooLarge {
+                max: buf.capacity(),
+                got: frame_len,
+              }))
             }
           } else {
             None

@@ -532,6 +532,8 @@ fn slab_page_prepend_overflow_is_rejected() {
 
   // Oversized `copy_from` clamps to the block capacity without aborting.
   let mut clamped = pool.take();
+  assert!(!clamped.try_copy_from(&vec![0x5Au8; cap + 128]));
+  clamped.clear();
   clamped.copy_from(&vec![0x5Au8; cap + 128]);
   assert_eq!(clamped.len(), cap);
 }

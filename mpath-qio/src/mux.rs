@@ -72,10 +72,9 @@ const RX_PAGE_CAP_MAX: usize = SizeClass::K64.block_size();
 #[must_use]
 #[inline]
 pub fn tcp_rx_cap(mtu: u16) -> usize {
-  usize::from(mtu).saturating_add(OBFS_HDR_LEN).clamp(
-    OBFS_HDR_LEN + MUX_ATTACH_FRAME_LEN,
-    RX_PAGE_CAP_MAX,
-  )
+  usize::from(mtu)
+    .saturating_add(OBFS_HDR_LEN)
+    .clamp(OBFS_HDR_LEN + MUX_ATTACH_FRAME_LEN, RX_PAGE_CAP_MAX)
 }
 
 #[derive(Clone)]

@@ -25,6 +25,15 @@ pub trait OwnedBuf: Sized + 'static {
 
   fn copy_from(&mut self, src: &[u8]);
 
+  /// Fallible [`Self::copy_from`]: returns `false` when the destination cannot
+  /// hold all of `src`. On `false` the contents are unspecified and the caller
+  /// must report a size error instead of sending a truncated frame.
+  #[inline]
+  fn try_copy_from(&mut self, src: &[u8]) -> bool {
+    self.copy_from(src);
+    self.len() == src.len()
+  }
+
   fn truncate(&mut self, len: usize);
 
   fn capacity(&self) -> usize;

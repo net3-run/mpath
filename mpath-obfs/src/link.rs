@@ -630,7 +630,9 @@ where
     {
       return None;
     }
-    let wire_seg_u16 = seg_len.checked_add(self.hdr_len() as u16)?;
+    let Some(wire_seg_u16) = seg_len.checked_add(self.hdr_len() as u16) else {
+      return Some(Err(LinkError::SegLen));
+    };
     let mut scratch = self.scratch.borrow_mut();
     let mut slice_li: [&[u8]; MAX_GSO_SLICE] = [&[]; MAX_GSO_SLICE];
     if let Err(err) = self.seal_batch_into(seg_li, &mut scratch, &mut slice_li) {
