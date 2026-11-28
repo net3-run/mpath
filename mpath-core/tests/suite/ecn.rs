@@ -11,7 +11,7 @@ use bytes::Bytes;
 use mpath_codec::{Reader, Writer};
 use mpath_core::{
   MpConfig, MpSession, Role, StreamClass,
-  wire::{AckFrame, Frame, Header, decode_frames},
+  wire::{AckFrame, Frame, Header, Inbound, decode_frames},
 };
 use mpath_link::{ECN_CE, ECN_ECT0, LinkAddr};
 
@@ -68,7 +68,7 @@ fn ack_counters(pkt: &[u8]) -> Option<(u64, u64, u64)> {
   let mut frame_li = Vec::new();
   decode_frames(header.kind, &mut r, &mut frame_li).ok()?;
   frame_li.into_iter().find_map(|frame| match frame {
-    Frame::Ack(ack) => Some((ack.ect0_cnt, ack.ect1_cnt, ack.ce_cnt)),
+    Inbound::Ctl(Frame::Ack(ack)) => Some((ack.ect0_cnt, ack.ect1_cnt, ack.ce_cnt)),
     _ => None,
   })
 }

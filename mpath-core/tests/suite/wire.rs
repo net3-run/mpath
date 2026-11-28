@@ -6,10 +6,14 @@ use aok::{OK, Void};
 use bytes::Bytes;
 use mpath_cc::CongestionMode;
 use mpath_codec::{Reader, Writer};
-use mpath_core::wire::{
-  AckFrame, CloseReason, DataFrame, Frame, HEADER_LEN, Header, Hello, HelloAck, PacketKind,
-  PathProbe, SACK_MAX, SLOT_SELF, SkipSeq, VER_MASK, VER_VALUE, decode_frames, decode_one,
-  encode_packet, seq_ahead, varint::VARINT_MAX,
+use mpath_core::{
+  fec::FecParityFrame,
+  wire::{
+    AckFrame, CloseReason, DATA_HEAD_LEN, DataFrame, FRAME_TAG_MAX, Frame, HEADER_LEN, Header,
+    Hello, HelloAck, Inbound, PacketKind, PathProbe, SACK_MAX, SLOT_SELF, SkipSeq, TAG_DATA,
+    TAG_SKIP_SEQ, VER_MASK, VER_VALUE, decode_frames, decode_one, encode_packet, seq_ahead,
+    varint::VARINT_MAX,
+  },
 };
 use mpath_link::{LinkAddr, LinkKind};
 
@@ -34,15 +38,15 @@ fn round_header() -> Void {
 
 fn round_frames() -> Void {
   let frame_li = vec![
-    Frame::Hello(Hello {
+    Inbound::Ctl(Frame::Hello(Box::new(Hello {
       nonce: [7; 16],
       port_li: vec![40001, 40002, 40003],
       caps: 0x3,
       mtu: 1452,
       init_wnd: 1 << 20,
       cc_mode: CongestionMode::Highspeed,
-    }),
-    Frame::HelloAck(Box::new(HelloAck {
+    }))),
+    Inbound::Ctl(Frame::HelloAck(Box::new(HelloAck {
       nonce: [9; 16],
       nonce_echo: [7; 16],
       conv_id: 42,
@@ -51,8 +55,8 @@ fn round_frames() -> Void {
       mtu: 1340,
       init_wnd: 4 << 20,
       cc_mode: CongestionMode::Smooth,
-    })),
-    Frame::Data(DataFrame {
+    }))),
+    Inbound::Data(DataFrame {
       stream_id: 3,
       msg_seq: 17,
       frag_offset: 4096,
@@ -60,7 +64,7 @@ fn round_frames() -> Void {
       flags: 0x5,
       payload: Bytes::from_static(b"payload-bytes-0123456789"),
     }),
-    Frame::Ack(Box::new({
+    Inbound::Ctl(Frame::Ack(Box::new({
       let mut ack = AckFrame::new(100, 900);
       ack.target_slot = 2;
       ack.mark_gap(100);
@@ -71,32 +75,54 @@ fn round_frames() -> Void {
       ack.push_nack(107);
       ack.wnd_bytes = 12_345_678;
       ack
-    })),
-    Frame::PathProbe(PathProbe {
+    }))),
+    Inbound::Ctl(Frame::PathProbe(PathProbe {
       token: 0x1122_3344_5566_7788,
       pad_len: 17,
-    }),
-    Frame::PathProbeAck(0x9988_7766_5544_3322),
-    Frame::WindowUpdate(8 << 20),
-    Frame::Ping(0x00ca_fe00),
-    Frame::Close(CloseReason::Conv),
-    Frame::ObservedAddr({
+    })),
+    Inbound::Ctl(Frame::PathProbeAck(0x9988_7766_5544_3322)),
+    Inbound::Ctl(Frame::WindowUpdate(8 << 20)),
+    Inbound::Ctl(Frame::Ping(0x00ca_fe00)),
+    Inbound::Ctl(Frame::Close(CloseReason::Conv)),
+    Inbound::Ctl(Frame::SkipSeq(SkipSeq { slot: 2, seq: 99 })),
+    Inbound::Ctl(Frame::ObservedAddr({
       let mut addr = LinkAddr::unspec(LinkKind::UdpV4);
       addr.ip[12..16].copy_from_slice(&[203, 0, 113, 9]);
       addr.port_hint = 54321;
       addr
-    }),
+    })),
+    Inbound::Ctl(Frame::Datagram(Bytes::from_static(b"dgram-payload"))),
+    Inbound::Ctl(Frame::FecParity(Box::new(FecParityFrame {
+      group_id: 0x1234_5678,
+      parity_idx: 1,
+      data_cnt: 2,
+      seq_li: [100, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      coded: Bytes::from_static(b"parity-bytes"),
+    }))),
   ];
+  let tag_li: Vec<u8> = frame_li.iter().map(Inbound::tag).collect();
+  assert_eq!(
+    tag_li,
+    (1..=FRAME_TAG_MAX).collect::<Vec<_>>(),
+    "every wire tag must be covered"
+  );
   for frame in &frame_li {
     let mut buf = [0u8; 512];
     let mut w = Writer::new(&mut buf);
     frame.encode(&mut w)?;
     let len = w.position();
-    // Each frame is a single-frame body of its own packet kind.
-    let Some(kind) = PacketKind::from_u8(frame.tag()) else {
-      return aok::err!("unknown frame tag");
+    // Each frame is a single-frame body of its own packet kind. `SkipSeq` is a
+    // trailing-only tag with no `PacketKind`, so scan it tag-agnostically.
+    let back = match PacketKind::from_u8(frame.tag()) {
+      Some(kind) => decode_one(kind, &buf[..len])?,
+      None => {
+        assert_eq!(frame.tag(), TAG_SKIP_SEQ);
+        let mut r = Reader::new(&buf[..len]);
+        let back = Inbound::decode_any(&mut r)?;
+        assert!(r.is_empty());
+        back
+      }
     };
-    let back = decode_one(kind, &buf[..len])?;
     assert_eq!(&back, frame);
   }
   OK
@@ -114,6 +140,27 @@ fn decode_matches_kind() -> Void {
     Frame::decode(PacketKind::Ping, &mut r)?,
     Frame::Ping(0x1234)
   ));
+
+  // Data is not a control frame; the control decoder must reject it while the
+  // `Inbound` decoder accepts the identical bytes.
+  let data = DataFrame {
+    stream_id: 1,
+    msg_seq: 2,
+    frag_offset: 0,
+    msg_len: 3,
+    flags: 0,
+    payload: Bytes::from_static(b"abc"),
+  };
+  let mut w = Writer::new(&mut buf);
+  Inbound::Data(data.clone()).encode(&mut w)?;
+  let len = w.position();
+  let mut r = Reader::new(&buf[..len]);
+  assert!(Frame::decode(PacketKind::Data, &mut r).is_err());
+  let mut r = Reader::new(&buf[..len]);
+  assert_eq!(
+    Inbound::decode(PacketKind::Data, &mut r)?,
+    Inbound::Data(data)
+  );
   OK
 }
 
@@ -123,7 +170,7 @@ fn frames_coalesce_in_one_datagram() -> Void {
   let mut ack = AckFrame::new(9, 2);
   ack.push_sack(10, 2);
   let frame_li = vec![
-    Frame::Data(DataFrame {
+    Inbound::Data(DataFrame {
       stream_id: 1,
       msg_seq: 0,
       frag_offset: 0,
@@ -131,8 +178,8 @@ fn frames_coalesce_in_one_datagram() -> Void {
       flags: 0,
       payload: Bytes::from_static(b"aaaaaaaa"),
     }),
-    Frame::Ack(Box::new(ack)),
-    Frame::SkipSeq(SkipSeq { slot: 2, seq: 99 }),
+    Inbound::Ctl(Frame::Ack(Box::new(ack))),
+    Inbound::Ctl(Frame::SkipSeq(SkipSeq { slot: 2, seq: 99 })),
   ];
   let mut buf = [0u8; 256];
   let len = encode_packet(&mut buf, &header, &frame_li)?;
@@ -452,16 +499,99 @@ fn ack_frame_stays_out_of_the_hot_path_copy_budget() {
 }
 
 #[test]
-fn frame_layout_keeps_fec_parity_off_the_value() {
-  // The 104 B parity symbol is boxed; `DataFrame` (56 B) sets the 64 B floor
-  // because its payload `Bytes` must stay inline on the per-packet hot path.
+fn frame_layout_keeps_data_off_the_control_enum() {
+  // `Frame` is control-only: the 56 B `DataFrame` decodes into `Inbound`, so
+  // the boxed `Hello` (56 B) and `Bytes` datagram (32 B) set a 40 B floor.
   assert!(
-    mem::size_of::<Frame>() <= 64,
+    mem::size_of::<Frame>() <= 48,
     "Frame grew to {} bytes",
     mem::size_of::<Frame>()
   );
+  // `DataFrame` stays inline on the hot path: 21 B header plus a 32 B `Bytes`.
   assert!(
-    mem::size_of::<Frame>() <= mem::size_of::<DataFrame>() + 8,
-    "unexpected enum padding beyond the largest inline variant"
+    mem::size_of::<DataFrame>() <= 56,
+    "DataFrame grew to {} bytes",
+    mem::size_of::<DataFrame>()
   );
+}
+
+#[test]
+fn data_payload_bounds() -> Void {
+  let head = DATA_HEAD_LEN;
+  let payload = Bytes::from(vec![0u8; usize::from(u16::MAX) + 1]);
+  let data = DataFrame {
+    stream_id: 1,
+    msg_seq: 2,
+    frag_offset: 0,
+    msg_len: u32::try_from(payload.len())?,
+    flags: 0,
+    payload,
+  };
+  let mut buf = vec![0u8; head + usize::from(u16::MAX) + 32];
+  let mut w = Writer::new(&mut buf);
+  assert!(
+    Inbound::Data(data).encode(&mut w).is_err(),
+    "payloads above u16::MAX must be rejected"
+  );
+
+  // A data header declaring more payload than the body carries is truncated.
+  let mut buf = [0u8; 64];
+  let mut w = Writer::new(&mut buf);
+  w.u8(TAG_DATA)?;
+  w.u32_be(1)?;
+  w.u32_be(2)?;
+  w.u32_be(0)?;
+  w.u32_be(8)?;
+  w.u16_be(8)?;
+  w.u8(0)?;
+  w.buf(&[1, 2, 3])?;
+  let len = w.position();
+  let mut r = Reader::new(&buf[..len]);
+  assert!(Inbound::decode(PacketKind::Data, &mut r).is_err());
+
+  // A datagram length larger than the remaining body is truncated.
+  let mut w = Writer::new(&mut buf);
+  w.u8(12)?;
+  w.u16_be(64)?;
+  w.buf(&[1, 2, 3])?;
+  let len = w.position();
+  let mut r = Reader::new(&buf[..len]);
+  assert!(Inbound::decode(PacketKind::Datagram, &mut r).is_err());
+
+  // A bare tag without its payload is truncated for every fixed-size frame.
+  for tag in [6u8, 7, 8, 9, TAG_SKIP_SEQ] {
+    let buf = [tag];
+    let mut r = Reader::new(&buf);
+    assert!(
+      Inbound::decode_any(&mut r).is_err(),
+      "tag {tag} must reject a missing payload"
+    );
+  }
+  OK
+}
+
+#[test]
+fn data_decode_bytes_is_zero_copy() -> Void {
+  let mut buf = [0u8; 64];
+  let mut w = Writer::new(&mut buf);
+  DataFrame {
+    stream_id: 7,
+    msg_seq: 3,
+    frag_offset: 0,
+    msg_len: 4,
+    flags: 0,
+    payload: Bytes::from_static(b"copy"),
+  }
+  .encode(&mut w)?;
+  let len = w.position();
+  let raw = Bytes::copy_from_slice(&buf[..len]);
+  let mut r = Reader::new(&raw);
+  let body = DataFrame::decode_bytes(&mut r, &raw)?;
+  assert_eq!(body.payload.as_ref(), b"copy");
+  assert_eq!(
+    body.payload.as_ptr(),
+    raw.as_ptr().wrapping_add(DATA_HEAD_LEN),
+    "payload must slice the datagram, not copy it"
+  );
+  OK
 }
