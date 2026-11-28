@@ -47,6 +47,25 @@ fn write_piggyback_ack(w: &mut Writer<'_>, ack: Option<&AckFrame>) -> bool {
   false
 }
 
+/// Moves the shared ACK scratch out of `session`, rebuilds it for `path_id`,
+/// and reports whether it carries holes. The caller must give the frame back
+/// with `session.sc.ack1 = ack` after encoding so its buffers are reused.
+#[inline]
+fn take_built_ack(
+  session: &mut MpSession,
+  path_id: usize,
+  now: Instant,
+  due: bool,
+) -> (Option<AckFrame>, bool) {
+  if !due {
+    return (None, false);
+  }
+  let mut ack = mem::take(&mut session.sc.ack1);
+  build_ack_into(session, path_id, now, &mut ack);
+  let has_holes = ack.gap_bitmap != 0 || ack.nack_cnt > 0;
+  (Some(ack), has_holes)
+}
+
 pub(crate) fn collect_pto(session: &mut MpSession, now: Instant, now_ns: u64) {
   for path_id in 0..session.path_li.len() {
     if session.rtx_li.len() >= RTX_CAP {
@@ -536,16 +555,7 @@ pub(crate) fn flush_dgram<S: TxSink>(
       continue;
     };
     let has_ack = session.path_li[path_id].rcv.ack_due && path_mtu >= need + ACK_RESERVE;
-    let ack_ref = if has_ack {
-      let mut ack = mem::take(&mut session.sc.ack1);
-      build_ack_into(session, path_id, now, &mut ack);
-      Some(ack)
-    } else {
-      None
-    };
-    let ack_has_holes = ack_ref
-      .as_ref()
-      .is_some_and(|ack| ack.gap_bitmap != 0 || ack.nack_cnt > 0);
+    let (ack_ref, ack_has_holes) = take_built_ack(session, path_id, now, has_ack);
     let wire_cap = if has_ack {
       (need + ACK_RESERVE).min(path_mtu)
     } else {
@@ -689,16 +699,7 @@ fn send_lane<S: TxSink>(
   let wire_cap = HEADER_LEN + (data_body_len + ACK_RESERVE).min(mtu_body_cap);
   let has_ack = session.path_li[path_id].rcv.ack_due
     && (payload_len < payload_budget || !session.has_pending(class));
-  let ack_ref = if has_ack {
-    let mut ack = mem::take(&mut session.sc.ack1);
-    build_ack_into(session, path_id, now, &mut ack);
-    Some(ack)
-  } else {
-    None
-  };
-  let ack_has_holes = ack_ref
-    .as_ref()
-    .is_some_and(|ack| ack.gap_bitmap != 0 || ack.nack_cnt > 0);
+  let (ack_ref, ack_has_holes) = take_built_ack(session, path_id, now, has_ack);
   let (seq, slot) = {
     let path = &session.path_li[path_id];
     (path.seq, path.slot)
