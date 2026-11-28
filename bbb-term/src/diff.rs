@@ -1636,6 +1636,10 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
     (term_mode::APP_KEYPAD, b"\x1b=", b"\x1b>"),
     (term_mode::BRACKETED_PASTE, b"\x1b[?2004h", b"\x1b[?2004l"),
     (term_mode::FOCUS_EVENT, b"\x1b[?1004h", b"\x1b[?1004l"),
+    // `DECSCNM` inverts every cell, so the outer terminal must flip the whole screen itself.
+    (term_mode::REVERSE_VIDEO, b"\x1b[?5h", b"\x1b[?5l"),
+    // `?1007` lets the outer terminal turn wheel events into cursor keys for the remote app.
+    (term_mode::ALT_SCROLL, b"\x1b[?1007h", b"\x1b[?1007l"),
   ];
   for &(flag, on_seq, off_seq) in MODE_SYNC_LI {
     if full_redraw || (prev_mode & flag) != (next.mode & flag) {

@@ -1452,6 +1452,134 @@ fn vt500_decspecial_irm_tabs_and_queries() -> Result<()> {
 }
 
 #[test]
+fn cursor_movement_clamps_to_scroll_region_without_origin() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(10, 8);
+  let mut reply = Vec::new();
+
+  // DECSTBM rows 3..=5 (1-based) with DECOM reset: the region still traps the cursor.
+  parser.feed(b"\x1b[3;5r", &mut screen, &mut reply);
+  assert!(!screen.has_mode(term_mode::ORIGIN));
+
+  parser.feed(b"\x1b[4;1H\x1b[99A", &mut screen, &mut reply);
+  assert_eq!(screen.cursor.row, 2, "CUU stops at the top margin");
+  parser.feed(b"\x1b[99B", &mut screen, &mut reply);
+  assert_eq!(screen.cursor.row, 4, "CUD stops at the bottom margin");
+
+  parser.feed(b"\x1b[4;5H\x1b[99F", &mut screen, &mut reply);
+  assert_eq!((screen.cursor.row, screen.cursor.col), (2, 0));
+  parser.feed(b"\x1b[4;5H\x1b[99E", &mut screen, &mut reply);
+  assert_eq!((screen.cursor.row, screen.cursor.col), (4, 0));
+
+  // Outside the region the movement still reaches the screen edges.
+  parser.feed(b"\x1b[1;1H\x1b[99A", &mut screen, &mut reply);
+  assert_eq!(screen.cursor.row, 0);
+  parser.feed(b"\x1b[8;1H\x1b[99B", &mut screen, &mut reply);
+  assert_eq!(screen.cursor.row, 7);
+
+  // Origin mode keeps its relative clamping on top of the margins.
+  parser.feed(b"\x1b[?6h\x1b[1;1H\x1b[99B", &mut screen, &mut reply);
+  assert_eq!(screen.cursor.row, 4);
+  OK
+}
+
+#[test]
+fn cht_cbt_walk_custom_tab_stops() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(40, 2);
+  let mut reply = Vec::new();
+
+  // Default stops every 8 columns: CHT 2 lands on 16, CBT 1 returns to 8.
+  parser.feed(b"\x1b[2I", &mut screen, &mut reply);
+  assert_eq!(screen.cursor.col, 16);
+  parser.feed(b"\x1b[Z", &mut screen, &mut reply);
+  assert_eq!(screen.cursor.col, 8);
+
+  // HTS adds a stop at column 10, which TAB and CHT both honour.
+  parser.feed(b"\x1b[1;11H\x1bH\x1b[1;1H\t\t", &mut screen, &mut reply);
+  assert_eq!(screen.cursor.col, 10);
+  parser.feed(b"\x1b[1;1H\x1b[2I", &mut screen, &mut reply);
+  assert_eq!(screen.cursor.col, 10);
+
+  // TBC 0 drops the custom stop again: CHT 2 is back on column 16.
+  parser.feed(
+    b"\x1b[1;11H\x1b[0g\x1b[1;1H\x1b[2I",
+    &mut screen,
+    &mut reply,
+  );
+  assert_eq!(screen.cursor.col, 16);
+
+  // CHT parks on the last column, CBT never crosses column 0.
+  parser.feed(b"\x1b[1;30H\x1b[99I", &mut screen, &mut reply);
+  assert_eq!(screen.cursor.col, 39);
+  parser.feed(b"\x1b[1;5H\x1b[99Z", &mut screen, &mut reply);
+  assert_eq!(screen.cursor.col, 0);
+  OK
+}
+
+#[test]
+fn render_syncs_reverse_video_alt_scroll_and_decrqm_1048() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(8, 2);
+  let mut reply = Vec::new();
+  parser.feed(b"\x1b[?5h\x1b[?1007h", &mut screen, &mut reply);
+
+  let mut ansi = Vec::new();
+  render_ansi(None, &screen, &mut ansi);
+  assert!(
+    ansi.windows(5).any(|w| w == b"\x1b[?5h"),
+    "full redraw must enable DECSCNM: {}",
+    String::from_utf8_lossy(&ansi)
+  );
+  assert!(
+    ansi.windows(8).any(|w| w == b"\x1b[?1007h"),
+    "full redraw must enable alternate scroll: {}",
+    String::from_utf8_lossy(&ansi)
+  );
+
+  // Incremental frame turns both modes back off on the outer terminal.
+  let prev = screen.clone();
+  parser.feed(b"\x1b[?5l\x1b[?1007l", &mut screen, &mut reply);
+  ansi.clear();
+  render_ansi(Some(&prev), &screen, &mut ansi);
+  assert!(
+    ansi.windows(5).any(|w| w == b"\x1b[?5l"),
+    "mode reset must reach the outer terminal: {}",
+    String::from_utf8_lossy(&ansi)
+  );
+  assert!(ansi.windows(8).any(|w| w == b"\x1b[?1007l"));
+
+  // DECRQM reports the non-persistent cursor-save mode as recognised.
+  reply.clear();
+  parser.feed(b"\x1b[?1048$p", &mut screen, &mut reply);
+  assert_eq!(String::from_utf8(reply)?, "\x1b[?1048;1$y");
+  OK
+}
+
+#[test]
+fn osc_color_queries_and_xtversion_replies_are_exact() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(8, 2);
+  let mut reply = Vec::new();
+
+  // Both BEL- and ST-terminated queries answer with ST, default fg white and bg black.
+  parser.feed(b"\x1b]10;?\x07\x1b]11;?\x1b\\", &mut screen, &mut reply);
+  assert_eq!(
+    String::from_utf8(reply)?,
+    "\x1b]10;rgb:ffff/ffff/ffff\x1b\\\x1b]11;rgb:0000/0000/0000\x1b\\"
+  );
+
+  // XTVERSION names the crate together with the build version.
+  let mut ver = Vec::new();
+  parser.feed(b"\x1b[>0q", &mut screen, &mut ver);
+  assert_eq!(
+    String::from_utf8(ver)?,
+    format!("\x1bP>|bbb {}\x1b\\", env!("CARGO_PKG_VERSION"))
+  );
+  OK
+}
+
+#[test]
 fn render_uses_rep_for_long_runs_and_replays_exactly() -> Result<()> {
   let mut parser = VtParser::new();
   let mut screen = Screen::new(40, 2);

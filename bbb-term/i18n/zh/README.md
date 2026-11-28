@@ -58,14 +58,14 @@ fn main() -> aok::Result<()> {
 
 ### 终端解析与屏幕网格
 
-- `VtParser::feed`：扫描 ASCII 连续可打印段与 CSI / OSC / SGR / DECRQM / Kitty 键盘协议 / `DECSCUSR` 光标样式序列并更新 `Screen`；同时处理 DEC 制表符字符集、`IRM` 插入模式与自定义制表位。
+- `VtParser::feed`：扫描 ASCII 连续可打印段与 CSI / OSC / SGR / DECRQM / Kitty 键盘协议 / `DECSCUSR` 光标样式序列并更新 `Screen`；同时处理 DEC 制表符字符集、`IRM` 插入模式、自定义制表位、滚动区内的 `CUU`/`CUD` 边界夹紧，以及 `?5` 反显、`?1007` 交替滚屏、`?1048` 光标保存等模式。
 - `Screen`：维护主备缓冲与滚动区域；每格 `Cell` 固定 8 字节，颜色存入按屏共享的 `StyleTable`，200×60 屏幕约 96 KiB。
 - 字素簇：组合音标、`U+200D` 零宽连接符序列、`U+FE0F` 变体选择符与区域旗帜在解析、差分量与 ANSI 渲染中保持完整，纯文本行不分配额外内存。
 
 ### 状态差异与终端序列渲染
 
 - `encode_diff_to_vec` / `decode_apply_diff`：行级脏区与最小滚动提示的增量帧编解码。
-- `render_ansi`：直接写入 `Vec<u8>`，仅输出最小游标定位、颜色切换、局部擦除与重复字符 `REP` 序列。
+- `render_ansi`：直接写入 `Vec<u8>`，仅输出最小游标定位、颜色切换、局部擦除与重复字符 `REP` 序列；`DECSCNM` 反显与 `?1007` 交替滚屏随模式变化同步到外层终端。
 
 ### 状态同步协议与输入预测
 

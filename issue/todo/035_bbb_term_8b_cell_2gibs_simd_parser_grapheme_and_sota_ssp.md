@@ -172,6 +172,19 @@
 24.8 µs、`diff_decode` 38.0 → 33.0 µs；滚屏零分配前后分别为一轮 −13%~−26%。这些数字距 2 GiB/s
 目标仍远，且受负载污染，不能作为验收依据。
 
+### 已完成（VT500 兼容收尾：滚动区夹紧与模式上线）
+
+- **`CUU`/`CUD` 非 Origin 夹紧**：新增 `Screen::row_floor` / `Screen::row_ceil`，按 xterm 语义，
+  光标位于滚动区内（或下边界之上）时 `CSI A`/`CSI F` 停在 `scroll_top`、`CSI B`/`CSI E`/`CSI e`
+  停在 `scroll_bottom`，与 `DECOM` 是否置位无关；光标在区外仍可走到屏幕首末行。
+  测试 `cursor_movement_clamps_to_scroll_region_without_origin`。
+- **`?1048` 可查询**：`DECRQM` 新增 `?1048` 报告（非持久模式，按 xterm 恒报 1）。
+- **模式下发到外层终端**：`render_ansi` 的 `MODE_SYNC_LI` 增加 `?5`（`DECSCNM` 整屏反显）与
+  `?1007`（交替滚屏），全量重绘与增量帧都随模式变化开/关，客户端不再只在本地记录。
+  测试 `render_syncs_reverse_video_alt_scroll_and_decrqm_1048`。
+- **自定义制表位回归**：补 `CHT (CSI I)` / `CBT (CSI Z)` 与 `HTS`/`TBC 0` 联合测试
+  `cht_cbt_walk_custom_tab_stops`（默认停位、插停、删停、右边界停在末列、左边界停在 0 列）。
+
 ### 未完成（本轮未做）
 
 - §3 的编译期 4 KiB Paul Williams DFA 与 2 GiB/s 目标：本机 load average 长期 35–40（并行会话

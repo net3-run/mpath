@@ -681,6 +681,8 @@ impl VtParser {
           4 => u8::from(!screen.has_mode(term_mode::INSERT)) + 1,
           5 => u8::from(!screen.has_mode(term_mode::REVERSE_VIDEO)) + 1,
           1007 => u8::from(!screen.has_mode(term_mode::ALT_SCROLL)) + 1,
+          // Not a persistent mode: xterm reports it as recognised/set whenever queried.
+          1048 => 1,
           1049 => u8::from(!screen.is_alt_screen()) + 1,
           2004 => u8::from(!screen.has_mode(term_mode::BRACKETED_PASTE)) + 1,
           2026 => u8::from(!screen.has_mode(term_mode::SYNC_OUTPUT)) + 1,
@@ -840,21 +842,13 @@ impl VtParser {
       b'A' => {
         screen.cursor.wrap_pending = false;
         let n = self.param_or(0, 1);
-        let floor = if screen.has_mode(term_mode::ORIGIN) {
-          screen.scroll_top
-        } else {
-          0
-        };
+        let floor = screen.row_floor();
         screen.cursor.row = screen.cursor.row.saturating_sub(n).max(floor);
       }
       b'B' | b'e' => {
         screen.cursor.wrap_pending = false;
         let n = self.param_or(0, 1);
-        let ceil = if screen.has_mode(term_mode::ORIGIN) {
-          screen.scroll_bottom
-        } else {
-          screen.rows - 1
-        };
+        let ceil = screen.row_ceil();
         screen.cursor.row = screen.cursor.row.saturating_add(n).min(ceil);
       }
       b'C' | b'a' => {
@@ -870,22 +864,14 @@ impl VtParser {
       b'E' => {
         screen.cursor.wrap_pending = false;
         let n = self.param_or(0, 1);
-        let ceil = if screen.has_mode(term_mode::ORIGIN) {
-          screen.scroll_bottom
-        } else {
-          screen.rows - 1
-        };
+        let ceil = screen.row_ceil();
         screen.cursor.col = 0;
         screen.cursor.row = screen.cursor.row.saturating_add(n).min(ceil);
       }
       b'F' => {
         screen.cursor.wrap_pending = false;
         let n = self.param_or(0, 1);
-        let floor = if screen.has_mode(term_mode::ORIGIN) {
-          screen.scroll_top
-        } else {
-          0
-        };
+        let floor = screen.row_floor();
         screen.cursor.col = 0;
         screen.cursor.row = screen.cursor.row.saturating_sub(n).max(floor);
       }
