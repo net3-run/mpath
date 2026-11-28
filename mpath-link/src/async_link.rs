@@ -213,10 +213,11 @@ pub trait AsyncLink<B: OwnedBuf> {
   /// exposed as uninitialized storage, avoiding a page copy on the first
   /// completion. Links that cannot receive into `BytesMut` report
   /// [`crate::Error::Unsupported`] and leave the buffer untouched. The
-  /// buffer must have at least the link MTU plus headroom in capacity;
-  /// implementations may truncate larger datagrams. On success `len` is the
-  /// received byte count; on error the caller must treat the contents as
-  /// unspecified and may reuse the allocation by capacity.
+  /// buffer must have at least the link MTU plus headroom in capacity; a
+  /// datagram that does not fit reports [`crate::Error::MsgTooLarge`] instead
+  /// of delivering a truncated payload. On success `len` is the received byte
+  /// count; on error the caller must treat the contents as unspecified and may
+  /// reuse the allocation by capacity.
   fn recv_meta_bytes(&self, buf: BytesMut) -> impl Future<Output = (Result<RxMeta>, BytesMut)> {
     async move { (Err(crate::Error::Unsupported), buf) }
   }
@@ -253,6 +254,8 @@ pub trait AsyncLink<B: OwnedBuf> {
   /// Batch non-blocking datagram receive (`recvmmsg` on Linux) into `buf_li`, filling `out_li`.
   /// `None` means the carrier does not support batch receive, whereas `Some(Ok(0))`
   /// reports `WouldBlock` (no queued datagrams).
+  /// An implementation may drop a truncated datagram and compact the survivors
+  /// into the leading slots, so `out_li[..n]` always pairs with `buf_li[..n]`.
   fn try_recv_mmsg(
     &self,
     _buf_li: &mut [&mut [u8]],
