@@ -327,6 +327,8 @@ pub struct SspHost {
   dict_buf: Vec<u8>,
   /// Frame number that announced the current dictionary, once it was sent.
   dict_from_num: Option<u64>,
+  /// When that announcement frame was emitted, for one-shot re-request on loss.
+  dict_intro_at: Option<Instant>,
   /// Emitted frame count per [`FrameCodec`] tag, for diagnostics and tests.
   codec_cnt: [u64; 4],
   frame_buf: Vec<u8>,
@@ -368,6 +370,7 @@ impl SspHost {
       fdict: DictEncoder::new(),
       dict_buf: Vec::with_capacity(ENCODE_BUF_MIN),
       dict_from_num: None,
+      dict_intro_at: None,
       codec_cnt: [0; 4],
       frame_buf: Vec::with_capacity(ENCODE_BUF_MIN),
       frag_buf: BytesMut::with_capacity(ENCODE_BUF_MIN),
@@ -431,6 +434,7 @@ impl SspHost {
         .is_some_and(|announced| self.acked_num >= announced)
       {
         self.fdict.mark_acked();
+        self.dict_intro_at = None;
       }
     }
     if msg.event_li.is_empty() || msg.base_seq == 0 {
@@ -634,7 +638,29 @@ impl SspHost {
       }
     }
 
-    let base_snap = Self::pick_assumed_base(&self.sent_li, self.acked_num, now, timeout);
+    // The announcement carries the whole dictionary, so it must never ride on every frame while
+    // an ack is delayed. It is sent once; if its ack window expires the frame was lost, so drop
+    // back to the acked base and re-announce from there instead of repeating the dictionary on
+    // every in-flight frame.
+    let intro_lost = !self.fdict.is_acked()
+      && self
+        .dict_intro_at
+        .is_some_and(|at| now.saturating_duration_since(at) >= timeout);
+    if intro_lost {
+      self.fdict.reset_ack();
+      self.dict_from_num = None;
+      self.dict_intro_at = None;
+    }
+    let base_snap = if intro_lost {
+      // Re-announcing on a base the peer provably holds makes the recovery frame applicable.
+      self
+        .sent_li
+        .iter()
+        .find(|s| s.num == self.acked_num)
+        .or_else(|| self.sent_li.front())
+    } else {
+      Self::pick_assumed_base(&self.sent_li, self.acked_num, now, timeout)
+    };
     let (mut old_num, base_screen) = match base_snap {
       Some(snap) => (snap.num, Some(&snap.screen)),
       None => (0, None),
@@ -673,13 +699,17 @@ impl SspHost {
     // those runs. A fixed fastest level is linear, still compresses terminal diffs, and keeps
     // the session responsive.
     //
-    // A session dictionary is only safe once the client acknowledged the frame that announced it,
-    // and only for diffs based on a frame it is guaranteed to hold at or after that announcement.
-    if old_num != self.last_sent_num && self.last_sent_num != 0 {
-      // Falling back to an older base than the frame last sent means the peer may have skipped
-      // the announcement frame; hand it the dictionary again instead of assuming it landed.
+    // A session dictionary may only back a diff whose base is the announcement frame or a later
+    // one the peer reached through that announcement; otherwise it is handed the dictionary again.
+    if self
+      .dict_from_num
+      .is_some_and(|announced| old_num < announced)
+    {
+      // The chosen base predates the frame that announced the dictionary, so the peer may not
+      // hold it; hand it the dictionary again instead of assuming it landed.
       self.fdict.reset_ack();
       self.dict_from_num = None;
+      self.dict_intro_at = None;
     }
     let dict_ready = self
       .dict_from_num
@@ -691,10 +721,11 @@ impl SspHost {
       let use_dict = dict_ready && self.fdict.observe(&self.diff_buf);
       let mut encoded = false;
       if use_dict {
-        if self.fdict.should_announce() {
+        if self.fdict.should_announce() && self.dict_from_num.is_none() {
           if self.fdict.announce_into(&self.diff_buf, &mut self.dict_buf) {
             codec = FrameCodec::ZstdDictIntro;
             self.dict_from_num = Some(new_num);
+            self.dict_intro_at = Some(now);
             src = 2;
             encoded = true;
           }

@@ -3375,3 +3375,166 @@ fn ssp_dictionary_survives_lost_announcement() -> Result<()> {
   );
   OK
 }
+
+/// `put_utf8_run` now holds one row borrow across a whole run; it must produce exactly the same
+/// grid as feeding the same text one scalar at a time, including at wrap boundaries and around
+/// wide glyphs. Chunking the run at arbitrary character boundaries must not change anything.
+#[test]
+fn utf8_run_matches_scalar_writes_on_wide_and_ascii() -> Result<()> {
+  let text = "中文日志 abc 终端同步中文 宽字符 xyz 中文日志 中文 abcdef 中文中文 中";
+  let cols = 23u16;
+  let mut whole = Screen::new(cols, 8);
+  let mut per = Screen::new(cols, 8);
+  whole.put_utf8_run(text);
+  for ch in text.chars() {
+    per.put_char(ch);
+  }
+  assert_eq!(whole.cursor, per.cursor, "cursor after one run");
+  for r in 0..usize::from(whole.rows) {
+    let (a, b) = (whole.row(r), per.row(r));
+    assert_eq!(a.cell_li, b.cell_li, "row {r} cells");
+    assert_eq!(
+      (a.occ, a.wrapped, a.extra.as_deref()),
+      (b.occ, b.wrapped, b.extra.as_deref()),
+      "row {r} metadata"
+    );
+  }
+
+  // Split the same run at every character boundary and compare against the single call.
+  let mut chunked = Screen::new(cols, 8);
+  let mut start = 0usize;
+  for (idx, _) in text.char_indices().skip(1).step_by(3) {
+    chunked.put_utf8_run(&text[start..idx]);
+    start = idx;
+  }
+  chunked.put_utf8_run(&text[start..]);
+  assert_eq!(chunked.cursor, whole.cursor, "chunked cursor");
+  for r in 0..usize::from(whole.rows) {
+    let (a, b) = (whole.row(r), chunked.row(r));
+    assert_eq!(a.cell_li, b.cell_li, "chunked row {r} cells");
+    assert_eq!(
+      (a.occ, a.wrapped, a.extra.as_deref()),
+      (b.occ, b.wrapped, b.extra.as_deref()),
+      "chunked row {r} metadata"
+    );
+  }
+  OK
+}
+
+/// Repeating an identical SGR sequence must be idempotent even when it goes through the
+/// repeated-sequence cache, and a shared prefix must never be mistaken for a cache hit.
+#[test]
+fn repeated_sgr_cache_preserves_renditions() -> Result<()> {
+  let seqs = [
+    "\x1b[38;2;120;200;255m",
+    "\x1b[1;4;31;42m",
+    "\x1b[38;5;200m",
+    "\x1b[4:3m",
+    "\x1b[7;9;58;2;1;2;3m",
+  ];
+  for seq in seqs {
+    let mut parser = VtParser::new();
+    let mut screen = Screen::new(8, 2);
+    let mut reply = Vec::new();
+    parser.feed(seq.as_bytes(), &mut screen, &mut reply);
+    let want = (
+      screen.cursor.fg,
+      screen.cursor.bg,
+      screen.cursor.ul,
+      screen.cursor.attr,
+    );
+    for _ in 0..4 {
+      parser.feed(seq.as_bytes(), &mut screen, &mut reply);
+      assert_eq!(
+        (
+          screen.cursor.fg,
+          screen.cursor.bg,
+          screen.cursor.ul,
+          screen.cursor.attr,
+        ),
+        want,
+        "repeat of {seq:?} must be a no-op"
+      );
+    }
+    // Another sequence that starts with the cached bytes but differs in the parameters must not
+    // be swallowed by the cache.
+    parser.feed(b"\x1b[0m", &mut screen, &mut reply);
+    parser.feed(b"\x1b[38;2;120;200;255m", &mut screen, &mut reply);
+    assert_eq!(
+      (
+        screen.cursor.fg,
+        screen.cursor.bg,
+        screen.cursor.ul,
+        screen.cursor.attr
+      ),
+      want
+    );
+    parser.feed(b"\x1b[38;2;120;200;254m", &mut screen, &mut reply);
+    assert_ne!(
+      screen.cursor.fg, want.0,
+      "differing parameters must re-parse"
+    );
+  }
+
+  // A cache hit requires the same pre-rendition: bold first, then red, then bold again must keep
+  // the red and only re-assert bold.
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(8, 2);
+  let mut reply = Vec::new();
+  parser.feed(b"\x1b[1m", &mut screen, &mut reply);
+  parser.feed(b"\x1b[31m", &mut screen, &mut reply);
+  parser.feed(b"\x1b[1m", &mut screen, &mut reply);
+  assert_eq!(screen.cursor.fg, Color::indexed(1).0);
+  assert_ne!(screen.cursor.attr & attr::BOLD, 0);
+  OK
+}
+
+/// A delayed ack must not make the host repeat the full dictionary on every frame: the
+/// announcement is sent once and only re-requested when the ack window actually expires.
+#[test]
+fn dictionary_is_announced_once_with_delayed_acks() -> Result<()> {
+  let mut host = SspHost::new(80, 24);
+  let mut cli = SspClient::new(80, 24);
+  let t0 = Instant::now();
+  let mut deferred = None;
+  for round in 0..24u32 {
+    let now = t0 + Duration::from_millis(50 * u64::from(round) + 20);
+    // Deliver the previous round's ack first, so the host always has one frame in flight.
+    if let Some(msg) = deferred.take() {
+      let _ = host.on_user_msg(&msg, now);
+    }
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(b"\x1b[2J\x1b[H");
+    for line in 0..18 {
+      chunk.extend_from_slice(
+        format!(
+          "\x1b[32mworker\x1b[0m task {line:02} step {round:03} status=ok payload=0xdeadbeef 中文日志 tail\r\n"
+        )
+        .as_bytes(),
+      );
+    }
+    host.push_pty_bytes(&chunk, now);
+    for f in host.poll_frame_li(now, 1200, true) {
+      let _ = cli.on_wire_fragment(&f)?;
+    }
+    if let Some(bytes) = cli.build_user_msg(true, now) {
+      deferred = Some(UserMsg::decode(&mut Reader::new(&bytes))?);
+    }
+  }
+  let cnt = host.frame_codec_cnt();
+  assert_eq!(cnt[3], 1, "dictionary announced once, got {cnt:?}");
+  assert!(
+    cnt[2] > 4,
+    "later frames must reuse the dictionary, got {cnt:?}"
+  );
+  let mut want = Vec::new();
+  render_ansi(None, host.current_screen(), &mut want);
+  let mut got = Vec::new();
+  render_ansi(None, cli.screen(), &mut got);
+  assert_eq!(
+    String::from_utf8_lossy(&got),
+    String::from_utf8_lossy(&want),
+    "delayed acks must still converge on the host screen"
+  );
+  OK
+}
