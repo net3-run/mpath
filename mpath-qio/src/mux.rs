@@ -2,7 +2,7 @@ use std::{
   cell::{Cell, RefCell},
   cmp::Reverse,
   collections::{BinaryHeap, VecDeque},
-  io::{Error as IoError, ErrorKind},
+  io::Error as IoError,
   mem,
   net::SocketAddr,
   pin::pin,
@@ -18,7 +18,7 @@ use mpath_core::{
   StreamClass, TxSink,
   wire::{CloseReason, Header, PacketKind},
 };
-use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, RxMeta};
+use mpath_link::{AsyncLink, LinkAddr, LinkCaps, LinkId, RxMeta};
 use mpath_obfs::{OBFS_HDR_LEN, ObfsKey, ObfsLink, ReplayTable, SENDER_SEQ_MASK};
 use mpath_punch::{PUNCH_PKT_LEN, PunchPacket, PunchProbeKind};
 use qio::{

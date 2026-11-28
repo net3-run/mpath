@@ -291,7 +291,7 @@ pub(crate) fn is_rx_retry_now(err: &LinkError) -> bool {
     || matches!(
       err,
       LinkError::Io(io_err)
-        if matches!(io_err.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock)
+        if matches!(io_err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock)
     )
 }
 

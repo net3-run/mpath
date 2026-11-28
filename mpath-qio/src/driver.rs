@@ -1,7 +1,6 @@
 use std::{
   cell::{Cell, Ref, RefCell, RefMut},
   collections::VecDeque,
-  io::ErrorKind,
   mem,
   rc::Rc,
   result::Result as StdResult,
@@ -14,7 +13,7 @@ use mpath_core::{
   Chunk, Error, MpSession, PathStat, Role, SessionState, SessionStats, TxSink,
   wire::{CloseReason, Header, PacketKind},
 };
-use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, RxMeta};
+use mpath_link::{AsyncLink, LinkAddr, LinkCaps, RxMeta};
 use mpath_punch::PunchedPath;
 use qio::{
   Either,
