@@ -1,8 +1,8 @@
 use std::{hint::black_box, time::Instant};
 
 use bbb_term::{
-  PredictMode, PredictionEngine, Screen, VtParser, decode_apply_diff, encode_diff_to_vec,
-  render_ansi,
+  DictEncoder, PredictMode, PredictionEngine, Screen, VtParser, decode_apply_diff,
+  encode_diff_to_vec, render_ansi,
 };
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use mpath_codec::Reader;
@@ -169,6 +169,83 @@ fn bench_term(c: &mut Criterion) {
     });
   });
   pred_grp.finish();
+
+  bench_frame_dict(c);
+}
+
+/// Builds the stream of raw diff payloads a TUI repaint loop produces: every row changes by a
+/// couple of digits, so plain zstd re-encodes almost the same text on every frame.
+fn build_diff_page_li() -> Vec<Vec<u8>> {
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(100, 30);
+  let mut reply = Vec::new();
+  let mut page_li = Vec::new();
+  let mut prev = screen.clone();
+  for round in 0..40u32 {
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(b"\x1b[2J\x1b[H");
+    for line in 0..20 {
+      chunk.extend_from_slice(
+        format!(
+          "\x1b[1;32mworker\x1b[0m task {line:02} step {round:03} status=ok payload=0xdeadbeef 中文日志 tail\r\n"
+        )
+        .as_bytes(),
+      );
+    }
+    parser.feed(&chunk, &mut screen, &mut reply);
+    let mut wire = Vec::with_capacity(8192);
+    let _ = encode_diff_to_vec(Some(&prev), &screen, &mut wire);
+    page_li.push(wire);
+    prev = screen.clone();
+  }
+  page_li
+}
+
+fn bench_frame_dict(c: &mut Criterion) {
+  let page_li = build_diff_page_li();
+  // Report the dictionary's measured effect on this stream: total plain zstd bytes against total
+  // dictionary bytes once the first few frames trained and enabled it.
+  let mut enc = DictEncoder::new();
+  let mut plain_total = 0usize;
+  let mut dict_total = 0usize;
+  let mut used = 0usize;
+  let mut plain = Vec::with_capacity(8192);
+  let mut dict = Vec::with_capacity(8192);
+  for page in &page_li {
+    plain_total += enc.plain_into(page, &mut plain);
+    if enc.observe(page) && enc.compress_into(page, &mut dict) {
+      dict_total += dict.len();
+      used += 1;
+    } else {
+      dict_total += plain.len();
+    }
+  }
+  println!(
+    "ssp_dict: {} frames, plain {} B, with dict {} B, dict used on {} frames, saving {:.1}%",
+    page_li.len(),
+    plain_total,
+    dict_total,
+    used,
+    100.0 * (1.0 - dict_total as f64 / plain_total as f64)
+  );
+
+  let mut grp = c.benchmark_group("ssp_dict");
+  grp.throughput(Throughput::Bytes(
+    page_li.iter().map(|p| p.len() as u64).sum::<u64>(),
+  ));
+  grp.bench_function("encode_diff_pages", |b| {
+    let mut enc = DictEncoder::new();
+    let mut out = Vec::with_capacity(8192);
+    b.iter(|| {
+      for page in &page_li {
+        if enc.observe(page) {
+          let _ = enc.compress_into(page, &mut out);
+          black_box(out.len());
+        }
+      }
+    });
+  });
+  grp.finish();
 }
 
 criterion_group!(benches, bench_term);

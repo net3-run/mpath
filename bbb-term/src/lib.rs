@@ -6,6 +6,7 @@ mod bufencode;
 mod cell;
 mod diff;
 mod error;
+mod fdict;
 mod grapheme;
 mod grid;
 mod parser;
@@ -19,8 +20,11 @@ pub use diff::{
   render_ansi,
 };
 pub use error::{Error, Result};
+pub use fdict::{DictDecoder, DictEncoder};
 pub use grid::{Cursor, RowBuf, Screen, term_mode};
 pub use parser::VtParser;
 pub use predict::{PredictMode, PredictionEngine, StatusBanner};
-pub use ssp::{HostFrame, HostUpdate, SspClient, SspHost, UserAction, UserEvent, UserMsg};
+pub use ssp::{
+  FrameCodec, HostFrame, HostUpdate, SspClient, SspHost, UserAction, UserEvent, UserMsg,
+};
 pub use style::{STYLE_DEFAULT, Style, StyleTable};

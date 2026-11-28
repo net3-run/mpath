@@ -13,9 +13,10 @@ use crate::{
 
 /// `MPCTL1` bootstrap wire version carried as a varint prefix on every payload.
 ///
-/// Bump whenever [`BbbSetupReq`], [`BbbSetupAck`], or the punch payload layout changes so that
-/// a stale client or remote binary reports a version skew instead of a bare decode error.
-pub const PROTO_VER: u64 = 4;
+/// Bump whenever [`BbbSetupReq`], [`BbbSetupAck`], the punch payload layout, or the SSP host-frame
+/// compression tag changes so that a stale client or remote binary reports a version skew instead
+/// of a bare decode error. Version 5 added the per-session zstd dictionary frame tags.
+pub const PROTO_VER: u64 = 5;
 
 /// Encodes `val` behind the [`PROTO_VER`] varint used by the `MPCTL1` bootstrap.
 pub fn encode_vered<T: Encode>(val: &T) -> CodecResult<Vec<u8>> {

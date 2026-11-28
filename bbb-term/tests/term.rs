@@ -602,7 +602,7 @@ fn ssp_client_drops_diff_when_base_missing_without_garble() -> Result<()> {
     throwaway_num: 0,
     echo_ack: 0,
     exit_code: None,
-    compressed: false,
+    codec: bbb_term::FrameCodec::Raw,
     diff_payload: diff_buf[..diff_len].to_vec(),
   };
   let mut fbuf = vec![0u8; 1024];
@@ -3259,5 +3259,119 @@ fn osc_aborted_by_escape_keeps_following_sequence() -> Result<()> {
   parser.feed(b"\x1b]8;;https://x\x1b[31mR", &mut screen, &mut reply);
   assert_eq!(row_text(&screen, 0), "R");
   assert_eq!(screen.cell_style(0, 0).fg, Color::indexed(1).0);
+  OK
+}
+
+/// The per-session dictionary must train on early diffs, announce itself in-band, and round-trip
+/// every later frame byte-for-byte while shrinking the wire.
+#[test]
+fn ssp_session_dictionary_roundtrips_and_shrinks_frames() -> Result<()> {
+  let mut host = SspHost::new(100, 30);
+  let mut cli = SspClient::new(100, 30);
+  let t0 = Instant::now();
+
+  let visual = |screen: &Screen| {
+    let mut out = Vec::new();
+    render_ansi(None, screen, &mut out);
+    out
+  };
+
+  let mut wire_bytes = 0usize;
+  for round in 0..28u32 {
+    let now = t0 + Duration::from_millis(50 * u64::from(round) + 20);
+    // A TUI-style repaint where every row changes by a digit but keeps a long constant skeleton,
+    // which is exactly the traffic a session dictionary is meant to shrink.
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(b"\x1b[2J\x1b[H");
+    for line in 0..20 {
+      chunk.extend_from_slice(
+        format!(
+          "\x1b[1;32mworker\x1b[0m task {line:02} step {round:03} status=ok payload=0xdeadbeef 中文日志 tail\r\n"
+        )
+        .as_bytes(),
+      );
+    }
+    host.push_pty_bytes(&chunk, now);
+    let frag_li = host.poll_frame_li(now, 1200, true);
+    assert!(!frag_li.is_empty(), "round {round} must emit a frame");
+    for f in &frag_li {
+      wire_bytes += f.len();
+      let _ = cli.on_wire_fragment(f)?;
+    }
+    assert_eq!(
+      visual(cli.screen()),
+      visual(host.current_screen()),
+      "round {round} must decode to the host screen"
+    );
+
+    // Acknowledge so the host learns the announcement landed and can stop repeating it.
+    // Heartbeat so the ack (not just events) reaches the host.
+    if let Some(msg_bytes) = cli.build_user_msg(true, now + Duration::from_millis(1)) {
+      let msg = UserMsg::decode(&mut Reader::new(&msg_bytes))?;
+      let _ = host.on_user_msg(&msg, now + Duration::from_millis(1));
+    }
+  }
+
+  let cnt = host.frame_codec_cnt();
+  assert_eq!(cnt[3], 1, "the dictionary must be announced exactly once");
+  assert!(
+    cnt[2] > 10,
+    "later frames must reuse the dictionary, got {cnt:?}"
+  );
+  assert!(wire_bytes > 0 && visual(cli.screen()) == visual(host.current_screen()));
+  OK
+}
+
+/// A dictionary frame whose announcement never reached the client must not garble the session.
+#[test]
+fn ssp_dictionary_survives_lost_announcement() -> Result<()> {
+  let mut host = SspHost::new(80, 24);
+  let mut cli = SspClient::new(80, 24);
+  let t0 = Instant::now();
+  let mut dropped_intro = false;
+  for round in 0..24u32 {
+    let now = t0 + Duration::from_millis(50 * u64::from(round) + 20);
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(b"\x1b[2J\x1b[H");
+    for line in 0..18 {
+      chunk.extend_from_slice(
+        format!(
+          "\x1b[32mworker\x1b[0m task {line:02} step {round:03} status=ok payload=0xdeadbeef 中文日志 tail\r\n"
+        )
+        .as_bytes(),
+      );
+    }
+    host.push_pty_bytes(&chunk, now);
+    let frag_li = host.poll_frame_li(now, 1200, true);
+    // Drop the first dictionary announcement on the wire.
+    let is_intro = host.frame_codec_cnt()[3] > u64::from(dropped_intro);
+    if is_intro && !dropped_intro {
+      dropped_intro = true;
+      for f in frag_li.iter().skip(1) {
+        let _ = cli.on_wire_fragment(f)?;
+      }
+    } else {
+      for f in &frag_li {
+        let _ = cli.on_wire_fragment(f)?;
+      }
+    }
+    if let Some(msg_bytes) = cli.build_user_msg(true, now + Duration::from_millis(1)) {
+      let msg = UserMsg::decode(&mut Reader::new(&msg_bytes))?;
+      let _ = host.on_user_msg(&msg, now + Duration::from_millis(1));
+    }
+  }
+  assert!(
+    dropped_intro,
+    "the scenario must actually drop an announcement"
+  );
+  let mut want = Vec::new();
+  render_ansi(None, host.current_screen(), &mut want);
+  let mut got = Vec::new();
+  render_ansi(None, cli.screen(), &mut got);
+  assert_eq!(
+    String::from_utf8_lossy(&got),
+    String::from_utf8_lossy(&want),
+    "a lost announcement must heal without corrupting the screen"
+  );
   OK
 }
