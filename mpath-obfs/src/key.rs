@@ -25,13 +25,11 @@ const REPLAY_CTR_MASK: u64 = !DIR_SERVER_BIT;
 /// Width of the RFC 6479 sliding replay bitmap.
 pub const REPLAY_WIN_BITS: u32 = 2048;
 const REPLAY_WIN_WORD_CNT: usize = (REPLAY_WIN_BITS / 64) as usize;
-/// Active sender slots per table. Must cover the largest normal path fan-out:
-/// `path_max` (32) plus recent hole-punch probes, so active paths are not
-/// displaced by short-lived probe senders.
-const MAX_REPLAY_SENDER_CNT: usize = 64;
-/// Open-addressed sender index; two buckets per slot keep probing short.
-const REPLAY_INDEX_LEN: usize = MAX_REPLAY_SENDER_CNT * 2;
-const REPLAY_INDEX_EMPTY: u8 = u8::MAX;
+/// Default sender slots for a link that only ever hears one peer.
+const REPLAY_SLOT_MIN: usize = 8;
+/// Hard ceiling keeps the index slot id (and its memory) bounded.
+const REPLAY_SLOT_MAX: usize = 256;
+const REPLAY_INDEX_EMPTY: u16 = u16::MAX;
 
 /// Packet protection mode offered by [`crate::ObfsLink`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -160,15 +158,15 @@ struct ReplaySlot {
   win: ReplayWindow,
 }
 
-/// Multi-sender sliding anti-replay table tracking up to 64 concurrent sender slots
+/// Multi-sender sliding anti-replay table with a configurable sender capacity
 /// (`23`-bit `sender_id` in bits `[62..40]` and `40`-bit sequence in `[39..0]`)
 /// with LRU eviction so active paths are never displaced by stale probes.
 #[derive(Clone, Debug)]
 pub struct ReplayTable {
-  slot_li: [Option<ReplaySlot>; MAX_REPLAY_SENDER_CNT],
+  slot_li: Vec<Option<ReplaySlot>>,
   /// `slot_li` index, or [`REPLAY_INDEX_EMPTY`]; keyed by a hash of `sender_id`
-  /// so the per-packet lookup stays O(1) at 64 slots.
-  index: [u8; REPLAY_INDEX_LEN],
+  /// so the per-packet lookup stays O(1).
+  index: Vec<u16>,
   tick: u64,
 }
 
@@ -181,16 +179,25 @@ impl Default for ReplayTable {
 impl ReplayTable {
   #[must_use]
   pub fn new() -> Self {
+    Self::with_capacity(REPLAY_SLOT_MIN)
+  }
+
+  /// Builds a table with room for at least `sender_cnt` concurrent senders.
+  /// A server sharing one session across many paths and hole-punch probes sizes
+  /// this to cover their worst-case fan-out.
+  #[must_use]
+  pub fn with_capacity(sender_cnt: usize) -> Self {
+    let slot_cnt = sender_cnt.clamp(1, REPLAY_SLOT_MAX).next_power_of_two();
     Self {
-      slot_li: [None; MAX_REPLAY_SENDER_CNT],
-      index: [REPLAY_INDEX_EMPTY; REPLAY_INDEX_LEN],
+      slot_li: vec![None; slot_cnt],
+      index: vec![REPLAY_INDEX_EMPTY; slot_cnt * 2],
       tick: 0,
     }
   }
 
   #[inline]
-  fn bucket(sender_id: u32) -> usize {
-    (sender_id.wrapping_mul(0x9E37_79B1) >> 25) as usize & (REPLAY_INDEX_LEN - 1)
+  fn bucket(sender_id: u32, len: usize) -> usize {
+    (sender_id.wrapping_mul(0x9E37_79B1) >> 25) as usize & (len - 1)
   }
 
   #[inline]
@@ -201,28 +208,28 @@ impl ReplayTable {
 
   #[inline]
   fn find_slot(&self, sender_id: u32) -> Option<usize> {
-    let mut idx = Self::bucket(sender_id);
-    for _ in 0..REPLAY_INDEX_LEN {
+    let mut idx = Self::bucket(sender_id, self.index.len());
+    for _ in 0..self.index.len() {
       let slot_idx = self.index_get(idx)?;
       if self.slot_li[slot_idx].is_some_and(|slot| slot.sender_id == sender_id) {
         return Some(slot_idx);
       }
-      idx = (idx + 1) & (REPLAY_INDEX_LEN - 1);
+      idx = (idx + 1) & (self.index.len() - 1);
     }
     None
   }
 
   fn index_insert(&mut self, slot_idx: usize, sender_id: u32) {
-    let mut idx = Self::bucket(sender_id);
+    let mut idx = Self::bucket(sender_id, self.index.len());
     while self.index_get(idx).is_some() {
-      idx = (idx + 1) & (REPLAY_INDEX_LEN - 1);
+      idx = (idx + 1) & (self.index.len() - 1);
     }
-    self.index[idx] = slot_idx as u8;
+    self.index[idx] = slot_idx as u16;
   }
 
   fn rebuild_index(&mut self) {
     self.index.fill(REPLAY_INDEX_EMPTY);
-    for slot_idx in 0..MAX_REPLAY_SENDER_CNT {
+    for slot_idx in 0..self.slot_li.len() {
       if let Some(slot) = self.slot_li[slot_idx] {
         self.index_insert(slot_idx, slot.sender_id);
       }

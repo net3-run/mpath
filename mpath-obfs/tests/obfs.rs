@@ -959,7 +959,7 @@ fn aead256_directional_auth_replay_and_multi_sender() -> Result<()> {
 
 #[test]
 fn replay_table_retains_path_fanout_beyond_sixteen_senders() {
-  let mut table = ReplayTable::new();
+  let mut table = ReplayTable::with_capacity(64);
   let ctr_li: Vec<u64> = (1u64..=40).map(|sid| (sid << 40) | 7).collect();
   for &ctr in &ctr_li {
     assert!(table.check_and_accept(ctr), "sender {ctr:#x} rejected");
@@ -974,7 +974,7 @@ fn replay_table_retains_path_fanout_beyond_sixteen_senders() {
 
 #[test]
 fn replay_table_full_capacity_and_eviction_keep_the_index_consistent() {
-  let mut table = ReplayTable::new();
+  let mut table = ReplayTable::with_capacity(64);
   let mut sender_li = Vec::with_capacity(70);
   let mut state = 0x1234_5678u32;
   for _ in 0..70 {
@@ -995,6 +995,21 @@ fn replay_table_full_capacity_and_eviction_keep_the_index_consistent() {
         "sender {idx} seq {seq} replay accepted"
       );
     }
+  }
+}
+
+#[test]
+fn replay_table_covers_sym_probe_plus_path_fanout() {
+  let mut table = ReplayTable::with_capacity(128);
+  let ctr_li: Vec<u64> = (1u64..=116).map(|sid| (sid << 40) | 1).collect();
+  for &ctr in &ctr_li {
+    assert!(table.check_and_accept(ctr), "sender {ctr:#x} rejected");
+  }
+  for &ctr in &ctr_li {
+    assert!(
+      !table.check_and_accept(ctr),
+      "sender {ctr:#x} replay accepted at 116 senders"
+    );
   }
 }
 
