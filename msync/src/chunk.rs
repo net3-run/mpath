@@ -16,6 +16,7 @@ use crate::{
   gear::{GEAR, GEAR_LS, select_masks},
   ignore::STATE_DIR,
   model::{PayloadDigest, decode_vec, encode_vec, payload_root},
+  state::{STATE_TAIL_LEN, open_state, seal_state},
 };
 
 /// Lower bound for adaptive average FastCDC chunk size (64 KiB).
@@ -202,11 +203,12 @@ impl ChunkCache {
     self.entry_map.remove(rel_path);
   }
 
-  /// Serializes the cache into a compact big-endian binary buffer.
+  /// Serializes the cache into a compact big-endian binary buffer with a
+  /// trailing 16-byte `ihash128` integrity tail.
   #[must_use]
   pub fn to_bytes(&self) -> Vec<u8> {
     let cnt = self.entry_map.len();
-    let mut cap = 5 + varint::encoded_len(cnt as u64);
+    let mut cap = 5 + varint::encoded_len(cnt as u64) + STATE_TAIL_LEN;
     for (path, idx) in &self.entry_map {
       cap += varint::encoded_len(path.len() as u64)
         + path.len()
@@ -225,11 +227,16 @@ impl ChunkCache {
       Ok(())
     });
     debug_assert!(res.is_ok(), "ChunkCache::to_bytes exceeded reserved cap");
-    res.unwrap_or_default()
+    seal_state(res.unwrap_or_default())
   }
 
-  /// Deserializes a cache buffer, returning an empty cache on version mismatch.
+  /// Deserializes a cache buffer, rejecting a truncated body or a bad
+  /// integrity tail with [`Error::Protocol`].
   pub fn from_bytes(raw: &[u8]) -> Result<Self> {
+    if raw.is_empty() {
+      return Ok(Self::new());
+    }
+    let raw = open_state(raw)?;
     if raw.is_empty() {
       return Ok(Self::new());
     }

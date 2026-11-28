@@ -345,3 +345,32 @@ pub const fn stream_for_class(high_stream: u32, smooth_stream: u32, class: Strea
     StreamClass::Control | StreamClass::Highspeed => high_stream,
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use std::{env::temp_dir, fs};
+
+  use qio::Runtime;
+
+  use super::*;
+
+  #[test]
+  fn corrupt_state_files_load_as_empty() -> Result<()> {
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd)?;
+    let root = temp_dir().join(format!("msync-load-{:016x}", u64::from_le_bytes(rnd)));
+    let cache_path = ChunkCache::cache_path(&root);
+    fs::create_dir_all(cache_path.parent().expect("cache parent"))?;
+    // Valid magic plus a corrupted integrity tail: the load must reject it.
+    let mut cache_raw = ChunkCache::new().to_bytes();
+    *cache_raw.last_mut().expect("non-empty cache") ^= 0xFF;
+    fs::write(&cache_path, cache_raw)?;
+    fs::write(BaselineMap::file_path(&root), b"short")?;
+
+    let (cache, baseline) = Runtime::new()?.block_on(load_local_state(&root))?;
+    assert!(cache.get_entry("any").is_none());
+    assert!(baseline.get("any").is_none());
+    fs::remove_dir_all(&root)?;
+    Ok(())
+  }
+}
