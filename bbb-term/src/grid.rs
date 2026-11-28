@@ -585,6 +585,32 @@ impl Screen {
     self.gl = u8::from(g1);
   }
 
+  /// Top row `CUU`/`CPL` may not cross: the scroll top once the cursor has reached the region.
+  ///
+  /// xterm keeps a cursor that already sits inside (or below) the scrolling region from escaping
+  /// above the top margin even when `DECOM` is reset, so a shell prompt inside a `DECSTBM` region
+  /// cannot be walked out of it with `CSI A`.
+  #[must_use]
+  #[inline]
+  pub fn row_floor(&self) -> u16 {
+    if self.cursor.row >= self.scroll_top {
+      self.scroll_top
+    } else {
+      0
+    }
+  }
+
+  /// Bottom row `CUD`/`CNL` may not cross: the scroll bottom until the cursor drops below it.
+  #[must_use]
+  #[inline]
+  pub fn row_ceil(&self) -> u16 {
+    if self.cursor.row <= self.scroll_bottom {
+      self.scroll_bottom
+    } else {
+      self.rows - 1
+    }
+  }
+
   /// Next horizontal tab stop right of `col`, clamped to the last column.
   #[must_use]
   pub fn next_tab(&self, col: u16) -> u16 {
