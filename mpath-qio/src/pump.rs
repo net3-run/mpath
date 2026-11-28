@@ -1,10 +1,11 @@
-use std::{array, collections::VecDeque, io::ErrorKind, time::Instant};
+use std::{array, collections::VecDeque, future::Future, io::ErrorKind, mem, time::Instant};
 
 use bytes::BytesMut;
 #[cfg(unix)]
 use libc::{EBADF, EMSGSIZE};
 use mpath_core::MpSession;
 use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkKind, LinkMeta, RxMeta};
+use qio::{Either, select};
 
 use super::slab::{LocalSlabPool, SLAB_CAP, SlabPage};
 
@@ -159,6 +160,62 @@ impl BytesRxDrainBuf {
       }
     }
     Some(drained)
+  }
+}
+
+/// Outcome of one zero-copy receive step.
+pub(crate) enum BytesRxStep {
+  /// One completion (plus whatever was already queued) was delivered.
+  Filled,
+  /// The link cannot receive into `BytesMut`; fall back to slab pages.
+  Unsupported,
+  /// The stop signal fired while awaiting the completion.
+  Stopped,
+  /// A non-fatal link error; the caller decides whether to retry.
+  Failed(LinkError),
+}
+
+/// Awaits one `Bytes` completion into `spare`, hands it to `on_pkt`, then
+/// drains anything already queued. The single-connection driver and the mux
+/// share this protocol so their receive ladders cannot diverge.
+pub(crate) async fn recv_bytes_step<L, S, F>(
+  link: &L,
+  stop: S,
+  drain: &mut BytesRxDrainBuf,
+  spare: &mut BytesMut,
+  mut on_pkt: F,
+) -> BytesRxStep
+where
+  L: AsyncLink<SlabPage>,
+  S: Future<Output = ()>,
+  F: FnMut(BytesMut, RxMeta),
+{
+  if spare.capacity() < drain.recv_cap() {
+    *spare = BytesMut::with_capacity(drain.page_cap());
+  }
+  let rx_fut = link.recv_meta_bytes(mem::take(spare));
+  let Either::Right((res, buf)) = select(stop, rx_fut).await else {
+    return BytesRxStep::Stopped;
+  };
+  match res {
+    Ok(meta) => {
+      let mut rest = buf;
+      let packet = rest.split_to(meta.len.min(rest.len()));
+      *spare = rest;
+      on_pkt(packet, meta);
+      match drain.drain_after_first(link, &mut on_pkt) {
+        Some(_) => BytesRxStep::Filled,
+        None => BytesRxStep::Unsupported,
+      }
+    }
+    Err(LinkError::Unsupported) => {
+      *spare = buf;
+      BytesRxStep::Unsupported
+    }
+    Err(err) => {
+      *spare = buf;
+      BytesRxStep::Failed(err)
+    }
   }
 }
 /// Max non-blocking UDP datagrams drained per RX completion wakeup.

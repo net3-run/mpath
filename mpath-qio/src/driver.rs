@@ -27,8 +27,8 @@ use qio::{
 
 use super::{
   pump::{
-    BytesRxDrainBuf, RX_ARENA_CAP, RxDrainBuf, TxProgress, close_due, flush_queue_async,
-    flush_queue_sync, is_fatal_rx_err, tx_drained,
+    BytesRxDrainBuf, BytesRxStep, RX_ARENA_CAP, RxDrainBuf, TxProgress, close_due,
+    flush_queue_async, flush_queue_sync, is_fatal_rx_err, recv_bytes_step, tx_drained,
   },
   shard::{CloseTx, CmdRx, DgramTx, ShardCmd, SigRx},
   slab::{LocalSlabPool, SlabPage},
@@ -844,6 +844,25 @@ impl<L: AsyncLink<SlabPage>> Drop for RxTaskGuard<L> {
   }
 }
 
+/// Enqueues one zero-copy inbound packet; returns whether the inbox was empty.
+fn push_inbox_pkt<L: AsyncLink<SlabPage>>(
+  core: &Core<L>,
+  link_idx: usize,
+  bytes: BytesMut,
+  meta: RxMeta,
+) -> bool {
+  let mut inbox = core.inbox.borrow_mut();
+  let was_empty = inbox.is_empty();
+  inbox.push(InPkt {
+    link_idx,
+    src: meta.src,
+    gso_seg: meta.gso_seg,
+    ecn: meta.ecn,
+    buf: InBuf::Bytes(bytes.freeze()),
+  });
+  was_empty
+}
+
 /// Spawns one RX loop task for `core.link_li[link_idx]` on the current `qio` runtime.
 pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>, link_idx: usize) {
   core.rx_live.set(core.rx_live.get() + 1);
@@ -885,62 +904,25 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         }
       }
       if bytes_ok {
-        if first_page.capacity() < bytes_buf.recv_cap() {
-          first_page = BytesMut::with_capacity(bytes_buf.page_cap());
+        let mut should_notify = false;
+        let step = recv_bytes_step(
+          link.as_ref(),
+          core.stop.aborted(),
+          &mut bytes_buf,
+          &mut first_page,
+          |bytes, extra_meta| {
+            should_notify |= push_inbox_pkt(&core, link_idx, bytes, extra_meta);
+          },
+        )
+        .await;
+        if should_notify {
+          core.local_notify.notify_one();
         }
-        let buf = mem::take(&mut first_page);
-        let Either::Right((res, buf)) =
-          select(core.stop.aborted(), link.recv_meta_bytes(buf)).await
-        else {
-          break;
-        };
-        match res {
-          Ok(RxMeta {
-            len,
-            src,
-            gso_seg,
-            ecn,
-          }) => {
-            let mut buf = buf;
-            let packet = buf.split_to(len.min(buf.len()));
-            first_page = buf;
-            let mut should_notify = {
-              let mut inbox = core.inbox.borrow_mut();
-              let was_empty = inbox.is_empty();
-              inbox.push(InPkt {
-                link_idx,
-                src,
-                gso_seg,
-                ecn,
-                buf: InBuf::Bytes(packet.freeze()),
-              });
-              was_empty
-            };
-            match bytes_buf.drain_after_first(link.as_ref(), |bytes, extra_meta| {
-              let mut inbox = core.inbox.borrow_mut();
-              should_notify |= inbox.is_empty();
-              inbox.push(InPkt {
-                link_idx,
-                src: extra_meta.src,
-                gso_seg: extra_meta.gso_seg,
-                ecn: extra_meta.ecn,
-                buf: InBuf::Bytes(bytes.freeze()),
-              });
-            }) {
-              Some(_) => {}
-              None => bytes_ok = false,
-            }
-            if should_notify {
-              core.local_notify.notify_one();
-            }
-            continue;
-          }
-          Err(LinkError::Unsupported) => {
-            first_page = buf;
-            bytes_ok = false;
-          }
-          Err(err) => {
-            first_page = buf;
+        match step {
+          BytesRxStep::Filled => continue,
+          BytesRxStep::Unsupported => bytes_ok = false,
+          BytesRxStep::Stopped => break,
+          BytesRxStep::Failed(err) => {
             if core.stop.is_aborted() || is_fatal_rx_err(&err, is_reliable) {
               core.mark_link_paths_lost(link_idx);
               break;

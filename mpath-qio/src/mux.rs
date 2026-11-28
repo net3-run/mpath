@@ -33,8 +33,8 @@ use qio::{
 use super::{
   driver::ConnView,
   pump::{
-    BytesRxDrainBuf, RX_ARENA_CAP, RxDrainBuf, SLAB_PREALLOC, TxProgress, close_due,
-    flush_queue_async, flush_queue_sync, is_fatal_rx_err, tx_drained,
+    BytesRxDrainBuf, BytesRxStep, RX_ARENA_CAP, RxDrainBuf, SLAB_PREALLOC, TxProgress, close_due,
+    flush_queue_async, flush_queue_sync, is_fatal_rx_err, recv_bytes_step, tx_drained,
   },
   shard::{
     ChunkTx, CloseTx, CmdRx, DgramTx, MpShardHandle, ShardCmd, SigRx, SigTx, close_chan,
@@ -1421,47 +1421,30 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
           }
         }
         if bytes_ok {
-          if first_page.capacity() < bytes_buf.recv_cap() {
-            first_page = BytesMut::with_capacity(bytes_buf.page_cap());
-          }
-          let buf = mem::take(&mut first_page);
-          let rx_fut = link_c.recv_meta_bytes(buf);
-          let Either::Right((res, buf)) = select(stop_fut.as_mut(), rx_fut).await else {
-            break;
-          };
-          match res {
-            Ok(meta) => {
-              let mut buf = buf;
-              let packet = buf.split_to(meta.len.min(buf.len()));
-              first_page = buf;
-              let now = Instant::now();
-              inner_c.handle_inbound_udp_bytes(udp_idx, meta, packet, now);
-              if bytes_buf
-                .drain_after_first(link_c.as_ref(), |bytes, extra_meta| {
-                  inner_c.handle_inbound_udp_bytes(udp_idx, extra_meta, bytes, now);
-                })
-                .is_none()
-              {
-                bytes_ok = false;
-              }
-              if !bytes_ok {
-                rx_buf.drain_after_first(
-                  link_c.as_ref(),
-                  &inner_c.pool,
-                  |extra_page, extra_meta| {
-                    inner_c.handle_inbound_udp(udp_idx, extra_meta, extra_page, now);
-                  },
-                );
-              }
+          let now = Instant::now();
+          let step = recv_bytes_step(
+            link_c.as_ref(),
+            stop_fut.as_mut(),
+            &mut bytes_buf,
+            &mut first_page,
+            |bytes, extra_meta| {
+              inner_c.handle_inbound_udp_bytes(udp_idx, extra_meta, bytes, now);
+            },
+          )
+          .await;
+          match step {
+            BytesRxStep::Filled => {
               inner_c.wake();
               continue;
             }
-            Err(LinkError::Unsupported) => {
-              first_page = buf;
+            BytesRxStep::Unsupported => {
               bytes_ok = false;
+              rx_buf.drain_after_first(link_c.as_ref(), &inner_c.pool, |extra_page, extra_meta| {
+                inner_c.handle_inbound_udp(udp_idx, extra_meta, extra_page, now);
+              });
             }
-            Err(err) => {
-              first_page = buf;
+            BytesRxStep::Stopped => break,
+            BytesRxStep::Failed(err) => {
               let fatal = is_fatal_rx_err(&err, false);
               if fatal {
                 inner_c.mark_udp_link_lost(&link_c);
