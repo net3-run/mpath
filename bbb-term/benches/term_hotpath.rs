@@ -27,6 +27,18 @@ fn build_plain_sample(line: &str) -> Vec<u8> {
   out
 }
 
+/// Wide-glyph-heavy traffic: CJK ideographs interleaved with short ASCII words, enough to cross
+/// the 200-column autowrap many times per line.
+fn build_cjk_mixed_sample() -> Vec<u8> {
+  build_plain_sample("中文日志 abc 终端同步 中文 宽字符 渲染 ok 中文日志")
+}
+
+/// The same RGB colour sequence repeated on every line, separated by a reset, which is what a
+/// TUI redraw produces and what the repeated-SGR fast path targets.
+fn build_repeated_sgr_sample() -> Vec<u8> {
+  build_plain_sample("\x1b[38;2;120;200;255mstatus ok payload 0xdeadbeef\x1b[0m")
+}
+
 fn bench_parse(c: &mut Criterion, name: &str, sample: &[u8]) {
   let mut grp = c.benchmark_group("vt_parse");
   grp.throughput(Throughput::Bytes(sample.len() as u64));
@@ -50,6 +62,8 @@ fn bench_term(c: &mut Criterion) {
 
   bench_parse(c, "pure_ascii_200x60", &ascii);
   bench_parse(c, "pure_cjk_200x60", &cjk);
+  bench_parse(c, "cjk_mixed_200x60", &build_cjk_mixed_sample());
+  bench_parse(c, "repeated_sgr_200x60", &build_repeated_sgr_sample());
 
   let mut parse_grp = c.benchmark_group("vt_parse");
   parse_grp.throughput(Throughput::Bytes(sample.len() as u64));

@@ -84,6 +84,12 @@ impl DictEncoder {
     matches!(self.phase, Phase::Enabled) && !self.acked
   }
 
+  /// Whether the peer already acknowledged the frame that carried the dictionary.
+  #[must_use]
+  pub const fn is_acked(&self) -> bool {
+    self.acked
+  }
+
   /// Records that the peer acknowledged a frame at or past the announcement.
   pub const fn mark_acked(&mut self) {
     self.acked = true;

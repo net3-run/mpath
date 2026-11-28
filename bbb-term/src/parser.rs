@@ -4,12 +4,30 @@ use memchr::memchr2;
 use crate::{
   bufencode::{Utf8Acc, Utf8Step, push_u16_dec},
   cell::{Color, attr},
-  grid::{Screen, term_mode},
+  grid::{Cursor, Screen, term_mode},
 };
 
 const MAX_PARAM_CNT: usize = 32;
 const MAX_OSC_LEN: usize = 128 * 1024;
 const OSC_RETAIN_CAP: usize = 4096;
+/// Longest SGR byte sequence remembered for the repeated-sequence fast path.
+const SGR_CACHE_MAX: usize = 32;
+
+/// The rendition bits an SGR sequence can change, packed for cheap comparison.
+type SgrState = (u32, u32, u32, u16);
+
+#[inline]
+fn sgr_state(cursor: &Cursor) -> SgrState {
+  (cursor.fg, cursor.bg, cursor.ul, cursor.attr)
+}
+
+#[inline]
+fn set_sgr_state(cursor: &mut Cursor, (fg, bg, ul, attr): SgrState) {
+  cursor.fg = fg;
+  cursor.bg = bg;
+  cursor.ul = ul;
+  cursor.attr = attr;
+}
 
 #[inline]
 fn find_non_printable_ascii_simd<S: Simd>(simd: S, data: &[u8]) -> usize {
@@ -735,6 +753,13 @@ pub struct VtParser {
   interm: u8,
   osc_buf: Vec<u8>,
   osc_esc: bool,
+  /// Raw bytes of the last complete SGR sequence that was parsed.
+  sgr_cache: [u8; SGR_CACHE_MAX],
+  sgr_len: u8,
+  /// Rendition before and after that sequence. A repeat is a no-op when the current rendition
+  /// still matches `sgr_pre`, so it can be skipped without re-parsing.
+  sgr_pre: SgrState,
+  sgr_post: SgrState,
 }
 
 impl Default for VtParser {
@@ -760,6 +785,10 @@ impl VtParser {
       interm: 0,
       osc_buf: Vec::new(),
       osc_esc: false,
+      sgr_cache: [0; SGR_CACHE_MAX],
+      sgr_len: 0,
+      sgr_pre: (0, 0, 0, 0),
+      sgr_post: (0, 0, 0, 0),
     }
   }
 
@@ -995,6 +1024,20 @@ impl VtParser {
     screen: &mut Screen,
     reply: &mut Vec<u8>,
   ) -> usize {
+    // Repeated identical SGR sequences are the norm in TUI output: a window redraws the same
+    // colour prefix on every line. When the exact bytes are still cached and the rendition has
+    // not moved since they were parsed, applying them again cannot change anything, so the whole
+    // parameter scan collapses into one memcmp.
+    if self.sgr_len != 0 {
+      let len = usize::from(self.sgr_len);
+      if data.len() >= esc_idx + len
+        && data[esc_idx..esc_idx + len] == self.sgr_cache[..len]
+        && sgr_state(&screen.cursor) == self.sgr_pre
+      {
+        set_sgr_state(&mut screen.cursor, self.sgr_post);
+        return esc_idx + len;
+      }
+    }
     // Single-purpose sequences that dominate real traffic; skip the param machinery entirely.
     match &data[esc_idx..] {
       [0x1B, b'[', b'0', b'm', ..] | [0x1B, b'[', b'm', ..] => {
@@ -1100,8 +1143,17 @@ impl VtParser {
           }
         }
         5 => {
+          let cacheable = b == b'm' && self.private_prefix == 0 && j + 1 - esc_idx <= SGR_CACHE_MAX;
+          let pre = sgr_state(&screen.cursor);
           self.flush_cur_param();
           self.exec_csi(b, screen, reply);
+          if cacheable {
+            let seq = &data[esc_idx..=j];
+            self.sgr_cache[..seq.len()].copy_from_slice(seq);
+            self.sgr_len = seq.len() as u8;
+            self.sgr_pre = pre;
+            self.sgr_post = sgr_state(&screen.cursor);
+          }
           self.state = vt_state::GROUND;
           return j + 1;
         }

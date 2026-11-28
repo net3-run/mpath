@@ -902,13 +902,12 @@ impl Screen {
     let autowrap = self.has_mode(term_mode::AUTOWRAP);
     let sid = self.cur_style_id();
     let cur_attr = self.cursor.attr & !(attr::WIDE_CONT | attr::WIDE | attr::HAS_GRAPHEME);
-    let mut rev = 0u64;
-    let mut dirty_row: Option<usize> = None;
     let insert_mode = self.has_mode(term_mode::INSERT);
     // Preserve ZWJ state across chunk boundaries when preceded immediately by U+200D.
     let mut after_zwj = self.last_ch == '\u{200D}';
+    let mut chars = text.chars().peekable();
 
-    for ch in text.chars() {
+    while let Some(ch) = chars.next() {
       // Combining marks, variation selectors, ZWJ sequences and flag halves join the cell to the
       // left of the cursor instead of consuming a column of their own.
       // Ideographs are never extend candidates, so the common wide glyph skips that scan.
@@ -922,7 +921,7 @@ impl Screen {
         continue;
       }
       after_zwj = false;
-      let w = if ch.is_ascii() {
+      let mut w = if ch.is_ascii() {
         u8::from(ch >= ' ' && ch != '\x7F')
       } else {
         width_bucket(ch)
@@ -933,73 +932,90 @@ impl Screen {
       self.last_ch = ch;
       if self.cursor.wrap_pending {
         if autowrap {
-          let r = if dirty_row.is_some() {
-            rev
-          } else {
-            self.next_gen()
-          };
-          dirty_row = None;
-          self.commit_wrap(r);
+          let rev = self.next_gen();
+          self.commit_wrap(rev);
         } else {
           self.cursor.wrap_pending = false;
         }
       }
       if w == 2 && cols >= 2 && usize::from(self.cursor.col) + 1 >= cols {
         if autowrap {
-          let r = if dirty_row.is_some() {
-            rev
-          } else {
-            self.next_gen()
-          };
-          dirty_row = None;
+          let rev = self.next_gen();
           // A wide glyph that does not fit wraps before being stored, keeping the last column.
-          self.commit_wrap(r);
+          self.commit_wrap(rev);
         } else {
           continue;
         }
       }
 
-      let col = usize::from(self.cursor.col);
       let row_idx = usize::from(self.cursor.row);
-      if dirty_row != Some(row_idx) {
-        rev = self.next_gen();
-        dirty_row = Some(row_idx);
-      }
       if insert_mode {
         self.insert_gap(usize::from(w));
       }
-      let row = self.row_mut(row_idx);
-      if row.cell_li[col].is_wide_cont() && col > 0 {
-        row.set_cell(col - 1, Cell::BLANK);
-      } else if row.cell_li[col].width() == 2 && col + 1 < cols {
-        row.set_cell(col + 1, Cell::BLANK);
-      }
+      let rev = self.next_gen();
+      let mut col = usize::from(self.cursor.col);
+      let mut wrap_pending = false;
+      let mut cur = ch;
+      // One row borrow for the whole same-row run: no `Rc::make_mut` or active-buffer lookup per
+      // scalar. `mark_dirty` is deferred to the end of the run because `rev` is constant here.
+      {
+        let row = self.row_mut(row_idx);
+        loop {
+          if row.cell_li[col].is_wide_cont() && col > 0 {
+            row.set_cell(col - 1, Cell::BLANK);
+          } else if row.cell_li[col].width() == 2 && col + 1 < cols {
+            row.set_cell(col + 1, Cell::BLANK);
+          }
 
-      if w == 2 && col + 1 < cols {
-        if row.cell_li[col + 1].width() == 2 && col + 2 < cols {
-          row.set_cell(col + 2, Cell::BLANK);
+          if w == 2 && col + 1 < cols {
+            if row.cell_li[col + 1].width() == 2 && col + 2 < cols {
+              row.set_cell(col + 2, Cell::BLANK);
+            }
+            row.set_wide_pair(
+              col,
+              Cell::wide(cur, sid, cur_attr),
+              Cell::wide_cont(sid, cur_attr),
+            );
+            col += 2;
+          } else {
+            row.set_cell(col, Cell::new(cur, sid, cur_attr));
+            col += 1;
+          }
+          if col >= cols {
+            col = cols - 1;
+            wrap_pending = autowrap;
+            break;
+          }
+
+          // Stay on this row while the next scalar is a plain single-cell write. Clusters, insert
+          // mode and pre-glyph wrapping all need the cursor or a fresh borrow, so hand them back
+          // to the outer loop instead of paying for them per scalar.
+          if insert_mode {
+            break;
+          }
+          let Some(&next) = chars.peek() else {
+            break;
+          };
+          let next_w = if next.is_ascii() {
+            u8::from(next >= ' ' && next != '\x7F')
+          } else {
+            width_bucket(next)
+          };
+          if next_w == 0
+            || (!next.is_ascii() && !is_wide_ideograph(next) && is_extend_candidate(next))
+            || (next_w == 2 && cols >= 2 && col + 1 >= cols)
+          {
+            break;
+          }
+          let _ = chars.next();
+          cur = next;
+          w = next_w;
         }
-        row.set_wide_pair(
-          col,
-          Cell::wide(ch, sid, cur_attr),
-          Cell::wide_cont(sid, cur_attr),
-        );
         row.mark_dirty(rev);
-        if col + 2 >= cols {
-          self.cursor.col = (cols - 1) as u16;
-          self.cursor.wrap_pending = autowrap;
-        } else {
-          self.cursor.col = (col + 2) as u16;
-        }
-      } else {
-        row.set_cell(col, Cell::new(ch, sid, cur_attr));
-        row.mark_dirty(rev);
-        if col + 1 >= cols {
-          self.cursor.wrap_pending = autowrap;
-        } else {
-          self.cursor.col = (col + 1) as u16;
-        }
       }
+      self.cursor.col = col as u16;
+      self.cursor.wrap_pending = wrap_pending;
+      self.last_ch = cur;
     }
   }
 
