@@ -246,8 +246,7 @@ where
                 max: buf.capacity(),
                 got: frame_len,
               }))
-            } else {
-              buf.copy_from(&rx_buf[off + 2..off + 2 + frame_len]);
+            } else if buf.try_copy_from(&rx_buf[off + 2..off + 2 + frame_len]) {
               let next_off = off + 2 + frame_len;
               if next_off >= rx_buf.len() {
                 rx_buf.clear();
@@ -256,6 +255,12 @@ where
                 self.rx_off.set(next_off);
               }
               Some(Ok((frame_len, self.remote)))
+            } else {
+              self.rx_closed.set(true);
+              Some(Err(LinkError::MsgTooLarge {
+                max: buf.capacity(),
+                got: frame_len,
+              }))
             }
           } else {
             None

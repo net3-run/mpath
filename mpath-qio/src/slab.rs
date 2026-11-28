@@ -44,6 +44,16 @@ impl SlabPage {
     }
   }
 
+  /// Fallible [`Self::copy_from`]; returns `false` when `src` exceeds the page.
+  #[inline]
+  pub fn try_copy_from(&mut self, src: &[u8]) -> bool {
+    if src.len() > self.buf.cap() {
+      return false;
+    }
+    self.copy_from(src);
+    true
+  }
+
   /// Clamps visible initialized bytes above `head` to `len`.
   #[inline]
   pub fn truncate(&mut self, len: usize) {
@@ -225,6 +235,11 @@ impl OwnedBuf for SlabPage {
   #[inline]
   fn copy_from(&mut self, src: &[u8]) {
     SlabPage::copy_from(self, src);
+  }
+
+  #[inline]
+  fn try_copy_from(&mut self, src: &[u8]) -> bool {
+    SlabPage::try_copy_from(self, src)
   }
 
   #[inline]
