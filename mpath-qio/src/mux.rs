@@ -1294,7 +1294,8 @@ impl QioMpMux {
     let last_pub_busy = view.publish(&session);
     let entry = MuxEntry {
       key,
-      rx_replay: ReplayTable::new(),
+      // 84 symmetric-NAT probe senders plus `path_max` (32) live paths.
+      rx_replay: ReplayTable::with_capacity(128),
       attach_ctr_li: VecDeque::new(),
       session,
       tx_ctr: 0,
