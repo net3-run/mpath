@@ -20,7 +20,6 @@ pub(super) const ECN_BETA_PPM: u64 = 850_000;
 pub(super) const UNSET_US: u64 = u64::MAX;
 
 #[derive(Clone, Debug)]
-#[allow(clippy::large_enum_variant)] // Inline state avoids a per-path heap allocation.
 enum AlgoState {
   Highspeed(HighspeedState),
   Smooth(SmoothState),
