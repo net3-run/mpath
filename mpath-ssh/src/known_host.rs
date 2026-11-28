@@ -51,6 +51,9 @@ pub(crate) struct KnownHostCheck {
 }
 
 /// Verifies `server_key` against `known_hosts_path` according to `policy`.
+///
+/// Performs blocking disk I/O. Async callers must use the internal
+/// `verify_known_host_pair_async` path; never call this from a reactor core.
 pub fn verify_known_host(
   host: &str,
   port: u16,
