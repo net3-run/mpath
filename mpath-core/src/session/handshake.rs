@@ -439,7 +439,7 @@ impl MpSession {
 }
 
 fn wrap_hello(frame: &Hello) -> Frame {
-  Frame::Hello(frame.clone())
+  Frame::Hello(Box::new(frame.clone()))
 }
 
 fn wrap_hello_ack(frame: &HelloAck) -> Frame {

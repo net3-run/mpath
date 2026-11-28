@@ -11,8 +11,8 @@ use crate::{
   path::{LinkPath, PathState, UNSET_NS},
   session::{MpSession, Role, SessionState},
   wire::{
-    AckFrame, DataFrame, Frame, HEADER_LEN, Header, PING_ECHO_BIT, PacketKind, SkipSeq,
-    decode_frames,
+    AckFrame, DataFrame, Frame, HEADER_LEN, Header, Inbound, PING_ECHO_BIT, PacketKind, SkipSeq,
+    TAG_SKIP_SEQ, decode_frames,
   },
 };
 
@@ -20,9 +20,6 @@ use crate::{
 pub(crate) const RATE_MIN_DT_NS: u64 = 10_000_000;
 /// NACK early trigger: holes are pushed after this many out-of-order pkts.
 pub(crate) const OOO_NACK_RUN: u8 = 2;
-/// Wire tag for trailing `SkipSeq` frames inside `Data` / `Ack` datagrams.
-const TAG_SKIP_SEQ: u8 = 10;
-
 /// Receive entry point of the sans-I/O core (`raw_bytes` enables zero-copy `DataFrame` slicing).
 pub(crate) fn on_datagram(
   session: &mut MpSession,
@@ -424,7 +421,7 @@ fn on_ctl_pkt(
   reader: &mut Reader<'_>,
   now: Instant,
 ) -> Result<usize> {
-  let mut frame_li: Vec<Frame> = Vec::with_capacity(2);
+  let mut frame_li: Vec<Inbound> = Vec::with_capacity(2);
   decode_frames(header.kind, reader, &mut frame_li)?;
   let is_unreliable_ctl = matches!(
     header.kind,
@@ -449,7 +446,10 @@ fn on_ctl_pkt(
   );
   let cnt = frame_li.len();
   for frame in frame_li {
-    dispatch(session, path_id, header.pkt_seq, frame, now)?;
+    match frame {
+      Inbound::Ctl(frame) => dispatch(session, path_id, header.pkt_seq, frame, now)?,
+      Inbound::Data(data) => on_data(session, path_id, data, now),
+    }
   }
   Ok(cnt)
 }
@@ -464,7 +464,7 @@ fn dispatch(
   match frame {
     Frame::Hello(hello) => {
       if session.role() == Role::Server {
-        session.handle_hello(path_id, hello, now)?;
+        session.handle_hello(path_id, *hello, now)?;
       }
     }
     Frame::HelloAck(hello_ack) => {
@@ -472,7 +472,6 @@ fn dispatch(
         session.drop_handshake_flight();
       }
     }
-    Frame::Data(data) => on_data(session, path_id, data, now),
     Frame::Ack(ack) => on_ack(session, path_id, &ack, now),
     Frame::PathProbe(probe) => {
       session.queue_ctl(

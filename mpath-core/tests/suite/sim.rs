@@ -15,7 +15,7 @@ use ihash::HashMap;
 use mpath_codec::Reader;
 use mpath_core::{
   MpConfig, MpSession, Role, SessionState, StreamClass,
-  wire::{CloseReason, Frame, Header, PacketKind, decode_frames},
+  wire::{CloseReason, Frame, Header, Inbound, PacketKind, decode_frames},
 };
 use mpath_link::{LinkAddr, LinkCaps, LinkKind};
 
@@ -1298,10 +1298,10 @@ fn cross_path_full_mtu_rtx_inlines_skip_seq() -> Void {
     let hdr = Header::decode(&mut r)?;
     let mut frames = Vec::new();
     decode_frames(hdr.kind, &mut r, &mut frames)?;
-    let has_data = frames.iter().any(|f| matches!(f, Frame::Data(_)));
+    let has_data = frames.iter().any(|f| matches!(f, Inbound::Data(_)));
     let has_skip = frames
       .iter()
-      .any(|f| matches!(f, Frame::SkipSeq(s) if s.seq == dropped_seq));
+      .any(|f| matches!(f, Inbound::Ctl(Frame::SkipSeq(s)) if s.seq == dropped_seq));
     if has_data && has_skip {
       saw_inline_skip = true;
     }

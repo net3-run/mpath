@@ -10,7 +10,7 @@ use mpath_codec::{Reader, Writer};
 use mpath_core::{
   MpConfig, MpSession, Role, StreamClass,
   wire::{
-    AckFrame, DataFrame, FLAG_FIN, FLAG_UNORDERED_OK, Frame, HEADER_LEN, Header, HelloAck,
+    AckFrame, DataFrame, FLAG_FIN, FLAG_UNORDERED_OK, Frame, HEADER_LEN, Header, HelloAck, Inbound,
     PING_ECHO_BIT, PacketKind, encode_packet,
   },
 };
@@ -60,7 +60,7 @@ fn establish_pair(now: Instant) -> aok::Result<(MpSession, MpSession)> {
 fn encode_data_pkt(conv: u32, path_slot: u8, pkt_seq: u32, df: DataFrame) -> aok::Result<Vec<u8>> {
   let mut buf = vec![0u8; 1500];
   let header = Header::new(PacketKind::Data, conv, pkt_seq).with_slot(path_slot);
-  let len = encode_packet(&mut buf, &header, &[Frame::Data(df)])?;
+  let len = encode_packet(&mut buf, &header, &[Inbound::Data(df)])?;
   buf.truncate(len);
   Ok(buf)
 }
@@ -311,7 +311,7 @@ fn ping_echo_terminates_without_loop_and_hello_rtx_wakes_promptly() -> Void {
   let conv = cli.conv();
   let mut buf = [0u8; 256];
   let hdr = Header::new(PacketKind::Ping, conv, 500).with_slot(0);
-  let n = encode_packet(&mut buf, &hdr, &[Frame::Ping(1234)])?;
+  let n = encode_packet(&mut buf, &hdr, &[Inbound::Ctl(Frame::Ping(1234))])?;
   let _ = srv.on_datagram(0, &buf[..n], t0)?;
   let mut echoed_ping = Vec::new();
   srv.poll_transmit(t0, &mut |_, pkt| {
@@ -474,7 +474,7 @@ fn high_rate_acks_sample_delivery_rate_and_clamped_sack_handles_max_len() -> Voi
       let mut buf = [0u8; 512];
       let hdr =
         Header::new(PacketKind::Ack, conv, step).with_slot(u8::try_from(path_id).unwrap_or(0));
-      let n = encode_packet(&mut buf, &hdr, &[Frame::Ack(Box::new(ack))])?;
+      let n = encode_packet(&mut buf, &hdr, &[Inbound::Ctl(Frame::Ack(Box::new(ack)))])?;
       let _ = cli.on_datagram(path_id, &buf[..n], ts)?;
     }
   }
