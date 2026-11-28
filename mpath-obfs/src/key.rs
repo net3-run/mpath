@@ -166,8 +166,8 @@ struct ReplaySlot {
 #[derive(Clone, Debug)]
 pub struct ReplayTable {
   slot_li: [Option<ReplaySlot>; MAX_REPLAY_SENDER_CNT],
-  /// `slot_li` index plus one, or [`REPLAY_INDEX_EMPTY`]; keyed by a hash of
-  /// `sender_id` so the per-packet lookup stays O(1) at 64 slots.
+  /// `slot_li` index, or [`REPLAY_INDEX_EMPTY`]; keyed by a hash of `sender_id`
+  /// so the per-packet lookup stays O(1) at 64 slots.
   index: [u8; REPLAY_INDEX_LEN],
   tick: u64,
 }
