@@ -46,4 +46,5 @@ fn main() -> aok::Result<()> {
 
 - 收发过程在调用方归还的 `OwnedBuf` 内完成原地加密级特征消除与校验，不额外分配堆缓冲。
 - `recv_meta_bytes` 直接在 `BytesMut` 上原地解包，GRO 分段共享同一块接收内存。
+- 所有构造器默认启用方向校验与 2048 位滑动重放窗口；仅在上层已做同等校验时才用 `without_replay_guard` 关闭。
 - 透传底层链路的 `send_many` 与 Linux GSO 批量发送能力。
