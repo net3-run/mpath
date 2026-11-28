@@ -48,6 +48,9 @@ pub(crate) struct HighspeedState {
   rtt_win_stamp_ms: u64,
   rtt_stamp_ms: u64,
   lo_stamp_ms: u64,
+  /// Last CE-driven backoff; `UNSET_MS` until the first mark so an early
+  /// mark is never swallowed by the loss cooldown seeded at startup.
+  ecn_stamp_ms: u64,
   cycle_stamp_ms: u64,
   probe_rtt_until_ms: u64,
   loss_round_stamp_ms: u64,
@@ -109,6 +112,7 @@ impl HighspeedState {
       rtt_win_stamp_ms: now_ms,
       rtt_stamp_ms: now_ms,
       lo_stamp_ms: now_ms,
+      ecn_stamp_ms: UNSET_MS,
       cycle_stamp_ms: now_ms,
       probe_rtt_until_ms: UNSET_MS,
       loss_round_stamp_ms: now_ms,
@@ -322,9 +326,10 @@ impl HighspeedState {
   pub(crate) fn on_ecn_ce(&mut self, core: &mut CoreState, now: Instant) {
     let now_ms = us_to_ms(core.rel_us(now));
     let span_ms = us_to_ms(micro(core.srtt)).max(10);
-    if now_ms.saturating_sub(self.lo_stamp_ms) < span_ms {
+    if self.ecn_stamp_ms != UNSET_MS && now_ms.saturating_sub(self.ecn_stamp_ms) < span_ms {
       return;
     }
+    self.ecn_stamp_ms = now_ms;
     self.lo_stamp_ms = now_ms;
     if self.phase == HsPhase::Startup {
       self.set_phase(core, HsPhase::ProbeBwDown);

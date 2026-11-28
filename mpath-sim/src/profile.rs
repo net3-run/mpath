@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use fastrand::Rng;
+use mpath_link::{ECN_CE, ECN_ECT0, ECN_NOT_ECT};
 
 /// Fixed-point scale for token-bucket accounting (tokens × 1e6).
 const TOKEN_FP: u128 = 1_000_000;
@@ -126,7 +127,12 @@ pub(crate) struct ChannelShaper {
   peak_tokens_fp: u128,
   peak_stamp_us: u64,
   in_burst: bool,
-  codel_next_us: Option<u64>,
+  /// Absolute microsecond deadline before which CoDel stays out of dropping mode.
+  codel_first_above_us: Option<u64>,
+  /// Next scheduled CoDel drop/mark time while in dropping mode.
+  codel_drop_next_us: Option<u64>,
+  /// Drops observed while in dropping mode; scales the drop interval.
+  codel_count: u32,
   tcp_hold_us: u64,
   tcp_floor_us: u64,
 }
@@ -142,15 +148,23 @@ impl ChannelShaper {
       peak_tokens_fp: u128::from(profile.policer_peak_burst_byte) * TOKEN_FP,
       peak_stamp_us: 0,
       in_burst: false,
-      codel_next_us: None,
+      codel_first_above_us: None,
+      codel_drop_next_us: None,
+      codel_count: 0,
       tcp_hold_us: 0,
       tcp_floor_us: 0,
     }
   }
 
   /// Applies the trTCM/single-rate policer to one UDP packet, recording drops
-  /// and ECN marks. Reliable TCP carriers bypass stateless policing.
-  pub fn meter_policer(&mut self, now_us: u64, byte_len: usize, is_udp: bool) -> bool {
+  /// and ECN marks in `ecn`. Reliable TCP carriers bypass stateless policing.
+  pub fn meter_policer(
+    &mut self,
+    now_us: u64,
+    byte_len: usize,
+    is_udp: bool,
+    ecn: &mut u8,
+  ) -> bool {
     if !is_udp {
       return true;
     }
@@ -177,7 +191,10 @@ impl ChannelShaper {
       self.policer_tokens_fp = (self.policer_tokens_fp + added_fp).min(cap_fp);
       if self.policer_tokens_fp < need_fp {
         if self.profile.policer_ecn {
-          self.stat.mark_ecn += 1;
+          if *ecn != ECN_CE {
+            *ecn = ECN_CE;
+            self.stat.mark_ecn += 1;
+          }
         } else {
           self.stat.drop_policer += 1;
           return false;
@@ -196,8 +213,9 @@ impl ChannelShaper {
     byte_len: usize,
     is_udp: bool,
     rng: &mut Rng,
-  ) -> Option<u64> {
-    self.schedule_transit(now_us, byte_len, is_udp, true, rng)
+  ) -> Option<(u64, u8)> {
+    let ecn = if is_udp { ECN_ECT0 } else { ECN_NOT_ECT };
+    self.schedule_transit(now_us, byte_len, is_udp, true, ecn, rng)
   }
 
   /// Processes one outbound packet with optional inline policer check so shared
@@ -208,8 +226,9 @@ impl ChannelShaper {
     byte_len: usize,
     is_udp: bool,
     apply_policer: bool,
+    mut ecn: u8,
     rng: &mut Rng,
-  ) -> Option<u64> {
+  ) -> Option<(u64, u8)> {
     self.stat.tx_pkt += 1;
     self.stat.tx_byte = self.stat.tx_byte.saturating_add(byte_len as u64);
 
@@ -230,7 +249,7 @@ impl ChannelShaper {
     }
 
     // 1. Stateless ISP token-bucket policer (zero queueing delay).
-    if apply_policer && !self.meter_policer(now_us, byte_len, is_udp) {
+    if apply_policer && !self.meter_policer(now_us, byte_len, is_udp, &mut ecn) {
       return None;
     }
 
@@ -317,28 +336,39 @@ impl ChannelShaper {
         0
       };
 
-    // 5. CoDel AQM on UDP: mark ECN or drop once sojourn exceeds the target.
+    // 5. CoDel AQM on UDP: wait out `first_above_time`, then mark ECN or drop
+    // at `interval / sqrt(count)` cadence while the sojourn stays above target.
     if is_udp && !self.profile.codel_target.is_zero() && self.profile.bw_bps > 0 {
       let target_us = u64::try_from(self.profile.codel_target.as_micros()).unwrap_or(u64::MAX);
       let interval_us = u64::try_from(self.profile.codel_interval.as_micros())
         .unwrap_or(0)
         .max(1);
-      if tx_finish_us.saturating_sub(now_us) > target_us {
-        match self.codel_next_us {
-          Some(next_us) if now_us >= next_us => {
-            self.codel_next_us = Some(now_us.saturating_add(interval_us));
-            if self.profile.codel_ecn {
-              self.stat.mark_ecn += 1;
-            } else {
-              self.stat.drop_codel += 1;
-              return None;
+      let above = tx_finish_us.saturating_sub(now_us) > target_us;
+      if !above {
+        self.codel_first_above_us = None;
+        self.codel_drop_next_us = None;
+        self.codel_count = 0;
+      } else {
+        match self.codel_first_above_us {
+          None => self.codel_first_above_us = Some(now_us.saturating_add(interval_us)),
+          Some(first) if now_us >= first => {
+            if now_us >= self.codel_drop_next_us.unwrap_or(now_us) {
+              if self.profile.codel_ecn {
+                if ecn != ECN_CE {
+                  ecn = ECN_CE;
+                  self.stat.mark_ecn += 1;
+                }
+              } else {
+                self.stat.drop_codel += 1;
+                return None;
+              }
+              self.codel_count = self.codel_count.saturating_add(1);
+              let step_us = interval_us / u64::from(self.codel_count).isqrt().max(1);
+              self.codel_drop_next_us = Some(now_us.saturating_add(step_us));
             }
           }
           Some(_) => {}
-          None => self.codel_next_us = Some(now_us.saturating_add(interval_us)),
         }
-      } else {
-        self.codel_next_us = None;
       }
     }
 
@@ -364,6 +394,6 @@ impl ChannelShaper {
       self.tcp_floor_us = deliver_us;
     }
 
-    Some(deliver_us)
+    Some((deliver_us, ecn))
   }
 }

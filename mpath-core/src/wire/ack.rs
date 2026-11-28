@@ -20,8 +20,9 @@ const ACK_FLAG_NACK: u8 = 1 << 1;
 const ACK_FLAG_GAP: u8 = 1 << 2;
 const ACK_FLAG_TARGET: u8 = 1 << 3;
 const ACK_FLAG_WND: u8 = 1 << 4;
+const ACK_FLAG_ECN: u8 = 1 << 5;
 const ACK_FLAG_KNOWN: u8 =
-  ACK_FLAG_SACK | ACK_FLAG_NACK | ACK_FLAG_GAP | ACK_FLAG_TARGET | ACK_FLAG_WND;
+  ACK_FLAG_SACK | ACK_FLAG_NACK | ACK_FLAG_GAP | ACK_FLAG_TARGET | ACK_FLAG_WND | ACK_FLAG_ECN;
 
 /// Contiguous out-of-order confirmation `[start, start + len)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +49,12 @@ pub struct AckFrame {
   pub target_slot: u8,
   /// 64-bit SNACK gap bitmap relative to `una`: bit `k` marks `una + k` missing.
   pub gap_bitmap: u64,
+  /// Cumulative ECT(0) datagrams received on the acked path (RFC 9000 ACK_ECN).
+  pub ect0_cnt: u64,
+  /// Cumulative ECT(1) datagrams received on the acked path.
+  pub ect1_cnt: u64,
+  /// Cumulative CE datagrams received on the acked path.
+  pub ce_cnt: u64,
 }
 
 impl AckFrame {
@@ -62,6 +69,9 @@ impl AckFrame {
       wnd_bytes: 0,
       target_slot: SLOT_SELF,
       gap_bitmap: 0,
+      ect0_cnt: 0,
+      ect1_cnt: 0,
+      ce_cnt: 0,
     }
   }
 
@@ -75,6 +85,16 @@ impl AckFrame {
     self.wnd_bytes = 0;
     self.target_slot = SLOT_SELF;
     self.gap_bitmap = 0;
+    self.ect0_cnt = 0;
+    self.ect1_cnt = 0;
+    self.ce_cnt = 0;
+  }
+
+  /// True when any ECN counter is non-zero and must be carried on the wire.
+  #[must_use]
+  #[inline]
+  pub const fn has_ecn(&self) -> bool {
+    self.ect0_cnt != 0 || self.ect1_cnt != 0 || self.ce_cnt != 0
   }
 
   /// Appends one SACK range; silently drops overflow.
@@ -141,9 +161,17 @@ impl AckFrame {
     if self.wnd_bytes != 0 {
       flags |= ACK_FLAG_WND;
     }
+    if self.has_ecn() {
+      flags |= ACK_FLAG_ECN;
+    }
     w.u8(flags)?;
     w.u32_be(self.una)?;
     encode_varint(w, u64::from(self.ack_delay_us))?;
+    if (flags & ACK_FLAG_ECN) != 0 {
+      encode_varint(w, self.ect0_cnt)?;
+      encode_varint(w, self.ect1_cnt)?;
+      encode_varint(w, self.ce_cnt)?;
+    }
     if (flags & ACK_FLAG_WND) != 0 {
       encode_varint(w, self.wnd_bytes.min(VARINT_MAX))?;
     }
@@ -178,6 +206,9 @@ impl AckFrame {
     let sack_cnt = self.sack_li.len().min(SACK_MAX);
     let nack_cnt = usize::from(self.nack_cnt.min(NACK_MAX as u8));
     let mut len = 1 + 4 + varint_len(u64::from(self.ack_delay_us));
+    if self.has_ecn() {
+      len += varint_len(self.ect0_cnt) + varint_len(self.ect1_cnt) + varint_len(self.ce_cnt);
+    }
     if self.wnd_bytes != 0 {
       len += varint_len(self.wnd_bytes.min(VARINT_MAX));
     }
@@ -206,6 +237,9 @@ impl AckFrame {
   /// Returns false only when even a zero-SACK ACK cannot fit.
   pub fn trim_sack_to_fit(&mut self, budget: usize) -> bool {
     let mut len = 1 + 4 + varint_len(u64::from(self.ack_delay_us));
+    if self.has_ecn() {
+      len += varint_len(self.ect0_cnt) + varint_len(self.ect1_cnt) + varint_len(self.ce_cnt);
+    }
     if self.wnd_bytes != 0 {
       len += varint_len(self.wnd_bytes.min(VARINT_MAX));
     }
@@ -249,6 +283,11 @@ impl AckFrame {
     let una = r.u32_be()?;
     let ack_delay_us = u32::try_from(decode_varint(r)?).map_err(|_| Error::Frame)?;
     self.reset(una, ack_delay_us);
+    if (flags & ACK_FLAG_ECN) != 0 {
+      self.ect0_cnt = decode_varint(r)?;
+      self.ect1_cnt = decode_varint(r)?;
+      self.ce_cnt = decode_varint(r)?;
+    }
     if (flags & ACK_FLAG_WND) != 0 {
       self.wnd_bytes = decode_varint(r)?;
     }

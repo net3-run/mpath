@@ -422,6 +422,12 @@ pub struct PathRecv {
   pub recv_pkt: u64,
   /// Total accepted data payload bytes received on this path.
   pub rx_byte: u64,
+  /// Datagrams received with ECT(0) on this path.
+  pub ect0_cnt: u64,
+  /// Datagrams received with ECT(1) on this path.
+  pub ect1_cnt: u64,
+  /// Datagrams received with CE on this path.
+  pub ce_cnt: u64,
   /// Counter used to keep periodic RTT-measuring clean ACKs on slow active paths.
   pub clean_ack_cnt: u32,
   /// Hole epoch at the time of that last SNACK.
@@ -449,6 +455,9 @@ impl Default for PathRecv {
       last_recv_ns: UNSET_NS,
       recv_pkt: 0,
       rx_byte: 0,
+      ect0_cnt: 0,
+      ect1_cnt: 0,
+      ce_cnt: 0,
       clean_ack_cnt: 0,
       snack_hole_epoch: 0,
       snack_una: None,
@@ -475,6 +484,8 @@ pub struct LinkPath {
   pub flight: FlightRing,
   /// Cumulative acked bytes; feeds `AckSample.delivered`.
   pub delivered: u64,
+  /// Highest CE counter observed in peer ACK_ECN feedback.
+  pub peer_ce_cnt: u64,
   pub ack_stamp_byte: u64,
   pub ack_stamp_ns: u64,
   pub rcv: PathRecv,
@@ -573,6 +584,7 @@ impl LinkPath {
       ctl_at_ns: stamp,
       flight: FlightRing::new(),
       delivered: 0,
+      peer_ce_cnt: 0,
       ack_stamp_byte: 0,
       ack_stamp_ns: UNSET_NS,
       rcv: PathRecv::default(),

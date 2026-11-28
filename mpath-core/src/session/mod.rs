@@ -696,14 +696,18 @@ impl MpSession {
   }
 
   pub fn on_ecn_ce(&mut self, path_id: usize, now: Instant) {
+    let _ = now;
     let Some(path) = self.path_li.get_mut(path_id) else {
       return;
     };
-    if path.reliable || !path.state.is_live() {
+    if !path.state.is_live() {
       return;
     }
-    path.lane[0].on_ecn_ce(now);
-    path.lane[1].on_ecn_ce(now);
+    // Receive-side CE evidence is fed back in ACK_ECN; never throttle the
+    // local reverse-direction window for congestion seen on the other half
+    // of the connection.
+    path.rcv.ce_cnt = path.rcv.ce_cnt.saturating_add(1);
+    path.rcv.ack_due = true;
   }
 
   #[must_use]
@@ -810,11 +814,33 @@ impl MpSession {
   }
 
   pub fn on_datagram(&mut self, path_id: usize, data: &[u8], now: Instant) -> Result<usize> {
-    rx::on_datagram(self, path_id, data, None, now)
+    rx::on_datagram(self, path_id, data, None, 0, now)
   }
 
   pub fn on_datagram_bytes(&mut self, path_id: usize, data: Bytes, now: Instant) -> Result<usize> {
-    rx::on_datagram(self, path_id, &data, Some(&data), now)
+    rx::on_datagram(self, path_id, &data, Some(&data), 0, now)
+  }
+
+  /// Datagram ingress carrying the received IP ECN codepoint (`0..=3`).
+  pub fn on_datagram_ecn(
+    &mut self,
+    path_id: usize,
+    data: &[u8],
+    ecn: u8,
+    now: Instant,
+  ) -> Result<usize> {
+    rx::on_datagram(self, path_id, data, None, ecn, now)
+  }
+
+  /// Owned-buffer datagram ingress carrying the received IP ECN codepoint.
+  pub fn on_datagram_bytes_ecn(
+    &mut self,
+    path_id: usize,
+    data: Bytes,
+    ecn: u8,
+    now: Instant,
+  ) -> Result<usize> {
+    rx::on_datagram(self, path_id, &data, Some(&data), ecn, now)
   }
 
   pub fn poll_transmit_into(&mut self, now: Instant, sink: &mut impl TxSink) -> usize {

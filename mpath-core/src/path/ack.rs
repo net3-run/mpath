@@ -505,4 +505,21 @@ impl LinkPath {
     self.sensor.on_rtt(rtt, meta.now_ns);
     self.feed_lane(meta, rtt);
   }
+
+  /// Applies peer ACK_ECN counters to this path's sender-side congestion
+  /// control. Only the CE delta drives window reduction, so retransmitted or
+  /// duplicated ACKs never double-count a mark.
+  pub fn apply_ecn_feedback(&mut self, ce: u64, now: Instant) {
+    if ce == 0 {
+      return;
+    }
+    let delta_ce = ce.saturating_sub(self.peer_ce_cnt);
+    self.peer_ce_cnt = ce;
+    if delta_ce == 0 || self.reliable {
+      return;
+    }
+    for lane in &mut self.lane {
+      lane.on_ecn_ce_cnt(now, delta_ce);
+    }
+  }
 }

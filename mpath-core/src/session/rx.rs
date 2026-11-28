@@ -2,6 +2,7 @@ use std::{mem, time::Instant};
 
 use bytes::Bytes;
 use mpath_codec::Reader;
+use mpath_link::{ECN_CE, ECN_ECT0, ECN_ECT1};
 
 use super::rx_seq::{on_ack, on_skip_seq, record_seq};
 use crate::{
@@ -28,6 +29,7 @@ pub(crate) fn on_datagram(
   path_id: usize,
   data: &[u8],
   raw_bytes: Option<&Bytes>,
+  ecn: u8,
   now: Instant,
 ) -> Result<usize> {
   if path_id >= session.path_li.len() || data.len() < HEADER_LEN {
@@ -65,6 +67,15 @@ pub(crate) fn on_datagram(
     path.rx_unverified = path.rx_unverified.saturating_add(data.len() as u64);
     if validated_hit {
       path.validated = true;
+    }
+    match ecn {
+      ECN_ECT0 => path.rcv.ect0_cnt = path.rcv.ect0_cnt.saturating_add(1),
+      ECN_ECT1 => path.rcv.ect1_cnt = path.rcv.ect1_cnt.saturating_add(1),
+      ECN_CE => {
+        path.rcv.ce_cnt = path.rcv.ce_cnt.saturating_add(1);
+        path.rcv.ack_due = true;
+      }
+      _ => {}
     }
   }
 
@@ -457,7 +468,7 @@ fn dispatch(
       }
     }
     Frame::HelloAck(hello_ack) => {
-      if session.handle_hello_ack(path_id, hello_ack, pkt_seq, now)? {
+      if session.handle_hello_ack(path_id, *hello_ack, pkt_seq, now)? {
         session.drop_handshake_flight();
       }
     }

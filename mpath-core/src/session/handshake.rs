@@ -443,5 +443,5 @@ fn wrap_hello(frame: &Hello) -> Frame {
 }
 
 fn wrap_hello_ack(frame: &HelloAck) -> Frame {
-  Frame::HelloAck(frame.clone())
+  Frame::HelloAck(Box::new(frame.clone()))
 }

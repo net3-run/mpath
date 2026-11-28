@@ -62,7 +62,7 @@ fn plan_peer_port_expansion_keeps_all_arbitrary_ports_at_exact_path_max() -> Voi
   let wire_len = {
     let mut enc = Writer::new(&mut wire);
     Header::new(PacketKind::HelloAck, srv.conv(), 0).encode(&mut enc)?;
-    Frame::HelloAck(ack).encode(&mut enc)?;
+    Frame::HelloAck(Box::new(ack)).encode(&mut enc)?;
     enc.position()
   };
   cli.on_datagram(0, &wire[..wire_len], now)?;

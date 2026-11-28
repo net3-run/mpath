@@ -1,3 +1,5 @@
+use std::mem::size_of;
+
 use bytes::Bytes;
 use mpath_codec::{Decode, Encode, Reader, Writer};
 use mpath_link::LinkAddr;
@@ -19,12 +21,17 @@ pub const FRAME_TAG_MAX: u8 = 13;
 /// High bit of `Frame::Ping(ts)` distinguishing a Ping echo (Pong) from a fresh probe.
 pub const PING_ECHO_BIT: u32 = 1u32 << 31;
 
+// `DataFrame` (56 B) is the widest inline variant on the hot path, so the
+// enum floor is one 64 B cache line. Boxing the 104 B parity frame and the
+// 72 B handshake ACK keeps FEC and control headers off every value copy.
+const _: () = assert!(size_of::<Frame>() <= 64);
+
 /// One protocol frame. Frames combine freely inside a single datagram:
 /// control and data piggyback to cut per-packet overhead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
   Hello(Hello),
-  HelloAck(HelloAck),
+  HelloAck(Box<HelloAck>),
   Data(DataFrame),
   Ack(Box<AckFrame>),
   PathProbe(PathProbe),
@@ -43,7 +50,7 @@ pub enum Frame {
   /// Unreliable low-latency application datagram (acked for RTT/loss, never retransmitted).
   Datagram(Bytes),
   /// Systematic RS GF(256) parity packet for 0-RTT erasure recovery.
-  FecParity(FecParityFrame),
+  FecParity(Box<FecParityFrame>),
 }
 
 impl Frame {
@@ -135,7 +142,7 @@ impl Frame {
   fn decode_tagged(tag: u8, r: &mut Reader<'_>) -> Result<Self> {
     Ok(match tag {
       1 => Self::Hello(Hello::decode(r)?),
-      2 => Self::HelloAck(HelloAck::decode(r)?),
+      2 => Self::HelloAck(Box::new(HelloAck::decode(r)?)),
       3 => Self::Data(DataFrame::decode(r)?),
       4 => Self::Ack(Box::new(AckFrame::decode(r)?)),
       5 => Self::PathProbe(PathProbe::decode(r)?),
@@ -152,7 +159,7 @@ impl Frame {
         let len = usize::from(r.u16_be()?);
         Self::Datagram(Bytes::copy_from_slice(r.take(len)?))
       }
-      13 => Self::FecParity(FecParityFrame::decode(r)?),
+      13 => Self::FecParity(Box::new(FecParityFrame::decode(r)?)),
       _ => return Err(Error::Frame),
     })
   }
