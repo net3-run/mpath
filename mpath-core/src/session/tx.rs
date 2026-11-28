@@ -134,6 +134,7 @@ pub(crate) fn poll_transmit<S: TxSink>(
     session.retransmit_hello(now, &mut txo);
   }
   flush_pending_ctl(session, &mut txo, now);
+  session.retry_skip(now_ns);
   flush_pending_skip(session, &mut txo, now, now_ns);
   flush_ack_li(session, &mut txo, now, now_ns);
   flush_probe(session, &mut txo, now, now_ns);

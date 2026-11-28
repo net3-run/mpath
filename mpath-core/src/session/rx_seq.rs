@@ -76,6 +76,9 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
   };
   let same_path = rx_path_id == acked_path_id;
   let now_ns = session.rel_ns(now).min(UNSET_NS - 1);
+  if let Some(slot) = session.path_li.get(acked_path_id).map(|p| p.slot) {
+    session.confirm_skip(slot, ack.una);
+  }
   let ack_delay = Duration::from_micros(u64::from(ack.ack_delay_us));
   let range_li: &[SackRange] = &ack.sack_li;
   let rtx_avail = RTX_CAP.saturating_sub(session.rtx_li.len());

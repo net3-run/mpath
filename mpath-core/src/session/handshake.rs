@@ -353,6 +353,11 @@ impl MpSession {
           false,
         );
       }
+      // The packet is lossy: remember each retirement until the peer's `una`
+      // proves it arrived, then retry it like any other reliable control.
+      for &skip in skip_li {
+        self.note_skip_sent(skip);
+      }
     }
     true
   }

@@ -18,5 +18,6 @@ pub use relay::{
   CHANNEL_HDR_LEN, ChannelDataHdr, PushOutcome, RelayError, RelayLink, RelayQueue, RelayResult,
 };
 pub use world::{
-  SimControlPair, SimLink, SimPage, SimPunchHost, SimWorld, drive_sessions, run_pair,
+  SimControlPair, SimFlow, SimLink, SimPacketTrace, SimPage, SimPunchHost, SimWorld, drive_flow_li,
+  drive_sessions, run_pair,
 };

@@ -1554,6 +1554,7 @@ dependencies = [
  "fastrand",
  "ihash",
  "log_init",
+ "mpath-cc",
  "mpath-codec",
  "mpath-core",
  "mpath-ctl",

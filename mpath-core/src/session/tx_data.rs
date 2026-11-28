@@ -382,7 +382,6 @@ pub(crate) fn flush_rtx<S: TxSink>(
     let lane = p.lane_of(job.class);
     let d = lane.decision(now);
     let headroom = d.cwnd.saturating_sub(d.inflight);
-    let pacing_ready = lane.pacing_wait_for(need_u64, now).is_zero();
     let within_window = headroom >= need_u64;
     if is_ctl {
       if !within_window && ctl_escape >= RTX_CTL_ESCAPE_MAX {
@@ -390,12 +389,14 @@ pub(crate) fn flush_rtx<S: TxSink>(
         return;
       }
     } else if within_window {
-      if !pacing_ready || budget.avail(session, path_id, job.class, now) < need_u64 {
+      let floor = u64::try_from(session.path_payload_budget(path_id))
+        .unwrap_or(0)
+        .max(1);
+      if budget.avail(session, path_id, job.class, now) < need_u64.min(floor) {
         session.rtx_li.push_front(job);
         return;
       }
-    } else if !pacing_ready
-      || data_escape >= RTX_DATA_ESCAPE_MAX
+    } else if data_escape >= RTX_DATA_ESCAPE_MAX
       || (d.inflight >= d.cwnd.saturating_add(MSS_BYTE) && d.inflight > 0)
     {
       session.rtx_li.push_front(job);
@@ -403,7 +404,11 @@ pub(crate) fn flush_rtx<S: TxSink>(
     }
     let conv = session.conv();
     let home_slot = session.path_li.get(job.home).map_or(0, |p| p.slot);
-    let reuse_seq = !job.fresh_seq && path_id == job.home;
+    // Reuse the home wire seq only for the first repair attempt. If that copy
+    // is lost too, retire the hole with a `SkipSeq` and take a fresh seq: the
+    // reused entry leaves the flat ring and its loss detection then depends on
+    // an inflated queue-inclusive RTT guard, which can strand a hole for good.
+    let reuse_seq = !job.fresh_seq && job.try_cnt <= 1 && path_id == job.home;
     let (seq, slot, path_mtu) = {
       let path = &session.path_li[path_id];
       if reuse_seq {
@@ -440,6 +445,18 @@ pub(crate) fn flush_rtx<S: TxSink>(
     if !emitted {
       session.rtx_li.push_front(job);
       return;
+    }
+    if let SentBody::Data {
+      has_skip: true,
+      skip_slot,
+      skip_seq,
+      ..
+    } = &retained_body
+    {
+      session.note_skip_sent(SkipSeq {
+        slot: *skip_slot,
+        seq: *skip_seq,
+      });
     }
     if !within_window {
       if is_ctl {
