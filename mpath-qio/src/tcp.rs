@@ -211,7 +211,7 @@ where
       .unwrap_or_else(|| Box::new([0u8; 2]));
     *hdr = frame_len.to_be_bytes();
     let mut wr = &self.wr;
-    let (res, pair) = wr.write_vec_all(IoPair(hdr, buf)).await;
+    let (res, _, pair) = wr.write_vec_all(IoPair(hdr, buf)).await;
     let (hdr, buf) = pair.into_inner();
     *self.hdr_tx.borrow_mut() = Some(hdr);
     match res {
