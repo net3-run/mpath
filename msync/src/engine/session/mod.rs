@@ -152,13 +152,9 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
       .get_entry(rel)
       .is_some_and(|cached| cached.size as usize > SMALL_FILE_MAX);
     if has_local_baseline {
-      self.pending_sig_map.insert(
-        file_id,
-        PendingSig {
-          remote: entry.clone(),
-          stream_class: class,
-        },
-      );
+      self
+        .pending_sig_map
+        .insert(file_id, PendingSig::new(entry.clone(), class));
       self
         .ctx
         .send_frame(

@@ -179,12 +179,34 @@ pub(crate) enum StalledRetry {
     file_id: u32,
     expected_root: PayloadDigest,
   },
+  /// Re-send a `GetSig` whose `ChunkSig` never arrived.
+  ResendSig {
+    file_id: u32,
+    expected_root: PayloadDigest,
+  },
+  /// A pending signature exchange exhausted its retries; abort the session.
+  SigExpired { file_id: u32 },
 }
 
 /// Pending 2-phase `GetSig -> ChunkSig` signature exchange on the receiver side.
 pub(crate) struct PendingSig {
   pub remote: CatalogEntry,
   pub stream_class: StreamClass,
+  /// When the most recent `GetSig` was sent (initial or retry).
+  pub sent_at: Instant,
+  /// Retry attempts already booked for this exchange.
+  pub retry_cnt: u8,
+}
+
+impl PendingSig {
+  pub fn new(remote: CatalogEntry, stream_class: StreamClass) -> Self {
+    Self {
+      remote,
+      stream_class,
+      sent_at: Instant::now(),
+      retry_cnt: 0,
+    }
+  }
 }
 
 /// Inbound `ChunkSig` wire parameters passed to [`TransferCtx::complete_pending_sig`].

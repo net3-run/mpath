@@ -160,13 +160,7 @@ pub(crate) async fn pump_queued_large_pushes(
     let req_id = ctx.alloc_req_id();
     let expected_root = remote.lengthy.entry.payload_digest;
     if has_local_baseline {
-      pending_sig_map.insert(
-        file_id,
-        PendingSig {
-          remote,
-          stream_class: StreamClass::Highspeed,
-        },
-      );
+      pending_sig_map.insert(file_id, PendingSig::new(remote, StreamClass::Highspeed));
       ctx
         .send_frame(
           handle,

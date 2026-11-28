@@ -90,7 +90,14 @@ impl ProgressHandle {
         } else {
           (wire_bytes, wire_delta)
         };
-        let active_delta = wire_delta.max(logical_delta);
+        // Control retries (GetSig/ChunkNeed) move wire bytes without moving
+        // payload, so only logical progress proves the transfer is alive once
+        // a byte plan exists. Otherwise retry traffic would mask a stall.
+        let active_delta = if use_logical {
+          logical_delta
+        } else {
+          wire_delta
+        };
 
         let inst_bps = disp_delta as f64 / dt_secs;
         if active_delta > 0 {

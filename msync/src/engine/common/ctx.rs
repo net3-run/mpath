@@ -21,7 +21,7 @@ use crate::{
   catalog::{CatalogEntry, SyncCatalog},
   chunk::{ChunkCache, DeltaPlan, FileChunkIndex, rc_chunk_li},
   engine::common::{
-    ActiveFileDownload, DownloadChunks, EarlyDataFrame, MAX_EAGER_RETRY_CNT, PartGuard,
+    ActiveFileDownload, DownloadChunks, EarlyDataFrame, MAX_EAGER_RETRY_CNT, PartGuard, PendingSig,
     RETRY_BASE_WAIT, StalledRetry, TransferCounter, UploadPacer, load_local_state, now_ns,
     random_nonce, save_local_state,
   },
@@ -701,11 +701,19 @@ impl TransferCtx {
     })
   }
 
-  /// Collects stalled active downloads and books one retry attempt for each.
+  /// Collects stalled active downloads and pending signature exchanges and
+  /// books one retry attempt for each.
   ///
   /// A download is stalled only when its own decompression queue is empty, so
-  /// a slow chunk of another file cannot mask or delay its retry.
-  pub(crate) fn stalled_retry_li(&mut self, srtt: Duration) -> Vec<StalledRetry> {
+  /// a slow chunk of another file cannot mask or delay its retry. A pending
+  /// `GetSig` whose `ChunkSig` was lost is re-sent with the same backoff; after
+  /// `MAX_EAGER_RETRY_CNT` attempts it surfaces `SigExpired` so the caller
+  /// aborts instead of waiting for the session watchdog.
+  pub(crate) fn stalled_retry_li(
+    &mut self,
+    srtt: Duration,
+    pending_sig_map: &mut HashMap<u32, PendingSig>,
+  ) -> Vec<StalledRetry> {
     let base = srtt.saturating_mul(4).max(RETRY_BASE_WAIT);
     let mut retry_li = Vec::new();
     let now = Instant::now();
@@ -745,9 +753,9 @@ impl TransferCtx {
       active.retry_cnt = active.retry_cnt.saturating_add(1);
       retry_li.push(action);
     }
+    retry_li.extend(stalled_sig_retry_li(pending_sig_map, base, now));
     retry_li
   }
-
   /// Compresses and sends a list of [`SyncEntryMeta`] as `ManifestBatch` frames
   /// partitioned by a 2 MiB raw-byte budget.
   pub async fn send_manifest_batch_li(
@@ -841,5 +849,92 @@ impl TransferCtx {
         .await?;
     }
     Ok(())
+  }
+}
+
+/// Re-sends or expires pending `GetSig` exchanges that never produced a
+/// `ChunkSig`, using the same exponential backoff as active downloads.
+fn stalled_sig_retry_li(
+  pending_sig_map: &mut HashMap<u32, PendingSig>,
+  base: Duration,
+  now: Instant,
+) -> Vec<StalledRetry> {
+  let mut retry_li = Vec::new();
+  for (&file_id, pending) in pending_sig_map.iter_mut() {
+    let wait = base.saturating_mul(1u32 << pending.retry_cnt.min(3));
+    if pending.sent_at.elapsed() < wait {
+      continue;
+    }
+    if pending.retry_cnt >= MAX_EAGER_RETRY_CNT {
+      retry_li.push(StalledRetry::SigExpired { file_id });
+      continue;
+    }
+    pending.sent_at = now;
+    pending.retry_cnt = pending.retry_cnt.saturating_add(1);
+    retry_li.push(StalledRetry::ResendSig {
+      file_id,
+      expected_root: pending.remote.lengthy.entry.payload_digest,
+    });
+  }
+  retry_li
+}
+
+#[cfg(test)]
+mod tests {
+  use std::time::Duration;
+
+  use mpath_core::StreamClass;
+
+  use super::*;
+  use crate::chunk::empty_chunk_li;
+
+  fn pending_sig(sent_at: Instant, retry_cnt: u8) -> PendingSig {
+    let entry = Entry::new(
+      SubspaceId::MIN,
+      WillowPath::parse("a.bin").expect("valid path"),
+      Timestamp::new(0),
+      10,
+      PayloadDigest::ZERO,
+    );
+    let mut pending = PendingSig::new(
+      CatalogEntry::live(entry, 10, empty_chunk_li()),
+      StreamClass::Highspeed,
+    );
+    pending.sent_at = sent_at;
+    pending.retry_cnt = retry_cnt;
+    pending
+  }
+
+  #[test]
+  fn stalled_get_sig_is_resent_with_backoff() {
+    let now = Instant::now();
+    let base = Duration::from_millis(100);
+    let mut map = HashMap::new();
+    map.insert(7, pending_sig(now - Duration::from_secs(5), 0));
+
+    let retry_li = stalled_sig_retry_li(&mut map, base, now);
+    assert!(matches!(
+      retry_li.as_slice(),
+      [StalledRetry::ResendSig { file_id: 7, .. }]
+    ));
+    assert_eq!(map[&7].retry_cnt, 1);
+    assert_eq!(map[&7].sent_at, now);
+    // A fresh send timestamp suppresses the next scan.
+    assert!(stalled_sig_retry_li(&mut map, base, now).is_empty());
+  }
+
+  #[test]
+  fn exhausted_get_sig_expires() {
+    let now = Instant::now();
+    let mut map = HashMap::new();
+    map.insert(
+      9,
+      pending_sig(now - Duration::from_secs(5), MAX_EAGER_RETRY_CNT),
+    );
+    let retry_li = stalled_sig_retry_li(&mut map, Duration::from_millis(100), now);
+    assert!(matches!(
+      retry_li.as_slice(),
+      [StalledRetry::SigExpired { file_id: 9 }]
+    ));
   }
 }

@@ -165,10 +165,7 @@ async fn pump_large_pulls(
       // signature, regardless of RTT.
       pull_state.pending_sig_map.insert(
         file_id,
-        PendingSig {
-          remote: staged_remote,
-          stream_class: StreamClass::Highspeed,
-        },
+        PendingSig::new(staged_remote, StreamClass::Highspeed),
       );
       ctx
         .send_frame(
@@ -217,7 +214,7 @@ async fn retry_stalled_pulls(
   conn: &QioMpConn<impl AsyncLink<SlabPage> + 'static>,
   pull_state: &mut ClientPullState,
 ) -> Result<()> {
-  for action in ctx.stalled_retry_li(conn.srtt()) {
+  for action in ctx.stalled_retry_li(conn.srtt(), &mut pull_state.pending_sig_map) {
     match action {
       StalledRetry::ChunkNeed {
         file_id,
@@ -254,13 +251,9 @@ async fn retry_stalled_pulls(
           active.chunk_avg_len,
           empty_chunk_li(),
         );
-        pull_state.pending_sig_map.insert(
-          file_id,
-          PendingSig {
-            remote,
-            stream_class: StreamClass::Highspeed,
-          },
-        );
+        pull_state
+          .pending_sig_map
+          .insert(file_id, PendingSig::new(remote, StreamClass::Highspeed));
         let req_id = pull_state.alloc_need_id();
         ctx
           .send_frame(
@@ -273,6 +266,27 @@ async fn retry_stalled_pulls(
             },
           )
           .await?;
+      }
+      StalledRetry::ResendSig {
+        file_id,
+        expected_root,
+      } => {
+        let req_id = pull_state.alloc_need_id();
+        ctx
+          .send_frame(
+            handle,
+            ctrl_tx,
+            &SyncFrame::GetSig {
+              req_id,
+              file_id,
+              expected_root,
+            },
+          )
+          .await?;
+      }
+      StalledRetry::SigExpired { file_id } => {
+        pull_state.pending_sig_map.remove(&file_id);
+        return Err(Error::Timeout);
       }
     }
   }
@@ -831,15 +845,12 @@ pub(crate) async fn execute_sync<L: AsyncLink<SlabPage> + 'static>(
             continue;
           }
           eager_sent_map.remove(&file_id);
-          let mut index_li = selection.to_index_li();
-          if index_li.is_empty() {
-            index_li = all_chunk_index_li(entry);
-          }
-          if !index_li.is_empty() {
-            tx_sched.enqueue_on_stream(streams.high_tx, req_id, file_id, entry.clone(), index_li);
-            min_backlog = u64::MAX;
-            last_progress = Instant::now();
-          }
+          let Some(index_li) = selection_index_li(entry, &selection) else {
+            continue;
+          };
+          tx_sched.enqueue_on_stream(streams.high_tx, req_id, file_id, entry.clone(), index_li);
+          min_backlog = u64::MAX;
+          last_progress = Instant::now();
         }
         SyncFrame::Done { .. } => {
           done_ack = true;
@@ -889,6 +900,20 @@ fn all_chunk_index_li(entry: &CatalogEntry) -> Vec<u32> {
   (0..cnt).collect()
 }
 
+/// Expands a peer `ChunkNeed` selection.
+///
+/// `FullFile` maps to every chunk, while an explicitly empty `IndexList` or a
+/// zero bitmask returns `None`: an empty selection must never degrade into a
+/// whole-file retransmit. The server applies the same rule in `handle_pack_need`.
+fn selection_index_li(entry: &CatalogEntry, selection: &ChunkSelection) -> Option<Vec<u32>> {
+  if selection.is_full_file() {
+    let index_li = all_chunk_index_li(entry);
+    return (!index_li.is_empty()).then_some(index_li);
+  }
+  let index_li = selection.to_index_li();
+  (!index_li.is_empty()).then_some(index_li)
+}
+
 pub(crate) fn map_remote_error(code: u16, message: String) -> Error {
   if code == 403 && message.contains("seeding") {
     Error::SeedDenied
@@ -900,5 +925,65 @@ pub(crate) fn map_remote_error(code: u16, message: String) -> Error {
     Error::PackNeedStale(message)
   } else {
     Error::Protocol
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use bytes::Bytes;
+
+  use super::selection_index_li;
+  use crate::{
+    catalog::CatalogEntry,
+    chunk::ChunkMeta,
+    model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
+    proto::ChunkSelection,
+  };
+
+  fn entry(chunk_cnt: usize) -> CatalogEntry {
+    let len = (chunk_cnt * 10) as u64;
+    let chunk_li: Vec<ChunkMeta> = (0..chunk_cnt)
+      .map(|_| ChunkMeta {
+        len: 10,
+        digest: [0u8; 16],
+      })
+      .collect();
+    CatalogEntry::live(
+      Entry::new(
+        SubspaceId::MIN,
+        WillowPath::parse("a.bin").expect("valid path"),
+        Timestamp::new(0),
+        len,
+        PayloadDigest::ZERO,
+      ),
+      len,
+      chunk_li,
+    )
+  }
+
+  #[test]
+  fn empty_index_list_requests_nothing() {
+    let entry = entry(3);
+    assert!(selection_index_li(&entry, &ChunkSelection::IndexList(Vec::new())).is_none());
+  }
+
+  #[test]
+  fn zero_bitmask_requests_nothing() {
+    let entry = entry(3);
+    let selection = ChunkSelection::Bitmask {
+      total_chunk_cnt: 3,
+      mask: Bytes::from_static(&[0]),
+    };
+    assert!(selection_index_li(&entry, &selection).is_none());
+  }
+
+  #[test]
+  fn full_file_requests_every_chunk() {
+    let e = entry(3);
+    assert_eq!(
+      selection_index_li(&e, &ChunkSelection::FullFile),
+      Some(vec![0, 1, 2])
+    );
+    assert!(selection_index_li(&entry(0), &ChunkSelection::FullFile).is_none());
   }
 }
