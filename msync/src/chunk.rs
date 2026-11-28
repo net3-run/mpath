@@ -403,7 +403,8 @@ fn hash_file_blake3_path(path: &FsPath, expected_len: u64) -> Result<PayloadDige
     return Err(Error::UnexpectedEof);
   }
   let mut file = File::open(path)?.take(len);
-  let mut buf = vec![0u8; 256 * 1024];
+  let buf_len = usize::try_from(len.min(256 * 1024)).unwrap_or(256 * 1024);
+  let mut buf = vec![0u8; buf_len.max(1)];
   let mut hasher = Hasher::new();
   loop {
     let n = file.read(&mut buf)?;
