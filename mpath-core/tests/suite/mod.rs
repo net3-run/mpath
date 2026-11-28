@@ -1,5 +1,6 @@
 mod datagram;
 mod ecn;
+mod fec_parity;
 mod pmtud;
 mod reliable;
 mod sched;

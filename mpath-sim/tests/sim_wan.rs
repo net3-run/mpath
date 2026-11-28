@@ -257,11 +257,11 @@ fn codel_ecn_crosses_sim_delivery_metadata() -> Void {
   let stat = world.node_stat(n_a);
   assert!(!ecn_li.is_empty());
   assert!(
-    ecn_li.iter().any(|&ecn| ecn == ECN_ECT0),
+    ecn_li.contains(&ECN_ECT0),
     "no packet kept its ECT(0) codepoint"
   );
   assert!(
-    ecn_li.iter().any(|&ecn| ecn == ECN_CE),
+    ecn_li.contains(&ECN_CE),
     "CoDel CE never reached the receiver metadata"
   );
   assert_eq!(

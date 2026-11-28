@@ -179,6 +179,20 @@ impl CoreState {
   /// Advances EDT for a send stamped at `now` and accounts `byte` in flight.
   #[inline]
   pub fn on_sent_at(&mut self, byte: u64, now: Instant) {
+    self.advance_edt(byte, now);
+    self.inflight = self.inflight.saturating_add(byte);
+  }
+
+  /// Accounts non-ack-eliciting overhead (FEC parity, probes) against pacing
+  /// debt without adding it to `inflight`: those bytes never enter the flight
+  /// table, so counting them as in-flight would permanently shrink the window.
+  #[inline]
+  pub fn on_overhead_at(&mut self, byte: u64, now: Instant) {
+    self.advance_edt(byte, now);
+  }
+
+  #[inline]
+  fn advance_edt(&mut self, byte: u64, now: Instant) {
     if self.pacing_rate > 0 {
       let cap = self.bucket_cap();
       let now_ns = self.rel_ns_i64(now);
@@ -193,7 +207,6 @@ impl CoreState {
       let ceiling = now_ns.saturating_add(burst_ns.saturating_mul(2));
       self.next_send_ns = next.min(ceiling);
     }
-    self.inflight = self.inflight.saturating_add(byte);
   }
 
   /// Advances EDT without a timestamp; excess idle credit decays lazily at the next read.

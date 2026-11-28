@@ -249,6 +249,12 @@ impl Congestion {
     self.core.on_sent_at(byte, now);
   }
 
+  /// Advances pacing debt for overhead that never enters the flight table.
+  #[inline]
+  pub fn on_overhead_at(&mut self, byte: u64, now: Instant) {
+    self.core.on_overhead_at(byte, now);
+  }
+
   #[must_use]
   #[inline]
   pub fn decision(&self, now: Instant) -> SendDecision {

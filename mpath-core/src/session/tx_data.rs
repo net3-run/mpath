@@ -808,16 +808,25 @@ fn send_lane<S: TxSink>(
       if txo.blocked() {
         break;
       }
-      // Parity is not ack-eliciting and never enters the flight table. Using
-      // seq 0 keeps it out of the receiver's cumulative `una`; allocating a
-      // wire seq here would leave a permanent hole for every parity packet.
-      let p_hdr = Header::new(PacketKind::FecParity, conv, 0).with_slot(slot);
       let p_cap = HEADER_LEN + 1 + parity.encoded_len();
-      let _ = session.emit_encoded(path_id, p_cap, false, now, txo, |w| {
+      // Parity shares the data lane's burst budget and pacing debt so it can
+      // never exceed the policed rate, but it stays out of the flight table:
+      // it is not ack-eliciting and must not shrink the congestion window.
+      // Parity never consumes a reliable wire seq: seq 0 keeps it out of the
+      // receiver's cumulative `una`, so it cannot leak a permanent SACK hole.
+      let p_hdr = Header::new(PacketKind::FecParity, conv, 0).with_slot(slot);
+      let emitted = session.emit_encoded(path_id, p_cap, false, now, txo, |w| {
         p_hdr.encode(w)?;
         w.u8(PacketKind::FecParity.to_u8())?;
         parity.encode(w)
       });
+      if let Some((len, _)) = emitted {
+        let spent = u64::try_from(len).unwrap_or(u64::MAX);
+        budget.spend(path_id, class, spent);
+        session.path_li[path_id]
+          .lane_of_mut(class)
+          .on_overhead_at(spent, now);
+      }
     }
   }
   session.try_reclaim_stream(stream_id);
