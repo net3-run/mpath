@@ -176,7 +176,7 @@ struct UdpRx<'a> {
 struct MuxEntry {
   key: ObfsKey,
   rx_replay: ReplayTable,
-  attach_ctr_li: Vec<u64>,
+  attach_ctr_li: VecDeque<u64>,
   session: MpSession,
   tx_ctr: u64,
   bind_li: Vec<(MuxTarget, LinkAddr)>,
@@ -1295,7 +1295,7 @@ impl QioMpMux {
     let entry = MuxEntry {
       key,
       rx_replay: ReplayTable::new(),
-      attach_ctr_li: Vec::new(),
+      attach_ctr_li: VecDeque::new(),
       session,
       tx_ctr: 0,
       bind_li: Vec::new(),
@@ -1750,16 +1750,17 @@ async fn handle_mux_tcp_conn(inner: Rc<MuxInner>, link: TcpLink) {
     let ok = !seen
       && entry
         .key
-        .open_in_place_table(page.as_mut_slice(), true, &mut entry.rx_replay)
+        .open_in_place(page.as_mut_slice())
         .is_ok_and(|plain| {
           plain.len() == MUX_ATTACH_FRAME_LEN
             && plain[..4] == MUX_TCP_ATTACH_MAGIC
             && plain[4..12] == sid.to_le_bytes()
         });
     if ok {
-      if entry.attach_ctr_li.len() < MUX_ATTACH_CTR_MAX {
-        entry.attach_ctr_li.push(attach_ctr);
+      if entry.attach_ctr_li.len() == MUX_ATTACH_CTR_MAX {
+        entry.attach_ctr_li.pop_front();
       }
+      entry.attach_ctr_li.push_back(attach_ctr);
       let ctr = entry.tx_ctr;
       entry.tx_ctr = ctr.wrapping_add(1);
       Some((entry.key, ctr))
