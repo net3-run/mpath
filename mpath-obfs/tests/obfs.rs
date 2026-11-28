@@ -972,7 +972,10 @@ fn obfs_ihash_sibling_links_share_key_but_not_nonce() -> Result<()> {
   let (wire_a, wire_b) = {
     let mut q = net.queue_map.borrow_mut();
     let q = q.get_mut(&dst.port_hint).expect("queued wires");
-    (q.pop_front().expect("wire a").1, q.pop_front().expect("wire b").1)
+    (
+      q.pop_front().expect("wire a").1,
+      q.pop_front().expect("wire b").1,
+    )
   };
 
   // Sibling paths share the session key; starting both sequences at 0 would
