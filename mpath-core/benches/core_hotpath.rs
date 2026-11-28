@@ -41,6 +41,7 @@ fn bench_wire(c: &mut Criterion) {
   }
   ack.gap_bitmap = 0xAA55_0F0F_1122_3344;
   let mut ack_buf = [0u8; 128];
+  let mut decoded = AckFrame::new(0, 0);
   group.bench_function("ack_frame_encode_decode", |b| {
     b.iter(|| {
       let len = {
@@ -51,7 +52,10 @@ fn bench_wire(c: &mut Criterion) {
         writer.position()
       };
       let mut reader = Reader::new(&ack_buf[..len]);
-      black_box(AckFrame::decode(&mut reader).expect("ack frame must decode"));
+      decoded
+        .decode_into(&mut reader)
+        .expect("ack frame must decode");
+      black_box(&decoded);
     });
   });
 
