@@ -242,6 +242,9 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
       path.poll_blackhole(now_ns);
     }
   }
+  if let Some(path) = session.path_li.get_mut(acked_path_id) {
+    path.apply_ecn_feedback(ack.ce_cnt, now);
+  }
 }
 
 /// Builds the receiver ack/SNACK for `path_id` into an existing `AckFrame` scratch slot.
@@ -260,6 +263,9 @@ pub(crate) fn build_ack_into(
   };
   ack.reset(path.rcv.bm.una(), delay_us);
   ack.target_slot = path.rcv.peer_slot.unwrap_or(SLOT_SELF);
+  ack.ect0_cnt = path.rcv.ect0_cnt;
+  ack.ect1_cnt = path.rcv.ect1_cnt;
+  ack.ce_cnt = path.rcv.ce_cnt;
   path.rcv.bm.fill_ack(ack, REORDER_PKT, HOLE_MAX);
   ack.wnd_bytes = session.advertised_wnd();
 }

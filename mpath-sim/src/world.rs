@@ -20,7 +20,7 @@ use mpath_core::{MpSession, Role};
 use mpath_ctl::{ControlChannel, ControlMsg, PeerEndpoint, Result as CtlResult};
 use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta, OwnedBuf,
-  Result as LinkResult,
+  Result as LinkResult, RxMeta,
 };
 use mpath_nat::NatType;
 use mpath_punch::{Error as PunchError, PunchHost, PunchSignal, Result as PunchResult};
@@ -93,6 +93,7 @@ struct InflightPkt {
   src_ext_sa: SocketAddr,
   src_ext_link: LinkAddr,
   payload: Bytes,
+  ecn: u8,
 }
 
 impl Ord for InflightPkt {
@@ -115,7 +116,7 @@ struct SimSocket {
   local_port: u16,
   is_tcp: bool,
   closed: bool,
-  inbox: VecDeque<(LinkAddr, Bytes)>,
+  inbox: VecDeque<(LinkAddr, Bytes, u8)>,
   rx_waker: Option<Waker>,
   shaper: Option<ChannelShaper>,
 }
@@ -516,15 +517,20 @@ impl SimWorld {
       let node = &mut inner.node_li[src_node];
       if node.per_flow_policer {
         let base_profile = node.profile;
+        let mut ecn = if is_tcp {
+          mpath_link::ECN_NOT_ECT
+        } else {
+          mpath_link::ECN_ECT0
+        };
         let policer_ok = node
           .flow_shaper
           .entry((src_port, dst_sa))
           .or_insert_with(|| ChannelShaper::new(base_profile))
-          .meter_policer(now_us, byte_len, !is_tcp);
+          .meter_policer(now_us, byte_len, !is_tcp, &mut ecn);
         if policer_ok {
           node
             .shared_shaper
-            .schedule_transit(now_us, byte_len, !is_tcp, false, &mut inner.rng)
+            .schedule_transit(now_us, byte_len, !is_tcp, false, ecn, &mut inner.rng)
         } else {
           node.shared_shaper.stat.tx_pkt += 1;
           node.shared_shaper.stat.tx_byte = node
@@ -541,7 +547,7 @@ impl SimWorld {
       }
     };
 
-    let Some(deliver_us) = delivery else {
+    let Some((deliver_us, ecn)) = delivery else {
       return Ok(byte_len);
     };
 
@@ -578,6 +584,7 @@ impl SimWorld {
       src_ext_sa: ext_src,
       src_ext_link: ext_src_link,
       payload,
+      ecn,
     }));
     Ok(byte_len)
   }
@@ -585,6 +592,12 @@ impl SimWorld {
   /// Polls and delivers one ready datagram into `link`'s socket inbox without awaiting.
   #[must_use]
   pub fn try_recv(&self, link: &SimLink) -> Option<(LinkAddr, Bytes)> {
+    self.try_recv_meta(link).map(|(src, data, _)| (src, data))
+  }
+
+  /// Polls one ready datagram together with its received ECN codepoint.
+  #[must_use]
+  pub fn try_recv_meta(&self, link: &SimLink) -> Option<(LinkAddr, Bytes, u8)> {
     let mut inner = self.inner.borrow_mut();
     let item = inner.sock_li[link.sock_id].inbox.pop_front()?;
     let node_id = inner.sock_li[link.sock_id].node_id;
@@ -643,7 +656,9 @@ impl SimWorld {
           };
           let sock = &mut inner.sock_li[dst_sock];
           if !sock.closed {
-            sock.inbox.push_back((pkt.src_ext_link, pkt.payload));
+            sock
+              .inbox
+              .push_back((pkt.src_ext_link, pkt.payload, pkt.ecn));
             if let Some(w) = sock.rx_waker.take() {
               waker_li.push(w);
             }
@@ -688,7 +703,12 @@ impl AsyncLink<SimPage> for SimLink {
     (res, buf)
   }
 
-  async fn recv_from(&self, mut buf: SimPage) -> (LinkResult<(usize, LinkAddr)>, SimPage) {
+  async fn recv_from(&self, buf: SimPage) -> (LinkResult<(usize, LinkAddr)>, SimPage) {
+    let (res, buf) = self.recv_meta_from(buf).await;
+    (res.map(|meta| (meta.len, meta.src)), buf)
+  }
+
+  async fn recv_meta_from(&self, mut buf: SimPage) -> (LinkResult<RxMeta>, SimPage) {
     let got = poll_fn(|cx| {
       let mut inner = self.world.inner.borrow_mut();
       let (popped, closed, node_id) = {
@@ -708,11 +728,11 @@ impl AsyncLink<SimPage> for SimLink {
           (None, false, sock.node_id)
         }
       };
-      if let Some((src, data)) = popped {
+      if let Some((src, data, ecn)) = popped {
         let stat = &mut inner.node_li[node_id].shared_shaper.stat;
         stat.rx_pkt += 1;
         stat.rx_byte = stat.rx_byte.saturating_add(data.len() as u64);
-        return Poll::Ready(Ok((src, data)));
+        return Poll::Ready(Ok((src, data, ecn)));
       }
       if closed {
         return Poll::Ready(Err(LinkError::Closed));
@@ -722,10 +742,18 @@ impl AsyncLink<SimPage> for SimLink {
     .await;
 
     match got {
-      Ok((src, data)) => {
+      Ok((src, data, ecn)) => {
         let len = data.len();
         buf.copy_from(&data);
-        (Ok((len, src)), buf)
+        (
+          Ok(RxMeta {
+            len,
+            src,
+            gso_seg: 0,
+            ecn,
+          }),
+          buf,
+        )
       }
       Err(err) => (Err(err), buf),
     }
@@ -1142,16 +1170,16 @@ pub fn drive_sessions(
 ) {
   let now = world.now();
   for (link_idx, link) in cli_link_li.iter().enumerate() {
-    while let Some((src, data)) = world.try_recv(link) {
+    while let Some((src, data, ecn)) = world.try_recv_meta(link) {
       if let Some(path_id) = route_or_add_path(cli, link_idx, link.meta.caps, src, now) {
-        let _ = cli.on_datagram_bytes(path_id, data, now);
+        let _ = cli.on_datagram_bytes_ecn(path_id, data, ecn, now);
       }
     }
   }
   for (link_idx, link) in srv_link_li.iter().enumerate() {
-    while let Some((src, data)) = world.try_recv(link) {
+    while let Some((src, data, ecn)) = world.try_recv_meta(link) {
       if let Some(path_id) = route_or_add_path(srv, link_idx, link.meta.caps, src, now) {
-        let _ = srv.on_datagram_bytes(path_id, data, now);
+        let _ = srv.on_datagram_bytes_ecn(path_id, data, ecn, now);
       }
     }
   }

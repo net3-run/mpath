@@ -1,7 +1,7 @@
 use std::{net::Ipv4Addr, time::Duration};
 
 use aok::{OK, Void};
-use mpath_link::LinkKind;
+use mpath_link::{ECN_CE, ECN_ECT0, LinkKind};
 use mpath_nat::NatType;
 use mpath_sim::{LinkProfile, SimLink, SimWorld};
 
@@ -18,6 +18,14 @@ fn drain(world: &SimWorld, link: &SimLink) -> Vec<Vec<u8>> {
   let mut out = Vec::new();
   while let Some((_, data)) = world.try_recv(link) {
     out.push(data.to_vec());
+  }
+  out
+}
+
+fn drain_meta(world: &SimWorld, link: &SimLink) -> Vec<u8> {
+  let mut out = Vec::new();
+  while let Some((_, _, ecn)) = world.try_recv_meta(link) {
+    out.push(ecn);
   }
   out
 }
@@ -186,6 +194,80 @@ fn codel_bounds_sojourn_with_ecn_and_drop() -> Void {
   let (_, drop_codel, delivered_drop) = run_codel(false)?;
   assert!(drop_codel > 0, "CoDel drop mode never dropped");
   assert!(delivered_drop < delivered_ecn);
+  OK
+}
+
+/// CoDel's control law must speed up as the drop count grows: a sustained
+/// overload produces more than one fixed-interval drop inside three intervals.
+#[test]
+fn codel_interval_shrinks_with_drop_count() -> Void {
+  let world = SimWorld::new(0x0020_2707);
+  let profile = LinkProfile {
+    prop_delay: Duration::from_millis(1),
+    bw_bps: 100_000,
+    codel_target: Duration::from_millis(5),
+    codel_interval: Duration::from_millis(100),
+    codel_ecn: true,
+    ..Default::default()
+  };
+  let (n_a, n_b) = node_pair(&world, profile);
+  let link_a = world.bind_socket(n_a, false, 52500)?;
+  let link_b = world.bind_socket(n_b, false, 52501)?;
+  let dst = world.node_pub_addr(n_b, LinkKind::UdpV4, 52501);
+  // Two seconds of sustained overload: a fixed `interval` cadence would mark
+  // ten times, while RFC 8289 `interval / sqrt(count)` marks far more often.
+  for _ in 0..2_000 {
+    world.send_via(&link_a, &dst, &[5u8; 1_000])?;
+    world.advance_by(Duration::from_millis(1));
+  }
+  let stat = world.node_stat(n_a);
+  assert_eq!(stat.drop_codel, 0, "ECN CoDel dropped a packet");
+  assert!(
+    stat.mark_ecn >= 24,
+    "CoDel interval never accelerated: {} marks",
+    stat.mark_ecn
+  );
+  let _ = flush(&world, &link_b);
+  OK
+}
+
+/// CoDel CE marks and base ECT(0) codepoints must survive the in-flight heap,
+/// socket inbox, and `try_recv_meta` delivery path.
+#[test]
+fn codel_ecn_crosses_sim_delivery_metadata() -> Void {
+  let world = SimWorld::new(0x0020_2708);
+  let profile = LinkProfile {
+    prop_delay: Duration::from_millis(1),
+    bw_bps: 100_000,
+    codel_target: Duration::from_millis(5),
+    codel_interval: Duration::from_millis(20),
+    codel_ecn: true,
+    ..Default::default()
+  };
+  let (n_a, n_b) = node_pair(&world, profile);
+  let link_a = world.bind_socket(n_a, false, 52600)?;
+  let link_b = world.bind_socket(n_b, false, 52601)?;
+  let dst = world.node_pub_addr(n_b, LinkKind::UdpV4, 52601);
+  for _ in 0..80 {
+    world.send_via(&link_a, &dst, &[7u8; 1_000])?;
+    world.advance_by(Duration::from_millis(1));
+  }
+  while world.step(1_000_000) {}
+  let ecn_li = drain_meta(&world, &link_b);
+  let stat = world.node_stat(n_a);
+  assert!(!ecn_li.is_empty());
+  assert!(
+    ecn_li.iter().any(|&ecn| ecn == ECN_ECT0),
+    "no packet kept its ECT(0) codepoint"
+  );
+  assert!(
+    ecn_li.iter().any(|&ecn| ecn == ECN_CE),
+    "CoDel CE never reached the receiver metadata"
+  );
+  assert_eq!(
+    ecn_li.iter().filter(|&&ecn| ecn == ECN_CE).count() as u64,
+    stat.mark_ecn
+  );
   OK
 }
 

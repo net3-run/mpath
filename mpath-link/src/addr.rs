@@ -8,6 +8,15 @@ use mpath_codec::{Decode, Encode, Error as CodecError, Reader, Result as CodecRe
 
 use crate::{Error, Result};
 
+/// IP ECN codepoint: not ECN-capable transport.
+pub const ECN_NOT_ECT: u8 = 0b00;
+/// IP ECN codepoint: ECN-capable transport, ECT(1).
+pub const ECN_ECT1: u8 = 0b01;
+/// IP ECN codepoint: ECN-capable transport, ECT(0).
+pub const ECN_ECT0: u8 = 0b10;
+/// IP ECN codepoint: congestion experienced.
+pub const ECN_CE: u8 = 0b11;
+
 /// Transport family a link speaks on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
