@@ -2992,3 +2992,180 @@ fn host_merges_consecutive_resize_actions() -> Result<()> {
   );
   OK
 }
+
+/// Builds a small screen whose every row carries a distinct, searchable word.
+fn labelled_screen(parser: &mut VtParser, row_cnt: u16, label_li: &[&str]) -> Screen {
+  let mut screen = Screen::new(24, row_cnt);
+  let mut reply = Vec::new();
+  for (idx, label) in label_li.iter().enumerate() {
+    let seq = format!("\x1b[{};1H{label}", idx + 1);
+    parser.feed(seq.as_bytes(), &mut screen, &mut reply);
+  }
+  screen
+}
+
+/// Scrolling moves every row, but none of the moved text may be re-encoded: the renderer has to
+/// turn the shift into a terminal scroll and only repaint the row that actually scrolled in.
+#[test]
+fn render_scroll_skips_retyping_moved_rows() -> Result<()> {
+  let mut parser = VtParser::new();
+  let prev = labelled_screen(
+    &mut parser,
+    6,
+    &["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"],
+  );
+  let mut next = prev.clone();
+  let mut reply = Vec::new();
+  parser.feed(b"\x1b[6;1H\r\n", &mut next, &mut reply);
+  assert_eq!(row_text(&next, 0), "bravo");
+  assert_eq!(row_text(&next, 4), "foxtrot");
+  assert_eq!(row_text(&next, 5), "");
+
+  let mut ansi = Vec::new();
+  render_ansi(Some(&prev), &next, &mut ansi);
+  let out = String::from_utf8_lossy(&ansi);
+  for moved in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"] {
+    assert!(
+      !out.contains(moved),
+      "scrolled row {moved:?} must not be re-encoded: {out:?}"
+    );
+  }
+  assert_eq!(
+    (next.cursor.row, next.cursor.col),
+    (5, 0),
+    "LF at the bottom leaves the cursor at column 0 of the new last row"
+  );
+  assert_render_roundtrip(&prev, &next, "full-screen scroll");
+
+  // A partial scroll region (DECSTBM) must also only repaint the rows that entered it.
+  let prev = labelled_screen(
+    &mut parser,
+    6,
+    &["TOP", "one", "two", "three", "four", "BOT"],
+  );
+  let mut next = prev.clone();
+  parser.feed(b"\x1b[2;5r\x1b[2;1H\n", &mut next, &mut reply);
+  parser.feed(b"\x1b[r", &mut next, &mut reply);
+  let mut ansi = Vec::new();
+  render_ansi(Some(&prev), &next, &mut ansi);
+  let out = String::from_utf8_lossy(&ansi);
+  for fixed in ["TOP", "BOT"] {
+    assert!(
+      !out.contains(fixed),
+      "rows outside the scroll region must stay untouched: {out:?}"
+    );
+  }
+  assert_render_roundtrip(&prev, &next, "region scroll");
+  OK
+}
+
+/// IL/DL shift whole rows: only the exposed blank row may be painted, never the moved rows.
+#[test]
+fn render_insert_and_delete_line_skip_moved_rows() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut reply = Vec::new();
+  let prev = labelled_screen(
+    &mut parser,
+    6,
+    &["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"],
+  );
+
+  let mut ins = prev.clone();
+  parser.feed(b"\x1b[3;1H\x1b[L", &mut ins, &mut reply);
+  assert_eq!(row_text(&ins, 2), "");
+  assert_eq!(row_text(&ins, 3), "charlie");
+  assert_eq!(row_text(&ins, 5), "echo");
+  let mut ansi = Vec::new();
+  render_ansi(Some(&prev), &ins, &mut ansi);
+  let out = String::from_utf8_lossy(&ansi);
+  for untouched in ["alpha", "bravo"] {
+    assert!(
+      !out.contains(untouched),
+      "unchanged row {untouched:?} must not be re-encoded after IL: {out:?}"
+    );
+  }
+  assert_render_roundtrip(&prev, &ins, "insert line");
+
+  let mut del = prev.clone();
+  parser.feed(b"\x1b[2;1H\x1b[M", &mut del, &mut reply);
+  assert_eq!(row_text(&del, 1), "charlie");
+  assert_eq!(row_text(&del, 4), "foxtrot");
+  assert_eq!(row_text(&del, 5), "");
+  let mut ansi = Vec::new();
+  render_ansi(Some(&prev), &del, &mut ansi);
+  let out = String::from_utf8_lossy(&ansi);
+  for untouched in ["alpha", "charlie"] {
+    assert!(
+      !out.contains(untouched),
+      "unchanged row {untouched:?} must not be re-encoded after DL: {out:?}"
+    );
+  }
+  assert_render_roundtrip(&prev, &del, "delete line");
+  OK
+}
+
+/// Only the cell whose rendition changed is re-encoded; neighbours keep their glyphs and the
+/// cursor/attribute state stays exact across underline-on and underline-off frames.
+#[test]
+fn render_attribute_only_change_touches_one_cell() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut reply = Vec::new();
+  let mut prev = Screen::new(24, 3);
+  parser.feed(b"abcdefghij", &mut prev, &mut reply);
+
+  // Same glyph, now underlined: an attribute-only cell change.
+  let mut next = prev.clone();
+  parser.feed(b"\x1b[1;3H\x1b[4mc", &mut next, &mut reply);
+  assert_eq!(row_text(&next, 0), "abcdefghij");
+  assert_ne!(next.row(0).cell_li[2].attr & attr::UNDERLINE, 0);
+  assert_eq!(next.row(0).cell_li[1].attr & attr::UNDERLINE, 0);
+
+  let mut ansi = Vec::new();
+  render_ansi(Some(&prev), &next, &mut ansi);
+  let out = String::from_utf8_lossy(&ansi);
+  assert!(out.contains("4m"), "underline must be enabled: {out:?}");
+  assert!(!out.contains("ab"), "unchanged prefix re-encoded: {out:?}");
+  assert!(!out.contains("def"), "unchanged suffix re-encoded: {out:?}");
+  assert_render_roundtrip(&prev, &next, "underline on");
+
+  let mut cleared = next.clone();
+  parser.feed(b"\x1b[1;3H\x1b[24mc", &mut cleared, &mut reply);
+  assert_eq!(cleared.row(0).cell_li[2].attr & attr::UNDERLINE, 0);
+  let mut ansi = Vec::new();
+  render_ansi(Some(&next), &cleared, &mut ansi);
+  assert_render_roundtrip(&next, &cleared, "underline off");
+
+  // Foreground colour only, no glyph change: the cell must be repainted with the new SGR.
+  let mut recoloured = cleared.clone();
+  parser.feed(b"\x1b[1;5H\x1b[31me", &mut recoloured, &mut reply);
+  assert_eq!(row_text(&recoloured, 0), "abcdefghij");
+  let mut ansi = Vec::new();
+  render_ansi(Some(&cleared), &recoloured, &mut ansi);
+  assert_render_roundtrip(&cleared, &recoloured, "fg colour only");
+  OK
+}
+
+/// A frame whose content is byte-identical must produce no terminal body at all.
+#[test]
+fn render_identical_screen_emits_nothing() -> Result<()> {
+  let mut parser = VtParser::new();
+  let screen = labelled_screen(
+    &mut parser,
+    5,
+    &["alpha", "bravo", "charlie", "delta", "echo"],
+  );
+  let mut ansi = Vec::new();
+  render_ansi(Some(&screen), &screen, &mut ansi);
+  assert!(
+    ansi.is_empty(),
+    "unchanged frame must be skipped entirely, got {:?}",
+    String::from_utf8_lossy(&ansi)
+  );
+
+  // A clone shares every row `Rc`, so the same fast path must hold for a fresh snapshot.
+  let snapshot = screen.clone();
+  let mut ansi = Vec::new();
+  render_ansi(Some(&snapshot), &screen, &mut ansi);
+  assert!(ansi.is_empty());
+  OK
+}

@@ -21,8 +21,6 @@ use std::{
   thread,
 };
 
-#[cfg(unix)]
-use bytes::Buf;
 use bytes::Bytes;
 #[cfg(unix)]
 use libc::{
@@ -45,6 +43,8 @@ use qio::{
   rt::current_driver,
 };
 
+#[cfg(unix)]
+use crate::batch::{FdBatchSink, FlushOutcome, WRITE_BATCH_BYTES, flush_batch};
 use crate::{Error, Result};
 
 const EVT_CAP: usize = 256;
@@ -367,31 +367,11 @@ fn set_nonblock_cloexec(fd: RawFd) {
 #[cfg(unix)]
 fn flush_pipe_write(fd: RawFd, queue: &RefCell<VecDeque<Bytes>>) -> bool {
   let mut q = queue.borrow_mut();
-  while let Some(front) = q.front_mut() {
-    if front.is_empty() {
-      q.pop_front();
-      continue;
-    }
-    // SAFETY: non-blocking write into task-owned child stdin pipe fd.
-    let n = unsafe { write(fd, front.as_ptr().cast::<c_void>(), front.len()) };
-    if n > 0 {
-      front.advance(n as usize);
-      if front.is_empty() {
-        q.pop_front();
-      }
-    } else {
-      let code = IoError::last_os_error().raw_os_error().unwrap_or(0);
-      if code == EINTR {
-        continue;
-      }
-      if code == EAGAIN || code == EWOULDBLOCK {
-        return true;
-      }
-      q.clear();
-      return false;
-    }
-  }
-  true
+  // One vectored write per pipe budget instead of one `write` per queued stdin frame.
+  !matches!(
+    flush_batch(&mut FdBatchSink::new(fd), &mut q, WRITE_BATCH_BYTES),
+    FlushOutcome::Failed
+  )
 }
 
 #[cfg(unix)]

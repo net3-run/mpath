@@ -2,6 +2,7 @@
 
 //! Cross-platform multipath weak-network terminal and command runner (`bbb`).
 
+pub mod batch;
 pub mod cli;
 pub mod client;
 pub mod daemon;

@@ -86,6 +86,17 @@ fn bench_term(c: &mut Criterion) {
   parser.feed(&sample[..4096], &mut s1, &mut reply);
   parser.feed(&sample[..8192], &mut s2, &mut reply);
 
+  // Steady-state cases: typing one cell and scrolling one prompt row in. These are what the
+  // renderer pays per received frame, and they must not degrade into a row re-encode.
+  let mut one_cell = s1.clone();
+  parser.feed(b"\x1b[10;10H@", &mut one_cell, &mut reply);
+  let mut scrolled = s1.clone();
+  parser.feed(
+    b"scroll one\r\nscroll two\r\nscroll three\r\n",
+    &mut scrolled,
+    &mut reply,
+  );
+
   let mut frame_grp = c.benchmark_group("diff_and_render");
   frame_grp.bench_function("diff_encode_200x60", |b| {
     let mut wire = Vec::with_capacity(4096);
@@ -109,6 +120,36 @@ fn bench_term(c: &mut Criterion) {
     b.iter(|| {
       out.clear();
       render_ansi(Some(&s1), &s2, &mut out);
+      black_box(out.len());
+    });
+  });
+  frame_grp.bench_function("diff_encode_one_cell_200x60", |b| {
+    let mut wire = Vec::with_capacity(4096);
+    b.iter(|| {
+      let _ = encode_diff_to_vec(Some(&s1), &one_cell, &mut wire);
+      black_box(wire.len());
+    });
+  });
+  frame_grp.bench_function("render_ansi_one_cell_200x60", |b| {
+    let mut out = Vec::with_capacity(4096);
+    b.iter(|| {
+      out.clear();
+      render_ansi(Some(&s1), &one_cell, &mut out);
+      black_box(out.len());
+    });
+  });
+  frame_grp.bench_function("diff_encode_scroll_200x60", |b| {
+    let mut wire = Vec::with_capacity(4096);
+    b.iter(|| {
+      let _ = encode_diff_to_vec(Some(&s1), &scrolled, &mut wire);
+      black_box(wire.len());
+    });
+  });
+  frame_grp.bench_function("render_ansi_scroll_200x60", |b| {
+    let mut out = Vec::with_capacity(4096);
+    b.iter(|| {
+      out.clear();
+      render_ansi(Some(&s1), &scrolled, &mut out);
       black_box(out.len());
     });
   });
