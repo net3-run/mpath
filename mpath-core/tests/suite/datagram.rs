@@ -185,3 +185,57 @@ fn lane_keepalive_schedules_and_emits() -> Result<()> {
   assert!(pkt_cnt > 0, "keepalive deadline must emit a ping");
   OK
 }
+
+/// A queued control frame on an anti-amplification-blocked path cannot leave until an
+/// inbound packet grows the 3x allowance, so `next_timer` must not return `now`.
+#[test]
+fn blocked_control_queue_does_not_spin_next_timer() -> Result<()> {
+  let start = Instant::now();
+  let cfg = MpConfig {
+    idle_timeout: Duration::ZERO,
+    keepalive: Duration::from_secs(3600),
+    mtu_max: mpath_core::MTU_BASE,
+    ..Default::default()
+  };
+  let peer = LinkAddr::from_socket_addr(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 40004));
+  let mut srv = MpSession::new(Role::Server, cfg, vec![40003], start)?;
+  srv.add_path(0, peer, start)?;
+  // Nothing has been received yet, so `tx_unverified + len <= 3 * rx_unverified` is false
+  // for every non-empty control packet.
+  srv.announce_observed_addr(0, peer);
+  assert_ne!(
+    srv.next_timer(start),
+    Some(start),
+    "queued control frame busy-spins next_timer"
+  );
+  OK
+}
+
+/// A datagram stuck behind a full congestion window has no timer-driven release: only an
+/// ACK can reopen the window, so `next_timer` must not return `now`.
+#[test]
+fn window_blocked_datagram_does_not_spin_next_timer() -> Result<()> {
+  let start = Instant::now();
+  let cfg = MpConfig {
+    idle_timeout: Duration::ZERO,
+    keepalive: Duration::from_secs(3600),
+    mtu_max: mpath_core::MTU_BASE,
+    ..Default::default()
+  };
+  let (mut cli, _srv) = handshake_pair(cfg.clone(), cfg, start)?;
+  for _ in 0..40 {
+    cli.queue_datagram(Bytes::from(vec![0u8; 1_200]))?;
+  }
+  let mut sent = 0usize;
+  cli.poll_transmit(start, &mut |_, buf| {
+    sent += 1;
+    buf.len()
+  });
+  assert!(sent < 40, "the congestion window must block the queue tail");
+  assert_ne!(
+    cli.next_timer(start),
+    Some(start),
+    "window-blocked datagram busy-spins next_timer"
+  );
+  OK
+}

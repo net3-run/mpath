@@ -19,6 +19,10 @@ const DEFAULT_MAX_ACK_DELAY_US: u64 = 25_000;
 const CAP_MAX_ACK_DELAY_US: u64 = 50_000;
 const MIN_VAR_US: u64 = 1_000;
 const NANO_PER_SEC: u64 = 1_000_000_000;
+/// Fixed-point shift for the precomputed `ns_per_byte` reciprocal.
+const RECIP_SHIFT: u32 = 32;
+/// `1e9 * 2^32`, the reciprocal numerator; fits `u64` for every rate >= 1.
+const RECIP_NUM: u64 = NANO_PER_SEC << RECIP_SHIFT;
 
 /// Sentinel timestamp placing initial EDT well before `base` so the bucket starts full.
 const EDT_UNTOUCHED: i64 = i64::MIN / 2;
@@ -40,7 +44,7 @@ pub struct CoreState {
   pub rttvar: Duration,
   pub min_rtt: Option<Duration>,
   pub inflight: u64,
-  pub pacing_rate: u64,
+  pub(crate) pacing_rate: u64,
   pub state: CongestionState,
   pub loss_ppm: u32,
   pub ack_delay: Duration,
@@ -59,6 +63,11 @@ pub struct CoreState {
   next_send_ns: i64,
   /// Mode-specific ceiling on top of `cfg.burst_byte_max`.
   burst_cap: u32,
+  /// `floor(1e9 * 2^32 / pacing_rate)`, zero while unpaced.
+  ///
+  /// Paced byte-to-time conversion becomes a multiply-and-shift, so the
+  /// per-packet send path has no variable-divisor division.
+  ns_per_byte_q32: u64,
 }
 
 impl CoreState {
@@ -91,7 +100,31 @@ impl CoreState {
       ewma_loss_ppm: 0,
       next_send_ns: EDT_UNTOUCHED,
       burst_cap,
+      ns_per_byte_q32: 0,
     }
+  }
+
+  #[must_use]
+  #[inline]
+  pub const fn pacing_rate(&self) -> u64 {
+    self.pacing_rate
+  }
+
+  /// Sets the pacing rate and refreshes the fixed-point reciprocal.
+  #[inline]
+  pub fn set_pacing_rate(&mut self, rate: u64) {
+    self.pacing_rate = rate;
+    self.ns_per_byte_q32 = RECIP_NUM.checked_div(rate).unwrap_or(0);
+  }
+
+  /// Nanoseconds needed to drain `byte` at the current pacing rate.
+  #[inline]
+  fn byte_to_ns(&self, byte: u64) -> u64 {
+    if self.ns_per_byte_q32 == 0 {
+      return 0;
+    }
+    let ns = (u128::from(byte) * u128::from(self.ns_per_byte_q32)) >> RECIP_SHIFT;
+    u64::try_from(ns).unwrap_or(u64::MAX)
   }
 
   #[inline]
@@ -139,7 +172,7 @@ impl CoreState {
     if self.pacing_rate == 0 {
       0
     } else {
-      mul_div(cap, NANO_PER_SEC, self.pacing_rate)
+      self.byte_to_ns(cap)
     }
   }
 
@@ -151,8 +184,7 @@ impl CoreState {
       let now_ns = self.rel_ns_i64(now);
       let burst_ns = i64::try_from(self.burst_ns(cap)).unwrap_or(i64::MAX);
       let floor_ns = now_ns.saturating_sub(burst_ns);
-      let send_ns =
-        i64::try_from(mul_div(byte, NANO_PER_SEC, self.pacing_rate)).unwrap_or(i64::MAX);
+      let send_ns = i64::try_from(self.byte_to_ns(byte)).unwrap_or(i64::MAX);
       // Keep real departure debt instead of truncating it at `now`: a burst
       // that exceeds the bucket must slow the next packets down, otherwise the
       // wire rate pierces `pacing_rate` and a policer drops micro-bursts. The
@@ -168,8 +200,7 @@ impl CoreState {
   #[inline]
   pub fn on_sent(&mut self, byte: u64) {
     if self.pacing_rate > 0 {
-      let send_ns =
-        i64::try_from(mul_div(byte, NANO_PER_SEC, self.pacing_rate)).unwrap_or(i64::MAX);
+      let send_ns = i64::try_from(self.byte_to_ns(byte)).unwrap_or(i64::MAX);
       self.next_send_ns = self.next_send_ns.saturating_add(send_ns);
     }
     self.inflight = self.inflight.saturating_add(byte);
@@ -263,7 +294,7 @@ impl CoreState {
     let cap = self.bucket_cap();
     let want = byte.min(cap);
     let now_ns = self.rel_ns_i64(now);
-    let want_ns = i64::try_from(mul_div(want, NANO_PER_SEC, self.pacing_rate)).unwrap_or(i64::MAX);
+    let want_ns = i64::try_from(self.byte_to_ns(want)).unwrap_or(i64::MAX);
     let target_ns = self.next_send_ns.saturating_add(want_ns);
     if now_ns >= target_ns {
       Duration::ZERO
@@ -309,7 +340,7 @@ impl CoreState {
     if srtt_us == 0 {
       return;
     }
-    self.pacing_rate = mul_div(self.cwnd, u64::from(gain_ppm), srtt_us).max(1);
+    self.set_pacing_rate(mul_div(self.cwnd, u64::from(gain_ppm), srtt_us).max(1));
   }
 
   #[must_use]

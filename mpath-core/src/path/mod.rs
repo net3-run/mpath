@@ -63,7 +63,9 @@ const _: () = {
   assert!(size_of::<FlightRing>() <= 112);
   assert!(size_of::<PathDelaySensor>() <= 48);
   assert!(size_of::<PmtudState>() <= 88);
-  assert!(size_of::<LinkPath>() <= 2560);
+  // Two `CoreState` lanes carry an 8-byte EDT reciprocal each; the cap keeps
+  // accidental bloat out without rejecting that pacing state.
+  assert!(size_of::<LinkPath>() <= 2592);
 };
 
 /// Bit flags packed into [`SentPacket::flags`].

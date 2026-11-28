@@ -82,7 +82,7 @@ impl Congestion {
       CongestionMode::Smooth => AlgoState::Smooth(SmoothState::new(&mut core, now)),
       CongestionMode::Balanced => AlgoState::Balanced(BalancedState::new()),
       CongestionMode::Fixed => {
-        core.pacing_rate = u64::from(core.cfg.pacing_gain_ppm).max(1);
+        core.set_pacing_rate(u64::from(core.cfg.pacing_gain_ppm).max(1));
         AlgoState::Fixed
       }
     };
@@ -102,7 +102,7 @@ impl Congestion {
       CongestionMode::Fixed => {
         core.state = CongestionState::Fixed;
         core.set_burst_cap(core.cfg.burst_byte_max);
-        core.pacing_rate = u64::from(core.cfg.pacing_gain_ppm).max(1);
+        core.set_pacing_rate(u64::from(core.cfg.pacing_gain_ppm).max(1));
         core.restart_pacing(now);
         AlgoState::Fixed
       }
@@ -220,6 +220,16 @@ impl Congestion {
       AlgoState::Smooth(algo) => algo.on_ecn_ce(&mut self.core, now),
       AlgoState::Balanced(algo) => algo.on_ecn_ce(&mut self.core, now),
       AlgoState::Fixed => {}
+    }
+  }
+
+  /// Applies a batch of newly reported CE marks. Congestion controllers
+  /// already rate-limit their reaction to one reduction per RTT, so a burst
+  /// of marks in one ACK collapses into that single backoff step.
+  #[inline]
+  pub fn on_ecn_ce_cnt(&mut self, now: Instant, cnt: u64) {
+    if cnt > 0 {
+      self.on_ecn_ce(now);
     }
   }
 
@@ -343,7 +353,9 @@ impl Congestion {
         CongestionMode::Fixed => {
           self.core.state = CongestionState::Fixed;
           self.core.set_burst_cap(self.core.cfg.burst_byte_max);
-          self.core.pacing_rate = u64::from(self.core.cfg.pacing_gain_ppm).max(1);
+          self
+            .core
+            .set_pacing_rate(u64::from(self.core.cfg.pacing_gain_ppm).max(1));
           self.core.restart_pacing(now);
           AlgoState::Fixed
         }

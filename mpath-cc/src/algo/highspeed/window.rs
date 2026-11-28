@@ -108,10 +108,10 @@ impl HighspeedState {
         core.pace_from_cwnd(gain);
       } else if core.cwnd <= core.cfg.initial_cwnd.saturating_mul(2) {
         let base_bw = eff_bw.max(cwnd_rate);
-        core.pacing_rate = mul_div_ppm(base_bw, u64::from(gain)).max(1);
+        core.set_pacing_rate(mul_div_ppm(base_bw, u64::from(gain)).max(1));
       } else {
         let from_bw = mul_div_ppm(eff_bw.max(min_floor), u64::from(gain));
-        core.pacing_rate = from_bw.max(cwnd_rate).max(1);
+        core.set_pacing_rate(from_bw.max(cwnd_rate).max(1));
       }
     } else {
       let mut base_bw = eff_bw.max(min_floor);
@@ -129,7 +129,7 @@ impl HighspeedState {
         base_bw = base_bw.min(cwnd_cap);
       }
       if base_bw > 0 {
-        core.pacing_rate = mul_div_ppm(base_bw, u64::from(gain)).max(1);
+        core.set_pacing_rate(mul_div_ppm(base_bw, u64::from(gain)).max(1));
       } else {
         core.pace_from_cwnd(gain);
       }
