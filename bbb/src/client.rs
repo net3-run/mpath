@@ -1260,7 +1260,11 @@ async fn run_pty_client(
               &mut unacked_frame_cnt,
             );
           }
-          has_prev_view = false;
+          // Force `render_ansi` to take `full_redraw` (`prev.cols != next.cols`) while preserving
+          // `prev_view.osc_seq` and `bell_cnt` so wake-up redraws do not replay old OSC payloads.
+          if has_prev_view {
+            prev_view.cols = 0;
+          }
           render_to_stdout(
             &mut stdout,
             &mut prev_view,

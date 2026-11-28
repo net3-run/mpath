@@ -28,6 +28,7 @@ const HDR_TITLE: u16 = 1 << 5;
 const HDR_OSC: u16 = 1 << 6;
 const HDR_SCROLL: u16 = 1 << 7;
 const HDR_ROWS: u16 = 1 << 8;
+const HDR_WRAP_PENDING: u16 = 1 << 9;
 
 const ROW_BLANK: u8 = 1 << 0;
 const ROW_WRAPPED: u8 = 1 << 1;
@@ -668,7 +669,15 @@ pub fn encode_diff_into(
   };
 
   let mut hdr_flags = if full { HDR_FULL } else { 0 };
-  if full || base.is_none_or(|p| p.cursor.col != next.cursor.col || p.cursor.row != next.cursor.row)
+  if next.cursor.wrap_pending {
+    hdr_flags |= HDR_WRAP_PENDING;
+  }
+  if full
+    || base.is_none_or(|p| {
+      p.cursor.col != next.cursor.col
+        || p.cursor.row != next.cursor.row
+        || p.cursor.wrap_pending != next.cursor.wrap_pending
+    })
   {
     hdr_flags |= HDR_CURSOR_POS;
   }
@@ -893,9 +902,7 @@ pub fn decode_apply_diff(screen: &mut Screen, r: &mut Reader<'_>) -> Result<()> 
     screen.bell_cnt = r.u32_be()?;
   }
   if (hdr_flags & HDR_TITLE) != 0 {
-    let title = String::decode(r)?;
-    screen.title.clear();
-    screen.title.push_str(&title);
+    screen.title = String::decode(r)?;
     screen.title_rev = screen.title_rev.wrapping_add(1);
   }
   if (hdr_flags & HDR_OSC) != 0 {
@@ -1008,7 +1015,7 @@ pub fn decode_apply_diff(screen: &mut Screen, r: &mut Reader<'_>) -> Result<()> 
       }
     }
   }
-  screen.cursor.wrap_pending = false;
+  screen.cursor.wrap_pending = (hdr_flags & HDR_WRAP_PENDING) != 0;
   Ok(())
 }
 
@@ -1360,11 +1367,13 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
     out.push(0x07);
   }
   let prev_osc_seq = prev.map_or(0, |p| p.osc_seq);
+  let mut osc_emitted = false;
   for (seq, raw) in &next.osc_li {
     if *seq > prev_osc_seq {
       out.extend_from_slice(b"\x1b]");
       out.extend_from_slice(raw);
       out.push(0x07);
+      osc_emitted = true;
     }
   }
 
@@ -1384,9 +1393,15 @@ pub fn render_ansi(prev: Option<&Screen>, next: &Screen, out: &mut Vec<u8>) {
   // The previous frame ended by parking the cursor on `prev.cursor`, so an incremental frame can
   // start from there instead of paying a CUP before the first changed cell (typing is a run of
   // one-cell frames right where the cursor already is).
-  // Every frame ends with an exact cursor (see the `cursor_moved` computation below), so the
-  // previous cursor is a reliable starting point and `wrap_pending` never has to be consulted.
-  let (mut cur_x, mut cur_y): (i32, i32) = match prev.filter(|_| !full_redraw) {
+  // Re-anchor explicitly via `CUP` whenever an out-of-band passthrough OSC ran or `prev.cursor`
+  // is outside `[0..cols, 0..rows)` / pending wrap.
+  let (mut cur_x, mut cur_y): (i32, i32) = match prev.filter(|p| {
+    !full_redraw
+      && !osc_emitted
+      && !p.cursor.wrap_pending
+      && p.cursor.col < p.cols
+      && p.cursor.row < p.rows
+  }) {
     Some(p) => (i32::from(p.cursor.col), i32::from(p.cursor.row)),
     None => (-1, -1),
   };

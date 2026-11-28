@@ -343,14 +343,7 @@ impl RowBuf {
     self.clear_logical_range(top, top + shift, cols, fill, rev, &replacement);
   }
 
-  pub fn resize(
-    &mut self,
-    cols: u16,
-    rows: u16,
-    cursor_row: &mut u16,
-    rev: u64,
-    clamp_cursor: bool,
-  ) {
+  pub fn resize(&mut self, cols: u16, rows: u16, cursor_row: &mut u16, rev: u64) {
     self.normalize();
     let blank = shared_blank_row(cols);
     let target_cols = usize::from(cols);
@@ -371,9 +364,7 @@ impl RowBuf {
       let top_drop = excess.min(usize::from(*cursor_row).saturating_sub(usize::from(rows - 1)));
       if top_drop > 0 {
         self.row_li.drain(0..top_drop);
-        if clamp_cursor {
-          *cursor_row = cursor_row.saturating_sub(top_drop as u16);
-        }
+        *cursor_row = cursor_row.saturating_sub(top_drop as u16);
       }
       self.row_li.truncate(target_rows);
     }
@@ -1068,11 +1059,9 @@ impl Screen {
       self.cursor.row
     };
     let mut alt_row = self.cursor.row;
-    self
-      .primary_buf
-      .resize(cols, rows, &mut pri_row, rev, !is_alt);
+    self.primary_buf.resize(cols, rows, &mut pri_row, rev);
     if let Some(ref mut alt) = self.alt_buf {
-      alt.resize(cols, rows, &mut alt_row, rev, is_alt);
+      alt.resize(cols, rows, &mut alt_row, rev);
     }
     self.cursor.row = if is_alt { alt_row } else { pri_row };
     if is_alt {

@@ -377,9 +377,9 @@ fn vt_decscusr_colon_sgr_decrqm_kitty_osc_and_predict_csi() -> Result<()> {
   assert_eq!(replay_screen.row(0).cell_li, row0.cell_li);
   prev = cli.screen().clone();
 
-  // 3. One-shot OSC 52 write / OSC 133 / OSC 112 passthrough deduplication (OSC 52 query blocked).
+  // 3. One-shot OSC 7 / OSC 52 write / OSC 112 passthrough deduplication (query, C1 0x9C, OSC 8 & OSC 133 dropped).
   host.push_pty_bytes(
-    b"\x1b]52;c;aGVsbG8=\x07\x1b]52;c;?\x07\x1b]133;A\x07\x1b]112\x07",
+    b"\x1b]7;file://host/dir\x07\x1b]7;file://host/\xc2\x9cevil\x07\x1b]8;;https://example.com\x07link\x1b]52;c;aGVsbG8=\x07\x1b]52;c;?\x07\x1b]133;A;click_events=1\x07\x1b]133;B\x07\x1b]112;\x07",
     t0 + Duration::from_millis(120),
   );
   for f in host.poll_frame_li(t0 + Duration::from_millis(140), 4096, true) {
@@ -388,10 +388,13 @@ fn vt_decscusr_colon_sgr_decrqm_kitty_osc_and_predict_csi() -> Result<()> {
   let mut ansi_osc = Vec::new();
   render_ansi(Some(&prev), cli.screen(), &mut ansi_osc);
   let osc_str = String::from_utf8(ansi_osc)?;
+  assert!(osc_str.contains("\x1b]7;file://host/dir\x07"));
+  assert!(!osc_str.contains("evil"));
+  assert!(!osc_str.contains("\x1b]8;"));
   assert!(osc_str.contains("\x1b]52;c;aGVsbG8=\x07"));
   assert!(!osc_str.contains("\x1b]52;c;?\x07"));
-  assert!(osc_str.contains("\x1b]133;A\x07"));
-  assert!(osc_str.contains("\x1b]112\x07"));
+  assert!(!osc_str.contains("\x1b]133;"));
+  assert!(osc_str.contains("\x1b]112;\x07"));
   prev = cli.screen().clone();
   // Next frame does NOT re-emit previously seen OSCs.
   host.push_pty_bytes(b"!", t0 + Duration::from_millis(150));
@@ -2444,5 +2447,327 @@ fn screen_wide_tail_trim_zwj_split_and_origin_mode_csi() -> Result<()> {
   rep.clear();
   p.feed(b"\x1b[6n\x1b[?6n", &mut scr_ori, &mut rep);
   assert_eq!(rep, b"\x1b[2;1R\x1b[?2;1R");
+  OK
+}
+
+#[test]
+fn lossy_rapid_enter_tide_prompt_never_leaves_blank_row() -> Result<()> {
+  let pre_dsr: &[u8] = b"\x1b[?2004l\x1b[?2031l\x1b[>4;0m\x1b>\r\n\x1b[m\x1b[2m\xe2\x8f\x8e\x1b[m                                                                               \r\xe2\x8f\x8e \r\x1b[K\x1b]7;file://c-us-01/root\x07\x1b]0;[c-us-01] ~\x1b\\\x1b[m\x1b]11;?\x1b\\\x1b[6n\x1b[0c";
+  let post_dsr: &[u8] = b"\x1b[?2004h\x1b[?2031h\x1b[>4;1m\x1b=\x1b]133;A;click_events=1\x1b\\\x1b[m\x1b[49m\x1b[m\x1b[38;2;0;135;175m\x1b[38;2;0;175;255;1m~\x1b[38;2;95;215;0m \xe2\x9d\xae\x1b[m\x1b[m \x1b]133;B\x1b\\\x1b[K\r\x1b[61C\x1b[m \x1b[38;2;215;175;135;49mroot@c-us-01\x1b[38;2;148;148;148m \x1b[38;2;95;135;135;49m17:16\x1b[m\x1b[m\r\x1b[61C\r\x1b[4C";
+
+  let mut seed = 0x5EED_CAFE_BABE_1234_u64;
+  let mut rnd = || {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    seed
+  };
+
+  for case in 0..40u32 {
+    let cols = 80u16;
+    let rows = 11u16;
+    let mut host = SspHost::new(cols, rows);
+    let mut client = SspClient::new(cols, rows);
+    let mut pred = PredictionEngine::new(PredictMode::Always);
+    let mut prev_view = Screen::new(cols, rows);
+    let mut has_prev = false;
+    let mut term_screen = Screen::new(cols, rows);
+    let mut term_parser = VtParser::new();
+    let mut now = Instant::now();
+
+    let _ = host.push_pty_bytes(post_dsr, now);
+    for pkt in host.poll_frame_li(now, 1200, true) {
+      if let Some(upd) = client.on_wire_fragment(&pkt)? {
+        pred.cull(client.screen(), upd.echo_ack, now);
+        let mut ansi = Vec::new();
+        render_ansi(has_prev.then_some(&prev_view), client.screen(), &mut ansi);
+        prev_view = client.screen().clone();
+        has_prev = true;
+        let mut rep = Vec::new();
+        term_parser.feed(&ansi, &mut term_screen, &mut rep);
+      }
+    }
+
+    let mut host_pending_post = false;
+    let mut queued_enter_cnt = 0usize;
+    let mut banner_opt: Option<StatusBanner> = None;
+    for step in 0..80u32 {
+      now += Duration::from_millis(20 + (rnd() % 80));
+      let r = rnd() % 100;
+      if r < 60 {
+        let seq = client.queue_key(b"\r");
+        pred.on_user_bytes(b"\r", client.screen(), seq, now);
+      } else if r < 70 {
+        let seq = client.queue_key(b"a");
+        pred.on_user_bytes(b"a", client.screen(), seq, now);
+      } else if r < 75 {
+        let seq = client.queue_key(b"\x7f");
+        pred.on_user_bytes(b"\x7f", client.screen(), seq, now);
+      }
+
+      if (rnd() % 100) < 12 {
+        banner_opt = if banner_opt.is_none() {
+          Some(StatusBanner {
+            text: format!("bbb: 失联 {step}s"),
+          })
+        } else {
+          None
+        };
+      }
+
+      // Send client msg (with 25% UDP loss)
+      if let Some(pkt) = client.build_user_msg((rnd() % 3) == 0, now)
+        && (rnd() % 100) >= 25
+        && let Ok(msg) = UserMsg::decode(&mut Reader::new(&pkt))
+      {
+        for act in host.on_user_msg(&msg, now) {
+          if let UserAction::Input(byte_li) = act {
+            for &b in &byte_li {
+              if b == b'\r' {
+                queued_enter_cnt += 1;
+              } else if b == 0x7f {
+                let _ = host.push_pty_bytes(b"\x08 \x08", now);
+              } else {
+                let _ = host.push_pty_bytes(&[b], now);
+              }
+            }
+          }
+        }
+      }
+
+      // Real fish emits pre_dsr, waits for DSR, draws post_dsr, then handles the next Enter.
+      while queued_enter_cnt > 0 || host_pending_post {
+        if host_pending_post {
+          if (rnd() % 100) < 60 {
+            let _ = host.push_pty_bytes(post_dsr, now);
+            host_pending_post = false;
+          } else {
+            break;
+          }
+        } else {
+          queued_enter_cnt -= 1;
+          let _ = host.push_pty_bytes(pre_dsr, now);
+          if (rnd() % 2) == 0 {
+            host_pending_post = true;
+            break;
+          }
+          let _ = host.push_pty_bytes(post_dsr, now);
+        }
+      }
+
+      let frag_li = host.poll_frame_li_with_net(now, 1200, (rnd() % 4) == 0, 1_000_000, 250_000);
+      for pkt in frag_li {
+        if (rnd() % 100) < 30 {
+          continue;
+        }
+        if let Some(upd) = client.on_wire_fragment(&pkt)? {
+          pred.cull(client.screen(), upd.echo_ack, now);
+        }
+      }
+
+      let mut view = client.screen().clone();
+      if pred.has_overlay(client.screen(), banner_opt.as_ref()) {
+        pred.apply_overlay(&mut view, banner_opt.as_ref(), now);
+      }
+      let mut ansi = Vec::new();
+      render_ansi(has_prev.then_some(&prev_view), &view, &mut ansi);
+      prev_view = view.clone();
+      has_prev = true;
+      let mut rep = Vec::new();
+      term_parser.feed(&ansi, &mut term_screen, &mut rep);
+
+      for row_idx in 0..usize::from(rows) {
+        let tr = term_screen.row(row_idx);
+        let vr = view.row(row_idx);
+        for c_idx in 0..usize::from(cols) {
+          let tc = tr.cell_li[c_idx];
+          let vc = vr.cell_li[c_idx];
+          assert_eq!(
+            (tc.ch, tc.attr, term_screen.style_tab.get(tc.style_id)),
+            (vc.ch, vc.attr, view.style_tab.get(vc.style_id)),
+            "case {case} step {step} row {row_idx} col {c_idx}"
+          );
+        }
+      }
+      assert_eq!(
+        (term_screen.cursor.row, term_screen.cursor.col),
+        (view.cursor.row, view.cursor.col),
+        "case {case} step {step} cursor"
+      );
+
+      if !host_pending_post {
+        let start_r = usize::from(banner_opt.is_some());
+        let prompt_row_li: Vec<usize> = (start_r..usize::from(rows))
+          .filter(|&r| row_text(&term_screen, r).contains("~ ❮"))
+          .collect();
+        for pair in prompt_row_li.windows(2) {
+          for mid in (pair[0] + 1)..pair[1] {
+            assert!(
+              !row_text(&term_screen, mid).is_empty(),
+              "term_screen blank row {mid} between prompts at case {case} step {step}"
+            );
+          }
+        }
+      }
+    }
+  }
+  OK
+}
+
+/// Regression for Ghostty `OSC 133;A;click_events=1` freshline desync on coalesced rapid Enters:
+/// `bbb-term` must strip `OSC 133` so an outer terminal never fires `CR+LF` before `render_ansi`,
+/// and must re-anchor via explicit `CUP` after any passthrough OSC (such as `OSC 7`).
+#[test]
+fn rapid_enter_ghostty_osc133_freshline_and_osc_cup_sync() -> Result<()> {
+  let feed_ghostty_strict = |parser: &mut VtParser, scr: &mut Screen, byte_li: &[u8]| {
+    let mut rep = Vec::new();
+    let mut i = 0usize;
+    while i < byte_li.len() {
+      if byte_li[i..].starts_with(b"\x1b]133;") {
+        let rest = &byte_li[i + 6..];
+        let bel_end = rest.iter().position(|&b| b == 0x07).map(|p| (p, 1usize));
+        let st_end = rest
+          .windows(2)
+          .position(|w| w == b"\x1b\\")
+          .map(|p| (p, 2usize));
+        if let Some((end_rel, term_len)) = match (bel_end, st_end) {
+          (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+          (a, b) => a.or(b),
+        } {
+          let sub = &rest[..end_rel];
+          if (sub.starts_with(b"A") || sub.starts_with(b"L")) && scr.cursor.col > 0 {
+            parser.feed(b"\r\n", scr, &mut rep);
+          }
+          i += 6 + end_rel + term_len;
+          continue;
+        }
+      }
+      let next = byte_li[i + 1..]
+        .windows(6)
+        .position(|w| w == b"\x1b]133;")
+        .map_or(byte_li.len(), |p| i + 1 + p);
+      parser.feed(&byte_li[i..next], scr, &mut rep);
+      i = next;
+    }
+  };
+
+  let cols = 80u16;
+  let rows = 5u16;
+  let mut host = SspHost::new(cols, rows);
+  let mut client = SspClient::new(cols, rows);
+  let mut prev_view = Screen::new(cols, rows);
+  let mut has_prev = false;
+  let mut ghostty_scr = Screen::new(cols, rows);
+  let mut ghostty_parser = VtParser::new();
+  let mut now = Instant::now();
+
+  let prompt_seq = |dir: &str| {
+    format!(
+      "\x1b]7;file://c-us-01/{dir}\x07\x1b]133;A;click_events=1\x07~ ❮\x1b[59Croot@c-us-01 19:44\x1b]133;B\x07\r\x1b[4C"
+    )
+    .into_bytes()
+  };
+
+  let mut raw_stream = Vec::new();
+  // Frame 0: initial prompt on row 0 (cursor at (0, 4)).
+  let _ = host.push_pty_bytes(&prompt_seq("root"), now);
+  for f in host.poll_frame_li(now, 4096, true) {
+    if client.on_wire_fragment(&f)?.is_some() {
+      let mut ansi = Vec::new();
+      render_ansi(has_prev.then_some(&prev_view), client.screen(), &mut ansi);
+      raw_stream.extend_from_slice(&ansi);
+      feed_ghostty_strict(&mut ghostty_parser, &mut ghostty_scr, &ansi);
+      prev_view = client.screen().clone();
+      has_prev = true;
+    }
+  }
+
+  // Frames 1..6: coalesced pre_dsr (`\r\n`) + OSC 7 + OSC 133;A/B + prompt across mid-screen and bottom scroll.
+  for step in 1..=6u32 {
+    now += Duration::from_millis(30);
+    let mut coalesced = b"\r\n".to_vec();
+    coalesced.extend_from_slice(&prompt_seq(&format!("dir{step}")));
+    let _ = host.push_pty_bytes(&coalesced, now);
+    for f in host.poll_frame_li(now, 4096, true) {
+      if client.on_wire_fragment(&f)?.is_some() {
+        let mut ansi = Vec::new();
+        render_ansi(has_prev.then_some(&prev_view), client.screen(), &mut ansi);
+        let ansi_str = String::from_utf8_lossy(&ansi);
+        assert!(
+          !ansi_str.contains("\x1b]133;"),
+          "step {step} leaked OSC 133: {ansi_str:?}"
+        );
+        if ansi_str.contains("\x1b]7;") {
+          let after_bsu = ansi_str
+            .split_once("\x1b[?2026h")
+            .map_or("", |(_, tail)| tail);
+          assert!(
+            after_bsu.starts_with("\x1b["),
+            "step {step} must explicitly move via CSI after OSC 7, got {ansi_str:?}"
+          );
+          assert!(
+            !after_bsu.starts_with("\r\n"),
+            "step {step} must not use relative CRLF right after OSC 7, got {ansi_str:?}"
+          );
+        }
+        raw_stream.extend_from_slice(&ansi);
+        feed_ghostty_strict(&mut ghostty_parser, &mut ghostty_scr, &ansi);
+        prev_view = client.screen().clone();
+
+        for r in 0..=usize::from(client.screen().cursor.row) {
+          assert!(
+            row_text(&ghostty_scr, r).contains("~ ❮"),
+            "step {step} blank/missing prompt at row {r}: {:?}",
+            (0..usize::from(rows))
+              .map(|i| row_text(&ghostty_scr, i))
+              .collect::<Vec<_>>()
+          );
+        }
+        assert_eq!(
+          (ghostty_scr.cursor.row, ghostty_scr.cursor.col),
+          (client.screen().cursor.row, 4),
+          "step {step} cursor desynced from last prompt"
+        );
+      }
+    }
+  }
+  assert!(!String::from_utf8_lossy(&raw_stream).contains("\x1b]133;"));
+  OK
+}
+
+#[test]
+fn ssp_sync_preserves_wrap_pending_alt_resize_and_il_col() -> Result<()> {
+  let mut host = Screen::new(5, 4);
+  let mut p = VtParser::new();
+  let mut rep = Vec::new();
+  p.feed(b"abcde", &mut host, &mut rep);
+  assert!(host.cursor.wrap_pending);
+
+  let base = Screen::new(5, 4);
+  let mut wire = Vec::new();
+  encode_diff_to_vec(Some(&base), &host, &mut wire)?;
+  let mut synced = base;
+  decode_apply_diff(&mut synced, &mut Reader::new(&wire))?;
+  assert!(synced.cursor.wrap_pending);
+
+  let mut pred = PredictionEngine::new(PredictMode::Always);
+  pred.on_user_bytes(b"f", &synced, 1, Instant::now());
+  let mut view = synced.clone();
+  pred.apply_overlay(&mut view, None, Instant::now());
+  assert_eq!(row_text(&view, 0), "abcde");
+  assert_eq!(row_text(&view, 1), "f");
+
+  let mut alt_scr = Screen::new(10, 5);
+  p.feed(b"0\r\n1\r\n2\r\n3\r\n4\x1b[?1049h", &mut alt_scr, &mut rep);
+  assert_eq!(alt_scr.saved_primary.row, 4);
+  alt_scr.resize(10, 3);
+  assert_eq!(alt_scr.saved_primary.row, 2);
+  p.feed(b"\x1b[?1049l", &mut alt_scr, &mut rep);
+  assert_eq!(alt_scr.cursor.row, 2);
+  assert_eq!(row_text(&alt_scr, 2), "4");
+
+  p.feed(b"\x1b[2;4H\x1b[L", &mut alt_scr, &mut rep);
+  assert_eq!(alt_scr.cursor.col, 0);
+  assert!(!alt_scr.cursor.wrap_pending);
   OK
 }

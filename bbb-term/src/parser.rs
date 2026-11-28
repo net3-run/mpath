@@ -603,6 +603,14 @@ impl VtParser {
     }
   }
 
+  fn valid_osc_str(raw: &[u8]) -> Option<&str> {
+    let text = str::from_utf8(raw).ok()?;
+    if text.chars().any(|c| ('\u{0080}'..='\u{009F}').contains(&c)) {
+      return None;
+    }
+    Some(text)
+  }
+
   fn exec_osc(&mut self, screen: &mut Screen, reply: &mut Vec<u8>) {
     {
       let raw = self.osc_buf.as_slice();
@@ -613,23 +621,34 @@ impl VtParser {
       match kind {
         b"0" | b"2" => {
           if let Some(body) = body_opt
-            && let Ok(title) = str::from_utf8(body)
+            && let Some(title) = Self::valid_osc_str(body)
           {
             screen.title.clear();
             screen.title.push_str(title);
             screen.title_rev = screen.title_rev.wrapping_add(1);
           }
         }
-        b"112" if body_opt.is_none() => screen.push_osc(raw.to_vec()),
+        b"112" if body_opt.is_none_or(<[u8]>::is_empty) => screen.push_osc(raw.to_vec()),
         b"10" if body_opt == Some(&b"?"[..]) => {
           reply.extend_from_slice(b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\");
         }
         b"11" if body_opt == Some(&b"?"[..]) => {
           reply.extend_from_slice(b"\x1b]11;rgb:0000/0000/0000\x1b\\");
         }
-        b"7" | b"8" | b"9" | b"133" if body_opt.is_some() => screen.push_osc(raw.to_vec()),
-        b"12" if body_opt.is_some_and(|b| b != b"?") => screen.push_osc(raw.to_vec()),
-        b"52" if body_opt.is_some_and(|b| b != b"?" && !b.ends_with(b";?")) => {
+        // Drop `OSC 8` (active hyperlink brush) and `OSC 133` (semantic prompt markers): `osc_li`
+        // flushes out-of-band before `render_ansi`, so `OSC 8` would dangle across frames and
+        // `133;A`/`133;L` trigger cursor-mutating freshlines on the outer alt-screen.
+        b"7" | b"9" if body_opt.is_some_and(|b| Self::valid_osc_str(b).is_some()) => {
+          screen.push_osc(raw.to_vec());
+        }
+        b"12" if body_opt.is_some_and(|b| b != b"?" && Self::valid_osc_str(b).is_some()) => {
+          screen.push_osc(raw.to_vec());
+        }
+        b"52"
+          if body_opt.is_some_and(|b| {
+            b != b"?" && !b.ends_with(b";?") && Self::valid_osc_str(b).is_some()
+          }) =>
+        {
           screen.push_osc(raw.to_vec());
         }
         _ => {}
@@ -886,20 +905,33 @@ impl VtParser {
       b'J' => screen.erase_display(self.param_raw(0)),
       b'K' => screen.erase_line(self.param_raw(0)),
       b'L' => {
+        screen.cursor.col = 0;
+        screen.cursor.wrap_pending = false;
         let n = self.param_or(0, 1);
         if screen.cursor.row >= screen.scroll_top && screen.cursor.row <= screen.scroll_bottom {
           screen.scroll_down_range(screen.cursor.row, screen.scroll_bottom, n);
         }
       }
       b'M' => {
+        screen.cursor.col = 0;
+        screen.cursor.wrap_pending = false;
         let n = self.param_or(0, 1);
         if screen.cursor.row >= screen.scroll_top && screen.cursor.row <= screen.scroll_bottom {
           screen.scroll_up_range(screen.cursor.row, screen.scroll_bottom, n);
         }
       }
-      b'P' => screen.delete_chars(self.param_or(0, 1)),
-      b'@' => screen.insert_chars(self.param_or(0, 1)),
-      b'X' => screen.erase_chars(self.param_or(0, 1)),
+      b'P' => {
+        screen.cursor.wrap_pending = false;
+        screen.delete_chars(self.param_or(0, 1));
+      }
+      b'@' => {
+        screen.cursor.wrap_pending = false;
+        screen.insert_chars(self.param_or(0, 1));
+      }
+      b'X' => {
+        screen.cursor.wrap_pending = false;
+        screen.erase_chars(self.param_or(0, 1));
+      }
       b'b' => {
         let ch = screen.last_ch;
         let max_rep = screen.cols.saturating_mul(screen.rows);

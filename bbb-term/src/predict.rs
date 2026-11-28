@@ -3,8 +3,6 @@ use std::{
   time::{Duration, Instant},
 };
 
-use unicode_width::UnicodeWidthChar;
-
 use crate::{
   bufencode::{Utf8Acc, Utf8Step},
   cell::{Cell, Color, attr},
@@ -624,7 +622,7 @@ impl PredictionEngine {
       row.reset(Cell::blank_with(sid, bar_attr), rev);
       let mut col = 0usize;
       for ch in banner.text.chars() {
-        let w = ch.width().unwrap_or(0);
+        let w = usize::from(width_bucket(ch));
         if w == 0 {
           continue;
         }
