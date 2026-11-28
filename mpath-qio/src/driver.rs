@@ -989,7 +989,7 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         });
         was_empty
       };
-      if bytes_ok {
+      if batch_ok {
         let drained = bytes_buf.drain_after_first(link.as_ref(), |bytes, extra_meta| {
           let mut inbox = core.inbox.borrow_mut();
           should_notify |= inbox.is_empty();
