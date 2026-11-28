@@ -280,8 +280,14 @@ pub struct EarlyDataFrame {
   pub payload: Bytes,
 }
 
-/// Loads persisted `ChunkCache` and `BaselineMap` from `<root>/.msync/`.
-pub async fn load_local_state(root: &FsPath) -> Result<(ChunkCache, BaselineMap)> {
+/// Loads persisted `ChunkCache`, `BaselineMap`, and warm `SyncCatalog` from
+/// `<root>/.msync/`.
+///
+/// The catalog checkpoint is validated against the on-disk file set: entries
+/// whose file vanished, changed size, or changed mtime are dropped, and stale
+/// tombstones for resurrected paths are dropped too. Corrupt state falls back
+/// to empty values instead of failing the session.
+pub async fn load_local_state(root: &FsPath) -> Result<(ChunkCache, BaselineMap, SyncCatalog)> {
   // `open` replays a crash-left journal and checkpoints it, so the next run
   // starts from one flat index. Corrupt state falls back to an empty cache.
   let cache = ChunkCache::open(root).unwrap_or_else(|err| {
@@ -309,14 +315,27 @@ pub async fn load_local_state(root: &FsPath) -> Result<(ChunkCache, BaselineMap)
     );
     baseline = BaselineMap::new();
   }
-  Ok((cache, baseline))
+  let mut catalog = SyncCatalog::load(root).unwrap_or_else(|err| {
+    log::warn!(
+      "discarding unreadable sync catalog {}: {err}",
+      SyncCatalog::catalog_path(root).display()
+    );
+    SyncCatalog::new()
+  });
+  let stale_cnt = catalog.retain_fresh(root);
+  if stale_cnt > 0 {
+    log::debug!("dropped {stale_cnt} stale catalog entries before the warm scan");
+  }
+  Ok((cache, baseline, catalog))
 }
 
-/// Saves `ChunkCache` and `BaselineMap` crash-consistently.
+/// Saves `ChunkCache`, `BaselineMap`, and (when provided) the `SyncCatalog`
+/// crash-consistently.
 pub async fn save_local_state(
   root: &FsPath,
   cache: &ChunkCache,
   baseline: &BaselineMap,
+  catalog: Option<&SyncCatalog>,
 ) -> Result<()> {
   // Checkpoint writes chunk blobs plus the flat index and truncates the
   // journal. The baseline appends only its delta journal (one fsync) instead of
@@ -336,6 +355,9 @@ pub async fn save_local_state(
     Err(err) => log::warn!("chunk GC failed: {err}"),
   }
   baseline.save(root)?;
+  if let Some(catalog) = catalog {
+    catalog.save(root)?;
+  }
   Ok(())
 }
 
@@ -386,6 +408,7 @@ mod tests {
   use qio::Runtime;
 
   use super::*;
+  use crate::{chunk::chunk_bytes, ignore::metadata_mtime_ns, model::payload_root};
 
   #[test]
   fn corrupt_state_files_load_as_empty() -> Result<()> {
@@ -400,9 +423,74 @@ mod tests {
     fs::write(&cache_path, cache_raw)?;
     fs::write(BaselineMap::file_path(&root), b"short")?;
 
-    let (cache, baseline) = Runtime::new()?.block_on(load_local_state(&root))?;
+    let (cache, baseline, _) = Runtime::new()?.block_on(load_local_state(&root))?;
     assert!(cache.get_entry("any").is_none());
     assert!(baseline.get("any").is_none());
+    fs::remove_dir_all(&root)?;
+    Ok(())
+  }
+
+  #[test]
+  fn catalog_round_trips_through_local_state() -> Result<()> {
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd)?;
+    let root = temp_dir().join(format!("msync-catstate-{:016x}", u64::from_le_bytes(rnd)));
+    fs::create_dir_all(&root)?;
+    let file = root.join("a.txt");
+    fs::write(&file, b"alpha")?;
+    let mtime_ns = metadata_mtime_ns(&fs::metadata(&file)?);
+    let path = WillowPath::parse("a.txt")?;
+    let entry = Entry::new(
+      SubspaceId::from_bytes([3; 32]),
+      path.clone(),
+      Timestamp::new(mtime_ns),
+      5,
+      payload_root(b"alpha"),
+    );
+    let mut catalog = SyncCatalog::new();
+    catalog.merge_scan(vec![CatalogEntry::live(entry, 5, Vec::<ChunkMeta>::new())]);
+    let runtime = Runtime::new()?;
+    let cache = ChunkCache::new();
+    let baseline = BaselineMap::new();
+    runtime.block_on(save_local_state(&root, &cache, &baseline, Some(&catalog)))?;
+    drop(cache);
+
+    let (_, _, warm) = runtime.block_on(load_local_state(&root))?;
+    assert_eq!(
+      warm.to_bytes(),
+      catalog.to_bytes(),
+      "warm load must round-trip"
+    );
+
+    // A changed file size invalidates the persisted entry at load.
+    fs::write(&file, b"alpha changed")?;
+    let (_, _, stale) = runtime.block_on(load_local_state(&root))?;
+    assert!(stale.get(&path).is_none(), "stale entry must be dropped");
+
+    // Saving the warm catalog after the merge persists the new state.
+    let scan = {
+      let meta = fs::metadata(&file)?;
+      let data = fs::read(&file)?;
+      let size = data.len() as u64;
+      let (digest, chunk_li) = chunk_bytes(&data);
+      let fresh = Entry::new(
+        SubspaceId::from_bytes([3; 32]),
+        path.clone(),
+        Timestamp::new(metadata_mtime_ns(&meta)),
+        size,
+        digest,
+      );
+      vec![CatalogEntry::live(fresh, size, chunk_li)]
+    };
+    catalog.merge_scan(scan);
+    runtime.block_on(save_local_state(
+      &root,
+      &ChunkCache::new(),
+      &baseline,
+      Some(&catalog),
+    ))?;
+    let (_, _, reloaded) = runtime.block_on(load_local_state(&root))?;
+    assert_eq!(reloaded.to_bytes(), catalog.to_bytes());
     fs::remove_dir_all(&root)?;
     Ok(())
   }

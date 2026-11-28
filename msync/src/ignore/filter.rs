@@ -5,7 +5,6 @@ use std::{
   path::{Path as FsPath, PathBuf},
   result,
   thread::scope,
-  time::UNIX_EPOCH,
 };
 
 use ignore::{
@@ -18,7 +17,7 @@ use qio::chan::{MTx, mpsc};
 use crate::{
   Error, Result,
   ignore::{
-    IgnoreConfig, ScannedFile, is_reserved_os, is_reserved_rel, rel_path_string,
+    IgnoreConfig, ScannedFile, is_reserved_os, is_reserved_rel, metadata_mtime_ns, rel_path_string,
     resolve_ignore_path,
   },
   model::Path as WillowPath,
@@ -373,11 +372,7 @@ impl StreamVisitor {
         return WalkState::Continue;
       }
     };
-    let mtime_ns = meta
-      .modified()
-      .ok()
-      .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-      .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    let mtime_ns = metadata_mtime_ns(&meta);
     self.batch.push(ScannedFile {
       rel_path,
       willow_path,

@@ -12,6 +12,7 @@ use std::{
   cmp::Ordering,
   fs,
   io::ErrorKind,
+  mem,
   num::NonZeroU8,
   path::{Path as FsPath, PathBuf},
   rc::Rc,
@@ -26,7 +27,7 @@ use crate::{
   Error, Result,
   cache_store::{Wal, truncate_file, write_atomic},
   chunk::{CHUNK_AVG_MAX, ChunkMeta, adaptive_chunk_spec, chunk_offset_li, empty_chunk_li},
-  ignore::STATE_DIR,
+  ignore::{STATE_DIR, metadata_mtime_ns},
   model::{
     AreaSlice, Entry, EntryFingerprint, KeyDeriver, LengthyEntry, Path, PayloadDigest,
     ReconciliationIndex, ReconciliationRange, SubspaceId, Summary, decode_vec, encode_vec,
@@ -182,6 +183,17 @@ fn cmp_order(left: &CatalogEntry, right: &CatalogEntry) -> Ordering {
         .subspace
         .cmp(&right.lengthy.entry.subspace)
     })
+}
+
+/// Outcome of folding a fresh local scan into a warm-loaded catalog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanMerge {
+  /// Entries identical to the persisted checkpoint, kept without reindexing.
+  pub reused_cnt: usize,
+  /// New or changed entries taken from the scan.
+  pub added_cnt: usize,
+  /// Entries present in the checkpoint but absent (or stale) on disk.
+  pub dropped_cnt: usize,
 }
 
 /// Flat metadata-first catalog sorted by reconciliation order with prefix sums.
@@ -756,6 +768,95 @@ impl SyncCatalog {
     let mut catalog = Self::from_bytes(&raw)?;
     catalog.replay(root)?;
     Ok(catalog)
+  }
+
+  /// Drops entries that no longer match the on-disk tree.
+  ///
+  /// A live entry survives only while its file still exists with the recorded
+  /// size and mtime. A tombstone survives only while its path stays absent: a
+  /// file resurrected out of band invalidates the deletion intent. Dropped
+  /// paths are journaled as removals so the next save trims the checkpoint.
+  /// Returns the number of dropped entries.
+  pub fn retain_fresh(&mut self, root: &FsPath) -> usize {
+    let entries = mem::take(&mut self.entries);
+    let before_cnt = entries.len();
+    let mut keep = Vec::with_capacity(before_cnt);
+    let mut dropped_li = Vec::new();
+    for item in entries {
+      let fresh = match fs::metadata(root.join(item.lengthy.entry.path.as_rel())) {
+        Ok(meta) => {
+          !item.tombstone
+            && meta.len() == item.lengthy.entry.payload_len
+            && metadata_mtime_ns(&meta) == item.lengthy.entry.timestamp.as_u64()
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => item.tombstone,
+        Err(_) => false,
+      };
+      if fresh {
+        keep.push(item);
+      } else {
+        dropped_li.push(item.lengthy.entry.path);
+      }
+    }
+    let dropped_cnt = before_cnt - keep.len();
+    if dropped_cnt == 0 {
+      self.entries = keep;
+      return 0;
+    }
+    let mut pending = self.pending.take();
+    for path in dropped_li {
+      pending.insert(path, false);
+    }
+    *self = Self::from_entry_li(keep);
+    *self.pending.borrow_mut() = pending;
+    dropped_cnt
+  }
+
+  /// Folds a fresh local scan into this catalog, reusing matching persisted
+  /// entries instead of rebuilding the table.
+  ///
+  /// Entries the scan no longer reports (deleted, changed, or filtered) are
+  /// dropped, and scan entries are added or replaced. When the scan matches the
+  /// checkpoint exactly nothing is reindexed or journaled, which is the warm
+  /// no-change path.
+  pub fn merge_scan(&mut self, scan_li: Vec<CatalogEntry>) -> ScanMerge {
+    let mut fresh: HashMap<Path, CatalogEntry> = HashMap::with_capacity(scan_li.len());
+    for item in scan_li {
+      fresh.insert(item.lengthy.entry.path.clone(), item);
+    }
+    let entries = mem::take(&mut self.entries);
+    let mut keep = Vec::with_capacity(entries.len());
+    let mut dropped_li = Vec::new();
+    for item in entries {
+      let path = &item.lengthy.entry.path;
+      if fresh.get(path).is_some_and(|scan| *scan == item) {
+        fresh.remove(path);
+        keep.push(item);
+      } else {
+        dropped_li.push(item.lengthy.entry.path);
+      }
+    }
+    let merge = ScanMerge {
+      reused_cnt: keep.len(),
+      added_cnt: fresh.len(),
+      dropped_cnt: dropped_li.len(),
+    };
+    if merge.added_cnt == 0 && merge.dropped_cnt == 0 {
+      self.entries = keep;
+      return merge;
+    }
+    let added_li: Vec<Path> = fresh.keys().cloned().collect();
+    keep.extend(fresh.into_values());
+    let mut pending = self.pending.take();
+    for path in dropped_li {
+      pending.insert(path, false);
+    }
+    for path in added_li {
+      pending.insert(path, true);
+    }
+    *self = Self::from_entry_li(keep);
+    *self.pending.borrow_mut() = pending;
+    merge
   }
 
   /// Replays durable deltas, then folds the prefix into a fresh checkpoint so a

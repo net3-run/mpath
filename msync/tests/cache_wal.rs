@@ -6,6 +6,7 @@ use std::{
   fs,
   path::{Path, PathBuf},
   rc::Rc,
+  time::UNIX_EPOCH,
 };
 
 use aok::{OK, Void};
@@ -440,5 +441,214 @@ fn checkpoint_truncates_the_journal() -> Void {
   assert!(fs::metadata(SyncCatalog::journal_path(root))?.len() > 0);
   catalog.checkpoint(root)?;
   assert_eq!(fs::metadata(SyncCatalog::journal_path(root))?.len(), 0);
+  OK
+}
+
+/// Builds the catalog entries a local walk would produce for `root`.
+fn scan_tree(root: &Path, subspace: SubspaceId) -> aok::Result<Vec<CatalogEntry>> {
+  let mut name_li: Vec<String> = fs::read_dir(root)?
+    .filter_map(|entry| {
+      let entry = entry.ok()?;
+      entry.file_type().ok()?.is_file().then(|| {
+        entry
+          .file_name()
+          .to_str()
+          .map(ToOwned::to_owned)
+          .unwrap_or_default()
+      })
+    })
+    .filter(|name| !name.is_empty() && !name.starts_with('.'))
+    .collect();
+  name_li.sort_unstable();
+  name_li
+    .iter()
+    .map(|name| {
+      let path = root.join(name);
+      let meta = fs::metadata(&path)?;
+      let mtime_ns = meta
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |dur| u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX));
+      let data = fs::read(&path)?;
+      let size = data.len() as u64;
+      let (root_digest, chunk_li) = msync::chunk_bytes(&data);
+      let entry = Entry::new(
+        subspace,
+        WillowPath::parse(name)?,
+        Timestamp::new(mtime_ns),
+        size,
+        root_digest,
+      );
+      Ok(CatalogEntry::live(entry, size, chunk_li))
+    })
+    .collect()
+}
+
+#[test]
+fn warm_catalog_merge_matches_rebuild() -> Void {
+  let dir = TempDir::new("warm-merge");
+  let root = dir.path();
+  let subspace = SubspaceId::from_bytes([5; 32]);
+  fs::write(root.join("a.txt"), b"alpha")?;
+  fs::write(root.join("b.txt"), b"bravo bravo bravo")?;
+
+  // First session: cold checkpoint absorbs the scan.
+  {
+    let mut catalog = SyncCatalog::load(root)?;
+    let merge = catalog.merge_scan(scan_tree(root, subspace)?);
+    assert_eq!(
+      (merge.reused_cnt, merge.added_cnt, merge.dropped_cnt),
+      (0, 2, 0)
+    );
+    catalog.checkpoint(root)?;
+  }
+  assert!(SyncCatalog::catalog_path(root).exists());
+  let rebuild = SyncCatalog::from_entry_li(scan_tree(root, subspace)?);
+
+  // Second session: the warm checkpoint is fully reused and matches a rebuild.
+  {
+    let mut catalog = SyncCatalog::load(root)?;
+    assert_eq!(catalog.retain_fresh(root), 0, "fresh tree must validate");
+    let merge = catalog.merge_scan(scan_tree(root, subspace)?);
+    assert_eq!(
+      (merge.reused_cnt, merge.added_cnt, merge.dropped_cnt),
+      (2, 0, 0),
+      "an unchanged tree must never be reindexed"
+    );
+    assert_eq!(
+      catalog.to_bytes(),
+      rebuild.to_bytes(),
+      "warm start must equal a from-scratch rebuild"
+    );
+    catalog.save(root)?;
+    assert_eq!(
+      fs::metadata(SyncCatalog::journal_path(root))?.len(),
+      0,
+      "a no-change warm save must not journal anything"
+    );
+  }
+
+  // Third session: stale entries are dropped, changed and new files added.
+  fs::remove_file(root.join("b.txt"))?;
+  fs::write(root.join("a.txt"), b"alpha changed")?;
+  fs::write(root.join("c.txt"), b"charlie")?;
+  let warm = {
+    let mut catalog = SyncCatalog::load(root)?;
+    let stale = catalog.retain_fresh(root);
+    assert!(
+      stale > 0,
+      "deleted and resized files must be dropped at load"
+    );
+    let merge = catalog.merge_scan(scan_tree(root, subspace)?);
+    assert_eq!(merge.reused_cnt, 0);
+    assert_eq!(merge.added_cnt, 2);
+    assert!(catalog.get(&WillowPath::parse("b.txt")?).is_none());
+    catalog
+  };
+  let rebuilt = SyncCatalog::from_entry_li(scan_tree(root, subspace)?);
+  assert_eq!(
+    warm.to_bytes(),
+    rebuilt.to_bytes(),
+    "warm start must converge to a rebuild after changes"
+  );
+  OK
+}
+
+#[test]
+fn retain_fresh_keeps_only_current_entries() -> Void {
+  let dir = TempDir::new("retain");
+  let root = dir.path();
+  let subspace = SubspaceId::from_bytes([6; 32]);
+  fs::write(root.join("present.txt"), b"present")?;
+  let gone_path = WillowPath::parse("gone.txt")?;
+  let present_path = WillowPath::parse("present.txt")?;
+
+  // Live entries that match size and mtime survive untouched.
+  let mut live = SyncCatalog::from_entry_li(scan_tree(root, subspace)?);
+  assert_eq!(live.retain_fresh(root), 0);
+  assert!(live.get(&present_path).is_some());
+
+  // A tombstone for an absent path survives a reload and revalidation.
+  live.put(CatalogEntry::tombstone_entry(Entry::new(
+    subspace,
+    gone_path.clone(),
+    Timestamp::new(7),
+    0,
+    digest(7),
+  )));
+  live.checkpoint(root)?;
+  let mut loaded = SyncCatalog::load(root)?;
+  assert_eq!(loaded.retain_fresh(root), 0);
+  assert!(
+    loaded.get(&gone_path).is_some_and(|item| item.tombstone),
+    "tombstone for an absent path survives"
+  );
+  assert!(loaded.get(&present_path).is_some());
+
+  // Resurrecting the deleted path invalidates the tombstone.
+  fs::write(root.join("gone.txt"), b"back")?;
+  assert_eq!(loaded.retain_fresh(root), 1);
+  assert!(loaded.get(&gone_path).is_none());
+
+  // A tombstone whose path still exists is stale and is dropped.
+  let mut stale = SyncCatalog::from_entry_li(vec![CatalogEntry::tombstone_entry(Entry::new(
+    subspace,
+    present_path,
+    Timestamp::new(8),
+    0,
+    digest(8),
+  ))]);
+  assert_eq!(stale.retain_fresh(root), 1);
+  assert!(stale.is_empty());
+  OK
+}
+
+#[test]
+fn crash_orphan_sweep_tracks_the_clean_marker() -> Void {
+  let dir = TempDir::new("orphan");
+  let root = dir.path();
+  let live = make_index(61);
+  {
+    let mut cache = ChunkCache::open(root)?;
+    cache.upsert("live.bin".into(), live.clone());
+    cache.checkpoint(root)?;
+    ChunkCache::mark_clean_shutdown(root)?;
+  }
+
+  let shard = |hex: &str, key: u128| {
+    let dir = ChunkCache::chunk_dir(root).join(hex);
+    fs::create_dir_all(&dir).map(|()| dir.join(format!("{key:032x}.cnk")))
+  };
+  // A blob left behind when the prior session died between blob write and
+  // journal append.
+  let orphan_a = shard("ab", 0xAB00_0000_0000_0000_0000_0000_0000_0000)?;
+  fs::write(&orphan_a, b"orphan-a")?;
+
+  // Clean marker present: no full sweep, the out-of-band blob is untouched.
+  {
+    let cache = ChunkCache::open(root)?;
+    let stats = cache.gc_dirty(root, false)?;
+    assert_eq!(
+      stats.scanned_cnt, 0,
+      "a clean shutdown must not scan shards"
+    );
+    assert_eq!(stats.removed_cnt, 0);
+  }
+  assert!(orphan_a.exists());
+
+  // No marker: the next session schedules one full sweep and reclaims both
+  // the older orphan and the one written before this open.
+  let orphan_b = shard("cd", 0xCD00_0000_0000_0000_0000_0000_0000_0000)?;
+  fs::write(&orphan_b, b"orphan-b")?;
+  {
+    let cache = ChunkCache::open(root)?;
+    let stats = cache.gc_dirty(root, false)?;
+    assert_eq!(stats.removed_cnt, 2, "crash orphans must be reclaimed");
+    assert!(!orphan_a.exists());
+    assert!(!orphan_b.exists());
+    assert_eq!(cache.get_entry("live.bin"), Some(live));
+    cache.checkpoint(root)?;
+    ChunkCache::mark_clean_shutdown(root)?;
+  }
   OK
 }

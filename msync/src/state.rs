@@ -2,17 +2,44 @@
 
 use std::{
   cell::RefCell,
-  fs::{File, OpenOptions, TryLockError, create_dir_all},
+  fs::{self, File, OpenOptions, TryLockError, create_dir_all},
+  io::ErrorKind,
   path::{Path as FsPath, PathBuf},
 };
 
 use ihash::hash128;
 
-use crate::{Error, Result, ignore::STATE_DIR};
+use crate::{Error, Result, cache_store::write_atomic, ignore::STATE_DIR};
 
 /// Integrity tail appended to every persisted state file (16 B `ihash128`).
 pub const STATE_TAIL_LEN: usize = 16;
 const LOCK_FILE_NAME: &str = "state.lock";
+/// Marker proving the previous session reached a clean shutdown.
+///
+/// A crash between a chunk-blob write and its journal append leaves a blob no
+/// entry references. The marker's absence on the next open means a full orphan
+/// sweep is due; a clean session removes the need for one.
+pub const CLEAN_MARKER_NAME: &str = "clean";
+
+/// Path of the clean-shutdown marker inside `<root>/.msync/`.
+#[must_use]
+pub fn clean_marker_path(root: &FsPath) -> PathBuf {
+  root.join(STATE_DIR).join(CLEAN_MARKER_NAME)
+}
+
+/// Durably records that the session closed cleanly.
+pub fn mark_clean_shutdown(root: &FsPath) -> Result<()> {
+  write_atomic(&clean_marker_path(root), b"clean\n")
+}
+
+/// Consumes the marker, reporting whether a clean shutdown had been recorded.
+pub fn take_clean_marker(root: &FsPath) -> Result<bool> {
+  match fs::remove_file(clean_marker_path(root)) {
+    Ok(()) => Ok(true),
+    Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+    Err(err) => Err(err.into()),
+  }
+}
 
 /// Appends a 16-byte `ihash128` integrity tail over `body`.
 #[must_use]

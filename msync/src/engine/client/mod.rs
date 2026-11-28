@@ -16,7 +16,7 @@ pub(crate) use transfer::{decompress_manifest, map_remote_error, transfer_io_tim
 use crate::{
   Error, Result,
   auth::SyncAuth,
-  catalog::{CatalogEntry, SyncCatalog},
+  catalog::CatalogEntry,
   engine::{
     SyncConfig, SyncStats,
     common::{ProgressHandle, TransferCtx},
@@ -42,6 +42,9 @@ pub async fn run_client_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     cfg.compress_disabled,
   )?;
   let mut ctx = TransferCtx::init(cfg.root.clone(), pool, cfg.upload_limit_kbps).await?;
+  // The persisted catalog is only reusable for an unscoped whole-tree scan;
+  // a `subdir` session would persist a partial view over it.
+  ctx.adopt_warm_catalog(cfg.subdir.is_none());
 
   conn.wait_established(cfg.io_timeout).await?;
   let handle = conn.handle();
@@ -140,7 +143,7 @@ pub async fn run_client_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     }
     entry_li.push(item.entry);
   }
-  ctx.catalog = SyncCatalog::from_entry_li(entry_li);
+  ctx.merge_scanned_catalog(entry_li);
   if collect_seen {
     ctx.run_baseline_delete(
       &ignore_filter,
@@ -355,7 +358,7 @@ pub async fn run_client_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
         path_li.iter().map(|path| path.mtu).collect::<Vec<_>>()
       );
     }
-    ctx.save_local_state().await?;
+    ctx.finish_local_state().await?;
     totals
   };
 

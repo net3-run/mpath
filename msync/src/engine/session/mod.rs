@@ -85,7 +85,7 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
       self.drive_once(self.cfg.io_timeout).await?;
     }
 
-    self.ctx.save_local_state().await?;
+    self.ctx.finish_local_state().await?;
     Ok(self.stats())
   }
 
@@ -325,7 +325,7 @@ impl<A: SyncAuth + 'static> SubscriptionSession<A> {
         }
       }
     }
-    let _ = self.ctx.save_local_state().await;
+    let _ = self.ctx.finish_local_state().await;
     let stats = self.stats();
     let _ = self.conn.handle().close().await;
     self.ctx.pool.shutdown();

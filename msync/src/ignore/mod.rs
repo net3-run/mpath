@@ -4,6 +4,7 @@ use std::{
   ffi::OsStr,
   fs,
   path::{Component, Path as FsPath, PathBuf},
+  time::UNIX_EPOCH,
 };
 
 pub use filter::IgnoreFilter;
@@ -35,6 +36,17 @@ impl Default for IgnoreConfig {
       ignore_rule_li: Vec::new(),
     }
   }
+}
+
+/// Wall-clock nanosecond mtime used as the sync timestamp (`0` when the
+/// platform cannot report it), shared by the walker and catalog validation.
+#[must_use]
+pub(crate) fn metadata_mtime_ns(meta: &fs::Metadata) -> u64 {
+  meta
+    .modified()
+    .ok()
+    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+    .map_or(0, |dur| u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// One non-ignored regular file discovered during a directory walk.
