@@ -27,6 +27,14 @@ const SYM_LEN_HDR: usize = 2;
 const RX_SYM_CACHE_CAP: usize = 32;
 /// Number of active RX FEC groups tracked per path.
 const RX_GROUP_CAP: usize = 4;
+/// Acked-packet horizon that classifies a recovery as recent demand.
+const FEC_DEMAND_WIN_ACK_PKT: u32 = 64;
+/// Acked packets without any recovery before one parity level decays.
+const FEC_DECAY_ACK_PKT: u32 = 1024;
+/// Lowest adaptive block length when sustained loss demands denser blocks.
+const FEC_MIN_ADAPT_K: u8 = 2;
+/// Top adaptive level: `1` = extra parity, `2` = extra parity + shorter blocks.
+const FEC_ADAPT_MAX: u8 = 2;
 
 /// Primitive polynomial `0x11D` reduced without the `x^8` term (`0x1D`).
 const GF_POLY: u8 = 0x1D;
@@ -292,6 +300,11 @@ pub fn decode_recovered_sym(sym: &[u8]) -> Option<&[u8]> {
 pub struct FecEncoder {
   group_len: u8,
   parity_cnt: u8,
+  base_group_len: u8,
+  base_parity_cnt: u8,
+  adapt_level: u8,
+  last_recovered: u64,
+  acked_since: u32,
   next_group_id: u32,
   count: usize,
   max_sym_len: usize,
@@ -310,6 +323,11 @@ impl FecEncoder {
     Self {
       group_len: k,
       parity_cnt: r,
+      base_group_len: k,
+      base_parity_cnt: r,
+      adapt_level: 0,
+      last_recovered: 0,
+      acked_since: 0,
       next_group_id: 0,
       count: 0,
       max_sym_len: 0,
@@ -324,7 +342,113 @@ impl FecEncoder {
   pub fn configure(&mut self, group_len: u8, parity_cnt: u8) {
     let k = group_len.clamp(1, FEC_MAX_DATA as u8);
     let r = parity_cnt.min(FEC_MAX_PARITY as u8);
+    self.base_group_len = k;
+    self.base_parity_cnt = r;
+    self.adapt_level = 0;
+    self.acked_since = 0;
     if self.group_len != k || self.parity_cnt != r {
+      self.group_len = k;
+      self.parity_cnt = r;
+      self.reset_block();
+    }
+  }
+
+  /// Current data symbols per FEC block (adaptive).
+  #[must_use]
+  #[inline]
+  pub const fn group_len(&self) -> u8 {
+    self.group_len
+  }
+
+  /// Current parity symbols per FEC block (adaptive).
+  #[must_use]
+  #[inline]
+  pub const fn parity_cnt(&self) -> u8 {
+    self.parity_cnt
+  }
+
+  /// Configured parity symbols per block before adaptation.
+  #[must_use]
+  #[inline]
+  pub const fn base_parity_cnt(&self) -> u8 {
+    self.base_parity_cnt
+  }
+
+  /// Current adaptation level (`0` = configured ratio, `2` = densest).
+  #[must_use]
+  #[inline]
+  pub const fn adapt_level(&self) -> u8 {
+    self.adapt_level
+  }
+
+  /// True when the current block ratio differs from the configured ratio.
+  #[must_use]
+  #[inline]
+  pub const fn is_adapted(&self) -> bool {
+    self.adapt_level > 0
+  }
+
+  /// Feeds the peer's cumulative FEC-recovered packet counter into the parity
+  /// ladder. Recovery inside the demand window raises the level immediately;
+  /// only a long quiet stretch of acked packets decays one level at a time.
+  pub fn on_ack_feedback(&mut self, recovered_cnt: u64, acked_pkt: u32) {
+    if self.base_parity_cnt == 0 {
+      return;
+    }
+    let delta = if recovered_cnt >= self.last_recovered {
+      recovered_cnt - self.last_recovered
+    } else {
+      // Peer counter restarted; re-baseline without fabricating demand.
+      self.last_recovered = recovered_cnt;
+      return;
+    };
+    self.last_recovered = recovered_cnt;
+    if delta > 0 {
+      let recent = self.acked_since <= FEC_DEMAND_WIN_ACK_PKT;
+      self.acked_since = 0;
+      self.adapt_level = if recent {
+        (self.adapt_level + 1).min(FEC_ADAPT_MAX)
+      } else {
+        self.adapt_level.max(1)
+      };
+      return;
+    }
+    self.acked_since = self.acked_since.saturating_add(acked_pkt);
+    if self.adapt_level > 0
+      && self.acked_since >= FEC_DECAY_ACK_PKT.saturating_mul(u32::from(self.adapt_level))
+    {
+      self.acked_since = 0;
+      self.adapt_level -= 1;
+    }
+  }
+
+  /// `(K, R)` target for the current adaptation level.
+  fn desired(&self) -> (u8, u8) {
+    let r = match self.adapt_level {
+      0 => self.base_parity_cnt,
+      1 => self
+        .base_parity_cnt
+        .saturating_add(1)
+        .min(FEC_MAX_PARITY as u8),
+      _ => FEC_MAX_PARITY as u8,
+    };
+    let k = if self.adapt_level >= FEC_ADAPT_MAX && self.base_group_len >= 4 {
+      (self.base_group_len / 2).max(FEC_MIN_ADAPT_K)
+    } else {
+      self.base_group_len
+    };
+    (k, r)
+  }
+
+  /// Applies the ladder at a block boundary so no pending symbol is dropped.
+  /// A no-op while a block is open; the sender calls this before coding each
+  /// new block.
+  pub fn apply_ratio(&mut self) {
+    if self.count != 0 {
+      return;
+    }
+    let (k, r) = self.desired();
+    if k != self.group_len || r != self.parity_cnt {
       self.group_len = k;
       self.parity_cnt = r;
       self.reset_block();
@@ -369,9 +493,11 @@ impl FecEncoder {
     }
     if sym_len > self.p0.len() {
       self.p0.resize(sym_len, 0);
-      if self.parity_cnt > 1 {
-        self.p1.resize(sym_len, 0);
-      }
+    }
+    // `P1` may be allocated later than `P0` when the ladder raises parity, so
+    // each accumulator tracks its own length.
+    if self.parity_cnt > 1 && sym_len > self.p1.len() {
+      self.p1.resize(sym_len, 0);
     }
     if self.scratch.len() < sym_len {
       self.scratch.resize(sym_len, 0);

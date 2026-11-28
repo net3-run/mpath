@@ -782,6 +782,8 @@ fn send_lane<S: TxSink>(
       sent_body.encode_into(&mut w).is_ok()
     };
     if wrote_ok && let Some(enc) = session.path_li[path_id].fec_enc.as_mut() {
+      // Pick up the peer feedback ladder at a block boundary (no-op mid-block).
+      enc.apply_ratio();
       let full = enc.push_data(seq, &fec_buf[..data_body_len]);
       let tail_flush = !full && (is_fin || app_limited) && enc.pending_cnt() >= 2;
       if full || tail_flush {

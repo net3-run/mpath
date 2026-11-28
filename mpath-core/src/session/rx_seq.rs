@@ -183,6 +183,7 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
       path.poll_blackhole(now_ns);
     }
   }
+  let acked_cnt = u32::try_from(batch.cnt).unwrap_or(u32::MAX);
   batch.reset();
   session.sc.batch = batch;
 
@@ -244,6 +245,9 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
   }
   if let Some(path) = session.path_li.get_mut(acked_path_id) {
     path.apply_ecn_feedback(ack.ce_cnt, now);
+    if let Some(enc) = path.fec_enc.as_mut() {
+      enc.on_ack_feedback(ack.fec_recovered_cnt, acked_cnt);
+    }
   }
 }
 
@@ -266,6 +270,7 @@ pub(crate) fn build_ack_into(
   ack.ect0_cnt = path.rcv.ect0_cnt;
   ack.ect1_cnt = path.rcv.ect1_cnt;
   ack.ce_cnt = path.rcv.ce_cnt;
+  ack.fec_recovered_cnt = path.rcv.fec_recovered_cnt;
   path.rcv.bm.fill_ack(ack, REORDER_PKT, HOLE_MAX);
   ack.wnd_bytes = session.advertised_wnd();
 }
