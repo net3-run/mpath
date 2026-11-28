@@ -6,9 +6,9 @@ use std::{
 
 use aok::{OK, Result};
 use bbb_term::{
-  Cell, Color, HostFrame, PredictMode, PredictionEngine, Screen, SspClient, SspHost, StatusBanner,
-  UserAction, UserEvent, UserMsg, VtParser, attr, decode_apply_diff, encode_diff_into,
-  encode_diff_to_vec, render_ansi, shared_blank_row, term_mode,
+  Cell, Color, Error, HostFrame, PredictMode, PredictionEngine, Screen, SspClient, SspHost,
+  StatusBanner, UserAction, UserEvent, UserMsg, VtParser, attr, decode_apply_diff,
+  encode_diff_into, encode_diff_to_vec, render_ansi, shared_blank_row, term_mode,
 };
 use ctor::ctor;
 use mpath_codec::{Decode, Encode, Reader, Writer};
@@ -861,11 +861,7 @@ fn fragment_reassembly_keeps_interleaved_frame() -> Result<()> {
 
   let mut by_frame: Vec<(u64, Vec<Vec<u8>>)> = Vec::new();
   for pkt in &payload_li {
-    let num = u64::from_be_bytes(
-      pkt[..8]
-        .try_into()
-        .map_err(|_| bbb_term::Error::InvalidFrame)?,
-    );
+    let num = u64::from_be_bytes(pkt[..8].try_into().map_err(|_| Error::InvalidFrame)?);
     match by_frame.iter_mut().find(|(n, _)| *n == num) {
       Some((_, li)) => li.push(pkt.to_vec()),
       None => by_frame.push((num, vec![pkt.to_vec()])),
@@ -1452,5 +1448,92 @@ fn prospective_resend_recovers_after_a_lost_frame() -> Result<()> {
     let _ = cli.on_wire_fragment(&f)?;
   }
   assert_eq!(row_text(cli.screen(), 0), "ABC");
+  OK
+}
+
+/// Regression: a wide glyph that does not fit in the last column wraps before being stored, and a
+/// real terminal leaves the last column untouched. Clearing only the column used to orphan the
+/// lead half of an existing wide pair, which later rendered as a half-width smear (screen
+/// residue); clearing the whole column also dropped legitimate content ("abcdefghij" -> 9 chars).
+#[test]
+fn wide_wrap_at_last_column_keeps_previous_content() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut reply = Vec::new();
+
+  // A wide pair occupies cols 8..=9 of the bottom row; writing another wide glyph at col 9 must
+  // scroll the intact pair up and put the new glyph on the fresh bottom row.
+  let mut screen = Screen::new(10, 2);
+  parser.feed(
+    "\x1b[2;1Habcdefgh中\x1b[2;10H文".as_bytes(),
+    &mut screen,
+    &mut reply,
+  );
+  assert_eq!(row_text(&screen, 0), "abcdefgh中");
+  assert!(screen.row(0).cell_li[8].is_wide());
+  assert!(screen.row(0).cell_li[9].is_wide_cont());
+  assert_eq!(row_text(&screen, 1), "文");
+
+  // A normal glyph in the last column also survives the failed wide write.
+  let mut screen = Screen::new(10, 3);
+  parser.feed("abcdefghij\x1b[1;10H文".as_bytes(), &mut screen, &mut reply);
+  assert_eq!(row_text(&screen, 0), "abcdefghij");
+  assert_eq!(row_text(&screen, 1), "文");
+  OK
+}
+
+/// Regression: scrolling a DECSTBM region anchored at row 0 by at least its own height
+/// underflowed `bottom - shift` (a debug panic, and a huge copy range in release).
+#[test]
+fn scroll_up_region_anchored_at_top_full_shift() -> Result<()> {
+  let mut screen = Screen::new(4, 4);
+  for (r, ch) in ['a', 'b', 'c', 'd'].into_iter().enumerate() {
+    screen.row_mut(r).set_cell(0, Cell::new(ch, 0, 0));
+  }
+  screen.scroll_up_range(0, 1, 2);
+  assert!(screen.row(0).cell_li.iter().all(|c| c.is_blank()));
+  assert!(screen.row(1).cell_li.iter().all(|c| c.is_blank()));
+  assert_eq!(row_text(&screen, 2), "c");
+  assert_eq!(row_text(&screen, 3), "d");
+  OK
+}
+
+#[test]
+fn clear_after_repeated_prompts_keeps_cursor_and_content() -> Result<()> {
+  const COLS: u16 = 80;
+  const ROWS: u16 = 24;
+  let put = |scr: &mut Screen, r: usize, text: &str| {
+    for (c, ch) in text.chars().enumerate() {
+      scr.row_mut(r).set_cell(c, Cell::new(ch, 0, 0));
+    }
+  };
+  let mut prev = Screen::new(COLS, ROWS);
+  for r in 0..22 {
+    if r % 2 == 0 {
+      put(&mut prev, r, "❯");
+    } else {
+      put(&mut prev, r, "~ ❮                                                       root@c-us-01 13:06");
+    }
+  }
+  prev.cursor.row = 21;
+  prev.cursor.col = 4;
+
+  let mut next = Screen::new(COLS, ROWS);
+  put(&mut next, 0, "~ ❮                                                       root@c-us-01 13:06");
+  put(&mut next, 1, "❯");
+  next.cursor.row = 1;
+  next.cursor.col = 4;
+
+  let mut ansi = Vec::new();
+  render_ansi(None, &prev, &mut ansi);
+  render_ansi(Some(&prev), &next, &mut ansi);
+  let mut replayed = Screen::new(COLS, ROWS);
+  VtParser::new().feed(&ansi, &mut replayed, &mut Vec::new());
+  assert_eq!(row_text(&replayed, 0), row_text(&next, 0));
+  assert_eq!(row_text(&replayed, 1), row_text(&next, 1));
+  for r in 2..usize::from(ROWS) {
+    assert_eq!(row_text(&replayed, r), "", "row {r} must be cleared");
+  }
+  assert_eq!(replayed.cursor.row, next.cursor.row);
+  assert_eq!(replayed.cursor.col, next.cursor.col);
   OK
 }

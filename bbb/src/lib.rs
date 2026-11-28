@@ -41,6 +41,14 @@ pub fn run_cli() -> i32 {
     }
   };
 
+  // Client modes write rendered terminal bytes, MPCTL1 frames, or machine-readable reports to
+  // stdout. `log_init` appends to stdout, so any record (and `RUST_LOG=debug` is common) would
+  // land in the middle of the screen and desynchronise the cursor from the rendered frame.
+  // The daemon's stdio is detached to /dev/null, so only it keeps logging enabled.
+  if !matches!(&mode, CliMode::Daemon { .. }) {
+    set_max_level(LevelFilter::Off);
+  }
+
   let res = match mode {
     CliMode::Daemon {
       sock,
@@ -68,11 +76,7 @@ pub fn run_cli() -> i32 {
       sock,
       port_cnt,
       daemon_idle_sec,
-    } => {
-      // Stdout is reserved for MPCTL1 binary frames.
-      set_max_level(LevelFilter::Off);
-      run_serve_session_stdio(sock, port_cnt, daemon_idle_sec).map(|()| 0)
-    }
+    } => run_serve_session_stdio(sock, port_cnt, daemon_idle_sec).map(|()| 0),
     CliMode::Status {
       user,
       host,

@@ -275,10 +275,14 @@ impl RowBuf {
       }
       return;
     }
-    for logical in top..=(bottom - shift) {
-      let dst = self.phys(logical);
-      let src = self.phys(logical + shift);
-      self.row_li[dst] = Rc::clone(&self.row_li[src]);
+    // A partial region anchored at row 0 can shift every one of its rows out at once
+    // (`shift == bottom + 1`), leaving nothing to copy.
+    if shift <= bottom {
+      for logical in top..=(bottom - shift) {
+        let dst = self.phys(logical);
+        let src = self.phys(logical + shift);
+        self.row_li[dst] = Rc::clone(&self.row_li[src]);
+      }
     }
     for logical in (bottom + 1 - shift)..=bottom {
       if fill.is_blank() {
@@ -911,9 +915,10 @@ impl Screen {
           };
           dirty_row = None;
           let row_idx = usize::from(self.cursor.row);
-          let col_idx = usize::from(self.cursor.col);
           let row = self.row_mut(row_idx);
-          row.set_cell(col_idx, Cell::BLANK);
+          // A wide glyph that does not fit wraps before being stored. Terminals leave the last
+          // column untouched (it may be half of an existing wide pair, or a normal glyph), so the
+          // row keeps its content and only the wrap flag changes.
           row.wrapped = true;
           row.mark_dirty(r);
           self.cursor.col = 0;
@@ -1360,8 +1365,10 @@ impl Screen {
     row.cell_li.copy_within(col + cnt..cols, col);
     row.cell_li[cols - cnt..cols].fill(blank);
     row.clear_gr_range(cols - cnt, cols);
-    row.repair_wide_pair(blank);
     row.occ = cols as u16;
+    // Extend `occ` before repairing: shifting can move a wide head's continuation past the row
+    // edge, and the repair scan only covers `occ`.
+    row.repair_wide_pair(blank);
     row.trim_occ();
     row.mark_dirty(rev);
   }
@@ -1384,8 +1391,8 @@ impl Screen {
     row.cell_li.copy_within(col..cols - cnt, col + cnt);
     row.cell_li[col..col + cnt].fill(blank);
     row.clear_gr_range(col, col + cnt);
-    row.repair_wide_pair(blank);
     row.occ = cols as u16;
+    row.repair_wide_pair(blank);
     row.trim_occ();
     row.mark_dirty(rev);
   }

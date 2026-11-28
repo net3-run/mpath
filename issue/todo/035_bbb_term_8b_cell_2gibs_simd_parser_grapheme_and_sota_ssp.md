@@ -93,13 +93,13 @@
 先用一次性探针把 `vt_parse` 拆成可控 workload（每类 4000 行、60 行屏）定位真实热点，
 结论与直觉相反：**不是 SGR 解析，也不是滚屏平移本身**。
 
-| workload | 内容 | 修复前 | 修复后 |
-| --- | --- | --- | --- |
-| 单字符行 | `a\r\n` ×4000 | 484 µs (121 ns/行) | 236 µs (59 ns/行) |
-| 16 字符行 | `abcdefghijklmnop\r\n` ×4000 | 549 µs (137 ns/行) | 318 µs (80 ns/行) |
-| 纯 `\r\n` | `\r\n` ×4000 | 40 µs (10 ns/行) | 40 µs |
-| 仅 SGR(0) | `\x1b[0m` ×4000 | 43 µs (11 ns/序列) | 43 µs |
-| 纯 CJK | `中文日志`×3 ×4000 | 788 µs (16.4 ns/汉字) | 697 µs (14.5 ns/汉字) |
+| workload  | 内容                         | 修复前                | 修复后                |
+| --------- | ---------------------------- | --------------------- | --------------------- |
+| 单字符行  | `a\r\n` ×4000                | 484 µs (121 ns/行)    | 236 µs (59 ns/行)     |
+| 16 字符行 | `abcdefghijklmnop\r\n` ×4000 | 549 µs (137 ns/行)    | 318 µs (80 ns/行)     |
+| 纯 `\r\n` | `\r\n` ×4000                 | 40 µs (10 ns/行)      | 40 µs                 |
+| 仅 SGR(0) | `\x1b[0m` ×4000              | 43 µs (11 ns/序列)    | 43 µs                 |
+| 纯 CJK    | `中文日志`×3 ×4000           | 788 µs (16.4 ns/汉字) | 697 µs (14.5 ns/汉字) |
 
 1. **滚屏每行克隆 3.2 KiB 空行模板（真实主因）**：全屏 `scroll_up`/`scroll_down` 给新滚入行
    挂的是 `shared_blank_row` 的又一份 `Rc`，因此第一次写这一行时 `Rc::make_mut` 必须克隆整行
@@ -213,3 +213,18 @@
 - 滚屏改为原地 `recycle_slot`，去掉临时 `Vec`、`Rc::try_unwrap` 与 `Rc::new`；`REP` 压缩重复字形，SSP 增加 Mosh 式 prospective resend。
 - 29/29 测试通过。剩余：4 KiB 编译期 DFA 与 2 GiB/s 目标、Zstd 字典、预测器行内插与命名清理。
 - 复核修复：VS16 升宽与 `IRM` 插入后调用 `repair_wide_pair`，`TBC 3` 清空制表位后 `resize` 不再重建默认值，行指纹对 `gr_map` 迭代顺序不敏感，解码列宽与解析端统一使用 `width_bucket`。
+
+### 渲染残影专项（2026-11-28）
+
+- **末列宽字符换行**：原实现把光标所在末列直接清空。若该列是已有宽字符的续格，会留下孤立宽头，渲染成半字残影；tmux/xterm 的真实行为是保留末列内容并换行。现仅置 `wrapped` 与脏标记，不清内容。
+- **ICH/DCH 半格修复顺序**：`Row::repair_wide_pair` 的早退只扫描 `[..occ]`，而右移会把宽头移出旧 `occ`，随后 `occ = cols` 才暴露孤立宽头。现先把 `occ` 扩到整行再修复。
+- **非全屏滚动区下溢**：`top = 0` 且 `shift > bottom` 时 `bottom - shift` 下溢（debug panic，release 巨大循环）。现仅在 `shift <= bottom` 时拷贝。
+- **验证**：`render_ansi` 回放差分 fuzz（40×10/80×24/23×7/132×40/100×30，数千种子）与 tmux 3.8 真实终端对拍全部一致；新增回归测试 `wide_wrap_at_last_column_keeps_previous_content`、`scroll_up_region_anchored_at_top_full_shift`。
+
+**与 mosh 的差异**：mosh 的 `Cell` 用单个 `wide` 位加 `get_width() == 2`，续列只是间隔格，`put_row` 按宽度跨过，因此模型里不存在可被孤立的续格，擦除也永远不会从半格开始；bbb 为 8 B/cell 的紧凑布局显式存 `WIDE` + `WIDE_CONT` 两格，必须在每条边界编辑路径维护配对不变量。mosh 还会按 terminfo 的 `ech`/`bce` 能力保守降级，bbb 目前无条件使用 `REP`/`ECH`；在缺少这些扩展的终端上也可能出现旧字残留，属于后续可选加固。
+
+### 客户端日志污染终端（2026-11-28）
+
+- `log_init` 默认使用 stdout appender，而客户端 stdout 正是渲染字节流。用户环境常设 `RUST_LOG=debug`，漫游/重连日志会直接插进正在绘制的提示符，把内容顶起、留下残行，表现为“光标比最后一行高一行”的偶发残留。
+- 现在除 `--daemon` 外的模式统一 `set_max_level(LevelFilter::Off)`（与 `--serve-session` 原有逻辑一致）；daemon 的 stdio 已重定向到 `/dev/null`。
+- 用 `tmux pipe-pane` 抓取 Tide/fish 原始输出，分别回放到 tmux 与 `VtParser`，逐格与光标一致，确认解析与差分本身没有偏移。
