@@ -661,7 +661,7 @@ fn obfs_replay_window_and_direction_guard() -> Result<()> {
 
   let key = ObfsKey::from_uuid([0x88; 16]);
   let cli = ObfsLink::new(RxSimLink::new(31010), key, true);
-  let srv = ObfsLink::new(RxSimLink::new(31011), key, false).with_replay_guard();
+  let srv = ObfsLink::new(RxSimLink::new(31011), key, false);
 
   let mut pkt = vec![0u8; OBFS_HDR_LEN + 9];
   key.seal_into(true, 42, b"fresh-pkt", &mut pkt)?;
@@ -764,8 +764,8 @@ fn obfs_nonce_exhaustion_is_reported() -> Result<()> {
 #[test]
 fn obfs_aead_zero_copy_prepared_tx_and_tamper() -> Result<()> {
   let key = ObfsKey::from_uuid([0x99; 16]);
-  let cli = ObfsLink::new_aead(RxSimLink::new(31020), key, true).with_replay_guard();
-  let srv = ObfsLink::new_aead(RxSimLink::new(31021), key, false).with_replay_guard();
+  let cli = ObfsLink::new_aead(RxSimLink::new(31020), key, true);
+  let srv = ObfsLink::new_aead(RxSimLink::new(31021), key, false);
   assert_eq!(cli.tx_headroom(), OBFS_AEAD_HDR_LEN);
   assert_eq!(OBFS_AEAD_HDR_LEN, 32);
 

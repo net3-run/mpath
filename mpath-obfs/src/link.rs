@@ -136,7 +136,7 @@ where
       AeadCipher::None,
       dir_client,
       0,
-      None,
+      Some(ReplayTable::new()),
     )
   }
 
@@ -152,7 +152,7 @@ where
       aead,
       dir_client,
       tx_ctr,
-      None,
+      Some(ReplayTable::new()),
     )
   }
 
@@ -224,7 +224,17 @@ where
   /// Enables strict sliding-window anti-replay and direction validation.
   #[must_use]
   pub fn with_replay_guard(mut self) -> Self {
-    self.replay = Some(RefCell::new(ReplayTable::new()));
+    if self.replay.is_none() {
+      self.replay = Some(RefCell::new(ReplayTable::new()));
+    }
+    self
+  }
+
+  /// Disables anti-replay and direction validation for a carrier that already
+  /// enforces both at a higher layer. Do not use on untrusted networks.
+  #[must_use]
+  pub fn without_replay_guard(mut self) -> Self {
+    self.replay = None;
     self
   }
 
