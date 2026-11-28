@@ -15,7 +15,7 @@ use mpath_codec::{
 use mpath_ctl::{ControlChannel, ControlMsg};
 use mpath_link::{AsyncLink, LinkAddr, LinkId, LinkKind};
 use mpath_nat::NatType;
-use mpath_obfs::{OBFS_HDR_LEN, ObfsKey, ObfsLink};
+use mpath_obfs::{OBFS_HDR_LEN, ObfsKey, ObfsLink, ReplayWindow};
 use mpath_pubip::{BUILTIN_STUN_V4_LI, BUILTIN_STUN_V6_LI, reflect_tcp_socket};
 use mpath_punch::{
   CtlPunchSignal, PUNCH_PKT_LEN, PunchContext, PunchPacket, PunchProbeKind, PunchProfile,
@@ -325,8 +325,9 @@ async fn verify_obfs_tcp_sim_link(
     return false;
   };
   rx_page.truncate(m);
+  let mut replay = ReplayWindow::new();
   let pkt_opt = key
-    .open_in_place(rx_page.as_mut_slice())
+    .open_in_place_checked(rx_page.as_mut_slice(), !dir_client, &mut replay)
     .ok()
     .and_then(|plain| PunchPacket::decode_verify(plain).ok())
     .filter(|pkt| pkt.session_token == sid && pkt.sender_nonce != nonce);
