@@ -9,7 +9,7 @@ mod link;
 
 pub use error::{Error, Result};
 pub use key::{
-  OBFS_AEAD_HDR_LEN, OBFS_HDR_LEN, ObfsKey, ObfsMode, ReplayTable, ReplayWindow, SENDER_SEQ_BITS,
-  SENDER_SEQ_MASK,
+  OBFS_AEAD_HDR_LEN, OBFS_HDR_LEN, ObfsKey, ObfsMode, REPLAY_WIN_BITS, ReplayTable, ReplayWindow,
+  SENDER_SEQ_BITS, SENDER_SEQ_MASK,
 };
 pub use link::ObfsLink;

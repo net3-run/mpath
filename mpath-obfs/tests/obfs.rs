@@ -16,8 +16,8 @@ use mpath_link::{
   AsyncLink, Error, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta, OwnedBuf, RxMeta,
 };
 use mpath_obfs::{
-  Error as ObfsError, OBFS_AEAD_HDR_LEN, OBFS_HDR_LEN, ObfsKey, ObfsLink, ReplayTable,
-  ReplayWindow, SENDER_SEQ_BITS, SENDER_SEQ_MASK,
+  Error as ObfsError, OBFS_AEAD_HDR_LEN, OBFS_HDR_LEN, ObfsKey, ObfsLink, REPLAY_WIN_BITS,
+  ReplayTable, ReplayWindow, SENDER_SEQ_BITS, SENDER_SEQ_MASK,
 };
 
 fn block_ready<F: Future>(fut: F) -> F::Output {
@@ -709,6 +709,38 @@ fn obfs_replay_window_and_direction_guard() -> Result<()> {
   let (r3, _) = block_ready(srv.recv_meta_from(HeadBuf::with_cap(128)));
   assert!(r3.is_err(), "same-direction packet must be rejected");
   OK
+}
+
+#[test]
+fn replay_window_matches_a_reference_set() {
+  let mut rw = ReplayWindow::new();
+  let mut seen = std::collections::HashSet::new();
+  let mut newest = None;
+  let mut state = 0x9E37_79B9_7F4A_7C15u64;
+  for _ in 0..20_000 {
+    state = state
+      .wrapping_mul(6_364_136_223_846_793_005)
+      .wrapping_add(1);
+    let seq = (state >> 33) % 6000;
+    let expect = match newest {
+      None => true,
+      Some(max) if seq > max => true,
+      Some(max) if max - seq >= u64::from(REPLAY_WIN_BITS) => false,
+      Some(_) => !seen.contains(&seq),
+    };
+    assert_eq!(
+      rw.check_and_accept(seq),
+      expect,
+      "seq {seq} newest {newest:?}"
+    );
+    if expect {
+      seen.insert(seq);
+      if newest.is_none_or(|max| seq > max) {
+        newest = Some(seq);
+        seen.retain(|&old| old + u64::from(REPLAY_WIN_BITS) > seq);
+      }
+    }
+  }
 }
 
 #[test]
