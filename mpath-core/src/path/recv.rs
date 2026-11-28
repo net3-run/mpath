@@ -301,11 +301,11 @@ impl RecvBitmap {
 
       let start_seq = self.una.wrapping_add(start_r);
       let len = u16::try_from(end_r - start_r).unwrap_or(u16::MAX);
-      if usize::from(ack.sack_cnt) < SACK_MAX {
+      if ack.sack_li.len() < SACK_MAX {
         ack.push_sack(start_seq, len);
-      } else {
+      } else if let Some(last) = ack.sack_li.last_mut() {
         // Always keep the newest tail range when SACK_MAX overflows.
-        ack.sack_li[SACK_MAX - 1] = SackRange {
+        *last = SackRange {
           start: start_seq,
           len,
         };

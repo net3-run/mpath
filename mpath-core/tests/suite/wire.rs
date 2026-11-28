@@ -1,5 +1,7 @@
 //! Wire codec roundtrips plus malformed/truncated bounds fuzzing.
 
+use std::mem;
+
 use aok::{OK, Void};
 use bytes::Bytes;
 use mpath_cc::CongestionMode;
@@ -278,7 +280,7 @@ fn ack_roundtrip_extremes() -> Void {
   for _ in 0..(SACK_MAX + 4) {
     full.push_sack(1, 1);
   }
-  assert_eq!(full.sack_cnt as usize, SACK_MAX);
+  assert_eq!(full.sack_li.len(), SACK_MAX);
   OK
 }
 
@@ -435,6 +437,16 @@ fn ack_trim_keeps_frame_within_path_mtu() -> Void {
   );
   assert!(ack.trim_sack_to_fit(budget));
   assert!(ack.encoded_len() <= budget);
-  assert!(ack.sack_cnt > 0, "must keep at least one SACK range");
+  assert!(!ack.sack_li.is_empty(), "must keep at least one SACK range");
   OK
+}
+
+#[test]
+fn ack_frame_stays_out_of_the_hot_path_copy_budget() {
+  // SACK ranges live behind one Vec; moving an ACK must never copy 1.5 KiB.
+  assert!(
+    mem::size_of::<AckFrame>() <= 128,
+    "AckFrame grew to {} bytes",
+    mem::size_of::<AckFrame>()
+  );
 }

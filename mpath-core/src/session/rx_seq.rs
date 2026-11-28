@@ -8,7 +8,7 @@ use crate::{
   class::StreamClass,
   path::{AckMeta, LinkPath, REORDER_PKT, UNSET_NS},
   session::{MpSession, RtxJob},
-  wire::{AckFrame, PacketKind, SACK_MAX, SLOT_SELF, SackRange, SkipSeq},
+  wire::{AckFrame, PacketKind, SLOT_SELF, SackRange, SkipSeq},
 };
 
 /// Reinjection queue cap; matches multi-path policer bursts so SACK/NACK loss
@@ -77,8 +77,7 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
   let same_path = rx_path_id == acked_path_id;
   let now_ns = session.rel_ns(now).min(UNSET_NS - 1);
   let ack_delay = Duration::from_micros(u64::from(ack.ack_delay_us));
-  let sack_cnt = usize::from(ack.sack_cnt).min(SACK_MAX);
-  let range_li: &[SackRange] = &ack.sack_li[..sack_cnt];
+  let range_li: &[SackRange] = &ack.sack_li;
   let rtx_avail = RTX_CAP.saturating_sub(session.rtx_li.len());
 
   let mut batch = mem::take(&mut session.sc.batch);

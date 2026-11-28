@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+  mem,
+  time::{Duration, Instant},
+};
 
 use super::{
   tx_data::{collect_deadline_reinject, collect_pto, flush_data, flush_dgram, flush_rtx},
@@ -155,7 +158,7 @@ fn flush_pending_ctl<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now
     let Some((path_id, kind, frame_li)) = session.pending_ctl.pop_front() else {
       return;
     };
-    if !session.send_control_packet(path_id, kind, &frame_li, now, Some(txo)) {
+    if !session.send_control_packet(path_id, kind, frame_li.as_slice(), now, Some(txo)) {
       session.pending_ctl.push_front((path_id, kind, frame_li));
       return;
     }
@@ -172,7 +175,7 @@ fn flush_pending_skip<S: TxSink>(
   if session.pending_skip.is_empty() || txo.blocked() {
     return;
   }
-  let mut ack = session.sc.ack1;
+  let mut ack = mem::take(&mut session.sc.ack1);
   while !txo.blocked() && !session.pending_skip.is_empty() {
     let (path_id, _) = best_ack_path(session, 0, now);
     build_ack_into(session, path_id, now, &mut ack);
@@ -221,7 +224,7 @@ fn flush_ack_li<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Ins
   let ack_delay_ns = u64::try_from(session.cfg.ack_delay.as_nanos()).unwrap_or(u64::MAX);
   let refresh_ns =
     u64::try_from(session.cfg.ack_delay.max(SACK_REFRESH).as_nanos()).unwrap_or(u64::MAX);
-  let mut ack = session.sc.ack1;
+  let mut ack = mem::take(&mut session.sc.ack1);
   for path_id in 0..session.path_li.len() {
     if txo.blocked() {
       break;

@@ -1,6 +1,6 @@
 use std::{
   collections::VecDeque,
-  mem,
+  mem, slice,
   time::{Duration, Instant},
 };
 
@@ -59,6 +59,22 @@ pub(crate) struct SessionScratch {
   pub batch: AckBatch,
   pub fec_recovered: Vec<(u32, Bytes)>,
   pub fec_scratch: Vec<u8>,
+}
+
+/// Control frame list that keeps the overwhelmingly common single-frame case
+/// inline; only multi-frame control packets allocate.
+pub(crate) enum CtlFrames {
+  One(Frame),
+  Many(Vec<Frame>),
+}
+
+impl CtlFrames {
+  pub(crate) fn as_slice(&self) -> &[Frame] {
+    match self {
+      Self::One(frame) => slice::from_ref(frame),
+      Self::Many(frame_li) => frame_li,
+    }
+  }
 }
 
 impl SessionScratch {
@@ -133,7 +149,7 @@ pub struct MpSession {
   /// Reinject queue of `(class, body)` waiting for a healthy path.
   pub(crate) rtx_li: VecDeque<RtxJob>,
   /// Control packets queued in receive context, flushed at transmit time.
-  pub(crate) pending_ctl: VecDeque<(usize, PacketKind, Vec<Frame>)>,
+  pub(crate) pending_ctl: VecDeque<(usize, PacketKind, CtlFrames)>,
   /// Reliable `SkipSeq` retirements flushed in batched `Ack+SkipSeq` packets.
   pub(crate) pending_skip: VecDeque<SkipSeq>,
   /// Unreliable low-latency application datagrams waiting to transmit (bounded; drops oldest).
@@ -406,9 +422,20 @@ impl MpSession {
   }
 
   /// Queues a control packet built in receive context.
-  pub(crate) fn queue_ctl(&mut self, path_id: usize, kind: PacketKind, frame_li: Vec<Frame>) {
+  pub(crate) fn queue_ctl(&mut self, path_id: usize, kind: PacketKind, frame: Frame) {
     if self.pending_ctl.len() < PENDING_CTL_CAP {
-      self.pending_ctl.push_back((path_id, kind, frame_li));
+      self
+        .pending_ctl
+        .push_back((path_id, kind, CtlFrames::One(frame)));
+    }
+  }
+
+  /// Queues a control packet with an arbitrary frame list.
+  pub(crate) fn queue_ctl_li(&mut self, path_id: usize, kind: PacketKind, frame_li: Vec<Frame>) {
+    if self.pending_ctl.len() < PENDING_CTL_CAP {
+      self
+        .pending_ctl
+        .push_back((path_id, kind, CtlFrames::Many(frame_li)));
     }
   }
 
@@ -435,11 +462,7 @@ impl MpSession {
 
   /// Queues a peer-observed address notification on `path_id`.
   pub fn announce_observed_addr(&mut self, path_id: usize, addr: LinkAddr) {
-    self.queue_ctl(
-      path_id,
-      PacketKind::ObservedAddr,
-      vec![Frame::ObservedAddr(addr)],
-    );
+    self.queue_ctl(path_id, PacketKind::ObservedAddr, Frame::ObservedAddr(addr));
   }
 
   /// Per-path payload budget: `min(path.mtu, peer_mtu)` minus frame, SkipSeq, and optional FEC slack.
@@ -458,7 +481,7 @@ impl MpSession {
     let wnd = self.advertised_wnd();
     if wnd > self.wnd_announced + WND_ANNOUNCE_STEP {
       self.wnd_announced = wnd;
-      self.queue_ctl(0, PacketKind::WindowUpdate, vec![Frame::WindowUpdate(wnd)]);
+      self.queue_ctl(0, PacketKind::WindowUpdate, Frame::WindowUpdate(wnd));
     }
   }
 
@@ -665,7 +688,7 @@ impl MpSession {
     self.queue_ctl(
       path_id,
       PacketKind::PathProbe,
-      vec![Frame::PathProbe(PathProbe { token, pad_len: 0 })],
+      Frame::PathProbe(PathProbe { token, pad_len: 0 }),
     );
     if new_remote.port_hint != 0 {
       self.announce_observed_addr(path_id, new_remote);

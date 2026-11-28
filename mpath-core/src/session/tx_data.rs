@@ -35,7 +35,7 @@ const ACK_RESERVE: usize = 48;
 /// Returns whether the ACK was written; callers must only report it as sent in
 /// that case so the receive path keeps retrying.
 #[inline]
-fn write_piggyback_ack(w: &mut Writer<'_>, ack: Option<AckFrame>) -> bool {
+fn write_piggyback_ack(w: &mut Writer<'_>, ack: Option<&AckFrame>) -> bool {
   let Some(ack) = ack else {
     return false;
   };
@@ -536,15 +536,16 @@ pub(crate) fn flush_dgram<S: TxSink>(
       continue;
     };
     let has_ack = session.path_li[path_id].rcv.ack_due && path_mtu >= need + ACK_RESERVE;
-    let ack_has_holes = if has_ack {
-      let mut ack = session.sc.ack1;
+    let ack_ref = if has_ack {
+      let mut ack = mem::take(&mut session.sc.ack1);
       build_ack_into(session, path_id, now, &mut ack);
-      session.sc.ack1 = ack;
-      ack.gap_bitmap != 0 || ack.nack_cnt > 0
+      Some(ack)
     } else {
-      false
+      None
     };
-    let ack_ref = has_ack.then_some(session.sc.ack1);
+    let ack_has_holes = ack_ref
+      .as_ref()
+      .is_some_and(|ack| ack.gap_bitmap != 0 || ack.nack_cnt > 0);
     let wire_cap = if has_ack {
       (need + ACK_RESERVE).min(path_mtu)
     } else {
@@ -563,10 +564,13 @@ pub(crate) fn flush_dgram<S: TxSink>(
         w.u8(PacketKind::Datagram.to_u8())?;
         w.u16_be(len_u16)?;
         w.buf(&data)?;
-        encoded_ack = write_piggyback_ack(w, ack_ref);
+        encoded_ack = write_piggyback_ack(w, ack_ref.as_ref());
         Ok(())
       })
       .is_some();
+    if let Some(ack) = ack_ref {
+      session.sc.ack1 = ack;
+    }
     if !emitted {
       session.pending_dgram.push_front(data);
       return;
@@ -685,14 +689,16 @@ fn send_lane<S: TxSink>(
   let wire_cap = HEADER_LEN + (data_body_len + ACK_RESERVE).min(mtu_body_cap);
   let has_ack = session.path_li[path_id].rcv.ack_due
     && (payload_len < payload_budget || !session.has_pending(class));
-  let mut ack_has_holes = false;
-  if has_ack {
-    let mut ack = session.sc.ack1;
+  let ack_ref = if has_ack {
+    let mut ack = mem::take(&mut session.sc.ack1);
     build_ack_into(session, path_id, now, &mut ack);
-    ack_has_holes = ack.gap_bitmap != 0 || ack.nack_cnt > 0;
-    session.sc.ack1 = ack;
-  }
-  let ack_ref = has_ack.then_some(session.sc.ack1);
+    Some(ack)
+  } else {
+    None
+  };
+  let ack_has_holes = ack_ref
+    .as_ref()
+    .is_some_and(|ack| ack.gap_bitmap != 0 || ack.nack_cnt > 0);
   let (seq, slot) = {
     let path = &session.path_li[path_id];
     (path.seq, path.slot)
@@ -703,11 +709,14 @@ fn send_lane<S: TxSink>(
     .emit_encoded(path_id, wire_cap, false, now, txo, |w| {
       header.encode(w)?;
       sent_body.encode_into(w)?;
-      encoded_ack = write_piggyback_ack(w, ack_ref);
+      encoded_ack = write_piggyback_ack(w, ack_ref.as_ref());
       Ok(())
     })
     .is_some();
 
+  if let Some(ack) = ack_ref {
+    session.sc.ack1 = ack;
+  }
   if !emitted {
     session.rtx_li.push_back(RtxJob {
       kind: PacketKind::Data,

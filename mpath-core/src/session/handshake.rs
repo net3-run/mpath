@@ -176,8 +176,8 @@ impl MpSession {
             }
           }
         }
-        let frame_li = vec![wrap_hello_ack(&hello_ack_frame(self, &intro))];
-        self.queue_ctl(path_id, PacketKind::HelloAck, frame_li);
+        let frame = wrap_hello_ack(&hello_ack_frame(self, &intro));
+        self.queue_ctl(path_id, PacketKind::HelloAck, frame);
         if let Some(remote) = self.path_li.get(path_id).map(|p| p.remote)
           && remote.port_hint != 0
         {
@@ -186,8 +186,8 @@ impl MpSession {
       }
       SessionState::Active => {
         if intro.nonce == self.peer_nonce {
-          let frame_li = vec![wrap_hello_ack(&hello_ack_frame(self, &intro))];
-          self.queue_ctl(path_id, PacketKind::HelloAck, frame_li);
+          let frame = wrap_hello_ack(&hello_ack_frame(self, &intro));
+          self.queue_ctl(path_id, PacketKind::HelloAck, frame);
         }
       }
       SessionState::Closed(_) => {}
@@ -366,7 +366,7 @@ impl MpSession {
     txo: Option<&mut TxOut<S>>,
   ) -> bool {
     let Some(txo) = txo else {
-      self.queue_ctl(path_id, kind, frame_li.to_vec());
+      self.queue_ctl_li(path_id, kind, frame_li.to_vec());
       return false;
     };
     let now_ns = self.rel_ns(now).min(UNSET_NS - 1);

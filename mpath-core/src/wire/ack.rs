@@ -33,12 +33,11 @@ pub struct SackRange {
 /// Path-level acknowledgement: cumulative `una` over the per-path wire seq
 /// space, selective-ack ranges, an explicit missing list (the receiver pushes
 /// NACKs the moment a hole exists), receive dwell delay, and window credit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AckFrame {
   /// Next expected `pkt_seq`; every seq below it is confirmed.
   pub una: u32,
-  pub sack_li: [SackRange; SACK_MAX],
-  pub sack_cnt: u8,
+  pub sack_li: Vec<SackRange>,
   pub nack_li: [u32; NACK_MAX],
   pub nack_cnt: u8,
   /// Receive-side dwell time excluded from RTT samples.
@@ -56,8 +55,7 @@ impl AckFrame {
   pub const fn new(una: u32, ack_delay_us: u32) -> Self {
     Self {
       una,
-      sack_li: [SackRange { start: 0, len: 0 }; SACK_MAX],
-      sack_cnt: 0,
+      sack_li: Vec::new(),
       nack_li: [0; NACK_MAX],
       nack_cnt: 0,
       ack_delay_us,
@@ -71,7 +69,7 @@ impl AckFrame {
   #[inline]
   pub fn reset(&mut self, una: u32, ack_delay_us: u32) {
     self.una = una;
-    self.sack_cnt = 0;
+    self.sack_li.clear();
     self.nack_cnt = 0;
     self.ack_delay_us = ack_delay_us;
     self.wnd_bytes = 0;
@@ -81,9 +79,8 @@ impl AckFrame {
 
   /// Appends one SACK range; silently drops overflow.
   pub fn push_sack(&mut self, start: u32, len: u16) {
-    if self.sack_cnt < SACK_MAX as u8 {
-      self.sack_li[self.sack_cnt as usize] = SackRange { start, len };
-      self.sack_cnt += 1;
+    if self.sack_li.len() < SACK_MAX {
+      self.sack_li.push(SackRange { start, len });
     }
   }
 
@@ -123,7 +120,7 @@ impl AckFrame {
   }
 
   pub fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
-    let sack_cnt = usize::from(self.sack_cnt);
+    let sack_cnt = self.sack_li.len();
     let nack_cnt = usize::from(self.nack_cnt);
     if sack_cnt > SACK_MAX || nack_cnt > NACK_MAX {
       return Err(Error::Frame);
@@ -157,9 +154,9 @@ impl AckFrame {
       w.u64_be(self.gap_bitmap)?;
     }
     if (flags & ACK_FLAG_SACK) != 0 {
-      w.u8(self.sack_cnt)?;
+      w.u8(u8::try_from(sack_cnt).map_err(|_| Error::Frame)?)?;
       let mut cursor = self.una;
-      for range in &self.sack_li[..sack_cnt] {
+      for range in &self.sack_li {
         let gap = range.start.wrapping_sub(cursor);
         encode_varint(w, u64::from(gap))?;
         encode_varint(w, u64::from(range.len))?;
@@ -178,7 +175,7 @@ impl AckFrame {
   /// Exact encoded size excluding the packet header and frame tag.
   #[must_use]
   pub fn encoded_len(&self) -> usize {
-    let sack_cnt = usize::from(self.sack_cnt.min(SACK_MAX as u8));
+    let sack_cnt = self.sack_li.len().min(SACK_MAX);
     let nack_cnt = usize::from(self.nack_cnt.min(NACK_MAX as u8));
     let mut len = 1 + 4 + varint_len(u64::from(self.ack_delay_us));
     if self.wnd_bytes != 0 {
@@ -193,7 +190,7 @@ impl AckFrame {
     if sack_cnt > 0 {
       len += 1;
       let mut cursor = self.una;
-      for range in &self.sack_li[..sack_cnt] {
+      for range in &self.sack_li {
         let gap = range.start.wrapping_sub(cursor);
         len += varint_len(u64::from(gap)) + varint_len(u64::from(range.len));
         cursor = range.start.wrapping_add(u32::from(range.len));
@@ -208,8 +205,8 @@ impl AckFrame {
   /// Drops trailing SACK ranges until the frame fits `budget` body bytes.
   /// Returns false only when even a zero-SACK ACK cannot fit.
   pub fn trim_sack_to_fit(&mut self, budget: usize) -> bool {
-    while self.sack_cnt > 0 && self.encoded_len() > budget {
-      self.sack_cnt -= 1;
+    while !self.sack_li.is_empty() && self.encoded_len() > budget {
+      self.sack_li.pop();
     }
     self.encoded_len() <= budget
   }
@@ -262,6 +259,12 @@ impl AckFrame {
     let mut frame = Self::new(0, 0);
     frame.decode_into(r)?;
     Ok(frame)
+  }
+}
+
+impl Default for AckFrame {
+  fn default() -> Self {
+    Self::new(0, 0)
   }
 }
 

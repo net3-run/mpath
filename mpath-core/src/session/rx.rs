@@ -247,15 +247,24 @@ fn on_data_pkt(
     }
     return Ok(1);
   }
-  let mut ack = session.sc.ack1;
-  let (tail_cnt, _has_skip, single_ack) = validate_trailing(tail, &mut ack)?;
-  session.sc.ack1 = ack;
+  let mut ack = mem::take(&mut session.sc.ack1);
+  let (tail_cnt, _has_skip, single_ack) = match validate_trailing(tail, &mut ack) {
+    Ok(v) => v,
+    Err(err) => {
+      session.sc.ack1 = ack;
+      return Err(err);
+    }
+  };
   apply_rx_seq(session, path_id, &header, false, true, now);
   on_data(session, path_id, frame, now);
   if single_ack {
     on_ack(session, path_id, &ack, now);
+    session.sc.ack1 = ack;
   } else if tail_cnt > 0 {
-    dispatch_trailing(session, path_id, tail, &mut ack, now)?;
+    let result = dispatch_trailing(session, path_id, tail, &mut ack, now);
+    session.sc.ack1 = ack;
+    result?;
+  } else {
     session.sc.ack1 = ack;
   }
   if session.path_li[path_id].fec_dec.is_some() {
@@ -283,27 +292,41 @@ fn on_ack_pkt(
   if reader.u8()? != PacketKind::Ack.to_u8() {
     return Err(Error::Frame);
   }
-  let mut ack = session.sc.ack1;
-  ack.decode_into(reader)?;
-  session.sc.ack1 = ack;
+  let mut ack = mem::take(&mut session.sc.ack1);
+  if let Err(err) = ack.decode_into(reader) {
+    session.sc.ack1 = ack;
+    return Err(err);
+  }
   let tail_off = reader.position();
   let tail = &data[tail_off..];
   if tail.is_empty() {
     apply_rx_seq(session, path_id, &header, true, false, now);
     on_ack(session, path_id, &ack, now);
+    session.sc.ack1 = ack;
     return Ok(1);
   }
-  let mut ack2 = session.sc.ack2;
-  let (tail_cnt, has_skip_seq, single_ack) = validate_trailing(tail, &mut ack2)?;
-  session.sc.ack2 = ack2;
+  let mut ack2 = mem::take(&mut session.sc.ack2);
+  let (tail_cnt, has_skip_seq, single_ack) = match validate_trailing(tail, &mut ack2) {
+    Ok(v) => v,
+    Err(err) => {
+      session.sc.ack1 = ack;
+      session.sc.ack2 = ack2;
+      return Err(err);
+    }
+  };
   apply_rx_seq(session, path_id, &header, !has_skip_seq, has_skip_seq, now);
   on_ack(session, path_id, &ack, now);
   if single_ack {
     on_ack(session, path_id, &ack2, now);
   } else if tail_cnt > 0 {
-    dispatch_trailing(session, path_id, tail, &mut ack2, now)?;
+    let result = dispatch_trailing(session, path_id, tail, &mut ack2, now);
     session.sc.ack2 = ack2;
+    session.sc.ack1 = ack;
+    result?;
+    return Ok(1 + tail_cnt);
   }
+  session.sc.ack2 = ack2;
+  session.sc.ack1 = ack;
   Ok(1 + tail_cnt)
 }
 
@@ -333,17 +356,25 @@ fn on_dgram_pkt(
     session.push_ready_dgram(payload);
     return Ok(1);
   }
-  let mut ack = session.sc.ack1;
-  let (tail_cnt, _has_skip, single_ack) = validate_trailing(tail, &mut ack)?;
-  session.sc.ack1 = ack;
+  let mut ack = mem::take(&mut session.sc.ack1);
+  let (tail_cnt, _has_skip, single_ack) = match validate_trailing(tail, &mut ack) {
+    Ok(v) => v,
+    Err(err) => {
+      session.sc.ack1 = ack;
+      return Err(err);
+    }
+  };
   apply_rx_seq(session, path_id, &header, false, true, now);
   session.push_ready_dgram(payload);
   if single_ack {
     on_ack(session, path_id, &ack, now);
   } else if tail_cnt > 0 {
-    dispatch_trailing(session, path_id, tail, &mut ack, now)?;
+    let result = dispatch_trailing(session, path_id, tail, &mut ack, now);
     session.sc.ack1 = ack;
+    result?;
+    return Ok(1 + tail_cnt);
   }
+  session.sc.ack1 = ack;
   Ok(1 + tail_cnt)
 }
 
@@ -433,8 +464,11 @@ fn dispatch(
     Frame::Data(data) => on_data(session, path_id, data, now),
     Frame::Ack(ack) => on_ack(session, path_id, &ack, now),
     Frame::PathProbe(probe) => {
-      let frame_li = vec![Frame::PathProbeAck(probe.token)];
-      session.queue_ctl(path_id, PacketKind::PathProbeAck, frame_li);
+      session.queue_ctl(
+        path_id,
+        PacketKind::PathProbeAck,
+        Frame::PathProbeAck(probe.token),
+      );
     }
     Frame::PathProbeAck(token) => on_probe_ack(session, path_id, token, now),
     Frame::WindowUpdate(wnd) => {
@@ -447,8 +481,11 @@ fn dispatch(
     }
     Frame::Ping(ts_us) => {
       if (ts_us & PING_ECHO_BIT) == 0 {
-        let frame_li = vec![Frame::Ping(ts_us | PING_ECHO_BIT)];
-        session.queue_ctl(path_id, PacketKind::Ping, frame_li);
+        session.queue_ctl(
+          path_id,
+          PacketKind::Ping,
+          Frame::Ping(ts_us | PING_ECHO_BIT),
+        );
       } else {
         let now_ns = session.rel_ns(now);
         if let Some(path) = session.path_li.get_mut(path_id) {
