@@ -1402,7 +1402,7 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
       let mut rx_buf = RxDrainBuf::new(link_c.meta(), OBFS_HDR_LEN);
       let mut bytes_buf = BytesRxDrainBuf::new(link_c.meta(), OBFS_HDR_LEN);
       let mut batch_ok = link_c.meta().caps.contains(LinkCaps::BATCH_RECV);
-      let mut bytes_ok = batch_ok;
+      let mut bytes_ok = true;
       let mut first_page = BytesMut::new();
       loop {
         if batch_ok {
@@ -1438,6 +1438,11 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
           .await;
           match step {
             BytesRxStep::Filled => {
+              inner_c.wake();
+              continue;
+            }
+            BytesRxStep::BatchUnsupported => {
+              batch_ok = false;
               inner_c.wake();
               continue;
             }

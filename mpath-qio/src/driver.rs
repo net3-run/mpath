@@ -875,7 +875,7 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
     let mut bytes_buf = BytesRxDrainBuf::new(link.meta(), 0);
     let is_reliable = link.meta().caps.contains(LinkCaps::RELIABLE_STREAM);
     let mut batch_ok = link.meta().caps.contains(LinkCaps::BATCH_RECV);
-    let mut bytes_ok = batch_ok;
+    let mut bytes_ok = true;
     let mut first_page = BytesMut::new();
     loop {
       if batch_ok {
@@ -924,6 +924,10 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         }
         match step {
           BytesRxStep::Filled => continue,
+          BytesRxStep::BatchUnsupported => {
+            batch_ok = false;
+            continue;
+          }
           BytesRxStep::Unsupported => bytes_ok = false,
           BytesRxStep::Stopped => break,
           BytesRxStep::Failed(err) => {

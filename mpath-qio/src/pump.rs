@@ -156,6 +156,8 @@ impl BytesRxDrainBuf {
 pub(crate) enum BytesRxStep {
   /// One completion (plus whatever was already queued) was delivered.
   Filled,
+  /// The completion was delivered, but the batch drain is unavailable.
+  BatchUnsupported,
   /// The link cannot receive into `BytesMut`; fall back to slab pages.
   Unsupported,
   /// The stop signal fired while awaiting the completion.
@@ -194,7 +196,7 @@ where
       on_pkt(packet, meta);
       match drain.drain_after_first(link, &mut on_pkt) {
         Some(_) => BytesRxStep::Filled,
-        None => BytesRxStep::Unsupported,
+        None => BytesRxStep::BatchUnsupported,
       }
     }
     Err(LinkError::Unsupported) => {
