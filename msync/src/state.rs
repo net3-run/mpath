@@ -44,6 +44,7 @@ pub fn open_state(raw: &[u8]) -> Result<&[u8]> {
 /// writer process (or a second context on the same root) from rewriting
 /// `chunk_cache.bin` / `baseline.bin` concurrently. The lock is released when
 /// the value drops, and the kernel also releases it if the process dies.
+#[derive(Debug)]
 pub struct StateLock {
   path: PathBuf,
   file: RefCell<Option<File>>,

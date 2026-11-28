@@ -59,4 +59,4 @@ pub use proto::{
 };
 pub use security::SessionKey;
 pub use slab::{Compressor, PACK_BATCH_MAX, PackBatch};
-pub use space::rel_to_fs_path;
+pub use space::{BaselineMap, rel_to_fs_path};

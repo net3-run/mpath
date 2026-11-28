@@ -9,7 +9,10 @@ use std::{
 };
 
 use aok::{OK, Void};
-use msync::{ChunkCache, ChunkMeta, FileChunkIndex, PayloadDigest, adaptive_chunk_spec};
+use msync::{
+  BaselineMap, CatalogEntry, ChunkCache, ChunkMeta, Entry, Error, FileChunkIndex,
+  Path as WillowPath, PayloadDigest, SubspaceId, SyncCatalog, Timestamp, adaptive_chunk_spec,
+};
 
 struct TempDir(PathBuf);
 
@@ -104,6 +107,7 @@ fn journal_replay_after_torn_tail() -> Void {
     0,
     "replay must checkpoint and truncate the journal"
   );
+  drop(reopened);
 
   // Replaying again is a no-op: the durable prefix is idempotent.
   let again = ChunkCache::open(root)?;
@@ -148,15 +152,16 @@ fn lazy_open_matches_eager_and_bounds_lru() -> Void {
   assert!(lazy.get_entry(first).is_some());
   assert_eq!(lazy.blob_load_cnt(), entry_li.len() as u64 + 1);
 
-  // Lazy hydration is identical to a wide (eager) cache over the same store.
-  let eager = ChunkCache::open_with_lru_cap(root, 1024)?;
-  for (rel, expected) in &entry_li {
-    assert_eq!(eager.get_entry(rel).as_ref(), Some(expected));
-  }
   assert_eq!(
     lazy.get_if_fresh(&entry_li[1].0, entry_li[1].1.mtime_ns, entry_li[1].1.size),
     Some(entry_li[1].1.clone())
   );
+  // Lazy hydration is identical to a wide (eager) cache over the same store.
+  drop(lazy);
+  let eager = ChunkCache::open_with_lru_cap(root, 1024)?;
+  for (rel, expected) in &entry_li {
+    assert_eq!(eager.get_entry(rel).as_ref(), Some(expected));
+  }
   OK
 }
 
@@ -199,6 +204,7 @@ fn gc_removes_orphans_and_keeps_live_chunks() -> Void {
   // Live chunks still hydrate and survive a reopen.
   assert_eq!(cache.get_entry("a.bin"), Some(a_new.clone()));
   assert_eq!(cache.get_entry("b.bin"), Some(b.clone()));
+  drop(cache);
   let reopened = ChunkCache::open(root)?;
   assert_eq!(reopened.get_entry("a.bin"), Some(a_new));
   assert_eq!(reopened.get_entry("b.bin"), Some(b));
@@ -224,5 +230,215 @@ fn removed_entry_drops_blob_after_gc() -> Void {
   }
   let cache = ChunkCache::open(root)?;
   assert_eq!(cache.gc(root, false)?.removed_cnt, 1);
+  OK
+}
+
+#[test]
+fn baseline_torn_tail_falls_back_to_checkpoint() -> Void {
+  let dir = TempDir::new("baseline-wal");
+  let root = dir.path();
+  {
+    let mut baseline = BaselineMap::new();
+    baseline.set("a.txt".into(), digest(1));
+    baseline.set("b.txt".into(), digest(2));
+    baseline.checkpoint(root)?;
+    assert_eq!(
+      fs::metadata(BaselineMap::journal_path(root))?.len(),
+      0,
+      "checkpoint must truncate the baseline journal"
+    );
+    baseline.set("c.txt".into(), digest(3));
+    baseline.save(root)?;
+    baseline.set("d.txt".into(), digest(4));
+    baseline.save(root)?;
+  }
+
+  // Cut the last frame (`d`) inside its payload; `c` stays durable.
+  let journal = BaselineMap::journal_path(root);
+  let raw = fs::read(&journal)?;
+  assert!(raw.len() > 5);
+  fs::write(&journal, &raw[..raw.len() - 5])?;
+
+  let mut loaded = BaselineMap::from_bytes(&fs::read(BaselineMap::file_path(root))?)?;
+  loaded.replay(root)?;
+  assert_eq!(loaded.get("a.txt"), Some(digest(1)));
+  assert_eq!(loaded.get("b.txt"), Some(digest(2)));
+  assert_eq!(loaded.get("c.txt"), Some(digest(3)));
+  assert_eq!(loaded.get("d.txt"), None, "torn tail must not half-apply");
+  assert_eq!(
+    fs::metadata(&journal)?.len(),
+    0,
+    "replay must fold the durable prefix into a checkpoint"
+  );
+
+  // The folded checkpoint alone now reproduces the same map.
+  let reloaded = BaselineMap::from_bytes(&fs::read(BaselineMap::file_path(root))?)?;
+  assert_eq!(reloaded.get("c.txt"), Some(digest(3)));
+  assert_eq!(reloaded.get("d.txt"), None);
+  OK
+}
+
+#[test]
+fn catalog_torn_tail_falls_back_to_checkpoint() -> Void {
+  let dir = TempDir::new("catalog-wal");
+  let root = dir.path();
+  let entry = |name: &str, seed: u8| {
+    CatalogEntry::live(
+      Entry::new(
+        SubspaceId::from_bytes([7; 32]),
+        WillowPath::parse(name).expect("path"),
+        Timestamp::new(u64::from(seed)),
+        4,
+        digest(seed),
+      ),
+      4,
+      Vec::<ChunkMeta>::new(),
+    )
+  };
+  {
+    let mut catalog = SyncCatalog::new();
+    catalog.put(entry("a.txt", 1));
+    catalog.put(entry("b.txt", 2));
+    catalog.checkpoint(root)?;
+    assert_eq!(fs::metadata(SyncCatalog::journal_path(root))?.len(), 0);
+    catalog.put(entry("c.txt", 3));
+    catalog.save(root)?;
+    catalog.put(entry("d.txt", 4));
+    catalog.save(root)?;
+  }
+
+  let journal = SyncCatalog::journal_path(root);
+  let raw = fs::read(&journal)?;
+  assert!(raw.len() > 5);
+  fs::write(&journal, &raw[..raw.len() - 5])?;
+
+  let catalog = SyncCatalog::load(root)?;
+  assert!(catalog.get(&WillowPath::parse("a.txt")?).is_some());
+  assert!(catalog.get(&WillowPath::parse("b.txt")?).is_some());
+  assert!(catalog.get(&WillowPath::parse("c.txt")?).is_some());
+  assert!(
+    catalog.get(&WillowPath::parse("d.txt")?).is_none(),
+    "torn catalog tail must not half-apply"
+  );
+  assert_eq!(fs::metadata(&journal)?.len(), 0);
+  OK
+}
+
+#[test]
+fn second_opener_rejected_then_accepted_after_drop() -> Void {
+  let dir = TempDir::new("lock");
+  let root = dir.path();
+  {
+    let mut first = ChunkCache::open(root)?;
+    first.upsert("a.bin".into(), make_index(31));
+    first.checkpoint(root)?;
+    assert!(
+      matches!(ChunkCache::open(root), Err(Error::StateLocked(_))),
+      "a concurrent opener must fail fast"
+    );
+  }
+  let reopened = ChunkCache::open(root)?;
+  assert!(reopened.get_entry("a.bin").is_some());
+  OK
+}
+
+#[test]
+fn incremental_gc_equals_full_gc_and_keeps_live_blobs() -> Void {
+  let prepare = |label: &str,
+                 incremental: bool|
+   -> aok::Result<(TempDir, FileChunkIndex, FileChunkIndex, msync::GcStats)> {
+    let dir = TempDir::new(label);
+    let root = dir.path();
+    let a_old = make_index(41);
+    let a_new = make_index(42);
+    let b = make_index(43);
+    {
+      let mut cache = ChunkCache::open(root)?;
+      cache.upsert("a.bin".into(), a_old);
+      cache.upsert("b.bin".into(), b.clone());
+      cache.checkpoint(root)?;
+    }
+    // Re-open, replace `a.bin`, and sweep in the same session so the dirty
+    // shard set is live.
+    let mut cache = ChunkCache::open(root)?;
+    cache.upsert("a.bin".into(), a_new.clone());
+    cache.checkpoint(root)?;
+    let dry = cache.gc_dirty(root, true)?;
+    assert_eq!(dry.orphan_cnt, 1, "dry run must count the replaced blob");
+    assert_eq!(dry.removed_cnt, 0);
+    let swept = if incremental {
+      cache.gc_dirty(root, false)?
+    } else {
+      cache.gc(root, false)?
+    };
+    assert_eq!(swept.orphan_cnt, 1);
+    assert_eq!(swept.removed_cnt, 1);
+    assert!(swept.freed_bytes > 0);
+    assert_eq!(cache.gc_dirty(root, false)?.orphan_cnt, 0);
+    assert_eq!(cache.get_entry("a.bin"), Some(a_new.clone()));
+    assert_eq!(cache.get_entry("b.bin"), Some(b.clone()));
+    // A full sweep later finds nothing extra.
+    let full_after = cache.gc(root, false)?;
+    assert_eq!(full_after.removed_cnt, 0);
+    Ok((dir, a_new, b, swept))
+  };
+
+  let (inc_dir, inc_a, inc_b, inc) = prepare("gc-inc", true)?;
+  let (full_dir, full_a, full_b, full) = prepare("gc-full", false)?;
+  assert_eq!(inc.orphan_cnt, full.orphan_cnt);
+  assert_eq!(inc.removed_cnt, full.removed_cnt);
+  assert_eq!(inc.freed_bytes, full.freed_bytes);
+  assert!(
+    inc.scanned_cnt <= full.scanned_cnt,
+    "incremental GC must not scan more shards than a full sweep"
+  );
+  {
+    let cache = ChunkCache::open(inc_dir.path())?;
+    assert_eq!(cache.get_entry("a.bin"), Some(inc_a));
+    assert_eq!(cache.get_entry("b.bin"), Some(inc_b));
+  }
+  {
+    let cache = ChunkCache::open(full_dir.path())?;
+    assert_eq!(cache.gc(full_dir.path(), false)?.removed_cnt, 0);
+    assert_eq!(cache.get_entry("a.bin"), Some(full_a));
+    assert_eq!(cache.get_entry("b.bin"), Some(full_b));
+  }
+  OK
+}
+
+#[test]
+fn checkpoint_truncates_the_journal() -> Void {
+  let dir = TempDir::new("checkpoint");
+  let root = dir.path();
+  let mut cache = ChunkCache::open(root)?;
+  cache.upsert("a.bin".into(), make_index(51));
+  let journal = ChunkCache::journal_path(root);
+  assert!(fs::metadata(&journal)?.len() > 0);
+  cache.checkpoint(root)?;
+  assert_eq!(fs::metadata(&journal)?.len(), 0);
+
+  let mut baseline = BaselineMap::new();
+  baseline.set("a.bin".into(), digest(51));
+  baseline.save(root)?;
+  assert!(fs::metadata(BaselineMap::journal_path(root))?.len() > 0);
+  baseline.checkpoint(root)?;
+  assert_eq!(fs::metadata(BaselineMap::journal_path(root))?.len(), 0);
+
+  let mut catalog = SyncCatalog::new();
+  catalog.put(CatalogEntry::live(
+    Entry::new(
+      SubspaceId::from_bytes([9; 32]),
+      WillowPath::parse("a.bin")?,
+      Timestamp::new(1),
+      4,
+      digest(51),
+    ),
+    4,
+    Vec::<ChunkMeta>::new(),
+  ));
+  catalog.save(root)?;
+  assert!(fs::metadata(SyncCatalog::journal_path(root))?.len() > 0);
+  catalog.checkpoint(root)?;
+  assert_eq!(fs::metadata(SyncCatalog::journal_path(root))?.len(), 0);
   OK
 }

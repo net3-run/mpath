@@ -7,7 +7,7 @@ use std::{
 };
 
 use blake3::Hasher;
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash128};
+use ihash::{HashMap, HashMapExt, HashSet, hash128};
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, varint,
 };
@@ -21,7 +21,7 @@ use crate::{
   gear::{GEAR, GEAR_LS, select_masks},
   ignore::STATE_DIR,
   model::{PayloadDigest, decode_vec, encode_vec, payload_root},
-  state::{STATE_TAIL_LEN, open_state, seal_state},
+  state::{STATE_TAIL_LEN, StateLock, open_state, seal_state},
 };
 
 /// Lower bound for adaptive average FastCDC chunk size (64 KiB).
@@ -42,6 +42,11 @@ const CACHE_FILE_NAME: &str = "chunk_cache.bin";
 const CACHE_META_WIRE_LEN: usize = 8 + 8 + 4 + 32 + 16 + 4;
 const JOURNAL_OP_UPSERT: u8 = 1;
 const JOURNAL_OP_REMOVE: u8 = 2;
+
+/// Shard directory id for a content key (first two hex digits of `key`).
+const fn shard_of_key(key: u128) -> u8 {
+  ((key >> 124) as u8) * 16 + ((key >> 120) as u8 & 0xF)
+}
 
 /// Normalizes an average chunk size into valid power-of-two `(min, avg, max)` bounds.
 #[must_use]
@@ -201,6 +206,11 @@ struct CacheIo {
   chunks_dir: Option<PathBuf>,
   wal: Option<Wal>,
   blobs: Option<BlobStore>,
+  /// Exclusive writer lock, taken when durable state already exists or on the
+  /// first save. Held until the cache handle drops.
+  lock: Option<StateLock>,
+  /// Shards holding chunk keys dereferenced since the last successful sweep.
+  dirty_shard: HashSet<u8>,
   /// Chunk lists of entries written before a blob directory is attached (or
   /// when the blob write failed), so memory-only use stays correct.
   hot: HashMap<String, Rc<[ChunkMeta]>>,
@@ -229,6 +239,8 @@ impl CacheIo {
 #[derive(Debug)]
 pub struct ChunkCache {
   entry_map: HashMap<String, CacheMeta>,
+  /// Live reference count per content key, so GC never rescans the index.
+  key_ref_cnt: HashMap<u128, u32>,
   io: RefCell<CacheIo>,
 }
 
@@ -236,6 +248,7 @@ impl Default for ChunkCache {
   fn default() -> Self {
     Self {
       entry_map: HashMap::new(),
+      key_ref_cnt: HashMap::new(),
       io: RefCell::new(CacheIo::default()),
     }
   }
@@ -260,6 +273,17 @@ impl ChunkCache {
   /// Like [`Self::open`] with an explicit chunk-list LRU bound.
   pub fn open_with_lru_cap(root: &FsPath, lru_cap: usize) -> Result<Self> {
     let index_path = Self::cache_path(root);
+    // Durable state exists: take the single-writer lock before replaying or
+    // self-healing so two processes cannot compact or truncate concurrently.
+    // A fresh root stays untouched until the first save, keeping dry runs free
+    // of `.msync/` side effects.
+    let lock = if root.join(STATE_DIR).is_dir() {
+      let lock = StateLock::new(root);
+      lock.ensure()?;
+      Some(lock)
+    } else {
+      None
+    };
     let raw = match fs::read(&index_path) {
       Ok(raw) => raw,
       Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
@@ -267,6 +291,7 @@ impl ChunkCache {
     };
     let mut cache = Self::from_bytes(&raw)?;
     cache.attach(root, lru_cap);
+    cache.io.borrow_mut().lock = lock;
     let replay = {
       let io = cache.io.borrow();
       match io.wal.as_ref() {
@@ -293,6 +318,23 @@ impl ChunkCache {
     }
     cache.checkpoint(root)?;
     Ok(cache)
+  }
+
+  /// Acquires the writer lock on demand (first save) and keeps it for the
+  /// lifetime of this handle. Returns `Ok(())` when already held.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::StateLocked`] when another writer holds the lock.
+  pub fn ensure_state_lock(&self, root: &FsPath) -> Result<()> {
+    let mut io = self.io.borrow_mut();
+    if io.lock.is_some() {
+      return Ok(());
+    }
+    let lock = StateLock::new(root);
+    lock.ensure()?;
+    io.lock = Some(lock);
+    Ok(())
   }
 
   /// Canonical index file path inside `<root>/.msync/`.
@@ -356,6 +398,12 @@ impl ChunkCache {
       chunk_key,
       chunk_cnt,
     };
+    let prev_key = self
+      .entry_map
+      .get(&rel_path)
+      .filter(|old| old.chunk_cnt > 0)
+      .map(|old| old.chunk_key);
+    let new_key = (meta.chunk_cnt > 0).then_some(meta.chunk_key);
     let body = encode_upsert(&rel_path, &meta);
     {
       let mut io = self.io.borrow_mut();
@@ -376,15 +424,17 @@ impl ChunkCache {
       }
       io.append(&body);
     }
+    self.rekey(prev_key, new_key);
     self.entry_map.insert(rel_path, meta);
     self.maybe_compact();
   }
 
   /// Removes a file entry from the cache.
   pub fn remove(&mut self, rel_path: &str) {
-    if self.entry_map.remove(rel_path).is_none() {
+    let Some(old) = self.entry_map.remove(rel_path) else {
       return;
-    }
+    };
+    self.rekey((old.chunk_cnt > 0).then_some(old.chunk_key), None);
     let body = encode_remove(rel_path);
     {
       let mut io = self.io.borrow_mut();
@@ -399,13 +449,43 @@ impl ChunkCache {
   /// A replaced file keeps its old blob until this sweep; `dry_run` counts the
   /// reclaimable blobs and bytes without touching them.
   pub fn gc(&self, root: &FsPath, dry_run: bool) -> Result<GcStats> {
-    let mut referenced: HashSet<u128> = HashSet::with_capacity(self.entry_map.len());
-    for meta in self.entry_map.values() {
-      if meta.chunk_cnt > 0 {
-        referenced.insert(meta.chunk_key);
-      }
+    let stats = gc_dir(
+      &Self::chunk_dir(root),
+      self.key_ref_cnt.len(),
+      |key| self.key_ref_cnt.contains_key(&key),
+      None,
+      dry_run,
+    )?;
+    if !dry_run {
+      self.io.borrow_mut().dirty_shard.clear();
     }
-    gc_dir(&Self::chunk_dir(root), &referenced, dry_run)
+    Ok(stats)
+  }
+
+  /// Sweeps only shards holding keys dereferenced since the last sweep.
+  ///
+  /// This is what a normal save uses: it visits the same orphan candidates as
+  /// [`Self::gc`] while leaving untouched shards alone. `dry_run` only counts.
+  pub fn gc_dirty(&self, root: &FsPath, dry_run: bool) -> Result<GcStats> {
+    let shard_li = self.io.borrow().dirty_shard.clone();
+    if shard_li.is_empty() {
+      return Ok(GcStats {
+        referenced_cnt: self.key_ref_cnt.len(),
+        dry_run,
+        ..GcStats::default()
+      });
+    }
+    let stats = gc_dir(
+      &Self::chunk_dir(root),
+      self.key_ref_cnt.len(),
+      |key| self.key_ref_cnt.contains_key(&key),
+      Some(&shard_li),
+      dry_run,
+    )?;
+    if !dry_run {
+      self.io.borrow_mut().dirty_shard.clear();
+    }
+    Ok(stats)
   }
 
   /// Number of chunk lists loaded from disk since `open`.
@@ -441,6 +521,7 @@ impl ChunkCache {
   /// The checkpoint is durable before the journal is cleared, so a crash in
   /// between merely replays records that already match the checkpoint.
   pub fn checkpoint(&self, root: &FsPath) -> Result<()> {
+    self.ensure_state_lock(root)?;
     let chunks_dir = Self::chunk_dir(root);
     let hot_li: Vec<(Rc<[ChunkMeta]>, u128)> = {
       let io = self.io.borrow();
@@ -534,7 +615,7 @@ impl ChunkCache {
         if !reader.is_empty() {
           return false;
         }
-        self.entry_map.insert(rel_path, meta);
+        self.apply_meta(rel_path, meta);
         true
       }
       JOURNAL_OP_REMOVE => {
@@ -544,10 +625,53 @@ impl ChunkCache {
         if !reader.is_empty() {
           return false;
         }
-        self.entry_map.remove(&rel_path);
+        let old = self.entry_map.remove(&rel_path);
+        self.rekey(
+          old
+            .filter(|meta| meta.chunk_cnt > 0)
+            .map(|meta| meta.chunk_key),
+          None,
+        );
         true
       }
       _ => false,
+    }
+  }
+
+  fn apply_meta(&mut self, rel_path: String, meta: CacheMeta) {
+    let prev_key = self
+      .entry_map
+      .get(&rel_path)
+      .filter(|old| old.chunk_cnt > 0)
+      .map(|old| old.chunk_key);
+    let new_key = (meta.chunk_cnt > 0).then_some(meta.chunk_key);
+    self.rekey(prev_key, new_key);
+    self.entry_map.insert(rel_path, meta);
+  }
+
+  /// Updates live key counts and records shards whose last reference left.
+  fn rekey(&mut self, prev: Option<u128>, next: Option<u128>) {
+    if prev == next {
+      return;
+    }
+    if let Some(key) = prev {
+      let gone = match self.key_ref_cnt.get_mut(&key) {
+        Some(cnt) if *cnt > 1 => {
+          *cnt -= 1;
+          false
+        }
+        Some(_) => {
+          self.key_ref_cnt.remove(&key);
+          true
+        }
+        None => false,
+      };
+      if gone {
+        self.io.borrow_mut().dirty_shard.insert(shard_of_key(key));
+      }
+    }
+    if let Some(key) = next {
+      *self.key_ref_cnt.entry(key).or_insert(0) += 1;
     }
   }
 
@@ -610,14 +734,24 @@ impl ChunkCache {
       return Ok(Self::new());
     }
     let cnt = usize::try_from(r.varint()?).map_err(|_| CodecError::Truncated)?;
+    if cnt > raw.len() {
+      return Err(Error::Protocol);
+    }
     let mut entry_map = HashMap::with_capacity(cnt.min(4096));
     for _ in 0..cnt {
       let path = String::decode(&mut r)?;
       let meta = CacheMeta::decode(&mut r)?;
       entry_map.insert(path, meta);
     }
+    let mut key_ref_cnt: HashMap<u128, u32> = HashMap::with_capacity(entry_map.len());
+    for meta in entry_map.values() {
+      if meta.chunk_cnt > 0 {
+        *key_ref_cnt.entry(meta.chunk_key).or_insert(0) += 1;
+      }
+    }
     Ok(Self {
       entry_map,
+      key_ref_cnt,
       io: RefCell::new(CacheIo::default()),
     })
   }

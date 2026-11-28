@@ -7,20 +7,44 @@
 //! operations (directory digests) sort a borrowed index on demand, which keeps
 //! the steady-state footprint to three flat allocations.
 
-use std::{cmp::Ordering, num::NonZeroU8, rc::Rc};
+use std::{
+  cell::RefCell,
+  cmp::Ordering,
+  fs,
+  io::ErrorKind,
+  num::NonZeroU8,
+  path::{Path as FsPath, PathBuf},
+  rc::Rc,
+};
 
 use ihash::{HashMap, HashMapExt};
+use mpath_codec::{
+  Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, varint,
+};
 
 use crate::{
+  Error, Result,
+  cache_store::{Wal, truncate_file, write_atomic},
   chunk::{CHUNK_AVG_MAX, ChunkMeta, adaptive_chunk_spec, chunk_offset_li, empty_chunk_li},
+  ignore::STATE_DIR,
   model::{
     AreaSlice, Entry, EntryFingerprint, KeyDeriver, LengthyEntry, Path, PayloadDigest,
-    ReconciliationIndex, ReconciliationRange, SubspaceId, Summary,
+    ReconciliationIndex, ReconciliationRange, SubspaceId, Summary, decode_vec, encode_vec,
   },
   proto::SyncEntryMeta,
+  state::{STATE_TAIL_LEN, open_state, seal_state},
 };
 
 const DOMAIN_TREE_ROOT: &str = "mpath/sync-tree-root/v1";
+const CATALOG_MAGIC: [u8; 4] = *b"MPSK";
+const CATALOG_VERSION: u8 = 1;
+const CATALOG_FILE_NAME: &str = "catalog.bin";
+/// Delta journal beside the checkpoint; same framing as the chunk cache.
+const CATALOG_LOG_NAME: &str = "catalog.log";
+/// Journal size that folds into an atomic checkpoint.
+const CATALOG_COMPACT_BYTES: u64 = 4 * 1024 * 1024;
+const CATALOG_OP_UPSERT: u8 = 1;
+const CATALOG_OP_REMOVE: u8 = 2;
 
 /// One catalog item combining entry coordinates, tombstone flag, FastCDC chunks,
 /// and a precomputed content fingerprint reused by every RBSR summary pass.
@@ -170,6 +194,8 @@ pub struct SyncCatalog {
   subspace_cnt: HashMap<SubspaceId, usize>,
   min_path: Option<Path>,
   max_path: Option<Path>,
+  /// `true` upserts, `false` removes, journaled on the next save.
+  pending: RefCell<HashMap<Path, bool>>,
 }
 
 impl Default for SyncCatalog {
@@ -181,6 +207,7 @@ impl Default for SyncCatalog {
       subspace_cnt: HashMap::new(),
       min_path: None,
       max_path: None,
+      pending: RefCell::new(HashMap::new()),
     }
   }
 }
@@ -224,6 +251,7 @@ impl SyncCatalog {
       subspace_cnt: HashMap::new(),
       min_path: None,
       max_path: None,
+      pending: RefCell::new(HashMap::new()),
     };
     this.prefix.push(Summary::neutral());
     for idx in 0..this.entries.len() {
@@ -326,6 +354,7 @@ impl SyncCatalog {
   /// Inserts or replaces an entry, keeping order, prefix sums, and indexes consistent.
   pub fn put(&mut self, item: CatalogEntry) {
     let path = item.lengthy.entry.path.clone();
+    self.pending.borrow_mut().insert(path.clone(), true);
     let old_sub = self
       .by_path
       .get(&path)
@@ -380,10 +409,15 @@ impl SyncCatalog {
       }
       return;
     }
+    let mut pending = self.pending.take();
+    for item in &item_li {
+      pending.insert(item.lengthy.entry.path.clone(), true);
+    }
     let mut all = Vec::with_capacity(self.entries.len() + item_li.len());
     all.extend(self.entries.iter().cloned());
     all.extend(item_li);
     *self = Self::from_entry_li(all);
+    *self.pending.borrow_mut() = pending;
   }
 
   /// Inserts `item` into its reconciliation slot and returns the slot.
@@ -420,6 +454,7 @@ impl SyncCatalog {
   /// Removes an entry completely (normal deletions use tombstones).
   pub fn remove(&mut self, path: &Path) -> Option<CatalogEntry> {
     let idx = self.by_path.remove(path)? as usize;
+    self.pending.borrow_mut().insert(path.clone(), false);
     let removed = self.entries.remove(idx);
     self.prefix.remove(idx + 1);
     self.reindex_from(idx);
@@ -646,4 +681,221 @@ impl SyncCatalog {
     }
     (file_cnt, byte_cnt)
   }
+
+  /// Canonical checkpoint path inside `<root>/.msync/`.
+  #[must_use]
+  pub fn catalog_path(root: &FsPath) -> PathBuf {
+    root.join(STATE_DIR).join(CATALOG_FILE_NAME)
+  }
+
+  /// Delta journal path inside `<root>/.msync/`.
+  #[must_use]
+  pub fn journal_path(root: &FsPath) -> PathBuf {
+    root.join(STATE_DIR).join(CATALOG_LOG_NAME)
+  }
+
+  /// Serializes every entry in reconciliation order with an integrity tail.
+  #[must_use]
+  pub fn to_bytes(&self) -> Vec<u8> {
+    let cnt = self.entries.len();
+    let mut cap = CATALOG_MAGIC.len() + 1 + varint::encoded_len(cnt as u64) + STATE_TAIL_LEN + 16;
+    for item in &self.entries {
+      cap += catalog_entry_len(item);
+    }
+    let res = mpath_codec::encode_vec_uninit(cap, |w| {
+      w.buf(&CATALOG_MAGIC)?;
+      w.u8(CATALOG_VERSION)?;
+      w.varint(cnt as u64)?;
+      for item in &self.entries {
+        item.encode(w)?;
+      }
+      Ok(())
+    });
+    debug_assert!(res.is_ok(), "SyncCatalog::to_bytes exceeded reserved cap");
+    seal_state(res.unwrap_or_default())
+  }
+
+  /// Deserializes a checkpoint, rejecting truncation and bad integrity tails.
+  pub fn from_bytes(raw: &[u8]) -> Result<Self> {
+    if raw.is_empty() {
+      return Ok(Self::new());
+    }
+    let body = open_state(raw)?;
+    if body.is_empty() {
+      return Ok(Self::new());
+    }
+    let mut reader = Reader::new(body);
+    let magic: [u8; 4] = reader.array()?;
+    if magic != CATALOG_MAGIC {
+      return Err(Error::Protocol);
+    }
+    if reader.u8()? != CATALOG_VERSION {
+      return Ok(Self::new());
+    }
+    let cnt = usize::try_from(reader.varint()?).map_err(|_| CodecError::Truncated)?;
+    if cnt > body.len() {
+      return Err(Error::Protocol);
+    }
+    let mut entry_li = Vec::with_capacity(cnt);
+    for _ in 0..cnt {
+      entry_li.push(CatalogEntry::decode(&mut reader)?);
+    }
+    if !reader.is_empty() {
+      return Err(Error::Protocol);
+    }
+    Ok(Self::from_entry_li(entry_li))
+  }
+
+  /// Loads the checkpoint and replays its delta journal.
+  pub fn load(root: &FsPath) -> Result<Self> {
+    let raw = match fs::read(Self::catalog_path(root)) {
+      Ok(raw) => raw,
+      Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
+      Err(err) => return Err(err.into()),
+    };
+    let mut catalog = Self::from_bytes(&raw)?;
+    catalog.replay(root)?;
+    Ok(catalog)
+  }
+
+  /// Replays durable deltas, then folds the prefix into a fresh checkpoint so a
+  /// later append cannot land behind a torn frame.
+  pub fn replay(&mut self, root: &FsPath) -> Result<()> {
+    let wal = Wal::new(Self::journal_path(root));
+    let replay = wal.replay()?;
+    let mut clean = !replay.torn;
+    for body in &replay.record_li {
+      if !self.apply_record(body) {
+        clean = false;
+        break;
+      }
+    }
+    if !clean || !replay.record_li.is_empty() {
+      self.checkpoint(root)?;
+    }
+    Ok(())
+  }
+
+  /// Journals pending changes with one `fsync`; compacts when the log grows.
+  pub fn save(&self, root: &FsPath) -> Result<()> {
+    let pending = self.pending.borrow();
+    if pending.is_empty() {
+      return Ok(());
+    }
+    let body_li: Vec<Vec<u8>> = pending
+      .iter()
+      .filter_map(|(path, upsert)| {
+        if *upsert {
+          self.get(path).map(encode_upsert_record)
+        } else {
+          Some(encode_remove_record(path))
+        }
+      })
+      .collect();
+    drop(pending);
+    let mut wal = Wal::new(Self::journal_path(root));
+    wal.append_batch(body_li.iter().map(Vec::as_slice))?;
+    self.pending.borrow_mut().clear();
+    if wal.file_len() > CATALOG_COMPACT_BYTES {
+      self.checkpoint(root)?;
+    }
+    Ok(())
+  }
+
+  /// Atomically rewrites the checkpoint and truncates the delta journal.
+  pub fn checkpoint(&self, root: &FsPath) -> Result<()> {
+    write_atomic(&Self::catalog_path(root), &self.to_bytes())?;
+    truncate_file(&Self::journal_path(root))?;
+    self.pending.borrow_mut().clear();
+    Ok(())
+  }
+
+  fn apply_record(&mut self, body: &[u8]) -> bool {
+    let mut reader = Reader::new(body);
+    let Ok(op) = reader.u8() else {
+      return false;
+    };
+    // Replayed records are already durable; keep the caller's pending set.
+    let saved = self.pending.replace(HashMap::new());
+    let ok = match op {
+      CATALOG_OP_UPSERT => match CatalogEntry::decode(&mut reader) {
+        Ok(item) if reader.is_empty() => {
+          self.put(item);
+          true
+        }
+        _ => false,
+      },
+      CATALOG_OP_REMOVE => match Path::decode(&mut reader) {
+        Ok(path) if reader.is_empty() => {
+          self.remove(&path);
+          true
+        }
+        _ => false,
+      },
+      _ => false,
+    };
+    *self.pending.borrow_mut() = saved;
+    ok
+  }
+}
+
+impl Encode for CatalogEntry {
+  fn encode(&self, w: &mut Writer<'_>) -> CodecResult<()> {
+    self.lengthy.encode(w)?;
+    w.u8(u8::from(self.tombstone))?;
+    w.u32_be(self.chunk_avg_len)?;
+    encode_vec(&self.chunk_li, w)
+  }
+}
+
+impl<'de> Decode<'de> for CatalogEntry {
+  fn decode(r: &mut Reader<'de>) -> CodecResult<Self> {
+    let lengthy = LengthyEntry::decode(r)?;
+    let tombstone = r.u8()? != 0;
+    let chunk_avg_len = r.u32_be()?;
+    let chunk_li: Vec<ChunkMeta> = decode_vec(r)?;
+    let chunk_off_li = chunk_offset_li(&chunk_li);
+    Ok(Self {
+      fingerprint: EntryFingerprint::of_catalog(&lengthy.entry, tombstone),
+      lengthy,
+      tombstone,
+      chunk_avg_len,
+      chunk_li: chunk_li.into(),
+      chunk_off_li: chunk_off_li.into(),
+    })
+  }
+}
+
+fn catalog_entry_len(item: &CatalogEntry) -> usize {
+  // Entry: subspace 32 + path (varint + text) + timestamp 8 + len 8 + digest 32,
+  // then available 8, tombstone 1, avg 4, and the chunk-list count/records.
+  let path = item.lengthy.entry.path.as_rel();
+  32 + varint::encoded_len(path.len() as u64)
+    + path.len()
+    + 8
+    + 8
+    + 32
+    + 8
+    + 1
+    + 4
+    + varint::encoded_len(item.chunk_li.len() as u64)
+    + item.chunk_li.len() * 20
+}
+
+fn encode_upsert_record(item: &CatalogEntry) -> Vec<u8> {
+  let res = mpath_codec::encode_vec_uninit(1 + catalog_entry_len(item) + 16, |w| {
+    w.u8(CATALOG_OP_UPSERT)?;
+    item.encode(w)
+  });
+  res.unwrap_or_default()
+}
+
+fn encode_remove_record(path: &Path) -> Vec<u8> {
+  let rel_len = path.as_rel().len();
+  let res =
+    mpath_codec::encode_vec_uninit(1 + varint::encoded_len(rel_len as u64) + rel_len, |w| {
+      w.u8(CATALOG_OP_REMOVE)?;
+      path.encode(w)
+    });
+  res.unwrap_or_default()
 }

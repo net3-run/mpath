@@ -28,7 +28,7 @@ use crate::{
   catalog::{CatalogEntry, SyncCatalog},
   chunk::{ChunkCache, ChunkMeta},
   model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
-  pipeline::{async_read_optional, async_save_state_file},
+  pipeline::async_read_optional,
   proto::ChunkSelection,
   space::BaselineMap,
 };
@@ -292,7 +292,7 @@ pub async fn load_local_state(root: &FsPath) -> Result<(ChunkCache, BaselineMap)
     ChunkCache::new()
   });
   let base_path = BaselineMap::file_path(root);
-  let baseline = match async_read_optional(&base_path).await? {
+  let mut baseline = match async_read_optional(&base_path).await? {
     Some(raw) => BaselineMap::from_bytes(&raw).unwrap_or_else(|err| {
       log::warn!(
         "discarding unreadable baseline map {}: {err}",
@@ -302,24 +302,32 @@ pub async fn load_local_state(root: &FsPath) -> Result<(ChunkCache, BaselineMap)
     }),
     None => BaselineMap::new(),
   };
+  if let Err(err) = baseline.replay(root) {
+    log::warn!(
+      "discarding unreadable baseline journal {}: {err}",
+      BaselineMap::journal_path(root).display()
+    );
+    baseline = BaselineMap::new();
+  }
   Ok((cache, baseline))
 }
 
-/// Saves `ChunkCache` and `BaselineMap` atomically.
+/// Saves `ChunkCache` and `BaselineMap` crash-consistently.
 pub async fn save_local_state(
   root: &FsPath,
   cache: &ChunkCache,
   baseline: &BaselineMap,
 ) -> Result<()> {
   // Checkpoint writes chunk blobs plus the flat index and truncates the
-  // journal; the baseline keeps the async atomic writer.
+  // journal. The baseline appends only its delta journal (one fsync) instead of
+  // rewriting the whole map on every save.
   cache.checkpoint(root)?;
-  // Drop chunk lists orphaned by replaced or removed files so the blob
-  // directory stays bounded across sessions.
-  match cache.gc(root, false) {
+  // Drop chunk lists orphaned by replaced or removed files. Only shards that
+  // changed this session are visited; explicit `gc` still sweeps everything.
+  match cache.gc_dirty(root, false) {
     Ok(stats) if stats.removed_cnt > 0 => {
       log::debug!(
-        "chunk GC removed {} orphan blobs ({} bytes)",
+        "chunk GC removed {} orphan blobs ({} bytes) from dirty shards",
         stats.removed_cnt,
         stats.freed_bytes
       );
@@ -327,12 +335,7 @@ pub async fn save_local_state(
     Ok(_) => {}
     Err(err) => log::warn!("chunk GC failed: {err}"),
   }
-  async_save_state_file(
-    &BaselineMap::file_path(root),
-    baseline.to_bytes(),
-    random_nonce()?,
-  )
-  .await?;
+  baseline.save(root)?;
   Ok(())
 }
 
