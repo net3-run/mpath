@@ -638,6 +638,7 @@ async fn run_pty_session(
   idle_timeout_sec: u64,
 ) {
   let mut host = SspHost::new(col_cnt.max(1), row_cnt.max(1));
+  let mut frame_li = Vec::new();
   let started_at = Instant::now();
   let mut last_contact = started_at;
   let mut last_ka = started_at;
@@ -792,7 +793,8 @@ async fn run_pty_session(
         st.pacing_rate_bps / 2
       };
       let rtt_us = u64::try_from(st.srtt.as_micros()).unwrap_or(u64::MAX);
-      for frag in host.poll_frame_li_with_net(now, DEFAULT_DGRAM_MAX, force, bw, rtt_us) {
+      host.poll_frame_into(&mut frame_li, now, DEFAULT_DGRAM_MAX, force, bw, rtt_us);
+      for frag in frame_li.drain(..) {
         let _ = handle.try_send_datagram(frag);
       }
     }

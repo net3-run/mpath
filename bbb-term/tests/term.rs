@@ -2899,3 +2899,96 @@ fn ssp_sync_preserves_wrap_pending_alt_resize_and_il_col() -> Result<()> {
   assert!(!alt_scr.cursor.wrap_pending);
   OK
 }
+
+/// A lost frame must self-heal from the acked base as soon as the next frame is emitted, instead
+/// of waiting for the retransmission timer: the client holds the acked screen, so the host sends a
+/// diff from there when it costs little more than the optimistic one.
+#[test]
+fn prospective_resend_heals_lost_frame_without_rto() -> Result<()> {
+  let mut host = SspHost::new(40, 8);
+  let mut cli = SspClient::new(40, 8);
+  let t0 = Instant::now();
+
+  host.push_pty_bytes(b"first\r\n", t0);
+  let f1_li = host.poll_frame_li(t0 + Duration::from_millis(20), 1024, true);
+  assert!(!f1_li.is_empty());
+  for f in &f1_li {
+    assert!(cli.on_wire_fragment(f)?.is_some());
+  }
+
+  // Acknowledge frame 1 so the host has a guaranteed base snapshot.
+  let hb = cli
+    .build_user_msg(true, t0 + Duration::from_millis(21))
+    .expect("heartbeat");
+  let msg = UserMsg::decode(&mut Reader::new(&hb))?;
+  let _ = host.on_user_msg(&msg, t0 + Duration::from_millis(21));
+
+  // Frame 2 is emitted but lost on the wire.
+  host.push_pty_bytes(b"second\r\n", t0 + Duration::from_millis(30));
+  let f2_lost = host.poll_frame_li(t0 + Duration::from_millis(50), 1024, false);
+  assert!(!f2_lost.is_empty(), "frame 2 must be emitted");
+
+  // Frame 3 is emitted before the ACK timeout; prospective resend must target the acked base.
+  host.push_pty_bytes(b"third\r\n", t0 + Duration::from_millis(60));
+  let f3_li = host.poll_frame_li(t0 + Duration::from_millis(80), 1024, false);
+  assert!(!f3_li.is_empty(), "frame 3 must be emitted");
+  let mut applied = false;
+  for f in &f3_li {
+    applied |= cli.on_wire_fragment(f)?.is_some();
+  }
+  assert!(
+    applied,
+    "the acked-base retransmission must apply without a timeout"
+  );
+  assert_eq!(row_text(cli.screen(), 0), "first");
+  assert_eq!(row_text(cli.screen(), 1), "second");
+  assert_eq!(row_text(cli.screen(), 2), "third");
+  OK
+}
+
+/// A batch of consecutive resizes must collapse into one PTY notification, while a keystroke
+/// between two resizes keeps them separate and ordered.
+#[test]
+fn host_merges_consecutive_resize_actions() -> Result<()> {
+  let mut host = SspHost::new(80, 24);
+  let t0 = Instant::now();
+  let msg = UserMsg {
+    base_seq: 1,
+    ack_host_num: 0,
+    event_li: vec![
+      UserEvent::Resize {
+        col_cnt: 81,
+        row_cnt: 24,
+      },
+      UserEvent::Resize {
+        col_cnt: 90,
+        row_cnt: 30,
+      },
+      UserEvent::Key(b"x".to_vec()),
+      UserEvent::Resize {
+        col_cnt: 100,
+        row_cnt: 40,
+      },
+    ],
+  };
+  let action_li = host.on_user_msg(&msg, t0);
+  assert_eq!(
+    action_li,
+    vec![
+      UserAction::Resize {
+        col_cnt: 90,
+        row_cnt: 30
+      },
+      UserAction::Input(b"x".to_vec()),
+      UserAction::Resize {
+        col_cnt: 100,
+        row_cnt: 40
+      },
+    ]
+  );
+  assert_eq!(
+    (host.current_screen().cols, host.current_screen().rows),
+    (100, 40)
+  );
+  OK
+}
