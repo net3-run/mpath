@@ -54,7 +54,7 @@ fn find_non_printable_ascii_simd16<S: Simd>(simd: S, data: &[u8]) -> usize {
 }
 
 #[inline]
-fn find_non_printable_ascii(level: Level, data: &[u8]) -> usize {
+fn find_non_printable_ascii<S: Simd>(simd: S, data: &[u8]) -> usize {
   if data.len() < 16 {
     let mut i = 0usize;
     while i < data.len() && data[i] >= 0x20 && data[i] < 0x7F {
@@ -63,9 +63,9 @@ fn find_non_printable_ascii(level: Level, data: &[u8]) -> usize {
     return i;
   }
   if data.len() < 32 {
-    return dispatch!(level, simd => find_non_printable_ascii_simd16(simd, data));
+    return find_non_printable_ascii_simd16(simd, data);
   }
-  dispatch!(level, simd => find_non_printable_ascii_simd(simd, data))
+  find_non_printable_ascii_simd(simd, data)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,25 +74,656 @@ struct CsiParam {
   is_sub: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VtState {
-  Ground,
-  Escape,
-  EscapeIntermediate,
-  CsiEntry,
-  CsiParam,
-  CsiIntermediate,
-  CsiIgnore,
-  OscString,
-  DcsIgnore,
+/// Parser states, indexed by the DFA table.
+mod vt_state {
+  pub const GROUND: u8 = 0;
+  pub const ESCAPE: u8 = 1;
+  pub const ESCAPE_INTERMEDIATE: u8 = 2;
+  pub const CSI_ENTRY: u8 = 3;
+  pub const CSI_PARAM: u8 = 4;
+  pub const CSI_INTERMEDIATE: u8 = 5;
+  pub const CSI_IGNORE: u8 = 6;
+  pub const OSC_STRING: u8 = 7;
+  pub const DCS_IGNORE: u8 = 8;
+  pub const COUNT: usize = 9;
 }
+
+/// Actions the DFA can request; the parser runs the matching handler.
+mod vt_act {
+  pub const NOP: u8 = 0;
+  pub const PRINT: u8 = 1;
+  pub const C0: u8 = 2;
+  pub const ESC_CLEAR: u8 = 3;
+  pub const CSI_ENTRY: u8 = 4;
+  pub const OSC_INTRO: u8 = 5;
+  pub const DCS_INTRO: u8 = 6;
+  pub const ESC_INTERM: u8 = 7;
+  pub const ESC_FINAL: u8 = 8;
+  pub const CHARSET: u8 = 9;
+  pub const DIGIT_FIRST: u8 = 10;
+  pub const DIGIT: u8 = 11;
+  pub const SEP: u8 = 12;
+  pub const SEP_SUB: u8 = 13;
+  pub const PRIVATE: u8 = 14;
+  pub const CSI_INTERM: u8 = 15;
+  pub const CSI_INTERM_FLUSH: u8 = 16;
+  pub const CSI_FINAL: u8 = 17;
+  pub const CSI_FINAL_FLUSH: u8 = 18;
+  pub const OSC_END: u8 = 19;
+  pub const OSC_ESC: u8 = 20;
+  pub const OSC_BULK: u8 = 21;
+  pub const DCS_END: u8 = 22;
+  pub const DCS_ESC: u8 = 23;
+  pub const DCS_BULK: u8 = 24;
+  pub const UTF8_LEAD: u8 = 25;
+}
+
+/// Compile-time Paul Williams VT500 state table: `[state][byte] = (next_state << 8) | action`.
+///
+/// Every control byte, parameter byte and final byte is resolved by one 4.5 KiB lookup instead of
+/// a nested `match` cascade; printable runs never reach the table because the Ground state scans
+/// them with SIMD first.
+const fn build_dfa() -> [u16; vt_state::COUNT * 256] {
+  const fn set(
+    tab: &mut [u16; vt_state::COUNT * 256],
+    state: usize,
+    lo: usize,
+    hi: usize,
+    next: u8,
+    act: u8,
+  ) {
+    let mut b = lo;
+    while b <= hi {
+      tab[state * 256 + b] = ((next as u16) << 8) | act as u16;
+      b += 1;
+    }
+  }
+  let mut t = [0u16; vt_state::COUNT * 256];
+  // Ground: printable runs are bulk-scanned, so single bytes here are controls or UTF-8 leads.
+  set(
+    &mut t,
+    vt_state::GROUND as usize,
+    0x00,
+    0x1B,
+    vt_state::GROUND,
+    vt_act::C0,
+  );
+  set(
+    &mut t,
+    vt_state::GROUND as usize,
+    0x1C,
+    0x1F,
+    vt_state::GROUND,
+    vt_act::C0,
+  );
+  set(
+    &mut t,
+    vt_state::GROUND as usize,
+    0x20,
+    0x7E,
+    vt_state::GROUND,
+    vt_act::PRINT,
+  );
+  set(
+    &mut t,
+    vt_state::GROUND as usize,
+    0x7F,
+    0x7F,
+    vt_state::GROUND,
+    vt_act::C0,
+  );
+  set(
+    &mut t,
+    vt_state::GROUND as usize,
+    0x80,
+    0xFF,
+    vt_state::GROUND,
+    vt_act::UTF8_LEAD,
+  );
+  set(
+    &mut t,
+    vt_state::GROUND as usize,
+    0x1B,
+    0x1B,
+    vt_state::ESCAPE,
+    vt_act::ESC_CLEAR,
+  );
+
+  // Escape.
+  set(
+    &mut t,
+    vt_state::ESCAPE as usize,
+    0x00,
+    0x1A,
+    vt_state::ESCAPE,
+    vt_act::C0,
+  );
+  set(
+    &mut t,
+    vt_state::ESCAPE as usize,
+    0x1B,
+    0x1B,
+    vt_state::ESCAPE,
+    vt_act::ESC_CLEAR,
+  );
+  set(
+    &mut t,
+    vt_state::ESCAPE as usize,
+    0x1C,
+    0x1F,
+    vt_state::ESCAPE,
+    vt_act::C0,
+  );
+  set(
+    &mut t,
+    vt_state::ESCAPE as usize,
+    0x20,
+    0x2F,
+    vt_state::ESCAPE_INTERMEDIATE,
+    vt_act::ESC_INTERM,
+  );
+  set(
+    &mut t,
+    vt_state::ESCAPE as usize,
+    0x30,
+    0x7E,
+    vt_state::GROUND,
+    vt_act::ESC_FINAL,
+  );
+  set(
+    &mut t,
+    vt_state::ESCAPE as usize,
+    0x7F,
+    0xFF,
+    vt_state::GROUND,
+    vt_act::NOP,
+  );
+  set(
+    &mut t,
+    vt_state::ESCAPE as usize,
+    b'[' as usize,
+    b'[' as usize,
+    vt_state::CSI_ENTRY,
+    vt_act::CSI_ENTRY,
+  );
+  set(
+    &mut t,
+    vt_state::ESCAPE as usize,
+    b']' as usize,
+    b']' as usize,
+    vt_state::OSC_STRING,
+    vt_act::OSC_INTRO,
+  );
+  set(
+    &mut t,
+    vt_state::ESCAPE as usize,
+    b'P' as usize,
+    b'P' as usize,
+    vt_state::DCS_IGNORE,
+    vt_act::DCS_INTRO,
+  );
+  set(
+    &mut t,
+    vt_state::ESCAPE as usize,
+    b'^' as usize,
+    b'^' as usize,
+    vt_state::DCS_IGNORE,
+    vt_act::DCS_INTRO,
+  );
+  set(
+    &mut t,
+    vt_state::ESCAPE as usize,
+    b'_' as usize,
+    b'_' as usize,
+    vt_state::DCS_IGNORE,
+    vt_act::DCS_INTRO,
+  );
+  set(
+    &mut t,
+    vt_state::ESCAPE as usize,
+    b'X' as usize,
+    b'X' as usize,
+    vt_state::DCS_IGNORE,
+    vt_act::DCS_INTRO,
+  );
+
+  // Escape with an intermediate: the next byte selects the charset or is dropped.
+  set(
+    &mut t,
+    vt_state::ESCAPE_INTERMEDIATE as usize,
+    0x00,
+    0x1A,
+    vt_state::ESCAPE_INTERMEDIATE,
+    vt_act::C0,
+  );
+  set(
+    &mut t,
+    vt_state::ESCAPE_INTERMEDIATE as usize,
+    0x1B,
+    0x1B,
+    vt_state::ESCAPE,
+    vt_act::ESC_CLEAR,
+  );
+  set(
+    &mut t,
+    vt_state::ESCAPE_INTERMEDIATE as usize,
+    0x1C,
+    0x1F,
+    vt_state::ESCAPE_INTERMEDIATE,
+    vt_act::C0,
+  );
+  set(
+    &mut t,
+    vt_state::ESCAPE_INTERMEDIATE as usize,
+    0x20,
+    0x2F,
+    vt_state::ESCAPE_INTERMEDIATE,
+    vt_act::NOP,
+  );
+  set(
+    &mut t,
+    vt_state::ESCAPE_INTERMEDIATE as usize,
+    0x30,
+    0xFF,
+    vt_state::GROUND,
+    vt_act::CHARSET,
+  );
+
+  // CSI entry: the first parameter byte or private prefix.
+  set(
+    &mut t,
+    vt_state::CSI_ENTRY as usize,
+    0x00,
+    0x1A,
+    vt_state::CSI_ENTRY,
+    vt_act::C0,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_ENTRY as usize,
+    0x1B,
+    0x1B,
+    vt_state::ESCAPE,
+    vt_act::ESC_CLEAR,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_ENTRY as usize,
+    0x1C,
+    0x1F,
+    vt_state::CSI_ENTRY,
+    vt_act::C0,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_ENTRY as usize,
+    0x20,
+    0x2F,
+    vt_state::CSI_INTERMEDIATE,
+    vt_act::CSI_INTERM,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_ENTRY as usize,
+    0x30,
+    0x39,
+    vt_state::CSI_PARAM,
+    vt_act::DIGIT_FIRST,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_ENTRY as usize,
+    b';' as usize,
+    b';' as usize,
+    vt_state::CSI_PARAM,
+    vt_act::SEP,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_ENTRY as usize,
+    b':' as usize,
+    b':' as usize,
+    vt_state::CSI_PARAM,
+    vt_act::SEP_SUB,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_ENTRY as usize,
+    0x3C,
+    0x3F,
+    vt_state::CSI_PARAM,
+    vt_act::PRIVATE,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_ENTRY as usize,
+    0x40,
+    0x7E,
+    vt_state::GROUND,
+    vt_act::CSI_FINAL,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_ENTRY as usize,
+    0x7F,
+    0xFF,
+    vt_state::CSI_ENTRY,
+    vt_act::NOP,
+  );
+
+  // CSI parameters.
+  set(
+    &mut t,
+    vt_state::CSI_PARAM as usize,
+    0x00,
+    0x1A,
+    vt_state::CSI_PARAM,
+    vt_act::C0,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_PARAM as usize,
+    0x1B,
+    0x1B,
+    vt_state::ESCAPE,
+    vt_act::ESC_CLEAR,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_PARAM as usize,
+    0x1C,
+    0x1F,
+    vt_state::CSI_PARAM,
+    vt_act::C0,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_PARAM as usize,
+    0x20,
+    0x2F,
+    vt_state::CSI_INTERMEDIATE,
+    vt_act::CSI_INTERM_FLUSH,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_PARAM as usize,
+    0x30,
+    0x39,
+    vt_state::CSI_PARAM,
+    vt_act::DIGIT,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_PARAM as usize,
+    b';' as usize,
+    b';' as usize,
+    vt_state::CSI_PARAM,
+    vt_act::SEP,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_PARAM as usize,
+    b':' as usize,
+    b':' as usize,
+    vt_state::CSI_PARAM,
+    vt_act::SEP_SUB,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_PARAM as usize,
+    0x3C,
+    0x3F,
+    vt_state::CSI_IGNORE,
+    vt_act::NOP,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_PARAM as usize,
+    0x40,
+    0x7E,
+    vt_state::GROUND,
+    vt_act::CSI_FINAL_FLUSH,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_PARAM as usize,
+    0x7F,
+    0xFF,
+    vt_state::CSI_PARAM,
+    vt_act::NOP,
+  );
+
+  // CSI intermediate bytes.
+  set(
+    &mut t,
+    vt_state::CSI_INTERMEDIATE as usize,
+    0x00,
+    0x1A,
+    vt_state::CSI_INTERMEDIATE,
+    vt_act::C0,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_INTERMEDIATE as usize,
+    0x1B,
+    0x1B,
+    vt_state::ESCAPE,
+    vt_act::ESC_CLEAR,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_INTERMEDIATE as usize,
+    0x1C,
+    0x1F,
+    vt_state::CSI_INTERMEDIATE,
+    vt_act::C0,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_INTERMEDIATE as usize,
+    0x20,
+    0x3F,
+    vt_state::CSI_IGNORE,
+    vt_act::NOP,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_INTERMEDIATE as usize,
+    0x40,
+    0x7E,
+    vt_state::GROUND,
+    vt_act::CSI_FINAL,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_INTERMEDIATE as usize,
+    0x7F,
+    0xFF,
+    vt_state::CSI_INTERMEDIATE,
+    vt_act::NOP,
+  );
+
+  // CSI ignore: swallow everything up to the final byte.
+  set(
+    &mut t,
+    vt_state::CSI_IGNORE as usize,
+    0x00,
+    0x1A,
+    vt_state::CSI_IGNORE,
+    vt_act::C0,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_IGNORE as usize,
+    0x1B,
+    0x1B,
+    vt_state::ESCAPE,
+    vt_act::ESC_CLEAR,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_IGNORE as usize,
+    0x1C,
+    0x1F,
+    vt_state::CSI_IGNORE,
+    vt_act::C0,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_IGNORE as usize,
+    0x40,
+    0x7E,
+    vt_state::GROUND,
+    vt_act::NOP,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_IGNORE as usize,
+    0x7F,
+    0xFF,
+    vt_state::CSI_IGNORE,
+    vt_act::NOP,
+  );
+  set(
+    &mut t,
+    vt_state::CSI_IGNORE as usize,
+    0x20,
+    0x3F,
+    vt_state::CSI_IGNORE,
+    vt_act::NOP,
+  );
+
+  // OSC string: bulk-scanned up to BEL or ESC.
+  set(
+    &mut t,
+    vt_state::OSC_STRING as usize,
+    0x00,
+    0x06,
+    vt_state::OSC_STRING,
+    vt_act::OSC_BULK,
+  );
+  set(
+    &mut t,
+    vt_state::OSC_STRING as usize,
+    0x07,
+    0x07,
+    vt_state::GROUND,
+    vt_act::OSC_END,
+  );
+  set(
+    &mut t,
+    vt_state::OSC_STRING as usize,
+    0x08,
+    0x1A,
+    vt_state::OSC_STRING,
+    vt_act::OSC_BULK,
+  );
+  set(
+    &mut t,
+    vt_state::OSC_STRING as usize,
+    0x1B,
+    0x1B,
+    vt_state::OSC_STRING,
+    vt_act::OSC_ESC,
+  );
+  set(
+    &mut t,
+    vt_state::OSC_STRING as usize,
+    0x1C,
+    0xFF,
+    vt_state::OSC_STRING,
+    vt_act::OSC_BULK,
+  );
+
+  // DCS: everything is discarded, bulk-scanned up to ST/BEL.
+  set(
+    &mut t,
+    vt_state::DCS_IGNORE as usize,
+    0x00,
+    0x06,
+    vt_state::DCS_IGNORE,
+    vt_act::DCS_BULK,
+  );
+  set(
+    &mut t,
+    vt_state::DCS_IGNORE as usize,
+    0x07,
+    0x07,
+    vt_state::GROUND,
+    vt_act::DCS_END,
+  );
+  set(
+    &mut t,
+    vt_state::DCS_IGNORE as usize,
+    0x08,
+    0x1A,
+    vt_state::DCS_IGNORE,
+    vt_act::DCS_BULK,
+  );
+  set(
+    &mut t,
+    vt_state::DCS_IGNORE as usize,
+    0x1B,
+    0x1B,
+    vt_state::DCS_IGNORE,
+    vt_act::DCS_ESC,
+  );
+  set(
+    &mut t,
+    vt_state::DCS_IGNORE as usize,
+    0x1C,
+    0xFF,
+    vt_state::DCS_IGNORE,
+    vt_act::DCS_BULK,
+  );
+  t
+}
+
+static DFA: [u16; vt_state::COUNT * 256] = build_dfa();
+
+/// Byte classes for the CSI fast scanner: printable parameters, separators, intermediates, finals.
+const fn build_csi_class() -> [u8; 256] {
+  const STOP: u8 = 0;
+  const DIGIT: u8 = 1;
+  const SEP: u8 = 2;
+  const SEP_SUB: u8 = 3;
+  const INTERM: u8 = 4;
+  const FINAL: u8 = 5;
+  const PRIVATE: u8 = 6;
+  let mut t = [STOP; 256];
+  let mut b = 0x20;
+  while b <= 0x2F {
+    t[b] = INTERM;
+    b += 1;
+  }
+  while b <= 0x39 {
+    t[b] = DIGIT;
+    b += 1;
+  }
+  t[b';' as usize] = SEP;
+  t[b':' as usize] = SEP_SUB;
+  let mut b = 0x3C;
+  while b <= 0x3F {
+    t[b] = PRIVATE;
+    b += 1;
+  }
+  let mut b = 0x40;
+  while b <= 0x7E {
+    t[b] = FINAL;
+    b += 1;
+  }
+  t
+}
+
+static CSI_CLASS: [u8; 256] = build_csi_class();
 
 /// Paul Williams VT500 single-pass DFA parser with SIMD printable/UTF-8/OSC scanning
 /// and incremental UTF-8 accumulator.
 #[derive(Clone, Debug)]
 pub struct VtParser {
   simd_level: Level,
-  state: VtState,
+  /// Current DFA state, one of the [`vt_state`] indices.
+  state: u8,
   utf8: Utf8Acc,
   param_li: [CsiParam; MAX_PARAM_CNT],
   param_cnt: usize,
@@ -117,7 +748,7 @@ impl VtParser {
   pub fn new() -> Self {
     Self {
       simd_level: Level::new(),
-      state: VtState::Ground,
+      state: vt_state::GROUND,
       utf8: Utf8Acc::default(),
       param_li: [CsiParam::default(); MAX_PARAM_CNT],
       param_cnt: 0,
@@ -134,28 +765,65 @@ impl VtParser {
 
   /// Feeds raw PTY bytes into `screen`, appending any terminal DSR responses to `reply`.
   pub fn feed(&mut self, data: &[u8], screen: &mut Screen, reply: &mut Vec<u8>) {
+    // Resolve the SIMD level once per chunk so every scanned run stays monomorphic.
+    dispatch!(self.simd_level, simd => self.feed_simd(simd, data, screen, reply));
+  }
+
+  #[inline]
+  fn feed_simd<S: Simd>(&mut self, simd: S, data: &[u8], screen: &mut Screen, reply: &mut Vec<u8>) {
+    let n = data.len();
     let mut i = 0usize;
-    while i < data.len() {
-      // Fast SIMD batch paths while cleanly in Ground state without pending UTF-8 bytes.
-      if self.state == VtState::Ground && !self.utf8.is_pending() {
-        let ascii_len = find_non_printable_ascii(self.simd_level, &data[i..]);
+    while i < n {
+      if self.state == vt_state::GROUND {
+        if self.utf8.is_pending() {
+          let b = data[i];
+          i += 1;
+          match self.utf8.push_cont(b) {
+            Utf8Step::Pending => continue,
+            Utf8Step::Complete(ch_opt) => {
+              if let Some(ch) = ch_opt {
+                screen.put_char(ch);
+              }
+              continue;
+            }
+            Utf8Step::InvalidLead => {
+              if b >= 0x80 {
+                // Invalid C1 8-bit control / bare byte is skipped cleanly to resync.
+                let _ = self.utf8.start(b);
+                continue;
+              }
+              // A stray ASCII byte after a broken lead is dispatched as usual.
+              self.step(b, data, &mut i, screen, reply);
+              continue;
+            }
+          }
+        }
+        let ascii_len = find_non_printable_ascii(simd, &data[i..]);
         if ascii_len > 0 {
           screen.put_ascii_run(&data[i..i + ascii_len]);
           i += ascii_len;
         }
-        while i < data.len() && (data[i] == b'\r' || data[i] == b'\n') {
-          if data[i] == b'\r' {
-            screen.cursor.col = 0;
-            screen.cursor.wrap_pending = false;
-          } else {
-            screen.linefeed();
+        let lf_start = i;
+        while i < n {
+          match data[i] {
+            b'\r' => {
+              screen.cursor.col = 0;
+              screen.cursor.wrap_pending = false;
+            }
+            b'\n' => screen.linefeed(),
+            _ => break,
           }
           i += 1;
         }
-        if i < data.len() && data[i] >= 0x80 {
+        if i > lf_start {
+          // A newline usually ends a line: rescan for the next printable run instead of
+          // stepping its first byte through the DFA one at a time.
+          continue;
+        }
+        if i < n && data[i] >= 0x80 {
           let u_start = i;
           i += 1;
-          while i < data.len() && data[i] >= 0x80 {
+          while i < n && data[i] >= 0x80 {
             i += 1;
           }
           match str::from_utf8(&data[u_start..i]) {
@@ -173,326 +841,284 @@ impl VtParser {
             Err(_) => i = u_start,
           }
         }
-        if i >= data.len() {
+        if i >= n {
           break;
         }
-        if data[i] == 0x1B
-          && i + 1 < data.len()
-          && data[i + 1] == b'['
-          && let Some(next_i) = self.try_fast_csi(data, i, screen, reply)
-        {
-          i = next_i;
+        if data[i] == 0x1B && i + 1 < n && data[i + 1] == b'[' {
+          i = self.fast_csi(data, i, screen, reply);
           continue;
         }
       }
       let b = data[i];
       i += 1;
-      // Incremental UTF-8 continuation bytes in Ground state.
-      if self.state == VtState::Ground && self.utf8.is_pending() {
-        match self.utf8.push_cont(b) {
-          Utf8Step::Pending => continue,
-          Utf8Step::Complete(ch_opt) => {
-            if let Some(ch) = ch_opt {
-              screen.put_char(ch);
-            }
-            continue;
-          }
-          Utf8Step::InvalidLead => {}
-        }
-      }
-
-      if self.state == VtState::Ground && b >= 0x80 {
-        // Invalid C1 8-bit control / bare byte is skipped cleanly to resync.
-        let _ = self.utf8.start(b);
-        continue;
-      }
-
-      match self.state {
-        VtState::Ground => {
-          if b == 0x1B {
-            self.clear_seq();
-            self.state = VtState::Escape;
-          } else if b < 0x20 || b == 0x7F {
-            Self::exec_c0(b, screen);
-          } else {
-            let ch = screen.map_gl(b);
-            screen.put_char(ch);
-          }
-        }
-        VtState::Escape => {
-          if b == 0x1B {
-            self.clear_seq();
-          } else if b < 0x20 {
-            Self::exec_c0(b, screen);
-          } else {
-            match b {
-              b'[' => {
-                self.clear_seq();
-                self.state = VtState::CsiEntry;
-              }
-              b']' => {
-                self.osc_buf.clear();
-                self.osc_esc = false;
-                self.state = VtState::OscString;
-              }
-              b'P' | b'^' | b'_' | b'X' => {
-                self.osc_esc = false;
-                self.state = VtState::DcsIgnore;
-              }
-              0x20..=0x2F => {
-                self.interm = b;
-                self.state = VtState::EscapeIntermediate;
-              }
-              0x30..=0x7E => {
-                Self::exec_esc(b, screen);
-                self.state = VtState::Ground;
-              }
-              _ => self.state = VtState::Ground,
-            }
-          }
-        }
-        VtState::EscapeIntermediate => {
-          if b == 0x1B {
-            self.clear_seq();
-            self.state = VtState::Escape;
-          } else if b < 0x20 {
-            Self::exec_c0(b, screen);
-          } else if !(0x20..=0x2F).contains(&b) {
-            // `ESC ( 0` / `ESC ( B` / `ESC ) ...` designate the G0/G1 charsets.
-            match self.interm {
-              b'(' => screen.set_charset(0, b),
-              b')' => screen.set_charset(1, b),
-              _ => {}
-            }
-            self.state = VtState::Ground;
-          }
-        }
-        VtState::CsiEntry => {
-          if b == 0x1B {
-            self.clear_seq();
-            self.state = VtState::Escape;
-          } else if b < 0x20 {
-            Self::exec_c0(b, screen);
-          } else if b.is_ascii_digit() {
-            self.cur_param = u16::from(b - b'0');
-            self.has_cur_param = true;
-            self.trailing_sep = false;
-            self.state = VtState::CsiParam;
-          } else if b == b';' {
-            self.push_sep_param(false);
-            self.state = VtState::CsiParam;
-          } else if b == b':' {
-            self.push_sep_param(true);
-            self.state = VtState::CsiParam;
-          } else if (0x3C..=0x3F).contains(&b) {
-            self.private_prefix = b;
-            self.state = VtState::CsiParam;
-          } else if (0x20..=0x2F).contains(&b) {
-            self.interm = b;
-            self.state = VtState::CsiIntermediate;
-          } else if (0x40..=0x7E).contains(&b) {
-            self.exec_csi(b, screen, reply);
-            self.state = VtState::Ground;
-          }
-        }
-        VtState::CsiParam => {
-          if b == 0x1B {
-            self.clear_seq();
-            self.state = VtState::Escape;
-          } else if b < 0x20 {
-            Self::exec_c0(b, screen);
-          } else if b.is_ascii_digit() {
-            self.cur_param = self
-              .cur_param
-              .saturating_mul(10)
-              .saturating_add(u16::from(b - b'0'));
-            self.has_cur_param = true;
-            self.trailing_sep = false;
-          } else if b == b';' {
-            self.push_sep_param(false);
-          } else if b == b':' {
-            self.push_sep_param(true);
-          } else if (0x20..=0x2F).contains(&b) {
-            self.flush_cur_param();
-            self.interm = b;
-            self.state = VtState::CsiIntermediate;
-          } else if (0x40..=0x7E).contains(&b) {
-            self.flush_cur_param();
-            self.exec_csi(b, screen, reply);
-            self.state = VtState::Ground;
-          } else if (0x3C..=0x3F).contains(&b) {
-            self.state = VtState::CsiIgnore;
-          }
-        }
-        VtState::CsiIntermediate => {
-          if b == 0x1B {
-            self.clear_seq();
-            self.state = VtState::Escape;
-          } else if b < 0x20 {
-            Self::exec_c0(b, screen);
-          } else if (0x20..=0x2F).contains(&b) {
-            self.state = VtState::CsiIgnore;
-          } else if (0x40..=0x7E).contains(&b) {
-            self.exec_csi(b, screen, reply);
-            self.state = VtState::Ground;
-          } else if (0x30..=0x3F).contains(&b) {
-            self.state = VtState::CsiIgnore;
-          }
-        }
-        VtState::CsiIgnore => {
-          if b == 0x1B {
-            self.clear_seq();
-            self.state = VtState::Escape;
-          } else if b < 0x20 {
-            Self::exec_c0(b, screen);
-          } else if (0x40..=0x7E).contains(&b) {
-            self.state = VtState::Ground;
-          }
-        }
-        VtState::OscString => {
-          if self.osc_esc {
-            self.osc_esc = false;
-            if b == b'\\' {
-              self.exec_osc(screen, reply);
-              self.state = VtState::Ground;
-              continue;
-            }
-            self.clear_seq();
-            self.state = VtState::Escape;
-            // Re-process `b` in `Escape` state so `\x1b]...\x1b[0m` is not truncated.
-            i -= 1;
-            continue;
-          }
-          if b == 0x07 {
-            self.exec_osc(screen, reply);
-            self.state = VtState::Ground;
-          } else if b == 0x1B {
-            self.osc_esc = true;
-          } else {
-            if b >= 0x20 && b != 0x7F && self.osc_buf.len() < MAX_OSC_LEN {
-              self.osc_buf.push(b);
-            }
-            if i < data.len() {
-              let rest = &data[i..];
-              let span = memchr2(0x07, 0x1B, rest).unwrap_or(rest.len());
-              if span > 0 {
-                let take = span.min(MAX_OSC_LEN.saturating_sub(self.osc_buf.len()));
-                let chunk = &rest[..take];
-                if chunk.iter().all(|&c| c >= 0x20 && c != 0x7F) {
-                  self.osc_buf.extend_from_slice(chunk);
-                } else {
-                  for &c in chunk {
-                    if c >= 0x20 && c != 0x7F {
-                      self.osc_buf.push(c);
-                    }
-                  }
-                }
-                i += span;
-              }
-            }
-          }
-        }
-        VtState::DcsIgnore => {
-          if self.osc_esc {
-            self.osc_esc = false;
-            if b == b'\\' || b == 0x07 {
-              self.state = VtState::Ground;
-            } else if b == 0x1B {
-              self.osc_esc = true;
-            }
-          } else if b == 0x1B {
-            self.osc_esc = true;
-          } else if b == 0x07 {
-            self.osc_esc = false;
-            self.state = VtState::Ground;
-          } else if i < data.len() {
-            let rest = &data[i..];
-            if let Some(off) = memchr2(0x07, 0x1B, rest) {
-              i += off + 1;
-              if rest[off] == 0x1B {
-                self.osc_esc = true;
-              } else {
-                self.osc_esc = false;
-                self.state = VtState::Ground;
-              }
-            } else {
-              break;
-            }
-          }
-        }
-      }
+      self.step(b, data, &mut i, screen, reply);
     }
   }
 
-  fn try_fast_csi(
-    &mut self,
-    data: &[u8],
-    esc_idx: usize,
-    screen: &mut Screen,
-    reply: &mut Vec<u8>,
-  ) -> Option<usize> {
-    // Single-purpose sequences that dominate real traffic; skip the param machinery entirely.
-    match &data[esc_idx..] {
-      [0x1B, b'[', b'0', b'm', ..] | [0x1B, b'[', b'm', ..] => {
-        let len = if data[esc_idx + 2] == b'0' { 4 } else { 3 };
-        screen.cursor.reset_sgr();
-        return Some(esc_idx + len);
+  /// Runs the DFA for one byte the bulk scanners did not consume.
+  #[inline]
+  fn step(&mut self, b: u8, data: &[u8], i: &mut usize, screen: &mut Screen, reply: &mut Vec<u8>) {
+    // An ESC inside an OSC string is either ST (`ESC \`) or an aborted string that resumes in
+    // `Escape`; DCS latches the same flag while discarding.
+    match self.state {
+      vt_state::OSC_STRING if self.osc_esc => {
+        self.osc_esc = false;
+        if b == b'\\' {
+          self.exec_osc(screen, reply);
+          self.state = vt_state::GROUND;
+          return;
+        }
+        self.clear_seq();
+        self.state = vt_state::ESCAPE;
+        // Re-process `b` in `Escape` so `\x1b]...\x1b[0m` is not truncated.
+        *i -= 1;
+        return;
       }
-      [0x1B, b'[', b'K', ..] => {
-        screen.erase_line(0);
-        return Some(esc_idx + 3);
-      }
-      [0x1B, b'[', b'2', b'J', ..] => {
-        screen.erase_display(2);
-        return Some(esc_idx + 4);
-      }
-      [0x1B, b'[', b'H', ..] => {
-        screen.move_to(0, 0, true);
-        return Some(esc_idx + 3);
+      vt_state::DCS_IGNORE if self.osc_esc => {
+        self.osc_esc = false;
+        if b == b'\\' || b == 0x07 {
+          self.state = vt_state::GROUND;
+        } else if b == 0x1B {
+          self.osc_esc = true;
+        }
+        return;
       }
       _ => {}
     }
-    let mut j = esc_idx + 2;
-    let n = data.len();
-    if j >= n {
-      return None;
-    }
-    self.clear_seq();
-    if (0x3C..=0x3F).contains(&data[j]) {
-      self.private_prefix = data[j];
-      j += 1;
-    }
-    while j < n {
-      let b = data[j];
-      if b.is_ascii_digit() {
+    let entry = DFA[usize::from(self.state) * 256 + usize::from(b)];
+    self.state = (entry >> 8) as u8;
+    match (entry & 0xFF) as u8 {
+      vt_act::NOP => {}
+      vt_act::PRINT => screen.put_ascii_run(&data[*i - 1..*i]),
+      vt_act::C0 => Self::exec_c0(b, screen),
+      vt_act::ESC_CLEAR => self.clear_seq(),
+      vt_act::CSI_ENTRY => self.clear_seq(),
+      vt_act::OSC_INTRO => {
+        self.osc_buf.clear();
+        self.osc_esc = false;
+      }
+      vt_act::DCS_INTRO => self.osc_esc = false,
+      vt_act::ESC_INTERM => self.interm = b,
+      vt_act::ESC_FINAL => Self::exec_esc(b, screen),
+      vt_act::CHARSET => match self.interm {
+        b'(' => screen.set_charset(0, b),
+        b')' => screen.set_charset(1, b),
+        _ => {}
+      },
+      vt_act::DIGIT_FIRST => {
+        self.cur_param = u16::from(b - b'0');
+        self.has_cur_param = true;
+        self.trailing_sep = false;
+      }
+      vt_act::DIGIT => {
         self.cur_param = self
           .cur_param
           .saturating_mul(10)
           .saturating_add(u16::from(b - b'0'));
         self.has_cur_param = true;
         self.trailing_sep = false;
-        j += 1;
-      } else if b == b';' {
-        self.push_sep_param(false);
-        j += 1;
-      } else if b == b':' {
-        self.push_sep_param(true);
-        j += 1;
-      } else {
-        break;
+      }
+      vt_act::SEP => self.push_sep_param(false),
+      vt_act::SEP_SUB => self.push_sep_param(true),
+      vt_act::PRIVATE => self.private_prefix = b,
+      vt_act::CSI_INTERM => self.interm = b,
+      vt_act::CSI_INTERM_FLUSH => {
+        self.flush_cur_param();
+        self.interm = b;
+      }
+      vt_act::CSI_FINAL => self.exec_csi(b, screen, reply),
+      vt_act::CSI_FINAL_FLUSH => {
+        self.flush_cur_param();
+        self.exec_csi(b, screen, reply);
+      }
+      vt_act::OSC_END => self.exec_osc(screen, reply),
+      vt_act::OSC_ESC => self.osc_esc = true,
+      vt_act::OSC_BULK => self.osc_bulk(b, data, i),
+      vt_act::DCS_END => {}
+      vt_act::DCS_ESC => self.osc_esc = true,
+      vt_act::DCS_BULK => {
+        if *i < data.len() {
+          let rest = &data[*i..];
+          if let Some(off) = memchr2(0x07, 0x1B, rest) {
+            *i += off + 1;
+            if rest[off] == 0x1B {
+              self.osc_esc = true;
+            } else {
+              self.osc_esc = false;
+              self.state = vt_state::GROUND;
+            }
+          } else {
+            *i = data.len();
+          }
+        }
+      }
+      vt_act::UTF8_LEAD => {
+        let _ = self.utf8.start(b);
+      }
+      _ => {}
+    }
+  }
+
+  /// Appends one OSC body byte and then consumes the rest of the body in one memory scan.
+  fn osc_bulk(&mut self, b: u8, data: &[u8], i: &mut usize) {
+    if b >= 0x20 && b != 0x7F && self.osc_buf.len() < MAX_OSC_LEN {
+      self.osc_buf.push(b);
+    }
+    if *i < data.len() {
+      let rest = &data[*i..];
+      let span = memchr2(0x07, 0x1B, rest).unwrap_or(rest.len());
+      if span > 0 {
+        let take = span.min(MAX_OSC_LEN.saturating_sub(self.osc_buf.len()));
+        let chunk = &rest[..take];
+        if chunk.iter().all(|&c| c >= 0x20 && c != 0x7F) {
+          self.osc_buf.extend_from_slice(chunk);
+        } else {
+          for &c in chunk {
+            if c >= 0x20 && c != 0x7F {
+              self.osc_buf.push(c);
+            }
+          }
+        }
+        *i += span;
       }
     }
-    if j < n && (0x20..=0x2F).contains(&data[j]) {
-      self.interm = data[j];
-      j += 1;
+  }
+
+  /// Scans `ESC [ params final` in one pass, accumulating parameters straight from the bytes.
+  ///
+  /// Returns the index the main loop must resume at. A control byte aborts the scan with the
+  /// state left on [`vt_state::CSI_PARAM`] so the DFA still executes it where it belongs.
+  fn fast_csi(
+    &mut self,
+    data: &[u8],
+    esc_idx: usize,
+    screen: &mut Screen,
+    reply: &mut Vec<u8>,
+  ) -> usize {
+    // Single-purpose sequences that dominate real traffic; skip the param machinery entirely.
+    match &data[esc_idx..] {
+      [0x1B, b'[', b'0', b'm', ..] | [0x1B, b'[', b'm', ..] => {
+        let len = if data[esc_idx + 2] == b'0' { 4 } else { 3 };
+        screen.cursor.reset_sgr();
+        return esc_idx + len;
+      }
+      [0x1B, b'[', b'K', ..] => {
+        screen.erase_line(0);
+        return esc_idx + 3;
+      }
+      [0x1B, b'[', b'2', b'J', ..] => {
+        screen.erase_display(2);
+        return esc_idx + 4;
+      }
+      [0x1B, b'[', b'H', ..] => {
+        screen.move_to(0, 0, true);
+        return esc_idx + 3;
+      }
+      _ => {}
     }
-    if j < n && (0x40..=0x7E).contains(&data[j]) {
-      self.flush_cur_param();
-      self.exec_csi(data[j], screen, reply);
-      return Some(j + 1);
-    }
+    let n = data.len();
+    let mut j = esc_idx + 2;
     self.clear_seq();
-    None
+    if j >= n {
+      self.state = vt_state::CSI_ENTRY;
+      return j;
+    }
+    let mut b = data[j];
+    if (0x3C..=0x3F).contains(&b) {
+      self.private_prefix = b;
+      j += 1;
+      if j >= n {
+        self.state = vt_state::CSI_PARAM;
+        return j;
+      }
+      b = data[j];
+    }
+    if CSI_CLASS[usize::from(b)] == 0 {
+      // C0, DEL or a high byte: the DFA owns this byte and stays in entry state.
+      self.state = vt_state::CSI_ENTRY;
+      return j;
+    }
+    loop {
+      match CSI_CLASS[usize::from(b)] {
+        0 => {
+          // DEL and high bytes are ignored, but a control byte or ESC must run in the DFA.
+          if b >= 0x80 || b == 0x7F {
+            j += 1;
+            if j >= n {
+              self.state = vt_state::CSI_PARAM;
+              return j;
+            }
+            b = data[j];
+            continue;
+          }
+          self.state = vt_state::CSI_PARAM;
+          return j;
+        }
+        1 => {
+          self.cur_param = self
+            .cur_param
+            .saturating_mul(10)
+            .saturating_add(u16::from(b - b'0'));
+          self.has_cur_param = true;
+          self.trailing_sep = false;
+        }
+        2 => self.push_sep_param(false),
+        3 => self.push_sep_param(true),
+        4 => {
+          self.flush_cur_param();
+          self.interm = b;
+          j += 1;
+          loop {
+            if j >= n {
+              self.state = vt_state::CSI_INTERMEDIATE;
+              return j;
+            }
+            let c = data[j];
+            match CSI_CLASS[usize::from(c)] {
+              0 => {
+                if c >= 0x80 || c == 0x7F {
+                  j += 1;
+                  continue;
+                }
+                self.state = vt_state::CSI_INTERMEDIATE;
+                return j;
+              }
+              4 | 6 => {
+                self.state = vt_state::CSI_IGNORE;
+                return j;
+              }
+              5 => {
+                self.exec_csi(c, screen, reply);
+                self.state = vt_state::GROUND;
+                return j + 1;
+              }
+              _ => {
+                self.state = vt_state::CSI_IGNORE;
+                return j;
+              }
+            }
+          }
+        }
+        5 => {
+          self.flush_cur_param();
+          self.exec_csi(b, screen, reply);
+          self.state = vt_state::GROUND;
+          return j + 1;
+        }
+        _ => {
+          // A private marker after the parameter section starts is ignored like any other
+          // invalid byte, but the sequence is dropped wholesale.
+          self.state = vt_state::CSI_IGNORE;
+          return j;
+        }
+      }
+      j += 1;
+      if j >= n {
+        self.state = vt_state::CSI_PARAM;
+        return j;
+      }
+      b = data[j];
+    }
   }
 
   #[inline]
