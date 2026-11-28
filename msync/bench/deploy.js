@@ -130,12 +130,12 @@ const ERR_CONF = 3,
         ' || shasum -a 256 ' +
         shQuote(path) +
         ')',
-      30000
+      120000
     )
     return rc === 0 ? out.split(/\s+/)[0] : ''
   },
   remoteTreeShaQuiet = async (host, dir_path) => {
-    const [rc] = await hostRun(host, 'test -d ' + shQuote(dir_path), 15000)
+    const [rc] = await hostRun(host, 'test -d ' + shQuote(dir_path), 60000)
     if (rc !== 0) {
       return ''
     }
@@ -201,7 +201,7 @@ const ERR_CONF = 3,
     const label = 'deploy local->' + seed_host.id,
       cmd =
         shQuote(local_host.work_root + '/bin/msync') +
-        ' push ' +
+        ' push --insecure-dev-secret ' +
         shQuote(corpus_dir) +
         ' ' +
         shQuote(seed_host.ip + ':' + udp_port) +
@@ -250,7 +250,7 @@ const ERR_CONF = 3,
     const label = 'deploy ' + seed_host.id + '->' + id,
       cmd =
         shQuote(work_root + '/bin/msync') +
-        ' pull ' +
+        ' pull --insecure-dev-secret ' +
         shQuote(seed_host.ip + ':' + udp_port) +
         ' ' +
         shQuote(dst_corpus) +

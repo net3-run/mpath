@@ -11,7 +11,7 @@ use bytes::Bytes;
 use ihash::HashSet;
 #[cfg(target_os = "linux")]
 use libc::{
-  EACCES, EINVAL, ENOSYS, EOPNOTSUPP, EXDEV, c_int, c_long, c_ulong, copy_file_range, ioctl, loff_t,
+  EACCES, EINVAL, ENOSYS, EOPNOTSUPP, EXDEV, c_int, c_ulong, copy_file_range, ioctl, loff_t,
 };
 #[cfg(unix)]
 use libc::{UTIME_OMIT, c_long, futimens, timespec};

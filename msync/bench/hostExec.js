@@ -302,12 +302,12 @@ const CLEAN_KEEP = 0,
           : 'mkdir -p ' + shQuote(srv_dir),
       script = [
         'set -e',
-        prep,
         ...pidStopLines(pid_file),
+        prep,
         'rm -f ' + shQuote(pid_file) + ' ' + shQuote(log_file),
         'nohup ' +
           shQuote(work_root + '/bin/msync') +
-          ' serve ' +
+          ' serve --insecure-dev-secret ' +
           shQuote(srv_dir) +
           ' --listen ' +
           shQuote('0.0.0.0:' + udp_port) +
@@ -335,7 +335,17 @@ const CLEAN_KEEP = 0,
         'cat ' + shQuote(log_file) + ' >&2 2>/dev/null || true',
         'exit 1'
       ].join('\n')
-    await hostMust(host, script, 30000)
+    let last_err
+    for (let attempt = 0; attempt < 3; ++attempt) {
+      try {
+        await hostMust(host, script, 30000)
+        return
+      } catch (err) {
+        last_err = err
+        await Bun.sleep(400)
+      }
+    }
+    throw last_err
   },
   serveStop = async (host, work_root) => {
     const pid_file = work_root + '/srv.pid',
@@ -398,7 +408,17 @@ const CLEAN_KEEP = 0,
         'cat ' + shQuote(log_file) + ' >&2 2>/dev/null || true',
         'exit 1'
       ].join('\n')
-    await hostMust(host, script, 30000)
+    let last_err
+    for (let attempt = 0; attempt < 3; ++attempt) {
+      try {
+        await hostMust(host, script, 30000)
+        return
+      } catch (err) {
+        last_err = err
+        await Bun.sleep(400)
+      }
+    }
+    throw last_err
   },
   rsyncDaemonStop = async (host, work_root) => {
     const pid_file = work_root + '/rsyncd.pid',

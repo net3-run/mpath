@@ -1,5 +1,6 @@
 #!/usr/bin/env -S bun
 import { resolve } from 'path'
+import write from '@3-/write'
 import confLoad from './confLoad.js'
 import corpusEnsure from './corpusBuild.js'
 import cleanAll from './clean.js'
@@ -68,12 +69,24 @@ const ERR_RENDER = 8,
     const { pair_li, host_map } = conf,
       { digest_map } = corpus
     console.log('[bench] pairs=' + pair_li.length + ' (orthogonal matching scheduler)')
-    const pair_res_li = await schedRun(
+    const pair_res_all = await schedRun(
         pair_li,
-        (pair) => pairRun(pair, conf, digest_map),
+        (pair) =>
+          pairRun(pair, conf, digest_map).catch((err) => ({
+            pair: pair.src + '->' + pair.dst,
+            src: pair.src,
+            dst: pair.dst,
+            error: Array.isArray(err) ? err.map(String) : String(err),
+            scenarios: err && typeof err === 'object' ? err.scenarios || {} : {}
+          })),
         ({ src, dst }, active_cnt) =>
           console.log('[start] ' + src + '->' + dst + ' (active=' + active_cnt + ')'),
-        ({ src, dst }, { scenarios: { s1_xz, s3_small } }) =>
+        ({ src, dst }, { scenarios, error }) => {
+          if (error) {
+            console.log('[fail] ' + src + '->' + dst + ' ' + String(error))
+            return
+          }
+          const { s1_xz, s3_small } = scenarios
           console.log(
             '[done] ' +
               src +
@@ -85,27 +98,60 @@ const ERR_RENDER = 8,
               s3_small.msync.wall_s +
               's'
           )
+        }
       ),
-      smooth_pair_li = pair_li.slice(0, 2),
+      failed_li = pair_res_all.filter((item) => item.error),
+      pair_res_li = pair_res_all.filter((item) => !item.error),
+      no_aux = process.env.MSYNC_BENCH_NO_AUX === '1',
+      smooth_pair_li = no_aux
+        ? []
+        : pair_res_li.slice(0, 2).map(({ src, dst }) => ({ src, dst })),
       smooth_li = []
+    // Persist pair results before the optional slow checks so a failed
+    // smooth/pull probe cannot discard a completed matrix.
+    write(
+      resolve(conf.bench_dir, 'result.json'),
+      JSON.stringify(
+        {
+          generated_at: new Date().toISOString(),
+          s3_file_cnt: Number(String(digest_map.s3_small).split(' ')[0]) || 0,
+          blocked_li: conf.blocked_li,
+          pair_res_li,
+          failed_li,
+          smooth_li: [],
+          pull_res: null
+        },
+        null,
+        2
+      ) + '\n'
+    )
     for (const { src, dst } of smooth_pair_li) {
-      smooth_li.push(await smoothCheck(host_map[src], host_map[dst], conf, digest_map.s1_xz))
+      try {
+        smooth_li.push(await smoothCheck(host_map[src], host_map[dst], conf, digest_map.s1_xz))
+      } catch (err) {
+        console.warn('[smooth fail] ' + src + '->' + dst + ' ' + String(err))
+      }
     }
-    const first_pair = pair_li[0],
+    const first_pair = pair_res_li[0],
       s3_file_cnt = Number(String(digest_map.s3_small).split(' ')[0]) || 0,
-      pull_res = first_pair
-        ? await pullCheck(
-            host_map[first_pair.src],
-            host_map[first_pair.dst],
-            conf,
-            digest_map.s1_xz
-          )
-        : null,
+      pull_res =
+        first_pair && !no_aux
+          ? await pullCheck(
+              host_map[first_pair.src],
+              host_map[first_pair.dst],
+              conf,
+              digest_map.s1_xz
+            ).catch((err) => {
+              console.warn('[pull fail] ' + first_pair.src + '->' + first_pair.dst + ' ' + String(err))
+              return null
+            })
+          : null,
       result = {
         generated_at: new Date().toISOString(),
         s3_file_cnt,
         blocked_li: conf.blocked_li,
         pair_res_li,
+        failed_li,
         smooth_li,
         pull_res
       },

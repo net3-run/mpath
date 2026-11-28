@@ -62,3 +62,13 @@
 - `rsync` 增量补 `--modify-window=-1`：默认 1 秒 mtime 粒度会漏判同秒内的 4 KiB 改写，导致对照结果不可信。
 - 最终回环中位：1.15 GiB 全量 `msync` 1227 ms 对 `rsync` 1645 ms（1.34x）；5000 小文件 788 对 808 ms（1.03x）；源码仓库全量 632 对 683 ms（1.08x），4 KiB 增量 78 对 129 ms（1.65x）；crate 源全量 2682 对 2383 ms（0.89x），4 KiB 增量 72 对 199 ms（2.76x）；单文件 1 MiB 增量 1131 对 927 ms（0.82x，回环下本地重建成本占主导）。
 - 已知差距：1.15 GiB 全量时 `msync` 峰值 RSS 约 568 MiB，`rsync` 约 9.2 MiB，主要来自 `qio` 接收页池与 `mpath` 在途窗口，后续按 MTU 与在途字节收紧。
+
+### 2026-11-28 有向链路矩阵、netns 仿真与参数回收
+
+- 新增 `msync/bench/run_matrix.js`：部署一次后跑全部可达有向链路，失败链路记入 `failed_li` 但不中断其余链路；新增 `msync/bench/netns_sim.sh`：单机双 network namespace + `tc netem` 复现高 RTT/丢包链路，msync 与 rsync daemon 同向 `push` 对比。
+- 修复基准可信度问题：`serve`/`push`/`pull` 统一补 `--insecure-dev-secret`；rsync daemon 启动重试 3 次；高 RTT 主机 SSH 哈希/目录探测超时放宽；`bench.js` 支持 `MSYNC_BENCH_NO_AUX=1` 并在慢检查前落盘部分结果；rsync daemon 以 `uid/gid = root` 运行且改为同向 push（旧脚本实际在空目录上自拷，对照无效）。
+- 11 条有向链路、48 个有效场景：逐链路几何平均 1.16–3.88x，9 条链路 ≥2x；n1→sea 的 rsync 三个场景全部 30 s 超时，msync 13–15 s 完成。完整表格与瓶颈分析见 `msync/i18n/zh/bench/pairwise.md`。
+- 仿真（100 ms RTT、16 MiB 单文件、4 端口）：0% 丢包 msync 1.55 s / rsync 2.31 s（1.49x）；1% 丢包 1.64 s / 2.78 s（1.70x）；1% 丢包下 `highspeed`/`balanced`/`smooth` 为 80/4.9/3.65 Mbps；5% 丢包 1/2/4 端口为 4.26/2.14/1.82 s（30/59/70 Mbps），单端口已慢于 rsync 3.64 s；1% 丢包 8 端口 1.62 s，较 4 端口无增益。
+- 初始窗口 32 MSS 在 0% 丢包下把 1.55 s 降到 1.34 s，但 `mpath-core` PMTUD 黑洞回退从 0.26 s 退化到约 3 s（`mpath-cc`/`mpath-core` 测试失败）；代价高于收益，已回退，库与 `MpConfig` 均保持 10 MSS。
+- FEC 1/2 奇偶包在 1% 丢包下把线上字节放大 1.8/3.0 倍，完成时间 3.50/2.50 s，无稳定收益；不纳入 `--fec-parity` 参数，避免误用。
+- 门禁：`cargo +nightly fmt --check`、`cargo clippy -p msync -p mpath-cc -p mpath-core --all-targets -- -D warnings`、`./test.sh` 全通过。
