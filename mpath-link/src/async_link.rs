@@ -256,6 +256,8 @@ pub trait AsyncLink<B: OwnedBuf> {
   /// reports `WouldBlock` (no queued datagrams).
   /// An implementation may drop a truncated datagram and compact the survivors
   /// into the leading slots, so `out_li[..n]` always pairs with `buf_li[..n]`.
+  /// Every destination must hold one link-MTU datagram; a shorter slot reports
+  /// `MsgTooLarge` rather than silently dropping a survivor.
   fn try_recv_mmsg(
     &self,
     _buf_li: &mut [&mut [u8]],

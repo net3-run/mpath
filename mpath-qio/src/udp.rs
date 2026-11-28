@@ -457,7 +457,12 @@ impl AsyncLink<SlabPage> for QioUdpLink {
             if kept != idx {
               let (head, tail) = buf_li.split_at_mut(idx);
               if head[kept].len() < len {
-                continue;
+                // Callers must offer MTU-sized slots; silently dropping a
+                // survivor here would hide a buffer-sizing bug.
+                return Some(Err(LinkError::MsgTooLarge {
+                  max: head[kept].len(),
+                  got: len,
+                }));
               }
               head[kept][..len].copy_from_slice(&tail[0][..len]);
             }
