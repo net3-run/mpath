@@ -661,7 +661,7 @@ fn retransmitted_hello_ack_with_fresh_seq_does_not_wedge_una() -> Void {
   let len = {
     let mut w = Writer::new(&mut wire);
     Header::new(PacketKind::HelloAck, conv, 1).encode(&mut w)?;
-    Frame::HelloAck(ack).encode(&mut w)?;
+    Frame::HelloAck(Box::new(ack)).encode(&mut w)?;
     w.position()
   };
   client.on_datagram(0, &wire[..len], now)?;

@@ -42,7 +42,7 @@ fn round_frames() -> Void {
       init_wnd: 1 << 20,
       cc_mode: CongestionMode::Highspeed,
     }),
-    Frame::HelloAck(HelloAck {
+    Frame::HelloAck(Box::new(HelloAck {
       nonce: [9; 16],
       nonce_echo: [7; 16],
       conv_id: 42,
@@ -51,7 +51,7 @@ fn round_frames() -> Void {
       mtu: 1340,
       init_wnd: 4 << 20,
       cc_mode: CongestionMode::Smooth,
-    }),
+    })),
     Frame::Data(DataFrame {
       stream_id: 3,
       msg_seq: 17,
@@ -448,5 +448,20 @@ fn ack_frame_stays_out_of_the_hot_path_copy_budget() {
     mem::size_of::<AckFrame>() <= 128,
     "AckFrame grew to {} bytes",
     mem::size_of::<AckFrame>()
+  );
+}
+
+#[test]
+fn frame_layout_keeps_fec_parity_off_the_value() {
+  // The 104 B parity symbol is boxed; `DataFrame` (56 B) sets the 64 B floor
+  // because its payload `Bytes` must stay inline on the per-packet hot path.
+  assert!(
+    mem::size_of::<Frame>() <= 64,
+    "Frame grew to {} bytes",
+    mem::size_of::<Frame>()
+  );
+  assert!(
+    mem::size_of::<Frame>() <= mem::size_of::<DataFrame>() + 8,
+    "unexpected enum padding beyond the largest inline variant"
   );
 }

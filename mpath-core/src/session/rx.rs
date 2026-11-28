@@ -468,7 +468,7 @@ fn dispatch(
       }
     }
     Frame::HelloAck(hello_ack) => {
-      if session.handle_hello_ack(path_id, hello_ack, pkt_seq, now)? {
+      if session.handle_hello_ack(path_id, *hello_ack, pkt_seq, now)? {
         session.drop_handshake_flight();
       }
     }
