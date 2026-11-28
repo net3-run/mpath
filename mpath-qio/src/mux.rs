@@ -33,8 +33,8 @@ use qio::{
 use super::{
   driver::ConnView,
   pump::{
-    RX_ARENA_CAP, RxDrainBuf, SLAB_PREALLOC, TxProgress, close_due, flush_queue_async,
-    flush_queue_sync, is_fatal_rx_err, tx_drained,
+    BytesRxDrainBuf, RX_ARENA_CAP, RxDrainBuf, SLAB_PREALLOC, TxProgress, close_due,
+    flush_queue_async, flush_queue_sync, is_fatal_rx_err, tx_drained,
   },
   shard::{
     ChunkTx, CloseTx, CmdRx, DgramTx, MpShardHandle, ShardCmd, SigRx, SigTx, close_chan,
@@ -387,6 +387,16 @@ impl MuxEntry {
       self.session.on_ecn_ce(path_id, now);
     }
   }
+
+  fn deliver_plain_bytes(&mut self, path_id: usize, raw: Bytes, ecn: u8, now: Instant) {
+    let accepted = self.session.on_datagram_bytes(path_id, raw, now);
+    if let Ok(n) = accepted
+      && n > 0
+      && (ecn & 0x03) == 0x03
+    {
+      self.session.on_ecn_ce(path_id, now);
+    }
+  }
 }
 
 struct MuxInner {
@@ -711,6 +721,85 @@ impl MuxInner {
       let mut arena = self.rx_arena.borrow_mut();
       entry.deliver_plain(path_id, plain, ecn, &mut arena, now);
       Self::enqueue_dirty_locked(sid, entry, &self.dirty_q);
+    }
+  }
+
+  fn process_udp_segment_bytes(
+    self: &Rc<Self>,
+    udp_idx: usize,
+    src: LinkAddr,
+    ecn: u8,
+    mut seg: BytesMut,
+    now: Instant,
+  ) {
+    let Some(sid) = ObfsKey::peek_session_id(&seg) else {
+      return;
+    };
+    let mut map = self.entry_map.borrow_mut();
+    let Some(entry) = map.get_mut(&sid) else {
+      return;
+    };
+    let seg_len = seg.len();
+    let Ok(plain) = entry.key.open_in_place(seg.as_mut()) else {
+      return;
+    };
+    let plain_len = plain.len();
+    let plain_start = seg_len.saturating_sub(plain_len);
+    if plain_len == PUNCH_PKT_LEN
+      && let Ok(punch) = PunchPacket::decode_verify(plain)
+    {
+      if punch.kind == PunchProbeKind::Ping {
+        let pong = punch.pong(sid);
+        let ctr = entry.tx_ctr;
+        entry.tx_ctr = ctr.wrapping_add(1);
+        let key = entry.key;
+        drop(map);
+        let mut resp = [0u8; OBFS_HDR_LEN + PUNCH_PKT_LEN];
+        if pong.encode_to(&mut resp[OBFS_HDR_LEN..]).is_ok()
+          && let Ok(n) = key.seal_in_place(false, ctr, &mut resp, PUNCH_PKT_LEN)
+        {
+          let link = Rc::clone(&self.udp_li[udp_idx]);
+          if link.try_send_to(&src, &resp[..n]).is_none()
+            && let Some(mut reply_page) = self.pool.take_for(n)
+          {
+            reply_page.copy_from(&resp[..n]);
+            let inner_c = Rc::clone(self);
+            spawn_local(async move {
+              let (_, ret) = link.send_to(&src, reply_page).await;
+              inner_c.pool.put(ret);
+            })
+            .detach();
+          }
+        }
+      }
+      return;
+    }
+
+    let link = Rc::clone(&self.udp_li[udp_idx]);
+    if let Some(path_id) = entry.route_udp(udp_idx, &link, src, plain, now) {
+      let mut body = seg.split_off(plain_start);
+      body.truncate(plain_len);
+      entry.deliver_plain_bytes(path_id, body.freeze(), ecn, now);
+      Self::enqueue_dirty_locked(sid, entry, &self.dirty_q);
+    }
+  }
+
+  fn handle_inbound_udp_bytes(
+    self: &Rc<Self>,
+    udp_idx: usize,
+    meta: RxMeta,
+    mut bytes: BytesMut,
+    now: Instant,
+  ) {
+    let seg_len = usize::from(meta.gso_seg);
+    if seg_len > 0 && bytes.len() > seg_len {
+      while !bytes.is_empty() {
+        let take = seg_len.min(bytes.len());
+        let seg = bytes.split_to(take);
+        self.process_udp_segment_bytes(udp_idx, meta.src, meta.ecn, seg, now);
+      }
+    } else {
+      self.process_udp_segment_bytes(udp_idx, meta.src, meta.ecn, bytes, now);
     }
   }
 
@@ -1311,6 +1400,7 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
     spawn_local(async move {
       let mut stop_fut = pin!(inner_c.stop.aborted());
       let mut rx_buf = RxDrainBuf::new(link_c.meta(), OBFS_HDR_LEN);
+      let mut bytes_buf = BytesRxDrainBuf::new(link_c.meta(), OBFS_HDR_LEN);
       loop {
         let page = rx_buf.alloc_page(&inner_c.pool);
         let rx_fut = link_c.recv_meta_from(page);
@@ -1322,9 +1412,14 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
             let now = Instant::now();
             page.truncate(meta.len);
             inner_c.handle_inbound_udp(udp_idx, meta, page, now);
-            rx_buf.drain_after_first(link_c.as_ref(), &inner_c.pool, |extra_page, extra_meta| {
-              inner_c.handle_inbound_udp(udp_idx, extra_meta, extra_page, now);
+            let drained = bytes_buf.drain_after_first(link_c.as_ref(), |bytes, extra_meta| {
+              inner_c.handle_inbound_udp_bytes(udp_idx, extra_meta, bytes, now);
             });
+            if !drained {
+              rx_buf.drain_after_first(link_c.as_ref(), &inner_c.pool, |extra_page, extra_meta| {
+                inner_c.handle_inbound_udp(udp_idx, extra_meta, extra_page, now);
+              });
+            }
             inner_c.wake();
           }
           Err(err) => {
