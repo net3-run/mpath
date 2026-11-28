@@ -8,8 +8,9 @@ use crate::{
 /// Byte-scaled RFC 9438 CUBIC `C = 0.4 * MSS_BYTE = 2 * MSS_BYTE / 5`.
 const CUBIC_C_NUM: u64 = 2 * MSS_BYTE;
 const CUBIC_C_DEN_MS3: u64 = 5 * 1_000_000_000;
-const LOSS_BETA_NUM: u64 = 1;
-const LOSS_BETA_DEN: u64 = 2;
+/// RFC 9438 multiplicative decrease factor `beta = 0.7`.
+const LOSS_BETA_NUM: u64 = 7;
+const LOSS_BETA_DEN: u64 = 10;
 const MIN_COOLDOWN_US: u64 = 10_000;
 const MIN_CURVE_MS: u64 = 1;
 
