@@ -19,7 +19,7 @@ use mpath_core::{
   wire::{CloseReason, Header, PacketKind},
 };
 use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, RxMeta};
-use mpath_obfs::{OBFS_HDR_LEN, ObfsKey, ObfsLink, ReplayTable};
+use mpath_obfs::{OBFS_HDR_LEN, ObfsKey, ObfsLink, ReplayTable, SENDER_SEQ_MASK};
 use mpath_punch::{PUNCH_PKT_LEN, PunchPacket, PunchProbeKind};
 use qio::{
   Either,
@@ -65,6 +65,18 @@ const MUX_CLOSE_FLUSH_MAX: Duration = Duration::from_secs(5);
 /// Largest slab block the arena pool can hand out (see `SizeClass::K64`).
 const RX_PAGE_CAP_MAX: usize = SizeClass::K64.block_size();
 
+/// Reserves the next server transmit sequence. The 40-bit space must never
+/// wrap: reusing a nonce with the session key would leak the keystream.
+#[inline]
+fn take_tx_ctr(ctr: &mut u64) -> Option<u64> {
+  let cur = *ctr;
+  if cur & SENDER_SEQ_MASK == SENDER_SEQ_MASK {
+    return None;
+  }
+  *ctr = cur + 1;
+  Some(cur)
+}
+
 /// Largest obfuscated frame page for a carrier MTU: the link MTU payload plus
 /// the obfs header, floored at the attach handshake frame and capped at the
 /// largest allocatable slab block.
@@ -100,6 +112,7 @@ struct ObfsMuxTxSink<'a> {
   bucket_li: &'a mut Vec<VecDeque<SlabPage>>,
   staged: Option<SlabPage>,
   did_tx: bool,
+  exhausted: bool,
 }
 
 impl TxSink for ObfsMuxTxSink<'_> {
@@ -122,8 +135,11 @@ impl TxSink for ObfsMuxTxSink<'_> {
       self.pool.put(page);
       return false;
     }
-    let ctr = *self.tx_ctr;
-    *self.tx_ctr = ctr.wrapping_add(1);
+    let Some(ctr) = take_tx_ctr(self.tx_ctr) else {
+      self.pool.put(page);
+      self.exhausted = true;
+      return false;
+    };
     let total = match self.key.seal_in_place(false, ctr, page.as_mut_slice(), len) {
       Ok(n) => n,
       Err(_) => {
@@ -745,8 +761,10 @@ impl MuxInner {
     {
       if punch.kind == PunchProbeKind::Ping {
         let pong = punch.pong(sid);
-        let ctr = entry.tx_ctr;
-        entry.tx_ctr = ctr.wrapping_add(1);
+        let Some(ctr) = take_tx_ctr(&mut entry.tx_ctr) else {
+          entry.session.close(CloseReason::Shutdown, rx.now);
+          return;
+        };
         let key = entry.key;
         let mut resp = [0u8; OBFS_HDR_LEN + PUNCH_PKT_LEN];
         if pong.encode_to(&mut resp[OBFS_HDR_LEN..]).is_ok()
@@ -813,8 +831,10 @@ impl MuxInner {
     {
       if punch.kind == PunchProbeKind::Ping {
         let pong = punch.pong(sid);
-        let ctr = entry.tx_ctr;
-        entry.tx_ctr = ctr.wrapping_add(1);
+        let Some(ctr) = take_tx_ctr(&mut entry.tx_ctr) else {
+          entry.session.close(CloseReason::Shutdown, rx.now);
+          return;
+        };
         let key = entry.key;
         let mut resp = [0u8; OBFS_HDR_LEN + PUNCH_PKT_LEN];
         if pong.encode_to(&mut resp[OBFS_HDR_LEN..]).is_ok()
@@ -955,9 +975,16 @@ impl MuxInner {
       bucket_li: &mut entry.tx_bucket_li,
       staged: None,
       did_tx: false,
+      exhausted: false,
     };
     entry.session.poll_transmit_into(now, &mut sink);
     let did_tx = sink.did_tx;
+    let exhausted = sink.exhausted;
+    drop(sink);
+    if exhausted {
+      log::error!("mux session {sid} nonce space exhausted; closing");
+      entry.session.close(CloseReason::Shutdown, now);
+    }
     if did_tx {
       Self::dispatch_entry_tx(inner, sid, entry, now);
     }
@@ -1437,8 +1464,9 @@ impl QioMpMux {
       let Some(entry) = map.get_mut(&session_id) else {
         return Err(Error::NoPath);
       };
-      let ctr = entry.tx_ctr;
-      entry.tx_ctr = ctr.wrapping_add(1);
+      let Some(ctr) = take_tx_ctr(&mut entry.tx_ctr) else {
+        return Err(Error::Closed(CloseReason::Shutdown));
+      };
       (entry.key, ctr)
     };
     let mut raw = [0u8; OBFS_HDR_LEN + PUNCH_PKT_LEN];
@@ -1758,13 +1786,16 @@ async fn handle_mux_tcp_conn(inner: Rc<MuxInner>, link: TcpLink) {
             && plain[4..12] == sid.to_le_bytes()
         });
     if ok {
-      if entry.attach_ctr_li.len() == MUX_ATTACH_CTR_MAX {
-        entry.attach_ctr_li.pop_front();
+      match take_tx_ctr(&mut entry.tx_ctr) {
+        Some(ctr) => {
+          if entry.attach_ctr_li.len() == MUX_ATTACH_CTR_MAX {
+            entry.attach_ctr_li.pop_front();
+          }
+          entry.attach_ctr_li.push_back(attach_ctr);
+          Some((entry.key, ctr))
+        }
+        None => None,
       }
-      entry.attach_ctr_li.push_back(attach_ctr);
-      let ctr = entry.tx_ctr;
-      entry.tx_ctr = ctr.wrapping_add(1);
-      Some((entry.key, ctr))
     } else {
       None
     }
