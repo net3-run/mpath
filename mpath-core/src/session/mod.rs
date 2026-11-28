@@ -104,7 +104,8 @@ pub struct MpSession {
   peer_mtu: u16,
   peer_wnd: u64,
   path_li: Vec<LinkPath>,
-  known_peer_li: HashSet<LinkAddr>,
+  /// LRU-ordered peer addresses accepted so far (bounded, refreshed on use).
+  known_peer_li: Vec<LinkAddr>,
   observed_addr: Option<LinkAddr>,
   stream_of: HashMap<u32, Stream>,
   /// Dual-queue active streams partitioned by `StreamClass as usize` for O(1) HoL-free lookup.
@@ -117,6 +118,8 @@ pub struct MpSession {
   total_tx_queued_byte: u64,
   /// Sum of `Stream::buffered` across all streams in O(1).
   total_rx_buffered: u64,
+  /// Reassembly metadata charged against the receive window (not payload stats).
+  total_rx_meta: u64,
   /// Contiguous retired peer-initiated receive stream cursor (advances by 2).
   closed_rx_una: u32,
   /// Out-of-order retired peer-initiated receive stream IDs above `closed_rx_una`.
@@ -229,7 +232,7 @@ impl MpSession {
       peer_port_li: Vec::new(),
       peer_mtu: cfg.mtu_clamped(cfg.mtu_max),
       path_li: Vec::new(),
-      known_peer_li: HashSet::new(),
+      known_peer_li: Vec::new(),
       observed_addr: None,
       stream_of: HashMap::new(),
       ready_tx_ordered: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
@@ -238,6 +241,7 @@ impl MpSession {
       pending_tx_byte_by_class: [0; 3],
       total_tx_queued_byte: 0,
       total_rx_buffered: 0,
+      total_rx_meta: 0,
       closed_rx_una: match role {
         Role::Server => 1,
         Role::Client => 2,
@@ -557,18 +561,19 @@ impl MpSession {
       if sent.kind == PacketKind::Data {
         self.credit_wnd(u64::from(sent.size));
       }
-      if self.rtx_li.len() < rx_seq::RTX_CAP {
-        self.rtx_li.push_back(RtxJob {
-          kind: sent.kind,
-          class: sent.class,
-          body: sent.body,
-          try_cnt: sent.reinject.saturating_add(1),
-          home: path_id,
-          orig_seq: seq,
-          fresh_seq: false,
-          retire_orig: true,
-        });
-      }
+      // A lost carrier must never drop reliable data. The queue is bounded by
+      // the flight table that already held these packets; ACK-driven repair
+      // paths still respect RTX_CAP to avoid duplicating work.
+      self.rtx_li.push_back(RtxJob {
+        kind: sent.kind,
+        class: sent.class,
+        body: sent.body,
+        try_cnt: sent.reinject.saturating_add(1),
+        home: path_id,
+        orig_seq: seq,
+        fresh_seq: false,
+        retire_orig: true,
+      });
     });
     if let Some(path) = self.path_li.get_mut(path_id) {
       path.flight = flight;

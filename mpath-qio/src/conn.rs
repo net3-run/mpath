@@ -391,6 +391,7 @@ fn spawn_built<L: AsyncLink<SlabPage> + 'static>(
     rx_arena: RefCell::new(BytesMut::with_capacity(RX_ARENA_CAP)),
     stop: AbortSource::new(),
     disconnected_deadline: Cell::new(None),
+    close_cmd_deadline: Cell::new(None),
     tx_close_deadline: Cell::new(None),
     last_pub: Cell::new(now),
     last_pub_state: Cell::new(0),

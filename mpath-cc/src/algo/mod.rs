@@ -5,9 +5,8 @@ use std::{
 
 use crate::{
   AckSample, CongestionConfig, CongestionMode, CongestionSnapshot, CongestionState, CoreState,
-  HighspeedTuning, LossSample, RateSample, SendDecision,
+  HighspeedTuning, LossSample, RateSample, SendDecision, config::gain_ppm_sane,
 };
-use crate::config::gain_ppm_sane;
 
 mod balanced;
 mod highspeed;

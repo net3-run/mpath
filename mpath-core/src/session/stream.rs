@@ -12,7 +12,7 @@ use crate::{
   config::MTU_MIN,
   error::{Error, Result},
   path::LinkPath,
-  stream::{Chunk, Stream},
+  stream::{BLOCK_META_BYTE, Chunk, Stream},
   wire::CAP_FEC,
 };
 
@@ -32,8 +32,13 @@ const CLOSED_RX_OOO_MAX: usize = 4096;
 
 impl MpSession {
   pub fn register_peer_addr(&mut self, addr: LinkAddr) {
-    if self.known_peer_li.len() < self.cfg.path_max.saturating_mul(8) {
-      self.known_peer_li.insert(addr);
+    if let Some(idx) = self.known_peer_li.iter().position(|a| *a == addr) {
+      self.known_peer_li.remove(idx);
+    }
+    self.known_peer_li.push(addr);
+    let cap = self.cfg.path_max.saturating_mul(8).max(8);
+    if self.known_peer_li.len() > cap {
+      self.known_peer_li.remove(0);
     }
   }
 
@@ -320,9 +325,10 @@ impl MpSession {
       return;
     }
     let mark_rx = stream.rx_seen;
-    if let Some(removed) = self.stream_of.remove(&id)
-      && removed.in_ready_tx
-    {
+    let Some(removed) = self.stream_of.remove(&id) else {
+      return;
+    };
+    if removed.in_ready_tx {
       let q = if removed.ordered {
         &mut self.ready_tx_ordered[removed.class as usize]
       } else {
@@ -330,9 +336,13 @@ impl MpSession {
       };
       q.retain(|&sid| sid != id);
     }
+    let charge = (removed.buffered, removed.meta_byte());
     if mark_rx {
       self.mark_rx_stream_closed(id);
     }
+    // Release the stream's window charge; reclaim normally finds it already
+    // empty, but a torn-down stream must never pin the receive window.
+    self.rebill_rx(charge, (0, 0));
   }
 
   pub fn open_stream(&mut self, class: StreamClass, ordered: bool) -> u32 {
@@ -352,7 +362,18 @@ impl MpSession {
   /// Feeds one received data fragment into its stream with zero intermediate copies.
   pub(crate) fn on_rx_data(&mut self, frag: RxFrag, recv_wnd: u64) -> Option<usize> {
     let len = frag.data.len() as u64;
-    if self.total_rx_buffered.saturating_add(len) > recv_wnd {
+    let new_block = self
+      .stream_of
+      .get(&frag.stream_id)
+      .is_none_or(|s| !s.has_block(frag.msg_seq));
+    let meta = if new_block { BLOCK_META_BYTE } else { 0 };
+    if self
+      .total_rx_buffered
+      .saturating_add(self.total_rx_meta)
+      .saturating_add(len)
+      .saturating_add(meta)
+      > recv_wnd
+    {
       let head_filler = frag.ordered
         && self
           .stream_of
@@ -370,7 +391,7 @@ impl MpSession {
       .entry(frag.stream_id)
       .or_insert_with(|| Stream::new(frag.stream_id, StreamClass::Highspeed, frag.ordered));
     stream.rx_seen = true;
-    let before = stream.buffered;
+    let charge_before = (stream.buffered, stream.meta_byte());
     let delivered = stream.on_data(
       frag.msg_seq,
       frag.frag_offset,
@@ -379,12 +400,23 @@ impl MpSession {
       frag.data,
       &mut self.ready,
     );
-    let after = stream.buffered;
+    let charge_after = (stream.buffered, stream.meta_byte());
+    self.rebill_rx(charge_before, charge_after);
+    Some(delivered)
+  }
+
+  /// Applies a stream's `(buffered, meta)` charge change to the session totals
+  /// that gate the receive window.
+  fn rebill_rx(&mut self, before: (u64, u64), after: (u64, u64)) {
     self.total_rx_buffered = self
       .total_rx_buffered
-      .saturating_sub(before)
-      .saturating_add(after);
-    Some(delivered)
+      .saturating_sub(before.0)
+      .saturating_add(after.0);
+    if after.1 >= before.1 {
+      self.total_rx_meta = self.total_rx_meta.saturating_add(after.1 - before.1);
+    } else {
+      self.total_rx_meta = self.total_rx_meta.saturating_sub(before.1 - after.1);
+    }
   }
 
   pub fn set_stream_class(&mut self, stream_id: u32, class: StreamClass) -> Result<()> {

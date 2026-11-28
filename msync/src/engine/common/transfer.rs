@@ -12,8 +12,7 @@ use crate::{
   auth::{AuthSession, SyncAuth},
   catalog::CatalogEntry,
   chunk::{
-    ChunkMeta, FileChunkIndex, SMALL_FILE_MAX, build_delta_plan, chunk_offset_li, empty_chunk_li,
-    rc_chunk_li,
+    ChunkMeta, FileChunkIndex, SMALL_FILE_MAX, build_delta_plan, empty_chunk_li, rc_chunk_li,
   },
   engine::common::{InboundChunkSig, PendingSig, TransferCtx, random_nonce},
   model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
@@ -85,7 +84,7 @@ impl TransferCtx {
     let rel = entry.lengthy.entry.path.as_rel();
     let fs_path = rel_to_fs_path_cached(&self.root, rel, &mut self.verified_dir_set)?;
     let file = OpenOpt::new().read(true).open(&fs_path).await?;
-    let offset_li = chunk_offset_li(&entry.chunk_li);
+    let offset_li = &entry.chunk_off_li;
     let max_inflight = 16usize;
     let mut inflight: HashSet<u64> = HashSet::with_capacity(max_inflight);
     let mut completed = 0usize;
@@ -297,7 +296,7 @@ impl TransferCtx {
       return Err(Error::Protocol);
     }
     remote.chunk_avg_len = chunk_avg_len;
-    remote.chunk_li = rc_chunk_li(chunk_vec);
+    remote.set_chunk_li(rc_chunk_li(chunk_vec));
 
     let path = remote.lengthy.entry.path.clone();
     let rel_owned = path.as_rel().to_owned();

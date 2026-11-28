@@ -158,6 +158,7 @@ impl MpSession {
       .cfg
       .recv_wnd_clamped()
       .saturating_sub(self.total_rx_buffered)
+      .saturating_sub(self.total_rx_meta)
       .max(u64::from(self.cfg.mtu_clamped(self.cfg.mtu_base)))
   }
 

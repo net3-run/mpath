@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, rc::Rc};
 
 use ihash::{HashMap, HashMapExt};
 use log::trace;
@@ -10,7 +10,6 @@ use qio::fs::{File, OpenOpt};
 use crate::{
   Result,
   catalog::CatalogEntry,
-  chunk::chunk_offset_li,
   engine::common::{MAX_ACTIVE_LARGE_FILES, TransferCtx, transfer::group_small_entry_li},
   pipeline::{ComputeOutput, ComputeTask, async_read_slice_file},
   proto::SyncFrame,
@@ -47,7 +46,7 @@ struct ActiveTxStream {
   pooled: bool,
   file: File,
   entry: CatalogEntry,
-  offset_li: Vec<u64>,
+  offset_li: Rc<[u64]>,
   index_li: Vec<u32>,
   next_idx: usize,
 }
@@ -236,7 +235,7 @@ impl TxScheduler {
       let rel = queued.entry.lengthy.entry.path.as_rel();
       let fs_path = rel_to_fs_path_cached(&ctx.root, rel, &mut ctx.verified_dir_set)?;
       let file = OpenOpt::new().read(true).open(&fs_path).await?;
-      let offset_li = chunk_offset_li(&queued.entry.chunk_li);
+      let offset_li = Rc::clone(&queued.entry.chunk_off_li);
       self.active_large.push(ActiveTxStream {
         req_id: queued.req_id,
         file_id: queued.file_id,

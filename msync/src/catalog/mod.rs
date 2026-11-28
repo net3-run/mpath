@@ -12,7 +12,7 @@ use std::{cmp::Ordering, num::NonZeroU8, rc::Rc};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  chunk::{CHUNK_AVG_MAX, ChunkMeta, adaptive_chunk_spec, empty_chunk_li},
+  chunk::{CHUNK_AVG_MAX, ChunkMeta, adaptive_chunk_spec, chunk_offset_li, empty_chunk_li},
   model::{
     AreaSlice, Entry, EntryFingerprint, KeyDeriver, LengthyEntry, Path, PayloadDigest,
     ReconciliationIndex, ReconciliationRange, SubspaceId, Summary,
@@ -30,6 +30,8 @@ pub struct CatalogEntry {
   pub tombstone: bool,
   pub chunk_avg_len: u32,
   pub chunk_li: Rc<[ChunkMeta]>,
+  /// `chunk_off_li[i]` is the byte start of chunk `i` (cached prefix sums).
+  pub chunk_off_li: Rc<[u64]>,
   pub fingerprint: EntryFingerprint,
 }
 
@@ -55,12 +57,14 @@ impl CatalogEntry {
     chunk_avg_len: u32,
     chunk_li: impl Into<Rc<[ChunkMeta]>>,
   ) -> Self {
+    let chunk_li: Rc<[ChunkMeta]> = chunk_li.into();
     let fingerprint = EntryFingerprint::of_catalog(&entry, false);
     Self {
       lengthy: LengthyEntry::new(entry, available),
       tombstone: false,
       chunk_avg_len,
-      chunk_li: chunk_li.into(),
+      chunk_off_li: chunk_offset_li(&chunk_li).into(),
+      chunk_li,
       fingerprint,
     }
   }
@@ -74,6 +78,7 @@ impl CatalogEntry {
       tombstone: true,
       chunk_avg_len: 0,
       chunk_li: empty_chunk_li(),
+      chunk_off_li: Rc::from([]),
       fingerprint,
     }
   }
@@ -100,6 +105,13 @@ impl CatalogEntry {
     }
   }
 
+  /// Replaces the chunk list and refreshes the cached offsets in one step so
+  /// `chunk_li` and `chunk_off_li` cannot drift apart.
+  pub fn set_chunk_li(&mut self, chunk_li: Rc<[ChunkMeta]>) {
+    self.chunk_off_li = chunk_offset_li(&chunk_li).into();
+    self.chunk_li = chunk_li;
+  }
+
   /// Reconstructs from wire metadata (clamping local availability to `0` until fetched).
   #[must_use]
   pub fn from_remote_meta(meta: SyncEntryMeta) -> Self {
@@ -111,6 +123,7 @@ impl CatalogEntry {
       tombstone: meta.tombstone,
       chunk_avg_len: meta.chunk_avg_len,
       chunk_li: empty_chunk_li(),
+      chunk_off_li: Rc::from([]),
       fingerprint,
     }
   }

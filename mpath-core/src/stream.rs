@@ -22,6 +22,9 @@ pub struct Chunk {
 
 /// Hard cap on segments of one block (covers `WND_MAX = 64 MiB` at `MTU >= 1024`).
 const SEG_MAX: usize = 65_536;
+/// Conservative per-block bookkeeping charge (VecDeque + BTreeMap + fields) so
+/// a peer cannot pin gigabytes of metadata through tiny fragments.
+pub(crate) const BLOCK_META_BYTE: u64 = 128;
 
 /// Received segments of one block: contiguous prefix accumulates in `ready_prefix` (O(1) push/pop)
 /// while out-of-order islands sit in `ooo` (`BTreeMap`, O(log S)), eliminating O(S^2) shifts and
@@ -321,6 +324,18 @@ impl Stream {
   #[must_use]
   pub fn block_cnt(&self) -> usize {
     self.block_of.len()
+  }
+
+  /// Receive-window bytes charged for the block bookkeeping currently queued.
+  #[must_use]
+  pub fn meta_byte(&self) -> u64 {
+    self.block_cnt() as u64 * BLOCK_META_BYTE
+  }
+
+  /// True when `msg_seq` already has reassembly metadata.
+  #[must_use]
+  pub fn has_block(&self, msg_seq: u32) -> bool {
+    self.block_of.contains_key(&msg_seq)
   }
 
   /// True when `(msg_seq, frag_offset)` directly fills an in-order prefix gap of the

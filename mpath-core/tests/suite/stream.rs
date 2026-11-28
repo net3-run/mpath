@@ -689,3 +689,29 @@ fn retransmitted_hello_ack_with_fresh_seq_does_not_wedge_una() -> Void {
   );
   OK
 }
+
+#[test]
+fn known_peer_lru_evicts_oldest_and_refreshes_recent() -> Void {
+  let now = Instant::now();
+  let cfg = MpConfig {
+    path_max: 1,
+    ..MpConfig::default()
+  };
+  let mut session = MpSession::new(Role::Client, cfg, vec![41000], now)?;
+  for port in 1..=20u16 {
+    session.register_peer_addr(test_addr(port));
+  }
+  assert!(session.is_known_peer(test_addr(20)));
+  assert!(
+    !session.is_known_peer(test_addr(1)),
+    "the least recently used peer must be evicted once the cap is reached"
+  );
+
+  session.register_peer_addr(test_addr(20));
+  session.register_peer_addr(test_addr(21));
+  assert!(
+    session.is_known_peer(test_addr(20)),
+    "re-registering a peer must refresh its LRU position"
+  );
+  OK
+}

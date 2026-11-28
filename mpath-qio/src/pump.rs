@@ -1,7 +1,8 @@
-use std::{array, collections::VecDeque, io::ErrorKind};
+use std::{array, collections::VecDeque, io::ErrorKind, time::Instant};
 
 #[cfg(unix)]
 use libc::{EBADF, EMSGSIZE};
+use mpath_core::MpSession;
 use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkKind, LinkMeta, RxMeta};
 
 use super::slab::{LocalSlabPool, SLAB_CAP, SlabPage};
@@ -38,6 +39,24 @@ pub(crate) enum TxProgress {
   Blocked,
   /// The carrier reported an unrecoverable send error.
   Fatal,
+}
+
+/// True once every queued application write has been handed to the session and
+/// the session has no buffered or unacknowledged bytes left.
+pub(crate) fn tx_drained(session: &MpSession, pending_empty: bool) -> bool {
+  pending_empty && !session.has_tx_backlog()
+}
+
+/// True when a deferred `close()` may proceed: the flush completed or its
+/// grace deadline elapsed. Shared by the single-conn driver and the mux so
+/// both carriers apply the same teardown policy.
+pub(crate) fn close_due(
+  session: &MpSession,
+  pending_empty: bool,
+  now: Instant,
+  deadline: Instant,
+) -> bool {
+  now >= deadline || tx_drained(session, pending_empty)
 }
 
 /// True only when a socket error means the link/fd is permanently dead;

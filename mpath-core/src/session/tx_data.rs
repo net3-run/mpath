@@ -18,7 +18,7 @@ use crate::{
   fec::{FEC_MAX_PARITY, FecParityFrame},
   path::{INLINE_SKIP_LEN, PathState, SentBody, SentPacket},
   session::{MpSession, RtxJob},
-  wire::{DATA_HEAD_LEN, FLAG_FIN, HEADER_LEN, Header, PacketKind, SkipSeq},
+  wire::{AckFrame, DATA_HEAD_LEN, FLAG_FIN, HEADER_LEN, Header, PacketKind, SkipSeq},
 };
 
 const TX_PKT_MAX: usize = 256;
@@ -28,6 +28,24 @@ const PTO_COLLECT_PER_PATH: usize = 32;
 const DEADLINE_CLONE_MAX: usize = 2;
 const RTX_PEEK_MAX: usize = 8;
 const ACK_RESERVE: usize = 48;
+
+/// Appends a piggybacked ACK when one is due, rewinding the writer if it does
+/// not fit in the budget left by the data frame.
+///
+/// Returns whether the ACK was written; callers must only report it as sent in
+/// that case so the receive path keeps retrying.
+#[inline]
+fn write_piggyback_ack(w: &mut Writer<'_>, ack: Option<AckFrame>) -> bool {
+  let Some(ack) = ack else {
+    return false;
+  };
+  let saved = w.position();
+  if w.u8(PacketKind::Ack.to_u8()).is_ok() && ack.encode(w).is_ok() {
+    return true;
+  }
+  w.rewind(saved);
+  false
+}
 
 pub(crate) fn collect_pto(session: &mut MpSession, now: Instant, now_ns: u64) {
   for path_id in 0..session.path_li.len() {
@@ -526,7 +544,7 @@ pub(crate) fn flush_dgram<S: TxSink>(
     } else {
       false
     };
-    let ack_ref = session.sc.ack1;
+    let ack_ref = has_ack.then_some(session.sc.ack1);
     let wire_cap = if has_ack {
       (need + ACK_RESERVE).min(path_mtu)
     } else {
@@ -545,14 +563,7 @@ pub(crate) fn flush_dgram<S: TxSink>(
         w.u8(PacketKind::Datagram.to_u8())?;
         w.u16_be(len_u16)?;
         w.buf(&data)?;
-        if has_ack {
-          let saved = w.position();
-          if w.u8(PacketKind::Ack.to_u8()).is_ok() && ack_ref.encode(w).is_ok() {
-            encoded_ack = true;
-          } else {
-            w.rewind(saved);
-          }
-        }
+        encoded_ack = write_piggyback_ack(w, ack_ref);
         Ok(())
       })
       .is_some();
@@ -681,7 +692,7 @@ fn send_lane<S: TxSink>(
     ack_has_holes = ack.gap_bitmap != 0 || ack.nack_cnt > 0;
     session.sc.ack1 = ack;
   }
-  let ack_ref = session.sc.ack1;
+  let ack_ref = has_ack.then_some(session.sc.ack1);
   let (seq, slot) = {
     let path = &session.path_li[path_id];
     (path.seq, path.slot)
@@ -692,14 +703,7 @@ fn send_lane<S: TxSink>(
     .emit_encoded(path_id, wire_cap, false, now, txo, |w| {
       header.encode(w)?;
       sent_body.encode_into(w)?;
-      if has_ack {
-        let saved = w.position();
-        if w.u8(PacketKind::Ack.to_u8()).is_ok() && ack_ref.encode(w).is_ok() {
-          encoded_ack = true;
-        } else {
-          w.rewind(saved);
-        }
-      }
+      encoded_ack = write_piggyback_ack(w, ack_ref);
       Ok(())
     })
     .is_some();

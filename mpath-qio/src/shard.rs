@@ -1,8 +1,13 @@
+use std::time::Duration;
+
 use bytes::Bytes;
 use mpath_cc::CongestionMode;
 use mpath_core::{Chunk, Error, Result, StreamClass, wire::CloseReason};
-use qio::chan::{
-  AsyncRx, CloseHandle, MAsyncRx, MAsyncTx, MTx, OneshotTx, Rx, TrySendErr, mpmc, mpsc, oneshot,
+use qio::{
+  chan::{
+    AsyncRx, CloseHandle, MAsyncRx, MAsyncTx, MTx, OneshotTx, Rx, TrySendErr, mpmc, mpsc, oneshot,
+  },
+  time::timeout,
 };
 
 /// Cross-core command for the `qio` reactor thread.
@@ -58,6 +63,9 @@ pub struct MpShardHandle {
 const SHARD_CMD_CAP: usize = 256;
 const SHARD_CHUNK_CAP: usize = 2048;
 const SHARD_DGRAM_CAP: usize = 256;
+/// Last-resort bound on waiting for reactor teardown after `Close`; the reactor
+/// normally drops `close_tx` as soon as its bounded drain completes.
+const CLOSE_ACK_TIMEOUT_MAX: Duration = Duration::from_secs(8);
 /// Refill watermark that wakes the driver after the application drains half.
 const SHARD_CHUNK_WAKE_LOW: usize = SHARD_CHUNK_CAP / 2;
 
@@ -182,7 +190,9 @@ impl MpShardHandle {
     {
       self.wake();
     }
-    let _ = self.close_rx.recv().await;
+    // Guard against external `AsyncLink` implementations whose receive future
+    // cannot be cancelled, which would otherwise wedge `close()` forever.
+    let _ = timeout(CLOSE_ACK_TIMEOUT_MAX, self.close_rx.recv()).await;
     Ok(())
   }
 

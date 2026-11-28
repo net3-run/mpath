@@ -27,7 +27,8 @@ use qio::{
 
 use super::{
   pump::{
-    RX_ARENA_CAP, RxDrainBuf, TxProgress, flush_queue_async, flush_queue_sync, is_fatal_rx_err,
+    RX_ARENA_CAP, RxDrainBuf, TxProgress, close_due, flush_queue_async, flush_queue_sync,
+    is_fatal_rx_err, tx_drained,
   },
   shard::{CloseTx, CmdRx, DgramTx, ShardCmd, SigRx},
   slab::{LocalSlabPool, SlabPage},
@@ -39,6 +40,9 @@ const SPIN_FLOOR: Duration = Duration::from_micros(150);
 const BURST_ROUND_MAX: u16 = 4;
 /// Grace period to flush already-queued outbound data when all shard handles drop.
 const DISCONNECT_DRAIN_MAX: Duration = Duration::from_secs(1);
+/// Upper bound on waiting for queued stream bytes to be ACKed after an explicit
+/// `close()` request before the session is forced closed.
+const CLOSE_FLUSH_MAX: Duration = Duration::from_secs(5);
 /// Minimum interval between unchanged state snapshots published to callers.
 const PUB_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -169,6 +173,7 @@ pub(crate) struct Core<L: AsyncLink<SlabPage>> {
   pub rx_arena: RefCell<BytesMut>,
   pub stop: AbortSource,
   pub disconnected_deadline: Cell<Option<Instant>>,
+  pub close_cmd_deadline: Cell<Option<Instant>>,
   pub tx_close_deadline: Cell<Option<Instant>>,
   pub last_pub: Cell<Instant>,
   pub last_pub_state: Cell<u8>,
@@ -406,7 +411,9 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
           let _ = reply.send(id);
         }
         Ok(ShardCmd::Close) => {
-          self.session.borrow_mut().close(CloseReason::Normal, now);
+          if self.close_cmd_deadline.get().is_none() {
+            self.close_cmd_deadline.set(Some(now + CLOSE_FLUSH_MAX));
+          }
         }
         Err(TryRecvErr::Empty) => return,
         Err(TryRecvErr::Closed) => {
@@ -659,12 +666,25 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
     self.expand(now);
     self.deliver_dgram_li();
     self.deliver_chunk_li();
-    // Close only after queued writes flush/ack or once the disconnect grace window expires.
-    if let Some(deadline) = self.disconnected_deadline.get()
-      && !self.session.borrow().is_closed()
-      && (now >= deadline
-        || (self.pending_send.borrow().is_empty() && !self.session.borrow().has_tx_backlog()))
-    {
+    // Close only after queued writes flush/ack or once a grace window expires:
+    // the caller asked for `close()`, or every shard handle was dropped.
+    let close_ready = {
+      let session = self.session.borrow();
+      if session.is_closed() {
+        false
+      } else {
+        let pending_empty = self.pending_send.borrow().is_empty();
+        self
+          .close_cmd_deadline
+          .get()
+          .is_some_and(|dl| close_due(&session, pending_empty, now, dl))
+          || self
+            .disconnected_deadline
+            .get()
+            .is_some_and(|dl| close_due(&session, pending_empty, now, dl))
+      }
+    };
+    if close_ready {
       self.session.borrow_mut().close(CloseReason::Normal, now);
     }
     // Encode datagrams directly into `tx_bucket_li` pooled slab pages via `TxSink`.
@@ -691,7 +711,7 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
         SessionState::Closed(_) => 2u8,
       };
       let pending_empty = self.pending_send.borrow().is_empty();
-      let drained_to_idle = self.last_pub_busy.get() && pending_empty && !session.has_tx_backlog();
+      let drained_to_idle = self.last_pub_busy.get() && tx_drained(&session, pending_empty);
       if state_tag != self.last_pub_state.get()
         || drained_to_idle
         || now.saturating_duration_since(self.last_pub.get()) >= PUB_INTERVAL
@@ -886,9 +906,12 @@ pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
           while rx.try_recv().is_ok() {}
           drop(rx);
         }
-        while core.rx_live.get() > 0 {
-          core.rx_done.notified().await;
-        }
+        let _ = timeout_at(Instant::now() + DISCONNECT_DRAIN_MAX, async {
+          while core.rx_live.get() > 0 {
+            core.rx_done.notified().await;
+          }
+        })
+        .await;
         // Flush queued async-cancel CQEs so the reactor closes orphaned socket
         // descriptors before callers rebind the same local addresses.
         sleep(Duration::from_micros(200)).await;

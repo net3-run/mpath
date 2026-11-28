@@ -9,18 +9,18 @@ const CUR_SAMPLE_TTL_US: u64 = 60_000_000;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DelayFilter {
   base_ring: [u32; BASE_SLOT_CNT],
-  base_stamp_ms: [u32; BASE_SLOT_CNT],
+  base_stamp_ms: [u64; BASE_SLOT_CNT],
   base_pos: usize,
   base_epoch_us: u64,
   cur_ring: [u32; CURRENT_FILTER_CNT],
-  cur_stamp_ms: [u32; CURRENT_FILTER_CNT],
+  cur_stamp_ms: [u64; CURRENT_FILTER_CNT],
   cur_pos: usize,
   pub(super) sample_stamp_us: u64,
 }
 
 impl DelayFilter {
   pub(super) const fn new(now_us: u64) -> Self {
-    let now_ms = (now_us / 1_000) as u32;
+    let now_ms = now_us / 1_000;
     Self {
       base_ring: [u32::MAX; BASE_SLOT_CNT],
       base_stamp_ms: [now_ms; BASE_SLOT_CNT],
@@ -34,7 +34,7 @@ impl DelayFilter {
   }
 
   pub(super) fn note(&mut self, now_us: u64, value_us: u32) -> (u32, u32) {
-    let now_ms = (now_us / 1_000) as u32;
+    let now_ms = now_us / 1_000;
     self.cur_ring[self.cur_pos] = value_us;
     self.cur_stamp_ms[self.cur_pos] = now_ms;
     self.cur_pos = (self.cur_pos + 1) % CURRENT_FILTER_CNT;
@@ -60,27 +60,45 @@ impl DelayFilter {
     (current, base)
   }
 
-  fn cur_min(&self, now_ms: u32) -> u32 {
-    let ttl_ms = (CUR_SAMPLE_TTL_US / 1_000) as u32;
+  fn cur_min(&self, now_ms: u64) -> u32 {
+    let ttl_ms = CUR_SAMPLE_TTL_US / 1_000;
     self
       .cur_ring
       .iter()
       .zip(self.cur_stamp_ms.iter())
-      .filter(|&(_, &stamp_ms)| now_ms.wrapping_sub(stamp_ms) < ttl_ms)
+      .filter(|&(_, &stamp_ms)| now_ms.saturating_sub(stamp_ms) < ttl_ms)
       .map(|(&value, _)| value)
       .min()
       .unwrap_or(u32::MAX)
   }
 
-  fn base_min(&self, now_ms: u32) -> u32 {
-    let ttl_ms = (BASE_SLOT_TTL_US / 1_000) as u32;
+  fn base_min(&self, now_ms: u64) -> u32 {
+    let ttl_ms = BASE_SLOT_TTL_US / 1_000;
     self
       .base_ring
       .iter()
       .zip(self.base_stamp_ms.iter())
-      .filter(|&(_, &stamp_ms)| now_ms.wrapping_sub(stamp_ms) < ttl_ms)
+      .filter(|&(_, &stamp_ms)| now_ms.saturating_sub(stamp_ms) < ttl_ms)
       .map(|(&value, _)| value)
       .min()
       .unwrap_or(u32::MAX)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::DelayFilter;
+
+  #[test]
+  fn stale_current_sample_expires_after_u32_millisecond_wrap() {
+    let mut filter = DelayFilter::new(0);
+    filter.note(0, 20_000);
+    filter.note(0, 30_000);
+    // Cross the 2^32 millisecond boundary (~49.7 days); a u32 stamp wraps and
+    // would make the ancient sample look fresh.
+    let now_ms = (1u64 << 32) + 1_000;
+    let (current, base) = filter.note(now_ms * 1_000, 200_000);
+    assert_eq!(current, 200_000);
+    assert_eq!(base, 200_000);
   }
 }

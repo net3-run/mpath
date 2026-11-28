@@ -149,7 +149,7 @@ pub(crate) enum DownloadChunks {
   /// Signature-verified delta download with precomputed chunk offsets and missing set.
   Indexed {
     chunk_li: Rc<[ChunkMeta]>,
-    offset_li: Vec<u64>,
+    offset_li: Rc<[u64]>,
     missing_idx_set: HashSet<u32>,
   },
   /// 0-RTT full-file download without prior signature exchange.

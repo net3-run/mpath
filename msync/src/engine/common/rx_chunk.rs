@@ -19,6 +19,13 @@ const MAX_EARLY_DATA_BYTES: usize = MAX_EAGER_PUSH_BYTES;
 /// Upper bound on buffered early frames (a 0-byte frame flood must not OOM).
 const MAX_EARLY_FRAME_CNT: usize = 4096;
 
+/// Cached byte offset of chunk `idx`, or a protocol error when the peer names
+/// a chunk outside the advertised signature.
+#[inline]
+fn chunk_offset_at(offset_li: &[u64], idx: u32) -> Result<u64> {
+  offset_li.get(idx as usize).copied().ok_or(Error::Protocol)
+}
+
 impl TransferCtx {
   async fn submit_active_frame(
     &mut self,
@@ -37,10 +44,7 @@ impl TransferCtx {
         let Some(meta) = chunk_li.get(frame.chunk_index as usize) else {
           return Err(Error::Protocol);
         };
-        let expect_off = offset_li
-          .get(frame.chunk_index as usize)
-          .copied()
-          .ok_or(Error::Protocol)?;
+        let expect_off = chunk_offset_at(offset_li, frame.chunk_index)?;
         if expect_off != frame.offset
           || meta.len != frame.raw_len
           || meta.digest != frame.chunk_digest
@@ -120,14 +124,9 @@ impl TransferCtx {
         && let Some(meta) = entry.chunk_li.get(frame.chunk_index as usize)
         && meta.len == frame.raw_len
         && meta.digest == frame.chunk_digest
+        && entry.chunk_off_li.get(frame.chunk_index as usize) == Some(&frame.offset)
       {
-        let expect_off: u64 = entry.chunk_li[..frame.chunk_index as usize]
-          .iter()
-          .map(|m| u64::from(m.len))
-          .sum();
-        if expect_off == frame.offset {
-          return Ok(None);
-        }
+        return Ok(None);
       }
       if self.early_data_frame_cnt < MAX_EARLY_FRAME_CNT
         && self.early_data_bytes.saturating_add(frame.payload.len()) <= MAX_EARLY_DATA_BYTES
@@ -196,10 +195,7 @@ impl TransferCtx {
         let Some(meta) = chunk_li.get(chunk_index as usize) else {
           return Err(Error::Protocol);
         };
-        let expect_off = offset_li
-          .get(chunk_index as usize)
-          .copied()
-          .ok_or(Error::Protocol)?;
+        let expect_off = chunk_offset_at(offset_li, chunk_index)?;
         if expect_off != offset || raw.len() != meta.len as usize {
           return Err(Error::DigestMismatch);
         }

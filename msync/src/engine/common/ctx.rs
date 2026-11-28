@@ -19,7 +19,7 @@ use qio::{
 use crate::{
   Error, Result,
   catalog::{CatalogEntry, SyncCatalog},
-  chunk::{ChunkCache, DeltaPlan, FileChunkIndex, chunk_offset_li, rc_chunk_li},
+  chunk::{ChunkCache, DeltaPlan, FileChunkIndex, rc_chunk_li},
   engine::common::{
     ActiveFileDownload, DownloadChunks, EarlyDataFrame, PartGuard, TransferCounter, UploadPacer,
     load_local_state, now_ns, random_nonce, save_local_state,
@@ -600,7 +600,7 @@ impl TransferCtx {
       return Ok(None);
     }
 
-    let offset_li = chunk_offset_li(&remote.chunk_li);
+    let offset_li = Rc::clone(&remote.chunk_off_li);
     Ok(Some(ActiveFileDownload {
       willow_path: remote.lengthy.entry.path.clone(),
       rel_path,

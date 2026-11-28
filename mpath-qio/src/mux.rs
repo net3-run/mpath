@@ -33,8 +33,8 @@ use qio::{
 use super::{
   driver::ConnView,
   pump::{
-    RX_ARENA_CAP, RxDrainBuf, SLAB_PREALLOC, TxProgress, flush_queue_async, flush_queue_sync,
-    is_fatal_rx_err,
+    RX_ARENA_CAP, RxDrainBuf, SLAB_PREALLOC, TxProgress, close_due, flush_queue_async,
+    flush_queue_sync, is_fatal_rx_err, tx_drained,
   },
   shard::{
     ChunkTx, CloseTx, CmdRx, DgramTx, MpShardHandle, ShardCmd, SigRx, SigTx, close_chan,
@@ -55,6 +55,8 @@ const MUX_ATTACH_FRAME_LEN: usize = 12;
 const MUX_PUB_INTERVAL: Duration = Duration::from_millis(20);
 const MUX_SHRINK_INTERVAL: Duration = Duration::from_secs(5);
 const MUX_DISCONNECT_DRAIN_MAX: Duration = Duration::from_millis(300);
+/// Bound on flushing queued stream bytes after an explicit `close()` request.
+const MUX_CLOSE_FLUSH_MAX: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 enum MuxTarget {
@@ -140,6 +142,7 @@ struct MuxEntry {
   session_stop: Rc<AbortSource>,
   close_tx: CloseTx,
   disconnected_deadline: Option<Instant>,
+  close_cmd_deadline: Option<Instant>,
   tx_close_deadline: Option<Instant>,
   last_pub: Instant,
   last_pub_state: u8,
@@ -147,6 +150,8 @@ struct MuxEntry {
   dirty: bool,
   timer_gen: u64,
   timer_at: Option<Instant>,
+  /// TCP attach slots reserved before the ACK write completes.
+  tcp_reserved: usize,
   view: Rc<ConnView>,
 }
 
@@ -195,7 +200,9 @@ impl MuxEntry {
           let _ = reply.send(id);
         }
         Ok(ShardCmd::Close) => {
-          self.session.close(CloseReason::Normal, now);
+          self
+            .close_cmd_deadline
+            .get_or_insert(now + MUX_CLOSE_FLUSH_MAX);
         }
         Err(TryRecvErr::Empty) => return,
         Err(TryRecvErr::Closed) => {
@@ -400,6 +407,26 @@ struct MuxInner {
 impl MuxInner {
   fn wake(&self) {
     self.local_notify.notify_one();
+  }
+
+  /// Marks every session path riding `link` lost after a fatal UDP RX error.
+  fn mark_udp_link_lost(&self, link: &Rc<QioUdpLink>) {
+    let now = Instant::now();
+    let mut map = self.entry_map.borrow_mut();
+    for (&sid, entry) in map.iter_mut() {
+      let mut lost = false;
+      for (path_id, (target, _)) in entry.bind_li.iter().enumerate() {
+        if let MuxTarget::Udp { link: bound } = target
+          && Rc::ptr_eq(bound, link)
+        {
+          entry.session.on_path_lost(path_id, now);
+          lost = true;
+        }
+      }
+      if lost {
+        Self::enqueue_dirty_locked(sid, entry, &self.dirty_q);
+      }
+    }
   }
 
   #[inline]
@@ -714,10 +741,17 @@ impl MuxInner {
     };
     entry.dirty = false;
     entry.apply_cmd_li(now);
-    if let Some(dl) = entry.disconnected_deadline
-      && !entry.session.is_closed()
-      && (now >= dl || (entry.pending_send.is_empty() && !entry.session.has_tx_backlog()))
-    {
+    // Close after queued writes flush/ack or once a grace window expires.
+    let close_ready = !entry.session.is_closed() && {
+      let pending_empty = entry.pending_send.is_empty();
+      entry
+        .close_cmd_deadline
+        .is_some_and(|dl| close_due(&entry.session, pending_empty, now, dl))
+        || entry
+          .disconnected_deadline
+          .is_some_and(|dl| close_due(&entry.session, pending_empty, now, dl))
+    };
+    if close_ready {
       entry.session.close(CloseReason::Normal, now);
     }
     entry.deliver_dgram_li();
@@ -743,7 +777,7 @@ impl MuxInner {
       SessionState::Closed(_) => 2u8,
     };
     let drained_to_idle =
-      entry.last_pub_busy && entry.pending_send.is_empty() && !entry.session.has_tx_backlog();
+      entry.last_pub_busy && tx_drained(&entry.session, entry.pending_send.is_empty());
     if state_tag != entry.last_pub_state
       || drained_to_idle
       || now.saturating_duration_since(entry.last_pub) >= MUX_PUB_INTERVAL
@@ -1078,6 +1112,7 @@ impl QioMpMux {
       session_stop: Rc::new(AbortSource::new()),
       close_tx,
       disconnected_deadline: None,
+      close_cmd_deadline: None,
       tx_close_deadline: None,
       last_pub: now,
       last_pub_state: 0,
@@ -1085,6 +1120,7 @@ impl QioMpMux {
       dirty: false,
       timer_gen: 0,
       timer_at: None,
+      tcp_reserved: 0,
       view: Rc::clone(&view),
     };
     self.inner.entry_map.borrow_mut().insert(sid, entry);
@@ -1293,7 +1329,11 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
           }
           Err(err) => {
             inner_c.pool.put(page);
-            if inner_c.stop.is_aborted() || is_fatal_rx_err(&err, false) {
+            let fatal = is_fatal_rx_err(&err, false);
+            if fatal {
+              inner_c.mark_udp_link_lost(&link_c);
+            }
+            if inner_c.stop.is_aborted() || fatal {
               break;
             }
             let retry_now = matches!(
@@ -1452,16 +1492,11 @@ async fn handle_mux_tcp_conn(inner: Rc<MuxInner>, link: TcpLink) {
     return;
   };
   ack_page.truncate(sealed_len);
-  let has_capacity = {
-    let map = inner.entry_map.borrow();
-    map
-      .get(&sid)
-      .is_some_and(|entry| entry.session.path_li_len() < entry.session.path_max())
-  };
-  if !has_capacity {
+  if !try_reserve_tcp_slot(&inner, sid) {
     inner.pool.put(ack_page);
     return;
   }
+  let slot_guard = TcpSlotGuard { inner: &inner, sid };
   // The peer requires the ACK to be the first frame on this TCP stream, so it
   // must precede attach/enqueue; the capacity precheck above ensures attach
   // cannot fail after the ACK is committed.
@@ -1487,8 +1522,39 @@ async fn handle_mux_tcp_conn(inner: Rc<MuxInner>, link: TcpLink) {
   let Some((path_id, sess_stop)) = attached_opt else {
     return;
   };
+  drop(slot_guard);
   inner.wake();
   spawn_mux_tcp_rx(inner, sess_stop, sid, path_id, link_rc).await;
+}
+
+/// Reserves one TCP attach slot, returning `false` when the session is gone or
+/// already at `path_max`. The reactor is single-threaded, so the reservation
+/// made here cannot be overtaken before the ACK await completes.
+fn try_reserve_tcp_slot(inner: &MuxInner, sid: u64) -> bool {
+  let mut map = inner.entry_map.borrow_mut();
+  let Some(entry) = map.get_mut(&sid) else {
+    return false;
+  };
+  if entry.session.path_li_len() + entry.tcp_reserved >= entry.session.path_max() {
+    return false;
+  }
+  entry.tcp_reserved += 1;
+  true
+}
+
+/// Releases a TCP attach reservation on drop so every early exit (send error,
+/// vanished session, failed attach, cancelled task) gives the slot back.
+struct TcpSlotGuard<'a> {
+  inner: &'a MuxInner,
+  sid: u64,
+}
+
+impl Drop for TcpSlotGuard<'_> {
+  fn drop(&mut self) {
+    if let Some(entry) = self.inner.entry_map.borrow_mut().get_mut(&self.sid) {
+      entry.tcp_reserved = entry.tcp_reserved.saturating_sub(1);
+    }
+  }
 }
 
 async fn spawn_mux_tcp_rx(
@@ -1627,7 +1693,11 @@ async fn spawn_mux_session_udp_rx(
       }
       Err(err) => {
         inner.pool.put(returned);
-        if inner.stop.is_aborted() || is_fatal_rx_err(&err, false) {
+        let fatal = is_fatal_rx_err(&err, false);
+        if fatal {
+          inner.mark_udp_link_lost(&link_rc);
+        }
+        if inner.stop.is_aborted() || fatal {
           break;
         }
         let retry_now = matches!(

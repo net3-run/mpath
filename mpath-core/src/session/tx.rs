@@ -205,13 +205,15 @@ fn flush_close<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Inst
   let reason = session.close_reason();
   for path_id in 0..session.path_li.len() {
     if txo.blocked() {
-      return;
+      break;
     }
     let frame_li = [Frame::Close(reason)];
     if !session.send_control_packet(path_id, PacketKind::Close, &frame_li, now, Some(txo)) {
-      return;
+      break;
     }
   }
+  // Close is best-effort: never let a blocked or dead carrier keep
+  // `close_pending` true forever (that makes `next_timer` and driver teardown spin).
   session.finish_close_flush();
 }
 
