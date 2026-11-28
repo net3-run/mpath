@@ -197,7 +197,7 @@ impl ReplayTable {
 
   #[inline]
   fn bucket(sender_id: u32, len: usize) -> usize {
-    (sender_id.wrapping_mul(0x9E37_79B1) >> 25) as usize & (len - 1)
+    (sender_id.wrapping_mul(0x9E37_79B1) >> 16) as usize & (len - 1)
   }
 
   #[inline]
