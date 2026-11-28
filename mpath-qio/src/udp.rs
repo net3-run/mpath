@@ -29,6 +29,20 @@ pub const SNDBUF_TARGET: usize = 4 << 20;
 /// Best-effort `SO_RCVBUF` target (8 MiB, clamped by the OS).
 pub const RCVBUF_TARGET: usize = 8 << 20;
 
+/// Kernel UDP GSO treats the iovec list as one stream split at `seg_len`; only
+/// the final segment may be short, and every datagram must be non-empty.
+#[inline]
+fn gso_shape_ok(seg_li: &[&[u8]], seg_len: u16) -> bool {
+  let seg_len = usize::from(seg_len);
+  if seg_len == 0 {
+    return false;
+  }
+  let Some((last, head)) = seg_li.split_last() else {
+    return false;
+  };
+  !last.is_empty() && last.len() <= seg_len && head.iter().all(|seg| seg.len() == seg_len)
+}
+
 /// One tuned UDP socket wrapped for the `qio` reactor.
 pub struct QioUdpLink {
   sock: UdpSock,
@@ -357,6 +371,9 @@ impl AsyncLink<SlabPage> for QioUdpLink {
   ) -> Option<LinkResult<usize>> {
     if !self.gso_ok.get() {
       return None;
+    }
+    if !gso_shape_ok(seg_li, seg_len) {
+      return Some(Err(LinkError::SegLen));
     }
     let Ok(sa) = dst.to_socket_addr() else {
       return Some(Err(LinkError::Addr));
