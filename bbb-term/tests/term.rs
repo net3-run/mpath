@@ -1511,14 +1511,22 @@ fn clear_after_repeated_prompts_keeps_cursor_and_content() -> Result<()> {
     if r % 2 == 0 {
       put(&mut prev, r, "❯");
     } else {
-      put(&mut prev, r, "~ ❮                                                       root@c-us-01 13:06");
+      put(
+        &mut prev,
+        r,
+        "~ ❮                                                       root@c-us-01 13:06",
+      );
     }
   }
   prev.cursor.row = 21;
   prev.cursor.col = 4;
 
   let mut next = Screen::new(COLS, ROWS);
-  put(&mut next, 0, "~ ❮                                                       root@c-us-01 13:06");
+  put(
+    &mut next,
+    0,
+    "~ ❮                                                       root@c-us-01 13:06",
+  );
   put(&mut next, 1, "❯");
   next.cursor.row = 1;
   next.cursor.col = 4;
@@ -1535,5 +1543,290 @@ fn clear_after_repeated_prompts_keeps_cursor_and_content() -> Result<()> {
   }
   assert_eq!(replayed.cursor.row, next.cursor.row);
   assert_eq!(replayed.cursor.col, next.cursor.col);
+  OK
+}
+
+/// The SSP diff is a second, independent encoding of "prev -> next" (scroll hints + row
+/// patches, without `render_ansi`'s terminal sequences). A clear can look deceptively like a
+/// scroll; the decoder must reconstruct every cell exactly, not just the visible prompt.
+#[test]
+fn ssp_diff_roundtrip_after_clear() -> Result<()> {
+  const COLS: u16 = 80;
+  const ROWS: u16 = 24;
+  let put = |scr: &mut Screen, r: usize, text: &str| {
+    for (c, ch) in text.chars().enumerate() {
+      scr.row_mut(r).set_cell(c, Cell::new(ch, 0, 0));
+    }
+  };
+  let mut prev = Screen::new(COLS, ROWS);
+  for r in 0..22 {
+    if r % 2 == 0 {
+      put(&mut prev, r, "❯");
+    } else {
+      put(
+        &mut prev,
+        r,
+        "~ ❮                                                       root@c-us-01 13:06",
+      );
+    }
+  }
+  prev.cursor.row = 21;
+  prev.cursor.col = 4;
+
+  let mut next = Screen::new(COLS, ROWS);
+  put(
+    &mut next,
+    0,
+    "~ ❮                                                       root@c-us-01 13:06",
+  );
+  put(&mut next, 1, "❯");
+  next.cursor.row = 1;
+  next.cursor.col = 4;
+
+  let mut diff = Vec::new();
+  encode_diff_to_vec(Some(&prev), &next, &mut diff)?;
+  let mut got = prev.clone();
+  let mut reader = Reader::new(&diff);
+  decode_apply_diff(&mut got, &mut reader)?;
+  for r in 0..usize::from(ROWS) {
+    assert_eq!(row_text(&got, r), row_text(&next, r), "row {r}");
+  }
+  assert_eq!(got.cursor.row, next.cursor.row);
+  assert_eq!(got.cursor.col, next.cursor.col);
+  OK
+}
+
+/// Randomized roundtrip over the SSP diff encoder/decoder: every `prev -> next` transition the
+/// client can receive must reconstruct `next` exactly, including scroll hints and partial rows.
+#[test]
+fn ssp_diff_roundtrip_fuzz() -> Result<()> {
+  const ROW_TEXTS: [&str; 7] = [
+    "~ ❮ root@c-us-01 13:06",
+    "❯",
+    "",
+    "❯ clear",
+    "~ ❮",
+    "abc",
+    "❯   %",
+  ];
+  let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+  let mut rnd = || {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    seed
+  };
+  let put = |scr: &mut Screen, r: usize, text: &str| {
+    for (c, ch) in text.chars().enumerate() {
+      if c < usize::from(scr.cols) {
+        scr.row_mut(r).set_cell(c, Cell::new(ch, 0, 0));
+      }
+    }
+  };
+  let blank_row = |scr: &mut Screen, r: usize| {
+    for c in 0..usize::from(scr.cols) {
+      scr.row_mut(r).set_cell(c, Cell::new(' ', 0, 0));
+    }
+  };
+
+  for case in 0..5000u32 {
+    let rows = 3 + (rnd() % 28) as u16;
+    let cols = 20 + (rnd() % 60) as u16;
+    let mut prev = Screen::new(cols, rows);
+    for r in 0..usize::from(rows) {
+      put(&mut prev, r, ROW_TEXTS[(rnd() % 7) as usize]);
+    }
+    prev.cursor.row = (rnd() % u64::from(rows)) as u16;
+    prev.cursor.col = (rnd() % u64::from(cols)) as u16;
+
+    let mut next = prev.clone();
+    match rnd() % 6 {
+      0 => {
+        for r in 0..usize::from(rows) {
+          blank_row(&mut next, r);
+        }
+        put(&mut next, 0, ROW_TEXTS[(rnd() % 7) as usize]);
+      }
+      1 => next.scroll_up_range(0, rows - 1, 1 + (rnd() % 2) as u16),
+      2 => next.scroll_down_range(0, rows - 1, 1 + (rnd() % 2) as u16),
+      3 => {
+        let r = (rnd() % u64::from(rows)) as usize;
+        blank_row(&mut next, r);
+        put(&mut next, r, ROW_TEXTS[(rnd() % 7) as usize]);
+      }
+      4 => {
+        let r = (rnd() % u64::from(rows)) as usize;
+        let c = (rnd() % u64::from(cols)) as usize;
+        next.row_mut(r).set_cell(c, Cell::new('Z', 0, 0));
+      }
+      _ => {
+        let r = (rnd() % u64::from(rows)) as usize;
+        let c = (rnd() % u64::from(cols)) as usize;
+        next.row_mut(r).set_cell(c, Cell::BLANK);
+      }
+    }
+    next.cursor.row = (rnd() % u64::from(rows)) as u16;
+    next.cursor.col = (rnd() % u64::from(cols)) as u16;
+
+    let mut diff = Vec::new();
+    encode_diff_to_vec(Some(&prev), &next, &mut diff)?;
+    let mut got = prev.clone();
+    let mut reader = Reader::new(&diff);
+    decode_apply_diff(&mut got, &mut reader)?;
+    for r in 0..usize::from(rows) {
+      assert_eq!(
+        got.row(r).cell_li,
+        next.row(r).cell_li,
+        "case {case} row {r} ({cols}x{rows})"
+      );
+    }
+    assert_eq!(
+      (got.cursor.row, got.cursor.col),
+      (next.cursor.row, next.cursor.col),
+      "case {case} cursor ({cols}x{rows})"
+    );
+  }
+  OK
+}
+
+/// A large `clear` (Tide transient prompts make the pre-clear screen dense) must reconstruct
+/// the exact host screen through the SSP frame path, including compression.
+#[test]
+fn ssp_dense_clear_frame_applies_exactly() -> Result<()> {
+  let mut host = SspHost::new(172, 50);
+  let mut cli = SspClient::new(172, 50);
+  let mut t = Instant::now();
+
+  let ack = |cli: &mut SspClient, host: &mut SspHost, t: Instant| -> Result<()> {
+    if let Some(bytes) = cli.build_user_msg(true, t) {
+      let mut r = Reader::new(&bytes);
+      let msg = UserMsg::decode(&mut r)?;
+      let _ = host.on_user_msg(&msg, t);
+    }
+    OK
+  };
+
+  // Dense pre-clear screen: alternating Tide transient prompts and full prompts.
+  let mut pre = String::new();
+  for r in 0..44 {
+    if r % 2 == 0 {
+      pre.push_str("❯\r\n");
+    } else {
+      pre.push_str("~ ❮ root@c-us-01 16:00\r\n");
+    }
+  }
+  host.push_pty_bytes(pre.as_bytes(), t);
+  for frag in host.poll_frame_li(t + Duration::from_millis(10), 40, true) {
+    cli.on_wire_fragment(&frag)?;
+  }
+  ack(&mut cli, &mut host, t + Duration::from_millis(10))?;
+
+  // Clear, then a new prompt.
+  t += Duration::from_millis(50);
+  host.push_pty_bytes("\x1b[H\x1b[2J\x1b[3J~ ❮ root@c-us-01 16:05".as_bytes(), t);
+  let clear_frames = host.poll_frame_li(t + Duration::from_millis(10), 40, true);
+  for frag in &clear_frames {
+    let _ = cli.on_wire_fragment(frag)?;
+  }
+  for r in 0..usize::from(host.current_screen().rows) {
+    assert_eq!(
+      row_text(cli.screen(), r),
+      row_text(host.current_screen(), r),
+      "row {r}"
+    );
+  }
+  assert_eq!(cli.screen().cursor.row, host.current_screen().cursor.row);
+  assert_eq!(cli.screen().cursor.col, host.current_screen().cursor.col);
+  OK
+}
+
+/// The slow-input repro leaves the last pre-clear prompt at row 6 while the new prompt is at
+/// row 0. Exercise the exact `prev -> next` transition through the SSP diff codec.
+#[test]
+fn ssp_diff_roundtrip_slow_clear_residue() -> Result<()> {
+  const COLS: u16 = 172;
+  const ROWS: u16 = 50;
+  let put = |scr: &mut Screen, r: usize, text: &str| {
+    for (c, ch) in text.chars().enumerate() {
+      if c < usize::from(COLS) {
+        scr.row_mut(r).set_cell(c, Cell::new(ch, 0, 0));
+      }
+    }
+  };
+  let mut prev = Screen::new(COLS, ROWS);
+  put(
+    &mut prev,
+    0,
+    "Last login: Sat Nov 28 16:05:00 2026 from 100.65.0.2",
+  );
+  put(&mut prev, 1, "欢迎来到 fish，友好交互的 shell");
+  put(&mut prev, 2, "输入 help 获取 fish 的使用说明");
+  put(&mut prev, 3, "❯");
+  put(&mut prev, 4, "~ ❮                  root@c-us-01 16:05");
+  put(&mut prev, 5, "❯");
+  put(&mut prev, 6, "~ ❮                  root@c-us-01 16:05");
+  prev.cursor.row = 6;
+  prev.cursor.col = 4;
+
+  let mut next = Screen::new(COLS, ROWS);
+  put(&mut next, 0, "~ ❮                  root@c-us-01 16:06");
+  next.cursor.row = 0;
+  next.cursor.col = 4;
+
+  let mut diff = Vec::new();
+  encode_diff_to_vec(Some(&prev), &next, &mut diff)?;
+  let mut got = prev.clone();
+  let mut reader = Reader::new(&diff);
+  decode_apply_diff(&mut got, &mut reader)?;
+  for r in 0..usize::from(ROWS) {
+    assert_eq!(row_text(&got, r), row_text(&next, r), "row {r}");
+  }
+  assert_eq!(got.cursor.row, next.cursor.row);
+  assert_eq!(got.cursor.col, next.cursor.col);
+  OK
+}
+
+/// PTY reads split escape sequences at arbitrary byte boundaries. A `clear` must erase the
+/// whole screen no matter where the feed boundary falls.
+#[test]
+fn vt_parser_clear_split_across_feeds() -> Result<()> {
+  const COLS: u16 = 80;
+  const ROWS: u16 = 24;
+  let put = |scr: &mut Screen, r: usize, text: &str| {
+    for (c, ch) in text.chars().enumerate() {
+      scr.row_mut(r).set_cell(c, Cell::new(ch, 0, 0));
+    }
+  };
+  let base = {
+    let mut scr = Screen::new(COLS, ROWS);
+    for r in 0..usize::from(ROWS) {
+      put(&mut scr, r, "~ ❮ old prompt");
+    }
+    scr
+  };
+  let data = "\x1b[H\x1b[2J\x1b[3J~ ❮ new prompt".as_bytes();
+  let expected_tail = |scr: &Screen| {
+    for r in 1..usize::from(ROWS) {
+      assert_eq!(row_text(scr, r), "", "split, row {r}");
+    }
+    assert_eq!(row_text(scr, 0), "~ ❮ new prompt");
+    assert_eq!((scr.cursor.row, scr.cursor.col), (0, 14));
+  };
+  for split in 0..=data.len() {
+    let mut scr = base.clone();
+    let mut parser = VtParser::new();
+    let mut reply = Vec::new();
+    parser.feed(&data[..split], &mut scr, &mut reply);
+    parser.feed(&data[split..], &mut scr, &mut reply);
+    expected_tail(&scr);
+
+    // Also feed byte-by-byte, the worst-case boundary pattern.
+    let mut scr = base.clone();
+    let mut parser = VtParser::new();
+    for b in data {
+      parser.feed(std::slice::from_ref(b), &mut scr, &mut reply);
+    }
+    expected_tail(&scr);
+  }
   OK
 }

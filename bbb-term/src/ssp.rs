@@ -5,7 +5,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use autozstd::{Adaptive, NetSignal, Type, decode_limit};
+use autozstd::{Level, Type, decode_limit};
 use bytes::Bytes;
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, decode_vec_bounded,
@@ -241,7 +241,6 @@ struct Snapshot {
 pub struct SspHost {
   parser: VtParser,
   current: Screen,
-  adaptive: Adaptive,
   cur_num: u64,
   sent_li: VecDeque<Snapshot>,
   acked_num: u64,
@@ -276,7 +275,6 @@ impl SspHost {
     Self {
       parser: VtParser::new(),
       current: initial,
-      adaptive: Adaptive::new(),
       cur_num: 0,
       sent_li,
       acked_num: 0,
@@ -463,6 +461,8 @@ impl SspHost {
     bw_bps: u64,
     rtt_us: u64,
   ) -> Vec<Bytes> {
+    // Kept for callers that still report link capacity; compression is now a fixed fast level.
+    let _ = bw_bps;
     let eff_rtt = if rtt_us == 0 {
       DEFAULT_SSP_RTT_US
     } else {
@@ -546,14 +546,13 @@ impl SspHost {
       old_num = self.acked_num;
       mem::swap(&mut self.diff_buf, &mut self.ack_diff_buf);
     }
+    // Screen diffs are latency-sensitive and often consist of long runs of identical prompt
+    // rows. The adaptive planner can pick a high mzstd level for such a diff, and mzstd's lazy
+    // binary-tree match finder degrades catastrophically (minutes of CPU, no frame emitted) on
+    // those runs. A fixed fastest level is linear, still compresses terminal diffs, and keeps
+    // the session responsive.
     let env_opt = if self.diff_buf.len() >= COMPRESS_MIN_BYTES {
-      let eff_bw = if bw_bps == 0 {
-        DEFAULT_SSP_BW_BPS
-      } else {
-        bw_bps
-      };
-      let sig = NetSignal::low_latency(eff_bw, eff_rtt);
-      let env = self.adaptive.encode_signal(&self.diff_buf, &sig);
+      let env = autozstd::encode(&self.diff_buf, Level::Fastest);
       if env.first() == Some(&(Type::Zstd as u8)) && env.len() < self.diff_buf.len() {
         Some(env)
       } else {

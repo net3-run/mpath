@@ -228,3 +228,11 @@
 - `log_init` 默认使用 stdout appender，而客户端 stdout 正是渲染字节流。用户环境常设 `RUST_LOG=debug`，漫游/重连日志会直接插进正在绘制的提示符，把内容顶起、留下残行，表现为“光标比最后一行高一行”的偶发残留。
 - 现在除 `--daemon` 外的模式统一 `set_max_level(LevelFilter::Off)`（与 `--serve-session` 原有逻辑一致）；daemon 的 stdio 已重定向到 `/dev/null`。
 - 用 `tmux pipe-pane` 抓取 Tide/fish 原始输出，分别回放到 tmux 与 `VtParser`，逐格与光标一致，确认解析与差分本身没有偏移。
+
+### clear 后高 CPU 自旋与 Tide 瞬时提示符残留（2026-11-28）
+
+- **现象**：连按几次 Enter 再执行 `clear`，客户端与远端 daemon 同时长时间占满 CPU（实测 10+ 分钟），画面停在旧提示符且不再响应；`--predict` 开关无关。
+- **根因**：`tide_prompt_transient_enabled=true` 时 Tide 每次执行命令都会重绘 `❯` 瞬时提示符，`clear` 前后的屏幕差分包含大量重复 prompt 行。`autozstd::Adaptive` 依据 `NetSignal::low_latency` 可能为这类重复 diff 选择较高的 mzstd 级别；mzstd 的 lazy/bt match finder 在该输入上退化到分钟级 CPU，帧发不出去，客户端与 daemon 都卡在压缩/解压路径（`sample` 栈落在 `mzstd` 的 `bt_find_best_match` / `compress_block_mls`）。
+- **修复**：SSP 屏幕帧固定使用 `Level::Fastest`（线性压缩），不再让自适应选择高等级；`bw_bps` 参数保留给调用方但不再参与屏幕帧压缩。修复后同一慢速序列 CPU 降到约 1%，会话不再卡死。
+- **残留画面**：Tide 的瞬时提示符可能在 `clear` 后把旧 prompt 画回旧行（远端屏幕本身如此；plain ssh 因时序不同常看不到）。禁用 `set -U tide_prompt_transient_enabled false` 后 bbb 屏幕干净，属于 fish/Tide 环境行为，不是 bbb 的解析或差分错误。
+- **验证**：新增 `ssp_diff_roundtrip_fuzz`（5000 例）、`ssp_diff_roundtrip_after_clear`、`ssp_diff_roundtrip_slow_clear_residue`、`ssp_dense_clear_frame_applies_exactly`、`vt_parser_clear_split_across_feeds`；`bbb` + `bbb-term` 共 60/60 测试通过。
