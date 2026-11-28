@@ -856,6 +856,7 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
     let mut bytes_buf = BytesRxDrainBuf::new(link.meta(), 0);
     let is_reliable = link.meta().caps.contains(LinkCaps::RELIABLE_STREAM);
     let mut bytes_ok = link.meta().caps.contains(LinkCaps::BATCH_RECV);
+    let mut first_page = BytesMut::with_capacity(bytes_buf.page_cap());
     loop {
       if bytes_ok {
         let mut should_notify = false;
@@ -881,6 +882,79 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
           }
           Some(_) => {}
           None => bytes_ok = false,
+        }
+      }
+      if bytes_ok {
+        if first_page.capacity() < bytes_buf.recv_cap() {
+          first_page = BytesMut::with_capacity(bytes_buf.page_cap());
+        }
+        let buf = mem::take(&mut first_page);
+        let Either::Right((res, buf)) =
+          select(core.stop.aborted(), link.recv_meta_bytes(buf)).await
+        else {
+          break;
+        };
+        match res {
+          Ok(RxMeta {
+            len,
+            src,
+            gso_seg,
+            ecn,
+          }) => {
+            let mut buf = buf;
+            let packet = buf.split_to(len.min(buf.len()));
+            first_page = buf;
+            let mut should_notify = {
+              let mut inbox = core.inbox.borrow_mut();
+              let was_empty = inbox.is_empty();
+              inbox.push(InPkt {
+                link_idx,
+                src,
+                gso_seg,
+                ecn,
+                buf: InBuf::Bytes(packet.freeze()),
+              });
+              was_empty
+            };
+            match bytes_buf.drain_after_first(link.as_ref(), |bytes, extra_meta| {
+              let mut inbox = core.inbox.borrow_mut();
+              should_notify |= inbox.is_empty();
+              inbox.push(InPkt {
+                link_idx,
+                src: extra_meta.src,
+                gso_seg: extra_meta.gso_seg,
+                ecn: extra_meta.ecn,
+                buf: InBuf::Bytes(bytes.freeze()),
+              });
+            }) {
+              Some(_) => {}
+              None => bytes_ok = false,
+            }
+            if should_notify {
+              core.local_notify.notify_one();
+            }
+            continue;
+          }
+          Err(LinkError::Unsupported) => {
+            first_page = buf;
+            bytes_ok = false;
+          }
+          Err(err) => {
+            first_page = buf;
+            if core.stop.is_aborted() || is_fatal_rx_err(&err, is_reliable) {
+              core.mark_link_paths_lost(link_idx);
+              break;
+            }
+            let retry_now = matches!(
+              err,
+              LinkError::Io(ref io_err)
+                if matches!(io_err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock)
+            );
+            if !retry_now {
+              sleep(Duration::from_millis(1)).await;
+            }
+            continue;
+          }
         }
       }
       let page = rx_buf.alloc_page(&core.pool);

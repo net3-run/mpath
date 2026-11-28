@@ -8,6 +8,7 @@ use std::{
 };
 
 use aes_gcm::{Aes128Gcm, Aes256Gcm, aead::KeyInit};
+use bytes::{Buf, BytesMut};
 use ihash::seed::hash64;
 use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkMeta, OwnedBuf, Result as LinkResult, RxMeta,
@@ -439,6 +440,33 @@ where
     buf.truncate(plain_len);
     Ok((plain_len, 0))
   }
+
+  fn open_bytes(
+    &self,
+    buf: &mut BytesMut,
+    wire_len: usize,
+    gso_seg: u16,
+  ) -> LinkResult<(usize, u16)> {
+    let hdr_len = self.hdr_len();
+    if wire_len > buf.len() {
+      return Err(bad_obfs_err());
+    }
+    let seg_len = usize::from(gso_seg);
+    if seg_len > 0 && wire_len > seg_len {
+      let (plain_len, out_seg) = self
+        .open_pkt_in_place(&mut buf[..wire_len], gso_seg)
+        .ok_or_else(bad_obfs_err)?;
+      buf.truncate(plain_len);
+      return Ok((plain_len, out_seg));
+    }
+    let plain_len = self
+      .open_one(&mut buf[..wire_len])
+      .ok_or_else(bad_obfs_err)?
+      .len();
+    buf.advance(hdr_len);
+    buf.truncate(plain_len);
+    Ok((plain_len, 0))
+  }
 }
 
 impl<L, B> AsyncLink<B> for ObfsLink<L, B>
@@ -526,6 +554,21 @@ where
     let (res, mut buf) = self.inner.recv_meta_from(buf).await;
     match res {
       Ok(mut meta) => match self.open_buf(&mut buf, meta.len, meta.gso_seg) {
+        Ok((plain_len, plain_seg)) => {
+          meta.len = plain_len;
+          meta.gso_seg = plain_seg;
+          (Ok(meta), buf)
+        }
+        Err(err) => (Err(err), buf),
+      },
+      Err(err) => (Err(err), buf),
+    }
+  }
+
+  async fn recv_meta_bytes(&self, buf: BytesMut) -> (LinkResult<RxMeta>, BytesMut) {
+    let (res, mut buf) = self.inner.recv_meta_bytes(buf).await;
+    match res {
+      Ok(mut meta) => match self.open_bytes(&mut buf, meta.len, meta.gso_seg) {
         Ok((plain_len, plain_seg)) => {
           meta.len = plain_len;
           meta.gso_seg = plain_seg;

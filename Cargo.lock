@@ -1453,6 +1453,7 @@ name = "mpath-link"
 version = "0.1.0"
 dependencies = [
  "aok",
+ "bytes",
  "ctor",
  "log_init",
  "mpath-codec",
@@ -1478,6 +1479,7 @@ dependencies = [
  "aegis",
  "aes-gcm 0.11.1",
  "aok",
+ "bytes",
  "criterion",
  "ctor",
  "getrandom 0.4.3",

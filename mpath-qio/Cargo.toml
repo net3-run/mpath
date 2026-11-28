@@ -24,7 +24,7 @@ mpath-core = { version = "0.1.0", path = "../mpath-core" }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
 mpath-obfs = { version = "0.1.0", path = "../mpath-obfs" }
 mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
-qio = { workspace = true, features = ["chan", "sync", "tcp", "udp"] }
+qio = { workspace = true, features = ["bytes", "chan", "sync", "tcp", "udp"] }
 thiserror = "2"
 
 [target.'cfg(unix)'.dependencies]

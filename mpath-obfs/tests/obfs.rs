@@ -9,6 +9,7 @@ use std::{
 };
 
 use aok::{OK, Result};
+use bytes::BytesMut;
 use ctor::ctor;
 use ihash::{HashMap, HashMapExt};
 use mpath_link::{
@@ -434,6 +435,17 @@ impl AsyncLink<HeadBuf> for RxSimLink {
     }
   }
 
+  async fn recv_meta_bytes(&self, mut buf: BytesMut) -> (mpath_link::Result<RxMeta>, BytesMut) {
+    match self.rx_meta_q.borrow_mut().pop_front() {
+      Some((data, meta)) => {
+        buf.clear();
+        buf.extend_from_slice(&data);
+        (Ok(meta), buf)
+      }
+      None => (Err(Error::Closed), buf),
+    }
+  }
+
   fn try_send_to(&self, _dst: &LinkAddr, buf: &[u8]) -> Option<mpath_link::Result<usize>> {
     self.tx_q.borrow_mut().push_back(buf.to_vec());
     Some(Ok(buf.len()))
@@ -491,6 +503,64 @@ fn obfs_gro_single_bad_segment_isolation() -> Result<()> {
   assert_eq!(meta.ecn, 0x03);
   assert_eq!(&out_buf.as_slice()[..16], p0);
   assert_eq!(&out_buf.as_slice()[16..32], p2);
+  OK
+}
+
+#[test]
+fn obfs_bytes_recv_opens_in_place() -> Result<()> {
+  let key = ObfsKey::from_uuid([0x33; 16]);
+  let inner = RxSimLink::new(31003);
+  let plain = b"bytes-path-plain";
+  let mut wire = vec![0u8; OBFS_HDR_LEN + plain.len()];
+  key.seal_into(true, 1, plain, &mut wire)?;
+  inner.rx_meta_q.borrow_mut().push_back((
+    wire.clone(),
+    RxMeta {
+      len: wire.len(),
+      src: udp_loopback(31000),
+      gso_seg: 0,
+      ecn: 0,
+    },
+  ));
+
+  let srv = ObfsLink::new(inner, key, false);
+  let (res, buf) = block_ready(srv.recv_meta_bytes(BytesMut::with_capacity(256)));
+  let meta = res?;
+  assert_eq!(meta.len, plain.len());
+  assert_eq!(meta.gso_seg, 0);
+  assert_eq!(&buf[..], plain);
+  OK
+}
+
+#[test]
+fn obfs_bytes_recv_gro_splits_in_place() -> Result<()> {
+  let key = ObfsKey::from_uuid([0x44; 16]);
+  let inner = RxSimLink::new(31004);
+  let p0 = b"seg-zero-16bytes";
+  let p2 = b"seg-twos-16bytes";
+  let seg_wire = OBFS_HDR_LEN + 16;
+  let mut gro = vec![0u8; seg_wire * 3];
+  key.seal_into(true, 1, p0, &mut gro[..seg_wire])?;
+  key.seal_into(true, 2, b"seg-ones-16bytes", &mut gro[seg_wire..seg_wire * 2])?;
+  key.seal_into(true, 3, p2, &mut gro[seg_wire * 2..])?;
+  gro[seg_wire + OBFS_HDR_LEN + 2] ^= 0x80;
+  inner.rx_meta_q.borrow_mut().push_back((
+    gro.clone(),
+    RxMeta {
+      len: gro.len(),
+      src: udp_loopback(31000),
+      gso_seg: seg_wire as u16,
+      ecn: 0x03,
+    },
+  ));
+
+  let srv = ObfsLink::new(inner, key, false);
+  let (res, buf) = block_ready(srv.recv_meta_bytes(BytesMut::with_capacity(512)));
+  let meta = res?;
+  assert_eq!(meta.len, 32);
+  assert_eq!(meta.gso_seg, 16);
+  assert_eq!(&buf[..16], p0);
+  assert_eq!(&buf[16..32], p2);
   OK
 }
 

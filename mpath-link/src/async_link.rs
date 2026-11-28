@@ -1,5 +1,7 @@
 use std::future::Future;
 
+use bytes::BytesMut;
+
 use crate::{
   addr::{LinkAddr, LinkMeta, RxMeta},
   error::Result,
@@ -186,6 +188,14 @@ pub trait AsyncLink<B: OwnedBuf> {
         buf,
       )
     }
+  }
+
+  /// Receives one message into a caller-owned `BytesMut` whose capacity is
+  /// exposed as uninitialized storage, avoiding a page copy on the first
+  /// completion. Links that cannot receive into `BytesMut` report
+  /// [`crate::Error::Unsupported`] and leave the buffer untouched.
+  fn recv_meta_bytes(&self, buf: BytesMut) -> impl Future<Output = (Result<RxMeta>, BytesMut)> {
+    async move { (Err(crate::Error::Unsupported), buf) }
   }
 
   /// Fast non-blocking send bypassing async op overhead when space is free;

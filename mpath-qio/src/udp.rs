@@ -4,12 +4,14 @@ use std::{
   net::{Ipv4Addr, SocketAddr},
 };
 
+use bytes::BytesMut;
 use mpath_core::{Error, Result};
 use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta,
   Result as LinkResult, RxMeta,
 };
 use qio::{
+  buf::ByteBufMut,
   net::{NetCore, SockOpt, current_net_core},
   udp::{BATCH_CAP, UdpError as QioUdpError, UdpPktMeta, UdpSock},
 };
@@ -305,6 +307,19 @@ impl AsyncLink<SlabPage> for QioUdpLink {
       Err(err) => Err(link_io(err)),
     };
     (out, page)
+  }
+
+  async fn recv_meta_bytes(&self, buf: BytesMut) -> (LinkResult<RxMeta>, BytesMut) {
+    let (res, buf) = self.sock.recv_meta_from(ByteBufMut::new(buf)).await;
+    let out = res
+      .map(|meta| RxMeta {
+        len: meta.len,
+        src: LinkAddr::from_socket_addr(meta.addr),
+        gso_seg: meta.gso_seg,
+        ecn: meta.ecn,
+      })
+      .map_err(link_io);
+    (out, buf.into_inner())
   }
 
   fn try_send_to(&self, dst: &LinkAddr, buf: &[u8]) -> Option<LinkResult<usize>> {
