@@ -282,6 +282,19 @@ pub(crate) fn is_fatal_rx_err(err: &LinkError, is_reliable: bool) -> bool {
   }
 }
 
+/// True when a non-fatal receive error already consumed the offending packet
+/// and the next completion can be awaited immediately. Sleeping on a dropped
+/// oversized datagram would throttle the socket to one packet per millisecond.
+#[inline]
+pub(crate) fn is_rx_retry_now(err: &LinkError) -> bool {
+  matches!(err, LinkError::MsgTooLarge { .. })
+    || matches!(
+      err,
+      LinkError::Io(io_err)
+        if matches!(io_err.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock)
+    )
+}
+
 /// Returns `true` when the kernel rejected an oversized datagram (`EMSGSIZE`).
 #[inline]
 pub(crate) fn is_emsgsize_err(err: &LinkError) -> bool {

@@ -28,7 +28,8 @@ use qio::{
 use super::{
   pump::{
     BytesRxDrainBuf, BytesRxStep, RX_ARENA_CAP, RxDrainBuf, TxProgress, close_due,
-    flush_queue_async, flush_queue_sync, is_fatal_rx_err, recv_bytes_step, tx_drained,
+    flush_queue_async, flush_queue_sync, is_fatal_rx_err, is_rx_retry_now, recv_bytes_step,
+    tx_drained,
   },
   shard::{CloseTx, CmdRx, DgramTx, ShardCmd, SigRx},
   slab::{LocalSlabPool, SlabPage},
@@ -941,11 +942,7 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
               core.mark_link_paths_lost(link_idx);
               break;
             }
-            let retry_now = matches!(
-              err,
-              LinkError::Io(ref io_err)
-                if matches!(io_err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock)
-            );
+            let retry_now = is_rx_retry_now(&err);
             if !retry_now {
               sleep(Duration::from_millis(1)).await;
             }
@@ -972,11 +969,7 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
             core.mark_link_paths_lost(link_idx);
             break;
           }
-          let retry_now = matches!(
-            err,
-            LinkError::Io(ref io_err)
-              if matches!(io_err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock)
-          );
+          let retry_now = is_rx_retry_now(&err);
           if !retry_now {
             sleep(Duration::from_millis(1)).await;
           }

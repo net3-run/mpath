@@ -35,7 +35,8 @@ use super::{
   driver::ConnView,
   pump::{
     BytesRxDrainBuf, BytesRxStep, RX_ARENA_CAP, RxDrainBuf, SLAB_PREALLOC, TxProgress, close_due,
-    flush_queue_async, flush_queue_sync, is_fatal_rx_err, recv_bytes_step, tx_drained,
+    flush_queue_async, flush_queue_sync, is_fatal_rx_err, is_rx_retry_now, recv_bytes_step,
+    tx_drained,
   },
   shard::{
     ChunkTx, CloseTx, CmdRx, DgramTx, MpShardHandle, ShardCmd, SigRx, SigTx, close_chan,
@@ -1595,11 +1596,7 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
               if inner_c.stop.is_aborted() || fatal {
                 break;
               }
-              let retry_now = matches!(
-                err,
-                LinkError::Io(ref io_err)
-                  if matches!(io_err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock)
-              );
+              let retry_now = is_rx_retry_now(&err);
               if !retry_now {
                 let _ = select(stop_fut.as_mut(), sleep(Duration::from_millis(1))).await;
               }
@@ -1641,11 +1638,7 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
             if inner_c.stop.is_aborted() || fatal {
               break;
             }
-            let retry_now = matches!(
-              err,
-              LinkError::Io(ref io_err)
-                if matches!(io_err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock)
-            );
+            let retry_now = is_rx_retry_now(&err);
             if !retry_now {
               let _ = select(stop_fut.as_mut(), sleep(Duration::from_millis(1))).await;
             }
@@ -2043,11 +2036,7 @@ async fn spawn_mux_session_udp_rx(
         if inner.stop.is_aborted() || fatal {
           break;
         }
-        let retry_now = matches!(
-          err,
-          LinkError::Io(ref io_err)
-            if matches!(io_err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock)
-        );
+        let retry_now = is_rx_retry_now(&err);
         if !retry_now {
           let _ = select(
             stop_fut.as_mut(),
