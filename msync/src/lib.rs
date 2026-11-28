@@ -34,7 +34,7 @@ pub use bootstrap::{
   SyncSetupReq, bootstrap_client_over_ctl, bootstrap_server_over_ctl, resolve_server_root,
 };
 pub use cache_store::GcStats;
-pub use catalog::{CatalogEntry, SyncCatalog};
+pub use catalog::{CatalogEntry, ScanMerge, SyncCatalog};
 pub use chunk::{
   CHUNK_HARD_MAX, ChunkCache, ChunkMeta, FileChunkIndex, adaptive_chunk_spec, chunk_bytes,
   chunk_bytes_with_avg, chunk_digest, chunk_file_streaming, chunk_file_with_avg, chunk_offset_li,

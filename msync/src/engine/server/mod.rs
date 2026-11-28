@@ -26,7 +26,7 @@ use qio::{Either, select, time::timeout};
 use crate::{
   Error, Result,
   auth::SyncAuth,
-  catalog::{CatalogEntry, SyncCatalog},
+  catalog::CatalogEntry,
   chunk::empty_chunk_li,
   engine::{
     SyncConfig, SyncStats,
@@ -288,6 +288,8 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     cfg.compress_disabled,
   )?;
   let mut ctx = TransferCtx::init(cfg.root.clone(), pool, cfg.upload_limit_kbps).await?;
+  // Reuse the whole-tree catalog checkpoint only for an unscoped scan.
+  ctx.adopt_warm_catalog(cfg.subdir.is_none());
 
   conn.wait_established(cfg.io_timeout).await?;
   let handle = conn.handle();
@@ -325,7 +327,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     }
     entry_li.push(item.entry);
   }
-  ctx.catalog = SyncCatalog::from_entry_li(entry_li);
+  ctx.merge_scanned_catalog(entry_li);
   if collect_seen {
     ctx.run_baseline_delete(
       &ignore_filter,
@@ -861,8 +863,12 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
         ctx.baseline.remove(entry.lengthy.entry.path.as_rel());
       }
     }
-    if !cfg.dry_run && state.dirty {
-      ctx.save_local_state().await?;
+    if !cfg.dry_run {
+      if state.dirty {
+        ctx.finish_local_state().await?;
+      } else {
+        ctx.mark_clean_shutdown()?;
+      }
     }
     ctx
       .send_frame(

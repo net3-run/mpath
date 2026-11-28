@@ -1,5 +1,6 @@
 use std::{
   cell::Cell,
+  mem,
   path::{Path as FsPath, PathBuf},
   rc::Rc,
   thread::{Builder as ThreadBuilder, JoinHandle},
@@ -25,7 +26,7 @@ use crate::{
     RETRY_BASE_WAIT, StalledRetry, TransferCounter, UploadPacer, load_local_state, now_ns,
     random_nonce, save_local_state,
   },
-  ignore::{IgnoreConfig, IgnoreFilter, ScanStreamMsg, ScannedFile},
+  ignore::{IgnoreConfig, IgnoreFilter, STATE_DIR, ScanStreamMsg, ScannedFile},
   model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
   pipeline::{
     ComputeOutput, ComputePool, ComputeTask, JOB_QUEUE_CAP, LocalIndexedEntry,
@@ -81,6 +82,11 @@ pub struct TransferCtx {
   pub root: PathBuf,
   pub pool: ComputePool,
   pub catalog: SyncCatalog,
+  /// Warm checkpoint awaiting the first full-tree scan; a scoped or watch
+  /// session never adopts it.
+  warm_catalog: SyncCatalog,
+  /// Whether the session catalog covers the whole tree and may be persisted.
+  persist_catalog: bool,
   pub cache: ChunkCache,
   pub baseline: BaselineMap,
   pub ignore_filter: Option<IgnoreFilter>,
@@ -110,11 +116,13 @@ impl TransferCtx {
   /// The writer lock is created lazily on the first save, so a dry run or a
   /// read-only session leaves the sync root untouched.
   pub async fn init(root: PathBuf, pool: ComputePool, upload_limit_kbps: u64) -> Result<Self> {
-    let (cache, baseline) = load_local_state(&root).await?;
+    let (cache, baseline, warm_catalog) = load_local_state(&root).await?;
     Ok(Self {
       root,
       pool,
       catalog: SyncCatalog::new(),
+      warm_catalog,
+      persist_catalog: false,
       cache,
       baseline,
       ignore_filter: None,
@@ -221,13 +229,59 @@ impl TransferCtx {
     id
   }
 
-  /// Persists `ChunkCache` and `BaselineMap` atomically.
+  /// Adopts the warm `.msync/catalog.bin` checkpoint for this session.
+  ///
+  /// Only a full-tree session may reuse and rewrite the checkpoint: a scoped
+  /// (`subdir`) or watch session holds a partial or peer-acknowledged view that
+  /// would otherwise overwrite the whole-tree snapshot.
+  pub fn adopt_warm_catalog(&mut self, full_tree: bool) {
+    self.persist_catalog = full_tree;
+    if full_tree {
+      self.catalog = mem::take(&mut self.warm_catalog);
+    }
+  }
+
+  /// Folds the fresh local scan into the session catalog.
+  ///
+  /// A warm catalog keeps every entry that still matches the scan without
+  /// reindexing; a cold one just absorbs the scan. Changed and vanished paths
+  /// are journaled so the next save trims the checkpoint.
+  pub fn merge_scanned_catalog(&mut self, entry_li: Vec<CatalogEntry>) {
+    let merge = self.catalog.merge_scan(entry_li);
+    log::debug!(
+      "catalog scan merge: reused {}, added {}, dropped {}",
+      merge.reused_cnt,
+      merge.added_cnt,
+      merge.dropped_cnt
+    );
+  }
+
+  /// Persists `ChunkCache`, `BaselineMap`, and the whole-tree catalog.
   ///
   /// Acquires the writer lock on first use so a competing writer fails here
   /// instead of silently overwriting this session's cache.
   pub async fn save_local_state(&self) -> Result<()> {
     self.cache.ensure_state_lock(&self.root)?;
-    save_local_state(&self.root, &self.cache, &self.baseline).await
+    let catalog = self.persist_catalog.then_some(&self.catalog);
+    save_local_state(&self.root, &self.cache, &self.baseline, catalog).await
+  }
+
+  /// Saves state and records a clean shutdown so the next session can skip the
+  /// full crash-orphan sweep.
+  pub async fn finish_local_state(&self) -> Result<()> {
+    self.save_local_state().await?;
+    self.mark_clean_shutdown()
+  }
+
+  /// Records a clean shutdown without rewriting unchanged state.
+  ///
+  /// Skipped when the root has no `.msync/` yet: a session that never wrote
+  /// state must not create it (dry runs and untouched destinations stay clean).
+  pub fn mark_clean_shutdown(&self) -> Result<()> {
+    if !self.root.join(STATE_DIR).is_dir() {
+      return Ok(());
+    }
+    ChunkCache::mark_clean_shutdown(&self.root)
   }
 
   /// Starts a parallel streaming directory tree walk overlapped with `ComputePool`.
@@ -560,7 +614,8 @@ impl TransferCtx {
         let _ = async_remove_optional(part_path).await;
         self.cache.remove(rel_path);
         self.cache.ensure_state_lock(&self.root)?;
-        let _ = save_local_state(&self.root, &self.cache, &self.baseline).await;
+        let catalog = self.persist_catalog.then_some(&self.catalog);
+        let _ = save_local_state(&self.root, &self.cache, &self.baseline, catalog).await;
         return Err(err);
       }
     }

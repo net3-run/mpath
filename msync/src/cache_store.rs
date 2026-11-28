@@ -29,11 +29,12 @@ use crate::{
   state::{open_state, seal_state},
 };
 
-/// Flushes file data with a plain `fsync`.
+/// Flushes chunk-blob data without a hardware barrier.
 ///
-/// macOS `File::sync_data` issues `F_BARRIERFSYNC`, which costs several
-/// milliseconds per record; a plain `fsync` is enough to survive a process
-/// crash (the journal's ordering guarantee) at a fraction of the cost.
+/// Blob ordering only needs the bytes written before the referencing journal
+/// record: a lost blob degrades to a cache miss and is GC'd, never to wrong
+/// metadata, so macOS keeps a plain `fsync` here instead of a costly
+/// `F_FULLFSYNC`.
 #[cfg(target_os = "macos")]
 fn sync_file_data(file: &File) -> io::Result<()> {
   use std::os::fd::AsRawFd;
@@ -49,6 +50,55 @@ fn sync_file_data(file: &File) -> io::Result<()> {
 #[cfg(not(target_os = "macos"))]
 fn sync_file_data(file: &File) -> io::Result<()> {
   file.sync_data()
+}
+
+/// Pushes data and the drive write cache to stable storage.
+///
+/// macOS `fsync` only hands bytes to the drive cache, so a power loss can still
+/// drop a journal record that already returned success. `F_FULLFSYNC` orders
+/// the flush; volumes that reject it degrade to `fsync` instead of failing the
+/// save. This is the only `unsafe` block in the state layer.
+#[cfg(target_os = "macos")]
+fn full_fsync(file: &File) -> io::Result<()> {
+  use std::os::fd::AsRawFd;
+
+  let fd = file.as_raw_fd();
+  // SAFETY: `fd` is owned by `file` and stays open for the call.
+  if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == 0 {
+    return Ok(());
+  }
+  let err = io::Error::last_os_error();
+  if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) {
+    return Err(err);
+  }
+  // SAFETY: same descriptor and lifetime as above.
+  if unsafe { libc::fsync(fd) } == 0 {
+    Ok(())
+  } else {
+    Err(io::Error::last_os_error())
+  }
+}
+
+/// Barrier for journal records before an append is acknowledged.
+#[cfg(target_os = "macos")]
+fn sync_file_durable(file: &File) -> io::Result<()> {
+  full_fsync(file)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sync_file_durable(file: &File) -> io::Result<()> {
+  file.sync_data()
+}
+
+/// Barrier for checkpoint/index files, including their metadata.
+#[cfg(target_os = "macos")]
+fn sync_file_all_durable(file: &File) -> io::Result<()> {
+  full_fsync(file)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sync_file_all_durable(file: &File) -> io::Result<()> {
+  file.sync_all()
 }
 
 /// Journal file name inside `<root>/.msync/`.
@@ -170,9 +220,15 @@ impl Wal {
     })
   }
 
-  /// Appends one framed record and `fsync`s it before returning.
+  /// Appends one framed record without a barrier.
+  ///
+  /// The chunk cache journals one record per file, so a hardware barrier here
+  /// would cost a drive flush per file. The bytes still reach the page cache
+  /// (surviving a process crash); [`Self::append_batch`] and
+  /// [`Self::truncate`]/checkpoint supply the durable barrier. Losing the tail
+  /// to a power cut only costs a cache miss, never wrong metadata.
   pub(crate) fn append(&mut self, body: &[u8]) -> Result<()> {
-    self.append_batch([body])
+    self.write_records([body], false)
   }
 
   /// Appends many framed records with a single data sync.
@@ -182,6 +238,14 @@ impl Wal {
   pub(crate) fn append_batch<'a>(
     &mut self,
     bodies: impl IntoIterator<Item = &'a [u8]>,
+  ) -> Result<()> {
+    self.write_records(bodies, true)
+  }
+
+  fn write_records<'a>(
+    &mut self,
+    bodies: impl IntoIterator<Item = &'a [u8]>,
+    durable: bool,
   ) -> Result<()> {
     let mut wrote = false;
     for body in bodies {
@@ -211,8 +275,8 @@ impl Wal {
         .saturating_add(4 + body.len() as u64 + RECORD_TAIL_LEN as u64);
       wrote = true;
     }
-    if let (true, Some(file)) = (wrote, self.file.as_ref()) {
-      sync_file_data(file)?;
+    if let (true, true, Some(file)) = (wrote, durable, self.file.as_ref()) {
+      sync_file_durable(file)?;
     }
     Ok(())
   }
@@ -229,12 +293,12 @@ pub(crate) fn truncate_file(path: &FsPath) -> Result<()> {
   if let Some(parent) = path.parent() {
     fs::create_dir_all(parent)?;
   }
-  OpenOptions::new()
+  let file = OpenOptions::new()
     .create(true)
     .write(true)
     .truncate(true)
-    .open(path)?
-    .sync_all()?;
+    .open(path)?;
+  sync_file_all_durable(&file)?;
   Ok(())
 }
 
@@ -247,7 +311,7 @@ pub(crate) fn write_atomic(path: &FsPath, data: &[u8]) -> Result<()> {
   {
     let mut file = File::create(&tmp)?;
     file.write_all(data)?;
-    file.sync_all()?;
+    sync_file_all_durable(&file)?;
   }
   fs::rename(&tmp, path)?;
   if let Some(parent) = path.parent() {
@@ -257,8 +321,9 @@ pub(crate) fn write_atomic(path: &FsPath, data: &[u8]) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn sync_dir(path: &FsPath) -> Result<()> {
-  File::open(path)?.sync_all()?;
+pub(crate) fn sync_dir(path: &FsPath) -> Result<()> {
+  let file = File::open(path)?;
+  sync_file_all_durable(&file)?;
   Ok(())
 }
 
@@ -586,5 +651,19 @@ mod tests {
     write_atomic(&path, b"old").expect("first write");
     write_atomic(&path, b"new").expect("second write");
     assert_eq!(fs::read(&path).expect("read"), b"new");
+  }
+
+  #[test]
+  fn durable_barriers_flush_a_real_file() {
+    use std::io::Write as _;
+
+    let dir = TempDir::new("barrier");
+    let path = dir.path().join("journal.log");
+    let mut file = fs::File::create(&path).expect("create");
+    file.write_all(b"record").expect("write");
+    super::sync_file_durable(&file).expect("journal barrier");
+    super::sync_file_all_durable(&file).expect("checkpoint barrier");
+    drop(file);
+    assert_eq!(fs::read(&path).expect("read"), b"record");
   }
 }

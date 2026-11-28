@@ -21,7 +21,10 @@ use crate::{
   gear::{GEAR, GEAR_LS, select_masks},
   ignore::STATE_DIR,
   model::{PayloadDigest, decode_vec, encode_vec, payload_root},
-  state::{STATE_TAIL_LEN, StateLock, open_state, seal_state},
+  state::{
+    STATE_TAIL_LEN, StateLock, mark_clean_shutdown as write_clean_marker, open_state, seal_state,
+    take_clean_marker,
+  },
 };
 
 /// Lower bound for adaptive average FastCDC chunk size (64 KiB).
@@ -292,32 +295,54 @@ impl ChunkCache {
     let mut cache = Self::from_bytes(&raw)?;
     cache.attach(root, lru_cap);
     cache.io.borrow_mut().lock = lock;
-    let replay = {
+    if let Some(replay) = {
       let io = cache.io.borrow();
-      match io.wal.as_ref() {
-        Some(wal) => Some(wal.replay()?),
-        None => None,
+      io.wal.as_ref().map(Wal::replay).transpose()?
+    } {
+      if replay.record_li.is_empty() {
+        if replay.torn {
+          cache.truncate_journal()?;
+        }
+      } else {
+        log::debug!(
+          "replaying {} chunk cache journal records ({} durable bytes)",
+          replay.record_li.len(),
+          replay.good_len
+        );
+        for body in &replay.record_li {
+          cache.apply_record(body);
+        }
+        cache.checkpoint(root)?;
       }
-    };
-    let Some(replay) = replay else {
-      return Ok(cache);
-    };
-    if replay.record_li.is_empty() {
-      if replay.torn {
-        cache.truncate_journal()?;
-      }
-      return Ok(cache);
     }
-    log::debug!(
-      "replaying {} chunk cache journal records ({} durable bytes)",
-      replay.record_li.len(),
-      replay.good_len
-    );
-    for body in &replay.record_li {
-      cache.apply_record(body);
-    }
-    cache.checkpoint(root)?;
+    cache.begin_session(root);
     Ok(cache)
+  }
+
+  /// Durably records that this handle's session closed cleanly.
+  ///
+  /// The next open then skips the full orphan sweep that an unclean stop
+  /// schedules, because no blob can have been left between its write and the
+  /// referencing journal append.
+  pub fn mark_clean_shutdown(root: &FsPath) -> Result<()> {
+    write_clean_marker(root)
+  }
+
+  /// Consumes the clean-shutdown marker; its absence schedules one full sweep
+  /// so the save path reclaims blobs orphaned by the crash.
+  fn begin_session(&self, root: &FsPath) {
+    match take_clean_marker(root) {
+      Ok(true) => {}
+      Ok(false) => self.mark_all_dirty(),
+      Err(err) => {
+        log::warn!("could not consume clean-shutdown marker: {err}");
+        self.mark_all_dirty();
+      }
+    }
+  }
+
+  fn mark_all_dirty(&self) {
+    self.io.borrow_mut().dirty_shard.extend(0..=u8::MAX);
   }
 
   /// Acquires the writer lock on demand (first save) and keeps it for the
