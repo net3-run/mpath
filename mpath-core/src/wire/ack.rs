@@ -205,10 +205,39 @@ impl AckFrame {
   /// Drops trailing SACK ranges until the frame fits `budget` body bytes.
   /// Returns false only when even a zero-SACK ACK cannot fit.
   pub fn trim_sack_to_fit(&mut self, budget: usize) -> bool {
-    while !self.sack_li.is_empty() && self.encoded_len() > budget {
-      self.sack_li.pop();
+    let mut len = 1 + 4 + varint_len(u64::from(self.ack_delay_us));
+    if self.wnd_bytes != 0 {
+      len += varint_len(self.wnd_bytes.min(VARINT_MAX));
     }
-    self.encoded_len() <= budget
+    if self.target_slot != SLOT_SELF {
+      len += 1;
+    }
+    if self.gap_bitmap != 0 {
+      len += 8;
+    }
+    if len > budget {
+      self.sack_li.clear();
+      return false;
+    }
+    let mut keep = 0;
+    let mut cursor = self.una;
+    for range in &self.sack_li {
+      let gap = range.start.wrapping_sub(cursor);
+      let cost = varint_len(u64::from(gap)) + varint_len(u64::from(range.len));
+      let with_range = if keep == 0 {
+        len + 1 + cost
+      } else {
+        len + cost
+      };
+      if with_range > budget {
+        break;
+      }
+      len = with_range;
+      cursor = range.start.wrapping_add(u32::from(range.len));
+      keep += 1;
+    }
+    self.sack_li.truncate(keep);
+    true
   }
 
   /// Decodes an ACK frame into an existing scratch instance without re-zeroing array storage.
