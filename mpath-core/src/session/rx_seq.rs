@@ -169,6 +169,9 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
         && let Some(path) = session.path_li.get_mut(acked_path_id)
       {
         path.record_data_loss(sent.size, sent.sent_ns, now_ns);
+        if let Some(enc) = path.fec_enc.as_mut() {
+          enc.on_loss_signal();
+        }
         data_lost = true;
       }
       session.rtx_li.push_back(RtxJob {
@@ -228,6 +231,9 @@ pub(crate) fn on_ack(session: &mut MpSession, rx_path_id: usize, ack: &AckFrame,
         session.credit_wnd(u64::from(sent.size));
         if let Some(path) = session.path_li.get_mut(acked_path_id) {
           path.record_data_loss(sent.size, sent.sent_ns, now_ns);
+          if let Some(enc) = path.fec_enc.as_mut() {
+            enc.on_loss_signal();
+          }
           nack_data_lost = true;
         }
       }

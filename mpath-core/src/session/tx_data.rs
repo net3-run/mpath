@@ -111,6 +111,9 @@ pub(crate) fn collect_pto(session: &mut MpSession, now: Instant, now_ns: u64) {
         session.credit_wnd(u64::from(sent.size));
         if let Some(path) = session.path_li.get_mut(path_id) {
           path.record_data_loss(sent.size, sent.sent_ns, now_ns);
+          if let Some(enc) = path.fec_enc.as_mut() {
+            enc.on_loss_signal();
+          }
           data_lost = true;
         }
       }
