@@ -973,6 +973,32 @@ fn replay_table_retains_path_fanout_beyond_sixteen_senders() {
 }
 
 #[test]
+fn replay_table_full_capacity_and_eviction_keep_the_index_consistent() {
+  let mut table = ReplayTable::new();
+  let mut sender_li = Vec::with_capacity(70);
+  let mut state = 0x1234_5678u32;
+  for _ in 0..70 {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    sender_li.push(u64::from(state & 0x7F_FFFF).max(1) << 40);
+  }
+  for (idx, &base) in sender_li.iter().enumerate() {
+    for seq in 0..4 {
+      assert!(table.check_and_accept(base | seq), "sender {idx} seq {seq}");
+    }
+  }
+  for (idx, &base) in sender_li.iter().enumerate().skip(6) {
+    for seq in 0..4 {
+      assert!(
+        !table.check_and_accept(base | seq),
+        "sender {idx} seq {seq} replay accepted"
+      );
+    }
+  }
+}
+
+#[test]
 fn obfs_ihash_sibling_links_share_key_but_not_nonce() -> Result<()> {
   let net = MockNet::new();
   let key = ObfsKey::from_uuid([0x5A; 16]);
