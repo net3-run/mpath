@@ -171,7 +171,9 @@ fn build_jump_chain(target: &SshTarget, rule_li: &[SshConfigRule]) -> Result<Vec
       chain.push(cur);
       continue;
     }
-    if depth >= MAX_JUMP_HOP || chain.len() + pending.len() > MAX_JUMP_HOP * 2 {
+    if depth >= MAX_JUMP_HOP
+      || chain.len() + pending.len() + cur.proxy_jump_li.len() > MAX_JUMP_HOP * 2
+    {
       return Err(Error::Config(format!(
         "ssh ProxyJump chain exceeded {MAX_JUMP_HOP} hops"
       )));
