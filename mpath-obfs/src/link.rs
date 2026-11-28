@@ -89,7 +89,7 @@ pub struct ObfsLink<L, B> {
   aead: AeadCipher,
   dir_client: bool,
   tx_ctr: Cell<u64>,
-  replay: Option<RefCell<ReplayTable>>,
+  replay: Option<Box<RefCell<ReplayTable>>>,
   meta: LinkMeta,
   scratch: RefCell<Vec<u8>>,
   _buf: PhantomData<fn() -> B>,
@@ -119,7 +119,7 @@ where
       aead,
       dir_client,
       tx_ctr: Cell::new(tx_ctr),
-      replay: replay.map(RefCell::new),
+      replay: replay.map(|table| Box::new(RefCell::new(table))),
       meta,
       scratch: RefCell::new(Vec::new()),
       _buf: PhantomData,
@@ -229,7 +229,7 @@ where
   #[must_use]
   pub fn with_replay_guard(mut self) -> Self {
     if self.replay.is_none() {
-      self.replay = Some(RefCell::new(ReplayTable::new()));
+      self.replay = Some(Box::new(RefCell::new(ReplayTable::new())));
     }
     self
   }
@@ -342,7 +342,7 @@ where
 
   #[inline]
   fn open_one<'a>(&self, pkt: &'a mut [u8]) -> Option<&'a mut [u8]> {
-    let mut replay_guard = self.replay.as_ref().map(RefCell::borrow_mut);
+    let mut replay_guard = self.replay.as_ref().map(|table| table.borrow_mut());
     let expect_client = !self.dir_client;
     let guard = replay_guard.as_deref_mut().map(|rt| (expect_client, rt));
     match (self.mode, &self.aead) {

@@ -16,8 +16,8 @@ use mpath_link::{
   AsyncLink, Error, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta, OwnedBuf, RxMeta,
 };
 use mpath_obfs::{
-  Error as ObfsError, OBFS_AEAD_HDR_LEN, OBFS_HDR_LEN, ObfsKey, ObfsLink, ReplayWindow,
-  SENDER_SEQ_BITS, SENDER_SEQ_MASK,
+  Error as ObfsError, OBFS_AEAD_HDR_LEN, OBFS_HDR_LEN, ObfsKey, ObfsLink, ReplayTable,
+  ReplayWindow, SENDER_SEQ_BITS, SENDER_SEQ_MASK,
 };
 
 fn block_ready<F: Future>(fut: F) -> F::Output {
@@ -955,6 +955,21 @@ fn aead256_directional_auth_replay_and_multi_sender() -> Result<()> {
     assert_eq!(out.as_slice(), expect);
   }
   OK
+}
+
+#[test]
+fn replay_table_retains_path_fanout_beyond_sixteen_senders() {
+  let mut table = ReplayTable::new();
+  let ctr_li: Vec<u64> = (1u64..=40).map(|sid| (sid << 40) | 7).collect();
+  for &ctr in &ctr_li {
+    assert!(table.check_and_accept(ctr), "sender {ctr:#x} rejected");
+  }
+  for &ctr in &ctr_li {
+    assert!(
+      !table.check_and_accept(ctr),
+      "sender {ctr:#x} replay accepted after 40 live senders"
+    );
+  }
 }
 
 #[test]
