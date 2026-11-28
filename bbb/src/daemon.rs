@@ -804,15 +804,34 @@ async fn run_pty_session(
 
 fn dispatch_user_dgram(raw: &[u8], host: &mut SspHost, pty: &mut PtySession) {
   if let Ok(msg) = decode_exact::<UserMsg>(raw) {
+    // Keystrokes decoded from one user datagram belong to the same tick: coalesce the run of
+    // `Input` actions into one PTY write (the path may have queued hundreds of them) while
+    // flushing before every `Resize` so event order is preserved.
+    let mut input = [0u8; 512];
+    let mut input_len = 0usize;
     for act in host.on_user_msg(&msg, Instant::now()) {
       match act {
         UserAction::Input(bytes) => {
-          let _ = pty.write(&bytes);
+          for chunk in bytes.chunks(input.len()) {
+            if input_len + chunk.len() > input.len() {
+              let _ = pty.write(&input[..input_len]);
+              input_len = 0;
+            }
+            input[input_len..input_len + chunk.len()].copy_from_slice(chunk);
+            input_len += chunk.len();
+          }
         }
         UserAction::Resize { col_cnt, row_cnt } => {
+          if input_len > 0 {
+            let _ = pty.write(&input[..input_len]);
+            input_len = 0;
+          }
           let _ = pty.resize(col_cnt, row_cnt);
         }
       }
+    }
+    if input_len > 0 {
+      let _ = pty.write(&input[..input_len]);
     }
   }
 }

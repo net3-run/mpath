@@ -15,7 +15,7 @@ use std::{
   time::Duration,
 };
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 #[cfg(target_os = "linux")]
 use libc::TIOCGPTN;
 #[cfg(target_os = "macos")]
@@ -40,7 +40,10 @@ use qio::{
 };
 
 use super::{PtyEvent, PtySpec};
-use crate::{Error, Result};
+use crate::{
+  Error, Result,
+  batch::{FdBatchSink, WRITE_BATCH_BYTES, flush_batch},
+};
 
 const EVT_CAP: usize = 256;
 const READ_CHUNK: usize = 16 * 1024;
@@ -269,29 +272,9 @@ impl Drop for ImpSession {
 
 fn flush_pty_write(fd: RawFd, tx_queue: &RefCell<VecDeque<Bytes>>) {
   let mut queue = tx_queue.borrow_mut();
-  while let Some(front) = queue.front_mut() {
-    if front.is_empty() {
-      queue.pop_front();
-      continue;
-    }
-    // SAFETY: non-blocking write of immutable contiguous chunk into live PTY master fd.
-    let n = unsafe { write(fd, front.as_ptr().cast::<c_void>(), front.len()) };
-    if n > 0 {
-      front.advance(n as usize);
-      if front.is_empty() {
-        queue.pop_front();
-      }
-    } else {
-      let code = IoError::last_os_error().raw_os_error().unwrap_or(0);
-      if code == EINTR {
-        continue;
-      }
-      if code != EAGAIN && code != EWOULDBLOCK {
-        queue.clear();
-      }
-      break;
-    }
-  }
+  // Coalesce every queued keystroke frame of this tick into `writev` calls bounded by the pipe
+  // budget; a lone frame still issues exactly one write.
+  let _ = flush_batch(&mut FdBatchSink::new(fd), &mut queue, WRITE_BATCH_BYTES);
 }
 
 enum DrainRes {
