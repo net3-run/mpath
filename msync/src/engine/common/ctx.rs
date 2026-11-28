@@ -21,8 +21,9 @@ use crate::{
   catalog::{CatalogEntry, SyncCatalog},
   chunk::{ChunkCache, DeltaPlan, FileChunkIndex, rc_chunk_li},
   engine::common::{
-    ActiveFileDownload, DownloadChunks, EarlyDataFrame, PartGuard, TransferCounter, UploadPacer,
-    load_local_state, now_ns, random_nonce, save_local_state,
+    ActiveFileDownload, DownloadChunks, EarlyDataFrame, MAX_EAGER_RETRY_CNT, PartGuard,
+    RETRY_BASE_WAIT, StalledRetry, TransferCounter, UploadPacer, load_local_state, now_ns,
+    random_nonce, save_local_state,
   },
   ignore::{IgnoreConfig, IgnoreFilter, ScanStreamMsg, ScannedFile},
   model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
@@ -31,7 +32,10 @@ use crate::{
     apply_baseline_delete, async_prepare_part_with_reuse, async_remove_optional, async_rename_part,
     async_sync_part, is_valid_sync_rel, set_open_file_mtime,
   },
-  proto::{StreamFrameMux, SyncEntryMeta, SyncFrame, encode_manifest_list, encode_wire_frame},
+  proto::{
+    ChunkSelection, StreamFrameMux, SyncEntryMeta, SyncFrame, encode_manifest_list,
+    encode_wire_frame,
+  },
   space::{BaselineMap, part_path_for_target, rel_to_fs_path_cached},
 };
 
@@ -622,6 +626,7 @@ impl TransferCtx {
       last_rx_at: Instant::now(),
       last_retry_at: None,
       retry_cnt: 0,
+      decompress_inflight_cnt: 0,
     }))
   }
 
@@ -667,7 +672,55 @@ impl TransferCtx {
       last_rx_at: Instant::now(),
       last_retry_at: None,
       retry_cnt: 0,
+      decompress_inflight_cnt: 0,
     })
+  }
+
+  /// Collects stalled active downloads and books one retry attempt for each.
+  ///
+  /// A download is stalled only when its own decompression queue is empty, so
+  /// a slow chunk of another file cannot mask or delay its retry.
+  pub(crate) fn stalled_retry_li(&mut self, srtt: Duration) -> Vec<StalledRetry> {
+    let base = srtt.saturating_mul(4).max(RETRY_BASE_WAIT);
+    let mut retry_li = Vec::new();
+    let now = Instant::now();
+    for (&file_id, active) in &mut self.active_dl_map {
+      if active.retry_cnt >= MAX_EAGER_RETRY_CNT || active.decompress_inflight_cnt > 0 {
+        continue;
+      }
+      let wait = base.saturating_mul(1u32 << active.retry_cnt.min(3));
+      if active.last_rx_at.elapsed() < wait
+        || active.last_retry_at.is_some_and(|t| t.elapsed() < wait)
+      {
+        continue;
+      }
+      let action = match &active.chunks {
+        DownloadChunks::Indexed {
+          chunk_li,
+          missing_idx_set,
+          ..
+        } => {
+          let mut missing_li: Vec<u32> = missing_idx_set.iter().copied().collect();
+          missing_li.sort_unstable();
+          StalledRetry::ChunkNeed {
+            file_id,
+            expected_root: active.entry.payload_digest,
+            selection: ChunkSelection::from_missing(
+              &missing_li,
+              u32::try_from(chunk_li.len()).unwrap_or(u32::MAX),
+            ),
+          }
+        }
+        DownloadChunks::FullStream { .. } => StalledRetry::GetSig {
+          file_id,
+          expected_root: active.entry.payload_digest,
+        },
+      };
+      active.last_retry_at = Some(now);
+      active.retry_cnt = active.retry_cnt.saturating_add(1);
+      retry_li.push(action);
+    }
+    retry_li
   }
 
   /// Compresses and sends a list of [`SyncEntryMeta`] as `ManifestBatch` frames

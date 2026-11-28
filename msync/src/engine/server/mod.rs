@@ -27,18 +27,19 @@ use crate::{
   Error, Result,
   auth::SyncAuth,
   catalog::{CatalogEntry, SyncCatalog},
+  chunk::empty_chunk_li,
   engine::{
     SyncConfig, SyncStats,
     client::{decompress_manifest, transfer_io_timeout},
     common::{
-      DownloadChunks, EarlyDataFrame, InboundChunkSig, MAX_RX_PIPELINE, PackApply, PendingSig,
-      ProgressHandle, TransferCtx, TxScheduler, run_opt_stall,
+      EarlyDataFrame, InboundChunkSig, MAX_RX_PIPELINE, PackApply, PendingSig, ProgressHandle,
+      StalledRetry, TransferCtx, TxScheduler, run_opt_stall,
     },
   },
   ignore::IgnoreConfig,
-  model::{Path as WillowPath, PayloadDigest},
+  model::Path as WillowPath,
   pipeline::{ComputeOutput, ComputePool},
-  proto::{ChunkSelection, SyncFrame},
+  proto::SyncFrame,
   slab::PackBatchEntry,
   space::SyncScope,
 };
@@ -49,8 +50,6 @@ const MAX_DEFERRED_PACK_CNT: usize = 64;
 const MAX_DEFERRED_PACK_BYTE_CNT: usize = 24 * 1024 * 1024;
 const SERVER_WAIT_SLICE: Duration = Duration::from_secs(2);
 const SERVER_RETRY_SLICE: Duration = Duration::from_millis(250);
-const RETRY_BASE_WAIT: Duration = Duration::from_millis(500);
-const MAX_EAGER_RETRY_CNT: u8 = 4;
 
 struct DeferredPack {
   entry_li: Vec<(PackBatchEntry, Bytes)>,
@@ -193,61 +192,68 @@ async fn retry_stalled_active_dl<L: AsyncLink<SlabPage> + 'static>(
   ctx: &mut TransferCtx,
   conn: &QioMpConn<L>,
   ctrl_tx: u32,
-  decompress_inflight: &HashSet<u64>,
+  pending_sig_map: &mut HashMap<u32, PendingSig>,
 ) -> Result<()> {
-  if ctx.active_dl_map.is_empty() || !decompress_inflight.is_empty() {
-    return Ok(());
-  }
-  let base = conn.srtt().saturating_mul(4).max(RETRY_BASE_WAIT);
-  let mut retry_li: Vec<(u32, PayloadDigest, ChunkSelection)> = Vec::new();
-  for (&file_id, active) in &ctx.active_dl_map {
-    if active.retry_cnt >= MAX_EAGER_RETRY_CNT {
-      continue;
-    }
-    let wait = base.saturating_mul(1u32 << active.retry_cnt.min(3));
-    if active.last_rx_at.elapsed() >= wait
-      && active.last_retry_at.is_none_or(|t| t.elapsed() >= wait)
-    {
-      let selection = match &active.chunks {
-        DownloadChunks::Indexed {
-          chunk_li,
-          missing_idx_set,
-          ..
-        } => {
-          let mut missing_li: Vec<u32> = missing_idx_set.iter().copied().collect();
-          missing_li.sort_unstable();
-          ChunkSelection::from_missing(
-            &missing_li,
-            u32::try_from(chunk_li.len()).unwrap_or(u32::MAX),
-          )
-        }
-        DownloadChunks::FullStream { .. } => ChunkSelection::FullFile,
-      };
-      retry_li.push((file_id, active.entry.payload_digest, selection));
-    }
-  }
+  let retry_li = ctx.stalled_retry_li(conn.srtt());
   let handle = conn.handle();
-  let now = Instant::now();
-  for (file_id, expected_root, selection) in retry_li {
-    if let Some(active) = ctx.active_dl_map.get_mut(&file_id) {
-      active.last_retry_at = Some(now);
-      active.retry_cnt = active.retry_cnt.saturating_add(1);
-    }
-    let req_id = ctx.alloc_req_id();
-    ctx
-      .send_frame(
-        handle,
-        ctrl_tx,
-        &SyncFrame::ChunkNeed {
-          req_id,
+  for action in retry_li {
+    match action {
+      StalledRetry::ChunkNeed {
+        file_id,
+        expected_root,
+        selection,
+      } => {
+        let req_id = ctx.alloc_req_id();
+        ctx
+          .send_frame(
+            handle,
+            ctrl_tx,
+            &SyncFrame::ChunkNeed {
+              req_id,
+              file_id,
+              expected_root,
+              stream_class: StreamClass::Highspeed,
+              retry: true,
+              selection,
+            },
+          )
+          .await?;
+      }
+      StalledRetry::GetSig {
+        file_id,
+        expected_root,
+      } => {
+        let Some(active) = ctx.active_dl_map.remove(&file_id) else {
+          continue;
+        };
+        ctx.discard_early_data(file_id);
+        let remote = CatalogEntry::live_with_avg(
+          active.entry.clone(),
+          active.entry.payload_len,
+          active.chunk_avg_len,
+          empty_chunk_li(),
+        );
+        pending_sig_map.insert(
           file_id,
-          expected_root,
-          stream_class: StreamClass::Highspeed,
-          retry: true,
-          selection,
-        },
-      )
-      .await?;
+          PendingSig {
+            remote,
+            stream_class: StreamClass::Highspeed,
+          },
+        );
+        let req_id = ctx.alloc_req_id();
+        ctx
+          .send_frame(
+            handle,
+            ctrl_tx,
+            &SyncFrame::GetSig {
+              req_id,
+              file_id,
+              expected_root,
+            },
+          )
+          .await?;
+      }
+    }
   }
   Ok(())
 }
@@ -348,7 +354,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
 
     run_opt_stall(
       progress.as_ref(),
-      retry_stalled_active_dl(&mut ctx, &conn, ctrl_tx, &state.decompress_inflight),
+      retry_stalled_active_dl(&mut ctx, &conn, ctrl_tx, &mut state.pending_sig_map),
     )
     .await?;
 
@@ -513,7 +519,7 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
               cfg.stall_timeout,
             ));
           }
-          run_opt_stall(
+          let stale_li = run_opt_stall(
             progress.as_ref(),
             handle_pack_need(
               &mut ctx,
@@ -525,6 +531,21 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
             ),
           )
           .await?;
+          for stale in stale_li {
+            ctx
+              .send_frame(
+                handle,
+                ctrl_tx,
+                &SyncFrame::ErrorMsg {
+                  code: 409,
+                  message: format!(
+                    "pack need entry is no longer small: {} ({} bytes, file_id {})",
+                    stale.path, stale.payload_len, stale.file_id
+                  ),
+                },
+              )
+              .await?;
+          }
         }
         SyncFrame::ChunkNeed {
           req_id,

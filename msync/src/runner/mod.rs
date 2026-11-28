@@ -184,6 +184,7 @@ pub fn run_serve_notify(
   // Once OS assigns ports (including when `--listen` uses port 0), keep those
   // exact sockets fixed across idle accept timeouts and subsequent sessions.
   let mut fixed_addr_li: Option<Vec<SocketAddr>> = None;
+  let rt = build_io_runtime(opt.common.pin_cpu)?;
   loop {
     let mut cfg = build_sync_config(&opt.dir, subdir.clone(), &opt.common);
     // Keep server stderr quiet for readiness parsing unless `-P/--progress` is explicit.
@@ -195,7 +196,6 @@ pub fn run_serve_notify(
     cfg.session_key = Some(session_key);
     let listen = opt.listen;
     let saved_addr_li = fixed_addr_li.clone();
-    let rt = build_io_runtime(cfg.pin_cpu)?;
     let (bound_addr_li, outcome) = rt.block_on(async {
       let conn_res = match saved_addr_li {
         Some(ref addr_li) => bind_listener_addr_li(addr_li, &cfg).await,
@@ -226,7 +226,6 @@ pub fn run_serve_notify(
         ServeOutcome::Session(serve_conn(conn, cfg, auth).await),
       )
     });
-    drop(rt);
     if fixed_addr_li.is_none()
       && let Some(sa_li) = bound_addr_li
       && !sa_li.is_empty()

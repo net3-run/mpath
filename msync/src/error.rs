@@ -111,6 +111,9 @@ pub enum Error {
   #[error("pack batch overflow")]
   PackBatchOverflow,
 
+  #[error("pack need entry is no longer small: {0}")]
+  PackNeedStale(String),
+
   #[error("invalid argument: {0}")]
   InvalidArg(String),
 

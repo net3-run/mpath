@@ -11,7 +11,7 @@ use crate::{
   catalog::CatalogEntry,
   chunk::SMALL_FILE_MAX,
   engine::common::{PooledTxReq, TransferCtx, TxScheduler, stream_for_class},
-  model::{AreaSlice, PayloadDigest, Summary},
+  model::{AreaSlice, Path as WillowPath, PayloadDigest, Summary},
   proto::{ChunkSelection, SyncFrame},
 };
 
@@ -34,6 +34,13 @@ pub(crate) struct ChunkNeedReq {
   pub expected_root: PayloadDigest,
   pub stream_class: StreamClass,
   pub selection: ChunkSelection,
+}
+
+/// A `PackNeed` item whose catalog entry has grown past the small-file path.
+pub(crate) struct PackNeedStale {
+  pub file_id: u32,
+  pub path: WillowPath,
+  pub payload_len: u64,
 }
 
 async fn lookup_authorized_entry<L: AsyncLink<SlabPage> + 'static, A: SyncAuth>(
@@ -210,12 +217,13 @@ pub(crate) async fn handle_pack_need<L: AsyncLink<SlabPage> + 'static, A: SyncAu
   stream_class: StreamClass,
   item_li: Vec<(u32, PayloadDigest)>,
   small_need_li: &mut Vec<(StreamClass, CatalogEntry)>,
-) -> Result<()> {
+) -> Result<Vec<PackNeedStale>> {
+  let mut stale_li = Vec::new();
   for (file_id, expected_root) in item_li {
     let Some(entry) =
       lookup_authorized_entry(ctx, peer, seed_policy, file_id, expected_root).await?
     else {
-      return Ok(());
+      continue;
     };
     if entry.lengthy.entry.payload_len as usize <= SMALL_FILE_MAX {
       ctx.baseline.set(
@@ -223,9 +231,15 @@ pub(crate) async fn handle_pack_need<L: AsyncLink<SlabPage> + 'static, A: SyncAu
         entry.lengthy.entry.payload_digest,
       );
       small_need_li.push((stream_class, entry));
+    } else {
+      stale_li.push(PackNeedStale {
+        file_id,
+        path: entry.lengthy.entry.path,
+        payload_len: entry.lengthy.entry.payload_len,
+      });
     }
   }
-  Ok(())
+  Ok(stale_li)
 }
 
 pub(crate) async fn handle_chunk_need<L: AsyncLink<SlabPage> + 'static, A: SyncAuth>(
@@ -260,8 +274,12 @@ pub(crate) async fn handle_chunk_need<L: AsyncLink<SlabPage> + 'static, A: SyncA
     .baseline
     .set(rel.to_owned(), entry.lengthy.entry.payload_digest);
   let mut index_li = selection.to_index_li();
-  if index_li.is_empty() && !entry.chunk_li.is_empty() {
+  if selection.is_full_file() && !entry.chunk_li.is_empty() {
     index_li = (0..u32::try_from(entry.chunk_li.len()).unwrap_or(u32::MAX)).collect();
+  } else if index_li.is_empty() {
+    // An explicitly empty selection (empty `IndexList` / all-zero bitmask) must
+    // not degrade into a whole-file retransmit.
+    return Ok(false);
   }
   tx_sched.enqueue_pooled(PooledTxReq {
     req_id,

@@ -29,12 +29,17 @@ use crate::{
   chunk::{ChunkCache, ChunkMeta},
   model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
   pipeline::{async_read_optional, async_save_state_file},
+  proto::ChunkSelection,
   space::BaselineMap,
 };
 
 pub(crate) const MAX_RX_PIPELINE: usize = 16;
 pub(crate) const MAX_EAGER_PUSH_BYTES: usize = 24 * 1024 * 1024;
 pub(crate) const MAX_ACTIVE_LARGE_FILES: usize = 16;
+/// Base delay before re-requesting a stalled active download.
+pub(crate) const RETRY_BASE_WAIT: Duration = Duration::from_millis(500);
+/// Upper bound on eager retransmit attempts per active download.
+pub(crate) const MAX_EAGER_RETRY_CNT: u8 = 4;
 
 thread_local! {
   static NONCE_STATE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
@@ -160,6 +165,22 @@ pub(crate) enum DownloadChunks {
   },
 }
 
+/// Recovery action for an active download that stopped receiving chunks.
+pub(crate) enum StalledRetry {
+  /// Re-request only the missing chunk indexes.
+  ChunkNeed {
+    file_id: u32,
+    expected_root: PayloadDigest,
+    selection: ChunkSelection,
+  },
+  /// A full-stream download has no chunk index; fetch the authenticated
+  /// signature and continue as a delta instead of retransmitting the file.
+  GetSig {
+    file_id: u32,
+    expected_root: PayloadDigest,
+  },
+}
+
 /// Pending 2-phase `GetSig -> ChunkSig` signature exchange on the receiver side.
 pub(crate) struct PendingSig {
   pub remote: CatalogEntry,
@@ -194,6 +215,9 @@ pub struct ActiveFileDownload {
   pub last_rx_at: Instant,
   pub last_retry_at: Option<Instant>,
   pub retry_cnt: u8,
+  /// Chunk digests currently being decompressed for this file; a file with
+  /// pending work must not be treated as stalled.
+  pub(crate) decompress_inflight_cnt: u16,
   /// Removes the staging part if the download is dropped before finalization.
   pub _part_guard: PartGuard,
 }
