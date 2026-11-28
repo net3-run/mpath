@@ -45,4 +45,5 @@ fn main() -> aok::Result<()> {
 实现 [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link) 的 `AsyncLink<B>` 特征：
 
 - 收发过程在调用方归还的 `OwnedBuf` 内完成原地加密级特征消除与校验，不额外分配堆缓冲。
+- `recv_meta_bytes` 直接在 `BytesMut` 上原地解包，GRO 分段共享同一块接收内存。
 - 透传底层链路的 `send_many` 与 Linux GSO 批量发送能力。

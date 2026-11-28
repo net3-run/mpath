@@ -49,4 +49,6 @@ fn main() -> aok::Result<()> {
 - `meta`：返回链路标识、地址族类、MTU、GSO 最大分段数与本地地址 `LinkMeta`。
 - `send_to(dst, buf)`：发送数据报至目标 `LinkAddr`，完成后原路归还缓冲 `B` 的所有权与实发字节数。
 - `recv_from(buf)`：接收数据报写入缓冲 `B`，返回 `(RxMeta, B)` 与对端地址、本地接口索引和 ECN 标记。
+- `recv_meta_from(buf)`：在 `recv_from` 基础上归还完整接收元信息，供 GRO 分段与 ECN 路径使用。
+- `recv_meta_bytes(buf)`：直接把数据报收进 `BytesMut` 并归还所有权；默认实现返回 `Unsupported`，支持的后端可让首个完成事件避开页分配与复制。
 - `send_many` / `recv_many` / `close`：支持批量发包与底层连接关闭。
