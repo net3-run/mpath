@@ -17,6 +17,7 @@ use mpath_pubip::{
   LocalNetInfo, PubIpCfg, PubIpService, PubIpSnapshot, current as current_pubip,
   scan_local_iface_li,
 };
+use qio::time::sleep;
 use sonic_rs::json;
 pub use watch::collect_watch_dir_li_for_root;
 use watch::{watch_bidi_loop, watch_push_loop};
@@ -36,6 +37,15 @@ use crate::{
 };
 
 const MIN_SERVE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded retry budget for rebinding the fixed port set between sessions.
+///
+/// A closed UDP socket is released by the I/O core asynchronously on Linux, so
+/// an immediate rebind of the same port can race the close and fail with
+/// `EADDRINUSE`. Retrying briefly keeps OS-assigned ports fixed across
+/// sessions without a platform-specific close barrier.
+const REBIND_RETRY_MAX: u32 = 40;
+/// Delay between rebind attempts.
+const REBIND_RETRY_DELAY: Duration = Duration::from_millis(5);
 
 /// Resolves an `IP:PORT` or `HOST:PORT` string into a [`SocketAddr`].
 pub fn resolve_socket_addr(spec: &str) -> Result<SocketAddr> {
@@ -197,13 +207,23 @@ pub fn run_serve_notify(
     let listen = opt.listen;
     let saved_addr_li = fixed_addr_li.clone();
     let (bound_addr_li, outcome) = rt.block_on(async {
-      let conn_res = match saved_addr_li {
-        Some(ref addr_li) => bind_listener_addr_li(addr_li, &cfg).await,
-        None => bind_listener(listen, &cfg).await,
-      };
-      let conn = match conn_res {
-        Ok(c) => c,
-        Err(err) => return (None, ServeOutcome::BindErr(err)),
+      let mut attempt = 0u32;
+      let conn = loop {
+        let conn_res = match saved_addr_li {
+          Some(ref addr_li) => bind_listener_addr_li(addr_li, &cfg).await,
+          None => bind_listener(listen, &cfg).await,
+        };
+        match conn_res {
+          Ok(c) => break c,
+          Err(err)
+            if attempt < REBIND_RETRY_MAX
+              && matches!(&err, Error::Io(e) if e.kind() == io::ErrorKind::AddrInUse) =>
+          {
+            attempt += 1;
+            sleep(REBIND_RETRY_DELAY).await;
+          }
+          Err(err) => return (None, ServeOutcome::BindErr(err)),
+        }
       };
       let sa_li: Vec<SocketAddr> = conn
         .local_addr_li()
