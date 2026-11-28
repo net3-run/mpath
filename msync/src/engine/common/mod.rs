@@ -282,17 +282,15 @@ pub struct EarlyDataFrame {
 
 /// Loads persisted `ChunkCache` and `BaselineMap` from `<root>/.msync/`.
 pub async fn load_local_state(root: &FsPath) -> Result<(ChunkCache, BaselineMap)> {
-  let cache_path = ChunkCache::cache_path(root);
-  let cache = match async_read_optional(&cache_path).await? {
-    Some(raw) => ChunkCache::from_bytes(&raw).unwrap_or_else(|err| {
-      log::warn!(
-        "discarding unreadable chunk cache {}: {err}",
-        cache_path.display()
-      );
-      ChunkCache::new()
-    }),
-    None => ChunkCache::new(),
-  };
+  // `open` replays a crash-left journal and checkpoints it, so the next run
+  // starts from one flat index. Corrupt state falls back to an empty cache.
+  let cache = ChunkCache::open(root).unwrap_or_else(|err| {
+    log::warn!(
+      "discarding unreadable chunk cache {}: {err}",
+      ChunkCache::cache_path(root).display()
+    );
+    ChunkCache::new()
+  });
   let base_path = BaselineMap::file_path(root);
   let baseline = match async_read_optional(&base_path).await? {
     Some(raw) => BaselineMap::from_bytes(&raw).unwrap_or_else(|err| {
@@ -307,18 +305,28 @@ pub async fn load_local_state(root: &FsPath) -> Result<(ChunkCache, BaselineMap)
   Ok((cache, baseline))
 }
 
-/// Saves `ChunkCache` and `BaselineMap` atomically via `qio::fs`.
+/// Saves `ChunkCache` and `BaselineMap` atomically.
 pub async fn save_local_state(
   root: &FsPath,
   cache: &ChunkCache,
   baseline: &BaselineMap,
 ) -> Result<()> {
-  async_save_state_file(
-    &ChunkCache::cache_path(root),
-    cache.to_bytes(),
-    random_nonce()?,
-  )
-  .await?;
+  // Checkpoint writes chunk blobs plus the flat index and truncates the
+  // journal; the baseline keeps the async atomic writer.
+  cache.checkpoint(root)?;
+  // Drop chunk lists orphaned by replaced or removed files so the blob
+  // directory stays bounded across sessions.
+  match cache.gc(root, false) {
+    Ok(stats) if stats.removed_cnt > 0 => {
+      log::debug!(
+        "chunk GC removed {} orphan blobs ({} bytes)",
+        stats.removed_cnt,
+        stats.freed_bytes
+      );
+    }
+    Ok(_) => {}
+    Err(err) => log::warn!("chunk GC failed: {err}"),
+  }
   async_save_state_file(
     &BaselineMap::file_path(root),
     baseline.to_bytes(),

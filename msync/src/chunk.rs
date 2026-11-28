@@ -1,4 +1,5 @@
 use std::{
+  cell::RefCell,
   fs::{self, File},
   io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom},
   path::{Path as FsPath, PathBuf},
@@ -6,13 +7,17 @@ use std::{
 };
 
 use blake3::Hasher;
-use ihash::{HashMap, HashMapExt, hash128};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash128};
 use mpath_codec::{
   Decode, Encode, Error as CodecError, Reader, Result as CodecResult, Writer, varint,
 };
 
 use crate::{
   Error, Result,
+  cache_store::{
+    BlobStore, CHUNK_BLOB_DIR, DEFAULT_BLOB_LRU_CAP, GcStats, JOURNAL_COMPACT_BYTES,
+    JOURNAL_FILE_NAME, Wal, blob_key, gc_dir, write_atomic, write_blob,
+  },
   gear::{GEAR, GEAR_LS, select_masks},
   ignore::STATE_DIR,
   model::{PayloadDigest, decode_vec, encode_vec, payload_root},
@@ -31,8 +36,12 @@ pub const SMALL_FILE_MAX: usize = 32 * 1024;
 /// Sliding scan window reused across large-file CDC passes (2 MiB).
 const CDC_WINDOW: usize = 2 * 1024 * 1024;
 const CACHE_MAGIC: [u8; 4] = *b"MPSC";
-const CACHE_VERSION: u8 = 3;
+const CACHE_VERSION: u8 = 4;
 const CACHE_FILE_NAME: &str = "chunk_cache.bin";
+/// Wire size of one [`CacheMeta`]: mtime + size + avg + root digest + key + count.
+const CACHE_META_WIRE_LEN: usize = 8 + 8 + 4 + 32 + 16 + 4;
+const JOURNAL_OP_UPSERT: u8 = 1;
+const JOURNAL_OP_REMOVE: u8 = 2;
 
 /// Normalizes an average chunk size into valid power-of-two `(min, avg, max)` bounds.
 #[must_use]
@@ -150,79 +159,430 @@ impl<'de> Decode<'de> for FileChunkIndex {
   }
 }
 
-/// Persistent FastCDC index cache stored under `<root>/.msync/chunk_cache.bin`.
-#[derive(Clone, Debug, Default)]
-pub struct ChunkCache {
-  entry_map: HashMap<String, FileChunkIndex>,
+/// Flat per-file cache metadata; chunk lists live in content-addressed blobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CacheMeta {
+  mtime_ns: u64,
+  size: u64,
+  chunk_avg_len: u32,
+  root_digest: PayloadDigest,
+  chunk_key: u128,
+  chunk_cnt: u32,
 }
 
-impl ChunkCache {
-  /// Creates an empty cache.
-  #[must_use]
-  pub fn new() -> Self {
-    Self {
-      entry_map: HashMap::new(),
+impl Encode for CacheMeta {
+  fn encode(&self, w: &mut Writer<'_>) -> CodecResult<()> {
+    w.u64_be(self.mtime_ns)?;
+    w.u64_be(self.size)?;
+    w.u32_be(self.chunk_avg_len)?;
+    self.root_digest.encode(w)?;
+    w.buf(&self.chunk_key.to_be_bytes())?;
+    w.u32_be(self.chunk_cnt)
+  }
+}
+
+impl<'de> Decode<'de> for CacheMeta {
+  fn decode(r: &mut Reader<'de>) -> CodecResult<Self> {
+    Ok(Self {
+      mtime_ns: r.u64_be()?,
+      size: r.u64_be()?,
+      chunk_avg_len: r.u32_be()?,
+      root_digest: PayloadDigest::decode(r)?,
+      chunk_key: u128::from_be_bytes(r.array()?),
+      chunk_cnt: r.u32_be()?,
+    })
+  }
+}
+
+/// Journal, blob directory, and in-session chunk lists for one cache handle.
+#[derive(Debug, Default)]
+struct CacheIo {
+  root: Option<PathBuf>,
+  chunks_dir: Option<PathBuf>,
+  wal: Option<Wal>,
+  blobs: Option<BlobStore>,
+  /// Chunk lists of entries written before a blob directory is attached (or
+  /// when the blob write failed), so memory-only use stays correct.
+  hot: HashMap<String, Rc<[ChunkMeta]>>,
+}
+
+impl CacheIo {
+  fn append(&mut self, body: &[u8]) {
+    if let Some(wal) = self.wal.as_mut()
+      && let Err(err) = wal.append(body)
+    {
+      log::warn!("failed to append chunk cache journal record: {err}");
     }
   }
 
-  /// Canonical cache file path inside `<root>/.msync/`.
+  fn wal_bytes(&self) -> u64 {
+    self.wal.as_ref().map_or(0, Wal::bytes)
+  }
+}
+
+/// Persistent FastCDC index cache stored under `<root>/.msync/`.
+///
+/// The index file only holds flat per-file metadata; chunk lists live in
+/// `chunks/<shard>/<key>.cnk` and are hydrated on demand through a bounded
+/// LRU. Every mutation appends a checksummed journal record with `fsync` so a
+/// crash replays cleanly; [`Self::checkpoint`] compacts and truncates it.
+#[derive(Debug)]
+pub struct ChunkCache {
+  entry_map: HashMap<String, CacheMeta>,
+  io: RefCell<CacheIo>,
+}
+
+impl Default for ChunkCache {
+  fn default() -> Self {
+    Self {
+      entry_map: HashMap::new(),
+      io: RefCell::new(CacheIo::default()),
+    }
+  }
+}
+
+impl ChunkCache {
+  /// Creates an empty in-memory cache; `upsert` keeps chunk lists resident
+  /// until [`Self::checkpoint`] attaches a root directory.
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Opens the cache at `root`, replaying any journal records left by a crash.
+  ///
+  /// Replayed state is checkpointed and the journal truncated so the next open
+  /// is a single flat read. Chunk lists are not read here.
+  pub fn open(root: &FsPath) -> Result<Self> {
+    Self::open_with_lru_cap(root, DEFAULT_BLOB_LRU_CAP)
+  }
+
+  /// Like [`Self::open`] with an explicit chunk-list LRU bound.
+  pub fn open_with_lru_cap(root: &FsPath, lru_cap: usize) -> Result<Self> {
+    let index_path = Self::cache_path(root);
+    let raw = match fs::read(&index_path) {
+      Ok(raw) => raw,
+      Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
+      Err(err) => return Err(err.into()),
+    };
+    let mut cache = Self::from_bytes(&raw)?;
+    cache.attach(root, lru_cap);
+    let replay = {
+      let io = cache.io.borrow();
+      match io.wal.as_ref() {
+        Some(wal) => Some(wal.replay()?),
+        None => None,
+      }
+    };
+    let Some(replay) = replay else {
+      return Ok(cache);
+    };
+    if replay.record_li.is_empty() {
+      if replay.torn {
+        cache.truncate_journal()?;
+      }
+      return Ok(cache);
+    }
+    log::debug!(
+      "replaying {} chunk cache journal records ({} durable bytes)",
+      replay.record_li.len(),
+      replay.good_len
+    );
+    for body in &replay.record_li {
+      cache.apply_record(body);
+    }
+    cache.checkpoint(root)?;
+    Ok(cache)
+  }
+
+  /// Canonical index file path inside `<root>/.msync/`.
   #[must_use]
   pub fn cache_path(root: &FsPath) -> PathBuf {
     root.join(STATE_DIR).join(CACHE_FILE_NAME)
   }
 
-  /// Returns the cached entry regardless of mtime/size (used to detect delta baselines).
+  /// Journal file path inside `<root>/.msync/`.
   #[must_use]
-  pub fn get_entry(&self, rel_path: &str) -> Option<&FileChunkIndex> {
-    self.entry_map.get(rel_path)
+  pub fn journal_path(root: &FsPath) -> PathBuf {
+    root.join(STATE_DIR).join(JOURNAL_FILE_NAME)
+  }
+
+  /// Chunk blob directory inside `<root>/.msync/`.
+  #[must_use]
+  pub fn chunk_dir(root: &FsPath) -> PathBuf {
+    root.join(STATE_DIR).join(CHUNK_BLOB_DIR)
+  }
+
+  /// Returns the cached entry regardless of mtime/size (used to detect delta
+  /// baselines), hydrating its chunk list on demand.
+  #[must_use]
+  pub fn get_entry(&self, rel_path: &str) -> Option<FileChunkIndex> {
+    let meta = *self.entry_map.get(rel_path)?;
+    self.hydrate(rel_path, meta)
   }
 
   /// Looks up a cached index only if `(mtime_ns, size, chunk_avg_len)` matches disk.
   #[must_use]
-  pub fn get_if_fresh(&self, rel_path: &str, mtime_ns: u64, size: u64) -> Option<&FileChunkIndex> {
-    let idx = self.entry_map.get(rel_path)?;
+  pub fn get_if_fresh(&self, rel_path: &str, mtime_ns: u64, size: u64) -> Option<FileChunkIndex> {
+    let meta = *self.entry_map.get(rel_path)?;
     let expected_avg = if size == 0 || size as usize <= SMALL_FILE_MAX {
       0
     } else {
       u32::try_from(adaptive_chunk_spec(size).1).unwrap_or(CHUNK_AVG_MAX as u32)
     };
-    if idx.mtime_ns == mtime_ns && idx.size == size && idx.chunk_avg_len == expected_avg {
-      Some(idx)
-    } else {
-      None
+    if meta.mtime_ns != mtime_ns || meta.size != size || meta.chunk_avg_len != expected_avg {
+      return None;
     }
+    self.hydrate(rel_path, meta)
   }
 
   /// Inserts or updates a file's cached chunk index.
+  ///
+  /// The chunk blob is persisted before the journal record, so replay never
+  /// points at a missing or half-written list. IO failures degrade to a plain
+  /// memory hit and are logged instead of aborting the sync.
   pub fn upsert(&mut self, rel_path: String, index: FileChunkIndex) {
-    self.entry_map.insert(rel_path, index);
+    let chunk_cnt = u32::try_from(index.chunk_li.len()).unwrap_or(u32::MAX);
+    let chunk_key = if index.chunk_li.is_empty() {
+      0
+    } else {
+      blob_key(&index.chunk_li)
+    };
+    let meta = CacheMeta {
+      mtime_ns: index.mtime_ns,
+      size: index.size,
+      chunk_avg_len: index.chunk_avg_len,
+      root_digest: index.root_digest,
+      chunk_key,
+      chunk_cnt,
+    };
+    let body = encode_upsert(&rel_path, &meta);
+    {
+      let mut io = self.io.borrow_mut();
+      if index.chunk_li.is_empty() {
+        io.hot.remove(&rel_path);
+      } else if let Some(chunks_dir) = io.chunks_dir.clone() {
+        match write_blob(&chunks_dir, chunk_key, &index.chunk_li) {
+          Ok(()) => {
+            io.hot.remove(&rel_path);
+          }
+          Err(err) => {
+            log::warn!("failed to persist chunk list for {rel_path}: {err}");
+            io.hot.insert(rel_path.clone(), index.chunk_li);
+          }
+        }
+      } else {
+        io.hot.insert(rel_path.clone(), index.chunk_li);
+      }
+      io.append(&body);
+    }
+    self.entry_map.insert(rel_path, meta);
+    self.maybe_compact();
   }
 
   /// Removes a file entry from the cache.
   pub fn remove(&mut self, rel_path: &str) {
-    self.entry_map.remove(rel_path);
+    if self.entry_map.remove(rel_path).is_none() {
+      return;
+    }
+    let body = encode_remove(rel_path);
+    {
+      let mut io = self.io.borrow_mut();
+      io.hot.remove(rel_path);
+      io.append(&body);
+    }
+    self.maybe_compact();
   }
 
-  /// Serializes the cache into a compact big-endian binary buffer with a
-  /// trailing 16-byte `ihash128` integrity tail.
+  /// Deletes chunk blobs no longer referenced by any cache entry.
+  ///
+  /// A replaced file keeps its old blob until this sweep; `dry_run` counts the
+  /// reclaimable blobs and bytes without touching them.
+  pub fn gc(&self, root: &FsPath, dry_run: bool) -> Result<GcStats> {
+    let mut referenced: HashSet<u128> = HashSet::with_capacity(self.entry_map.len());
+    for meta in self.entry_map.values() {
+      if meta.chunk_cnt > 0 {
+        referenced.insert(meta.chunk_key);
+      }
+    }
+    gc_dir(&Self::chunk_dir(root), &referenced, dry_run)
+  }
+
+  /// Number of chunk lists loaded from disk since `open`.
+  #[must_use]
+  pub fn blob_load_cnt(&self) -> u64 {
+    self
+      .io
+      .borrow()
+      .blobs
+      .as_ref()
+      .map_or(0, BlobStore::load_cnt)
+  }
+
+  /// Chunk lists currently resident in the lazy LRU.
+  #[must_use]
+  pub fn lru_len(&self) -> usize {
+    self
+      .io
+      .borrow()
+      .blobs
+      .as_ref()
+      .map_or(0, BlobStore::lru_len)
+  }
+
+  /// Configured chunk-list LRU bound.
+  #[must_use]
+  pub fn lru_cap(&self) -> usize {
+    self.io.borrow().blobs.as_ref().map_or(0, BlobStore::cap)
+  }
+
+  /// Compacts the index, writes any pending blobs, and truncates the journal.
+  ///
+  /// The checkpoint is durable before the journal is cleared, so a crash in
+  /// between merely replays records that already match the checkpoint.
+  pub fn checkpoint(&self, root: &FsPath) -> Result<()> {
+    let chunks_dir = Self::chunk_dir(root);
+    let hot_li: Vec<(Rc<[ChunkMeta]>, u128)> = {
+      let io = self.io.borrow();
+      io.hot
+        .iter()
+        .filter_map(|(rel, chunk_li)| {
+          self
+            .entry_map
+            .get(rel)
+            .map(|meta| (Rc::clone(chunk_li), meta.chunk_key))
+        })
+        .collect()
+    };
+    for (chunk_li, key) in &hot_li {
+      write_blob(&chunks_dir, *key, chunk_li)?;
+    }
+    write_atomic(&Self::cache_path(root), &self.to_bytes())?;
+    {
+      let mut io = self.io.borrow_mut();
+      if let Some(wal) = io.wal.as_mut() {
+        wal.truncate()?;
+      }
+      io.hot.clear();
+    }
+    Ok(())
+  }
+
+  fn attach(&mut self, root: &FsPath, lru_cap: usize) {
+    let chunks_dir = Self::chunk_dir(root);
+    let mut io = self.io.borrow_mut();
+    io.root = Some(root.to_path_buf());
+    io.chunks_dir = Some(chunks_dir.clone());
+    io.wal = Some(Wal::new(Self::journal_path(root)));
+    io.blobs = Some(BlobStore::new(chunks_dir, lru_cap));
+  }
+
+  fn truncate_journal(&self) -> Result<()> {
+    let mut io = self.io.borrow_mut();
+    if let Some(wal) = io.wal.as_mut() {
+      wal.truncate()?;
+    }
+    Ok(())
+  }
+
+  fn hydrate(&self, rel_path: &str, meta: CacheMeta) -> Option<FileChunkIndex> {
+    let chunk_li = if meta.chunk_cnt == 0 {
+      empty_chunk_li()
+    } else {
+      let mut io = self.io.borrow_mut();
+      let hot = io.hot.get(rel_path).map(Rc::clone);
+      if let Some(chunk_li) = hot {
+        chunk_li
+      } else {
+        let loaded = io.blobs.as_mut().map(|store| store.load(meta.chunk_key));
+        match loaded {
+          Some(Ok(Some(chunk_li))) => chunk_li,
+          Some(Ok(None)) => {
+            log::warn!("chunk list blob missing for {rel_path}; treating as uncached");
+            return None;
+          }
+          Some(Err(err)) => {
+            log::warn!("chunk list blob unreadable for {rel_path}: {err}");
+            return None;
+          }
+          None => return None,
+        }
+      }
+    };
+    Some(FileChunkIndex {
+      mtime_ns: meta.mtime_ns,
+      size: meta.size,
+      chunk_avg_len: meta.chunk_avg_len,
+      root_digest: meta.root_digest,
+      chunk_li,
+    })
+  }
+
+  fn apply_record(&mut self, body: &[u8]) -> bool {
+    let mut reader = Reader::new(body);
+    let Ok(op) = reader.u8() else {
+      return false;
+    };
+    match op {
+      JOURNAL_OP_UPSERT => {
+        let Ok(rel_path) = String::decode(&mut reader) else {
+          return false;
+        };
+        let Ok(meta) = CacheMeta::decode(&mut reader) else {
+          return false;
+        };
+        if !reader.is_empty() {
+          return false;
+        }
+        self.entry_map.insert(rel_path, meta);
+        true
+      }
+      JOURNAL_OP_REMOVE => {
+        let Ok(rel_path) = String::decode(&mut reader) else {
+          return false;
+        };
+        if !reader.is_empty() {
+          return false;
+        }
+        self.entry_map.remove(&rel_path);
+        true
+      }
+      _ => false,
+    }
+  }
+
+  fn maybe_compact(&self) {
+    let (over, root) = {
+      let io = self.io.borrow();
+      (io.wal_bytes() > JOURNAL_COMPACT_BYTES, io.root.clone())
+    };
+    if !over {
+      return;
+    }
+    let Some(root) = root else {
+      return;
+    };
+    if let Err(err) = self.checkpoint(&root) {
+      log::warn!("chunk cache checkpoint failed: {err}");
+    }
+  }
+
+  /// Serializes the flat index into a compact big-endian buffer with a
+  /// trailing 16-byte `ihash128` integrity tail. Chunk lists are excluded.
   #[must_use]
   pub fn to_bytes(&self) -> Vec<u8> {
     let cnt = self.entry_map.len();
     let mut cap = 5 + varint::encoded_len(cnt as u64) + STATE_TAIL_LEN;
-    for (path, idx) in &self.entry_map {
-      cap += varint::encoded_len(path.len() as u64)
-        + path.len()
-        + 52
-        + varint::encoded_len(idx.chunk_li.len() as u64)
-        + idx.chunk_li.len() * 20;
+    for path in self.entry_map.keys() {
+      cap += varint::encoded_len(path.len() as u64) + path.len() + CACHE_META_WIRE_LEN;
     }
     let res = mpath_codec::encode_vec_uninit(cap, |w| {
       w.buf(&CACHE_MAGIC)?;
       w.u8(CACHE_VERSION)?;
       w.varint(cnt as u64)?;
-      for (path, idx) in &self.entry_map {
+      for (path, meta) in &self.entry_map {
         path.encode(w)?;
-        idx.encode(w)?;
+        meta.encode(w)?;
       }
       Ok(())
     });
@@ -230,7 +590,7 @@ impl ChunkCache {
     seal_state(res.unwrap_or_default())
   }
 
-  /// Deserializes a cache buffer, rejecting a truncated body or a bad
+  /// Deserializes an index buffer, rejecting a truncated body or a bad
   /// integrity tail with [`Error::Protocol`].
   pub fn from_bytes(raw: &[u8]) -> Result<Self> {
     if raw.is_empty() {
@@ -253,11 +613,33 @@ impl ChunkCache {
     let mut entry_map = HashMap::with_capacity(cnt.min(4096));
     for _ in 0..cnt {
       let path = String::decode(&mut r)?;
-      let idx = FileChunkIndex::decode(&mut r)?;
-      entry_map.insert(path, idx);
+      let meta = CacheMeta::decode(&mut r)?;
+      entry_map.insert(path, meta);
     }
-    Ok(Self { entry_map })
+    Ok(Self {
+      entry_map,
+      io: RefCell::new(CacheIo::default()),
+    })
   }
+}
+
+fn encode_upsert(rel_path: &str, meta: &CacheMeta) -> Vec<u8> {
+  let cap = 1 + varint::encoded_len(rel_path.len() as u64) + rel_path.len() + CACHE_META_WIRE_LEN;
+  let res = mpath_codec::encode_vec_uninit(cap, |w| {
+    w.u8(JOURNAL_OP_UPSERT)?;
+    rel_path.encode(w)?;
+    meta.encode(w)
+  });
+  res.unwrap_or_default()
+}
+
+fn encode_remove(rel_path: &str) -> Vec<u8> {
+  let cap = 1 + varint::encoded_len(rel_path.len() as u64) + rel_path.len();
+  let res = mpath_codec::encode_vec_uninit(cap, |w| {
+    w.u8(JOURNAL_OP_REMOVE)?;
+    rel_path.encode(w)
+  });
+  res.unwrap_or_default()
 }
 
 /// Fast 128-bit content digest for one CDC chunk (`ihash`, SIMD-accelerated).

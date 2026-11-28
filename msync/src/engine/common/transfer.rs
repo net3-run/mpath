@@ -307,7 +307,7 @@ impl TransferCtx {
     {
       (cur.chunk_avg_len, Rc::clone(&cur.chunk_li))
     } else if let Some(cached) = self.cache.get_entry(&rel_owned) {
-      (cached.chunk_avg_len, Rc::clone(&cached.chunk_li))
+      (cached.chunk_avg_len, cached.chunk_li)
     } else {
       (0, empty_chunk_li())
     };
