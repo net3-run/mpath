@@ -416,38 +416,14 @@ where
     Ok(())
   }
 
-  /// Zero-copy RX unwrap: single packets advance `buf` cursor by `hdr_len` (no `memmove`);
-  /// GRO batches strip per-segment headers while isolating single bad segments.
+  /// Opens one wire datagram and returns `(plain_len, out_seg, header_shift)`.
   #[inline]
-  fn open_buf(&self, buf: &mut B, wire_len: usize, gso_seg: u16) -> LinkResult<(usize, u16)> {
-    let hdr_len = self.hdr_len();
-    if wire_len > buf.as_slice().len() {
-      return Err(bad_obfs_err());
-    }
-    let seg_len = usize::from(gso_seg);
-    if seg_len > 0 && wire_len > seg_len {
-      let (plain_len, out_seg) = self
-        .open_pkt_in_place(&mut buf.as_mut_slice()[..wire_len], gso_seg)
-        .ok_or_else(bad_obfs_err)?;
-      buf.truncate(plain_len);
-      return Ok((plain_len, out_seg));
-    }
-    let plain_len = self
-      .open_one(&mut buf.as_mut_slice()[..wire_len])
-      .ok_or_else(bad_obfs_err)?
-      .len();
-    buf.advance(hdr_len);
-    buf.truncate(plain_len);
-    Ok((plain_len, 0))
-  }
-
-  fn open_bytes(
+  fn open_plain(
     &self,
-    buf: &mut BytesMut,
+    buf: &mut [u8],
     wire_len: usize,
     gso_seg: u16,
-  ) -> LinkResult<(usize, u16)> {
-    let hdr_len = self.hdr_len();
+  ) -> LinkResult<(usize, u16, usize)> {
     if wire_len > buf.len() {
       return Err(bad_obfs_err());
     }
@@ -456,16 +432,39 @@ where
       let (plain_len, out_seg) = self
         .open_pkt_in_place(&mut buf[..wire_len], gso_seg)
         .ok_or_else(bad_obfs_err)?;
-      buf.truncate(plain_len);
-      return Ok((plain_len, out_seg));
+      return Ok((plain_len, out_seg, 0));
     }
     let plain_len = self
       .open_one(&mut buf[..wire_len])
       .ok_or_else(bad_obfs_err)?
       .len();
-    buf.advance(hdr_len);
+    Ok((plain_len, 0, self.hdr_len()))
+  }
+
+  /// Zero-copy RX unwrap: single packets advance `buf` cursor by `hdr_len` (no `memmove`);
+  /// GRO batches strip per-segment headers while isolating single bad segments.
+  #[inline]
+  fn open_buf(&self, buf: &mut B, wire_len: usize, gso_seg: u16) -> LinkResult<(usize, u16)> {
+    let (plain_len, out_seg, shift) = self.open_plain(buf.as_mut_slice(), wire_len, gso_seg)?;
+    if shift > 0 {
+      buf.advance(shift);
+    }
     buf.truncate(plain_len);
-    Ok((plain_len, 0))
+    Ok((plain_len, out_seg))
+  }
+
+  fn open_bytes(
+    &self,
+    buf: &mut BytesMut,
+    wire_len: usize,
+    gso_seg: u16,
+  ) -> LinkResult<(usize, u16)> {
+    let (plain_len, out_seg, shift) = self.open_plain(buf.as_mut(), wire_len, gso_seg)?;
+    if shift > 0 {
+      buf.advance(shift);
+    }
+    buf.truncate(plain_len);
+    Ok((plain_len, out_seg))
   }
 }
 

@@ -1401,10 +1401,11 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
       let mut stop_fut = pin!(inner_c.stop.aborted());
       let mut rx_buf = RxDrainBuf::new(link_c.meta(), OBFS_HDR_LEN);
       let mut bytes_buf = BytesRxDrainBuf::new(link_c.meta(), OBFS_HDR_LEN);
-      let mut bytes_ok = link_c.meta().caps.contains(LinkCaps::BATCH_RECV);
-      let mut first_page = BytesMut::with_capacity(bytes_buf.page_cap());
+      let mut batch_ok = link_c.meta().caps.contains(LinkCaps::BATCH_RECV);
+      let mut bytes_ok = batch_ok;
+      let mut first_page = BytesMut::new();
       loop {
-        if bytes_ok {
+        if batch_ok {
           let now = Instant::now();
           match bytes_buf.drain_after_first(link_c.as_ref(), |bytes, extra_meta| {
             inner_c.handle_inbound_udp_bytes(udp_idx, extra_meta, bytes, now);
@@ -1417,7 +1418,10 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
               continue;
             }
             Some(_) => {}
-            None => bytes_ok = false,
+            None => {
+              batch_ok = false;
+              bytes_ok = false;
+            }
           }
         }
         if bytes_ok {
@@ -1439,9 +1443,6 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
             }
             BytesRxStep::Unsupported => {
               bytes_ok = false;
-              rx_buf.drain_after_first(link_c.as_ref(), &inner_c.pool, |extra_page, extra_meta| {
-                inner_c.handle_inbound_udp(udp_idx, extra_meta, extra_page, now);
-              });
             }
             BytesRxStep::Stopped => break,
             BytesRxStep::Failed(err) => {
@@ -1474,15 +1475,16 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
             let now = Instant::now();
             page.truncate(meta.len);
             inner_c.handle_inbound_udp(udp_idx, meta, page, now);
-            if bytes_ok {
+            if batch_ok {
               let drained = bytes_buf.drain_after_first(link_c.as_ref(), |bytes, extra_meta| {
                 inner_c.handle_inbound_udp_bytes(udp_idx, extra_meta, bytes, now);
               });
               if drained.is_none() {
+                batch_ok = false;
                 bytes_ok = false;
               }
             }
-            if !bytes_ok {
+            if !batch_ok {
               rx_buf.drain_after_first(link_c.as_ref(), &inner_c.pool, |extra_page, extra_meta| {
                 inner_c.handle_inbound_udp(udp_idx, extra_meta, extra_page, now);
               });

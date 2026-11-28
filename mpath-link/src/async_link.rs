@@ -193,7 +193,11 @@ pub trait AsyncLink<B: OwnedBuf> {
   /// Receives one message into a caller-owned `BytesMut` whose capacity is
   /// exposed as uninitialized storage, avoiding a page copy on the first
   /// completion. Links that cannot receive into `BytesMut` report
-  /// [`crate::Error::Unsupported`] and leave the buffer untouched.
+  /// [`crate::Error::Unsupported`] and leave the buffer untouched. The
+  /// buffer must have at least the link MTU plus headroom in capacity;
+  /// implementations may truncate larger datagrams. On success `len` is the
+  /// received byte count; on error the caller must treat the contents as
+  /// unspecified and may reuse the allocation by capacity.
   fn recv_meta_bytes(&self, buf: BytesMut) -> impl Future<Output = (Result<RxMeta>, BytesMut)> {
     async move { (Err(crate::Error::Unsupported), buf) }
   }

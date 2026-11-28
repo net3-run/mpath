@@ -4,6 +4,7 @@ use std::{
   time::{Duration, Instant},
 };
 
+use bytes::BytesMut;
 use mpath_core::Error as CoreError;
 use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkId, LinkMeta, Result as LinkResult, RxMeta,
@@ -97,6 +98,13 @@ impl AsyncLink<SlabPage> for QioLink {
     match self {
       Self::Udp(link) => link.recv_meta_from(buf).await,
       Self::Tcp(link) => link.recv_meta_from(buf).await,
+    }
+  }
+
+  async fn recv_meta_bytes(&self, buf: BytesMut) -> (LinkResult<RxMeta>, BytesMut) {
+    match self {
+      Self::Udp(link) => link.recv_meta_bytes(buf).await,
+      Self::Tcp(_) => (Err(LinkError::Unsupported), buf),
     }
   }
 

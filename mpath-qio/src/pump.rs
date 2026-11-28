@@ -64,15 +64,6 @@ impl BytesRxDrainBuf {
     page
   }
 
-  /// Restores a drained page to `len` without touching its bytes.
-  fn restore_page(page: &mut BytesMut, len: usize) {
-    if page.len() < len {
-      // SAFETY: `new_page` initialized every byte up to `capacity`, and
-      // `split_to` only shrinks the visible prefix, so `0..len` is initialized.
-      unsafe { page.set_len(len) };
-    }
-  }
-
   /// Capacity for a first-completion `BytesMut` page.
   pub(crate) fn page_cap(&self) -> usize {
     self.page_cap
@@ -97,10 +88,8 @@ impl BytesRxDrainBuf {
       self.page_li.push(Self::new_page(self.page_cap));
     }
     for page in &mut self.page_li[..need] {
-      if page.capacity() < required {
+      if page.len() < required {
         *page = Self::new_page(self.page_cap);
-      } else if page.len() < required {
-        Self::restore_page(page, required);
       }
     }
   }

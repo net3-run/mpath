@@ -874,10 +874,11 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
     let mut rx_buf = RxDrainBuf::new(link.meta(), 0);
     let mut bytes_buf = BytesRxDrainBuf::new(link.meta(), 0);
     let is_reliable = link.meta().caps.contains(LinkCaps::RELIABLE_STREAM);
-    let mut bytes_ok = link.meta().caps.contains(LinkCaps::BATCH_RECV);
-    let mut first_page = BytesMut::with_capacity(bytes_buf.page_cap());
+    let mut batch_ok = link.meta().caps.contains(LinkCaps::BATCH_RECV);
+    let mut bytes_ok = batch_ok;
+    let mut first_page = BytesMut::new();
     loop {
-      if bytes_ok {
+      if batch_ok {
         let mut should_notify = false;
         match bytes_buf.drain_after_first(link.as_ref(), |bytes, extra_meta| {
           let mut inbox = core.inbox.borrow_mut();
@@ -900,7 +901,10 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
             continue;
           }
           Some(_) => {}
-          None => bytes_ok = false,
+          None => {
+            batch_ok = false;
+            bytes_ok = false;
+          }
         }
       }
       if bytes_ok {
@@ -995,10 +999,11 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
           });
         });
         if drained.is_none() {
+          batch_ok = false;
           bytes_ok = false;
         }
       }
-      if !bytes_ok {
+      if !batch_ok {
         rx_buf.drain_after_first(link.as_ref(), &core.pool, |extra_page, extra_meta| {
           let mut inbox = core.inbox.borrow_mut();
           should_notify |= inbox.is_empty();
