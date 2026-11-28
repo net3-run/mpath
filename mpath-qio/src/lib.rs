@@ -16,7 +16,7 @@ mod tcp;
 mod udp;
 
 pub use conn::{QioMpConn, QioMpListener, QioMpPathAdder, QioMpTelemetry};
-pub use mux::{MuxSessionHandle, QioMpMux, dial_mux_tcp};
+pub use mux::{MuxSessionHandle, QioMpMux, dial_mux_tcp, tcp_rx_cap};
 pub use punch::{ObfsPunchHost, QioLink, QioPunchHost};
 pub use shard::MpShardHandle;
 pub use slab::{LocalSlabPool, SLAB_CAP, SlabPage};

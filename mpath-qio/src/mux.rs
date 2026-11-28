@@ -23,6 +23,7 @@ use mpath_obfs::{OBFS_HDR_LEN, ObfsKey, ObfsLink};
 use mpath_punch::{PUNCH_PKT_LEN, PunchPacket, PunchProbeKind};
 use qio::{
   Either,
+  buf::SizeClass,
   chan::{TryRecvErr, TrySendErr},
   select, spawn_local,
   sync::{AbortSource, Notify},
@@ -58,13 +59,23 @@ const MUX_DISCONNECT_DRAIN_MAX: Duration = Duration::from_millis(300);
 /// Bound on flushing queued stream bytes after an explicit `close()` request.
 const MUX_CLOSE_FLUSH_MAX: Duration = Duration::from_secs(5);
 
-/// Largest obfuscated frame accepted from a carrier: the link MTU payload plus
-/// the obfs header, never below the attach handshake frame.
+/// Largest slab block the arena pool can hand out (see `SizeClass::K64`).
+const RX_PAGE_CAP_MAX: usize = SizeClass::K64.block_size();
+
+/// Largest obfuscated frame page for a carrier MTU: the link MTU payload plus
+/// the obfs header, floored at the attach handshake frame and capped at the
+/// largest allocatable slab block.
+///
+/// The cap matters: `mtu + OBFS_HDR_LEN` exceeds the pool's biggest size class
+/// for MTUs above 65516, so `LocalSlabPool::take_for` would return `None` and
+/// the attached-TCP RX pump would stop without ever reporting the path lost.
+#[must_use]
 #[inline]
-fn obfs_rx_cap(mtu: u16) -> usize {
-  usize::from(mtu)
-    .saturating_add(OBFS_HDR_LEN)
-    .max(OBFS_HDR_LEN + MUX_ATTACH_FRAME_LEN)
+pub fn tcp_rx_cap(mtu: u16) -> usize {
+  usize::from(mtu).saturating_add(OBFS_HDR_LEN).clamp(
+    OBFS_HDR_LEN + MUX_ATTACH_FRAME_LEN,
+    RX_PAGE_CAP_MAX,
+  )
 }
 
 #[derive(Clone)]
@@ -1820,9 +1831,16 @@ async fn spawn_mux_tcp_rx(
   // Pump inbound obfuscated frames on this attached TCP connection until closed or unregistered.
   let mut stop_fut = pin!(inner.stop.aborted());
   let mut sess_stop_fut = pin!(sess_stop.aborted());
-  let rx_cap = obfs_rx_cap(link_rc.meta().mtu);
+  let rx_cap = tcp_rx_cap(link_rc.meta().mtu);
   loop {
     let Some(page) = inner.pool.take_for(rx_cap) else {
+      // Never leave the session believing this path is alive when the reader
+      // can no longer allocate a page for it.
+      if let Some(e) = inner.entry_map.borrow_mut().get_mut(&sid) {
+        e.session.on_path_lost(path_id, Instant::now());
+        MuxInner::enqueue_dirty_locked(sid, e, &inner.dirty_q);
+      }
+      inner.wake();
       break;
     };
     let rx_fut = link_rc.recv_from(page);

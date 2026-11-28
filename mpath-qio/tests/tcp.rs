@@ -8,8 +8,26 @@ use std::{
 
 use aok::{OK, Void};
 use mpath_link::{AsyncLink, Error as LinkError, LinkCaps, LinkId, LinkKind};
-use mpath_qio::{TcpLink, TcpListener};
+use mpath_qio::{LocalSlabPool, TcpLink, TcpListener, tcp_rx_cap};
 use qio::{Runtime, spawn_local, sync::Notify, time::timeout};
+
+/// The attached-TCP RX page must always be allocatable, otherwise the pump
+/// stops silently and the session keeps a dead path forever.
+#[test]
+fn tcp_rx_cap_always_allocatable() {
+  let pool = LocalSlabPool::new(2);
+  let mut mtu_li = vec![1u16, 576, 1460, 9000, 32_768, 65_516, 65_517, u16::MAX];
+  mtu_li.sort_unstable();
+  for mtu in mtu_li {
+    let cap = tcp_rx_cap(mtu);
+    assert!(cap >= 20 + 12, "mtu {mtu} cap {cap}");
+    let page = pool.take_for(cap);
+    let page = page.unwrap_or_else(|| panic!("mtu {mtu} cap {cap} unallocatable"));
+    assert!(page.capacity() >= cap, "mtu {mtu} cap {cap}");
+  }
+  // A default carrier MTU still fits a full sealed frame plus the obfs header.
+  assert!(tcp_rx_cap(1460) >= 1460 + 20);
+}
 
 #[ctor::ctor(unsafe)]
 fn _log_init() {
