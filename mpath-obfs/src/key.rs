@@ -183,8 +183,7 @@ impl ReplayTable {
   }
 
   /// Builds a table with room for at least `sender_cnt` concurrent senders.
-  /// A server sharing one session across many paths and hole-punch probes sizes
-  /// this to cover their worst-case fan-out.
+  /// A server that starts small can grow on demand up to the hard ceiling.
   #[must_use]
   pub fn with_capacity(sender_cnt: usize) -> Self {
     let slot_cnt = sender_cnt.clamp(1, REPLAY_SLOT_MAX).next_power_of_two();
@@ -236,6 +235,25 @@ impl ReplayTable {
     }
   }
 
+  /// Doubles the slot capacity, rehashing the live senders and returning the
+  /// first free slot. `None` at the hard ceiling, where [`Self::commit`] falls
+  /// back to LRU eviction.
+  fn grow(&mut self) -> Option<usize> {
+    if self.slot_li.len() >= REPLAY_SLOT_MAX {
+      return None;
+    }
+    let mut next = Self::with_capacity(self.slot_li.len() * 2);
+    next.tick = self.tick;
+    for slot in self.slot_li.iter().flatten() {
+      let idx = next.slot_li.iter().position(Option::is_none)?;
+      next.slot_li[idx] = Some(*slot);
+      next.index_insert(idx, slot.sender_id);
+    }
+    let free = next.slot_li.iter().position(Option::is_none)?;
+    *self = next;
+    Some(free)
+  }
+
   /// Returns whether `ctr` looks fresh for its `sender_id` without committing.
   #[must_use]
   #[inline]
@@ -265,22 +283,22 @@ impl ReplayTable {
       return;
     }
 
-    let insert_idx = self
-      .slot_li
-      .iter()
-      .position(Option::is_none)
-      .unwrap_or_else(|| {
-        let oldest = self
-          .slot_li
-          .iter()
-          .enumerate()
-          .filter_map(|(idx, slot)| slot.map(|slot| (idx, slot.last_tick)))
-          .min_by_key(|&(_, tick)| tick)
-          .map_or(0, |(idx, _)| idx);
-        self.slot_li[oldest] = None;
-        self.rebuild_index();
-        oldest
-      });
+    let insert_idx = if let Some(idx) = self.slot_li.iter().position(Option::is_none) {
+      idx
+    } else if let Some(idx) = self.grow() {
+      idx
+    } else {
+      let oldest = self
+        .slot_li
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, slot)| slot.map(|slot| (idx, slot.last_tick)))
+        .min_by_key(|&(_, tick)| tick)
+        .map_or(0, |(idx, _)| idx);
+      self.slot_li[oldest] = None;
+      self.rebuild_index();
+      oldest
+    };
     let mut win = ReplayWindow::new();
     win.commit(seq);
     self.slot_li[insert_idx] = Some(ReplaySlot {

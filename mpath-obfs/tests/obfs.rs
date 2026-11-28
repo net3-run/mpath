@@ -1000,7 +1000,7 @@ fn replay_table_full_capacity_and_eviction_keep_the_index_consistent() {
 
 #[test]
 fn replay_table_covers_sym_probe_plus_path_fanout() {
-  let mut table = ReplayTable::with_capacity(128);
+  let mut table = ReplayTable::new();
   let ctr_li: Vec<u64> = (1u64..=116).map(|sid| (sid << 40) | 1).collect();
   for &ctr in &ctr_li {
     assert!(table.check_and_accept(ctr), "sender {ctr:#x} rejected");
