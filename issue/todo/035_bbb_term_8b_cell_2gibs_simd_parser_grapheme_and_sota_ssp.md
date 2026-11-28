@@ -283,3 +283,16 @@
 - **渲染脏行/脏格差分**：用测试锁定已有跳过逻辑：整屏/DECSTBM 滚动不再重打移动行，IL/DL 只重绘暴露行，仅属性变化只重编一格，相同屏幕输出空 ANSI；新增 `diff_encode_one_cell` 0.42 µs、`render_ansi_one_cell` 0.41 µs、scroll 1.34/1.14 µs 基准。
 - 测试：`bbb-term`+`bbb` 96/96（并行即可，e2e 无需串行）。
 - 剩余：§3 的 4 KiB DFA / 2 GiB/s 解析器重写与 Zstd 字典（未在本次范围）。
+
+## loop round 4（子代理 r4-bbb，2026-11-28，`feat/r4-bbb`）
+
+- **编译期 4.5 KiB DFA**：`parser.rs` 用 `const fn build_dfa()` 生成 `[state × byte] → (next_state, action)` 的 Paul Williams 全状态表（Ground/Escape/EscapeIntermediate/CSI Entry·Param·Intermediate·Ignore/OSC/DCS，共 9 态 × 256 字节 = 4608 B），控制字节不再走嵌套 `match` 级联；动作（打印、C0、清序列、CSI 入口、OSC/DCS 批量扫描、参数累积、私有前缀、终结字节）由一张 26 项动作表分派。
+- **CSI 快扫器**：新增 `CSI_CLASS` 类表 + `fast_csi`，一次连续扫描 `ESC [ 参数 中间 终结`，参数直接累加，遇到 C0/ESC/DEL/高位字节把状态交回 DFA 继续（`\x1b[2\nC` 之类语义与旧实现逐字节一致）。
+- **单态化 SIMD**：`feed` 入口一次 `dispatch!` 进入 `feed_simd`，可打印串扫描不再每片段重复分派；`find_non_printable_ascii` 改为泛型 `S: Simd`，按长度选标量/u8x16/u8x32。
+- **CRLF 后重新扫描**：换行结束一行后直接回到可打印串扫描，不再把下一行首字节单独送进 DFA。
+- **网格热路径**：`StyleTable::intern` 单条 memo（纯文本行不再为同一 rendition 反复哈希）、滚动路径不再每行构造共享空行句柄（`recycle_slot` 仅在需要时取模板）、`put_ascii_run` 默认 rendition 分支改为常量 `attr/style_id` 填充（可向量化为每 4 格一次宽存储）、`occ` 由逐字节比较改为一次 `rposition`、`put_utf8_run` 让宽表意文字跳过 `is_extend_candidate` 扫描并外提 INSERT 判定。
+- **每会话 Zstd 字典**：新增 `bbb-term/src/fdict.rs`（`DictEncoder`/`DictDecoder`），主机从前 8 个 ≥96 B 差分帧（≤16 KiB）训练 raw-content 字典，用下一帧实测（字典帧必须比普通 zstd 小 8% 以上）才启用；随后在 SSP 流内一次性公告 `[u32 长度][字典][字典压缩差分]`。帧布局零改动：既有 1 字节压缩标签扩展出 `ZstdDict(2)` / `ZstdDictIntro(3)`，`PROTO_VER` 升到 5 在 bootstrap 阶段拦截版本错配。字典帧只用于「客户端已确认公告、且基线 ≥ 公告帧号」的差分；公告未被确认时逐帧重发；回退到更旧基线（`old_num != last_sent_num`）时重新公告；无法解开的字典帧按「缺基线」丢弃而不是报错中断会话。
+- **基准（`term_hotpath --quick`，同机同轮，load ~10）**：`pure_ascii_200x60` 244 → 97 µs（700 MiB/s，−60%）；纯 ASCII 连续流（无 CRLF）23.8 µs = **2.56 GiB/s**；`pure_cjk` 543 → 446 µs（222 MiB/s，−17%）；`mixed_ansi_utf8` 657 → ~615 µs（460 MiB/s，−7%）；`diff_encode` 19.2 µs、`diff_decode` 30.3 µs、`render_ansi` 27.1 µs 持平。新增 `ssp_dict` 基准：TUI 重绘流 40 帧 3434 B → 2901 B（**−15.5%**，32 帧用上字典），公告一次性成本 ~5.6 KiB 摊到长会话。
+- 说明：18 B「16 可打印 + CRLF」夹具受每行一次整屏滚动（~10 ns）与 16 格存储（~2.6 ns）限制，实测下限 ~20 ns/行；2 GiB/s 目标在连续纯 ASCII 流上达成，行式夹具停在 ~700 MiB/s。
+- 测试：`bbb-term`+`bbb` 102/102。新增 `escape_stream_is_chunking_invariant`（整块 vs 逐字节喂入的渲染等价）、`c0_inside_csi_params_executes_and_resumes`、`private_marker_after_params_is_ignored`、`osc_aborted_by_escape_keeps_following_sequence`、`ssp_session_dictionary_roundtrips_and_shrinks_frames`、`ssp_dictionary_survives_lost_announcement`。
+- 剩余：`put_utf8_run` 每字符仍重复取行（`Rc::make_mut`）与边界检查，宽字符路径 13.6 ns/字符；混排基准的 SGR 序列仍占 ~40 ns/行；字典公告可考虑一次性控制通道以省掉重复公告。

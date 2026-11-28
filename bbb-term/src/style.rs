@@ -40,6 +40,11 @@ impl Style {
 pub struct StyleTable {
   style_li: Vec<Style>,
   id_map: HashMap<Style, u16>,
+  /// Single-entry memo for the rendition the writer is currently painting with.
+  ///
+  /// Every printable run and every erased row asks for the same rendition, so the common case
+  /// must not pay a hash lookup. The sentinel triple can never be a real color.
+  last: (Style, u16),
 }
 
 impl Default for StyleTable {
@@ -64,6 +69,14 @@ impl StyleTable {
     Self {
       style_li: vec![Style::DEFAULT],
       id_map,
+      last: (
+        Style {
+          fg: u32::MAX,
+          bg: u32::MAX,
+          ul: u32::MAX,
+        },
+        STYLE_DEFAULT,
+      ),
     }
   }
 
@@ -81,6 +94,16 @@ impl StyleTable {
   /// Interns `style`, returning its stable id for this screen.
   #[must_use]
   pub fn intern(&mut self, style: Style) -> u16 {
+    let (last, last_id) = self.last;
+    if style == last {
+      return last_id;
+    }
+    let id = self.intern_slow(style);
+    self.last = (style, id);
+    id
+  }
+
+  fn intern_slow(&mut self, style: Style) -> u16 {
     if let Some(&id) = self.id_map.get(&style) {
       return id;
     }

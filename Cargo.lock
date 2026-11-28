@@ -270,6 +270,7 @@ dependencies = [
  "log_init",
  "memchr",
  "mpath-codec",
+ "mzstd",
  "thiserror",
  "unicode-width",
 ]

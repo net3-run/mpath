@@ -216,7 +216,7 @@ impl RowBuf {
   /// Blanks the row now sitting at `logical`, mutating it in place when this buffer is its only
   /// owner. A scrolled-out row is normally exclusive, so this avoids both the shared-template
   /// clone (~3 KiB on first write) and the `Rc` allocation churn of unwrap/rewrap.
-  fn recycle_slot(&mut self, logical: usize, cols: u16, rev: u64, fallback: &Rc<Row>) {
+  fn recycle_slot(&mut self, logical: usize, cols: u16, rev: u64) {
     let p = self.phys(logical);
     if Rc::strong_count(&self.row_li[p]) == 1
       && let Some(row) = Rc::get_mut(&mut self.row_li[p])
@@ -225,7 +225,7 @@ impl RowBuf {
       row.reset(Cell::BLANK, rev);
       return;
     }
-    self.row_li[p] = Rc::clone(fallback);
+    self.row_li[p] = shared_blank_row(cols);
   }
 
   #[inline]
@@ -257,23 +257,19 @@ impl RowBuf {
     }
   }
 
-  fn clear_logical_range(
-    &mut self,
-    from: usize,
-    to: usize,
-    cols: u16,
-    fill: Cell,
-    rev: u64,
-    replacement: &Rc<Row>,
-  ) {
-    let blank = fill.is_blank();
-    for logical in from..to {
-      if blank {
-        self.recycle_slot(logical, cols, rev, replacement);
-      } else {
+  fn clear_logical_range(&mut self, from: usize, to: usize, cols: u16, fill: Cell, rev: u64) {
+    if !fill.is_blank() {
+      let replacement = Self::fill_row_rc(cols, fill, rev);
+      for logical in from..to {
         let p = self.phys(logical);
-        self.row_li[p] = Rc::clone(replacement);
+        self.row_li[p] = Rc::clone(&replacement);
       }
+      return;
+    }
+    // Blank fill is the overwhelmingly common scroll, and the shared-template handle is only
+    // needed on the rare shared-row path inside `recycle_slot`.
+    for logical in from..to {
+      self.recycle_slot(logical, cols, rev);
     }
   }
 
@@ -293,11 +289,10 @@ impl RowBuf {
     rev: u64,
   ) {
     let n = self.row_li.len();
-    let replacement = Self::fill_row_rc(cols, fill, rev);
     if top == 0 && bottom + 1 == n {
       self.head = self.phys(shift);
       // The rows that just scrolled out now occupy logical `n-shift..n`; reset them in place.
-      self.clear_logical_range(n - shift, n, cols, fill, rev, &replacement);
+      self.clear_logical_range(n - shift, n, cols, fill, rev);
       return;
     }
     // A partial region anchored at row 0 can shift every one of its rows out at once
@@ -309,14 +304,7 @@ impl RowBuf {
         self.row_li[dst] = Rc::clone(&self.row_li[src]);
       }
     }
-    self.clear_logical_range(
-      bottom + 1 - shift,
-      bottom + 1,
-      cols,
-      fill,
-      rev,
-      &replacement,
-    );
+    self.clear_logical_range(bottom + 1 - shift, bottom + 1, cols, fill, rev);
   }
 
   pub fn scroll_down(
@@ -329,10 +317,9 @@ impl RowBuf {
     rev: u64,
   ) {
     let n = self.row_li.len();
-    let replacement = Self::fill_row_rc(cols, fill, rev);
     if top == 0 && bottom + 1 == n {
       self.head = (self.head + n - shift) % n;
-      self.clear_logical_range(0, shift, cols, fill, rev, &replacement);
+      self.clear_logical_range(0, shift, cols, fill, rev);
       return;
     }
     for logical in (top + shift..=bottom).rev() {
@@ -340,7 +327,7 @@ impl RowBuf {
       let src = self.phys(logical - shift);
       self.row_li[dst] = Rc::clone(&self.row_li[src]);
     }
-    self.clear_logical_range(top, top + shift, cols, fill, rev, &replacement);
+    self.clear_logical_range(top, top + shift, cols, fill, rev);
   }
 
   pub fn resize(&mut self, cols: u16, rows: u16, cursor_row: &mut u16, rev: u64) {
@@ -853,12 +840,29 @@ impl Screen {
         if usize::from(row.occ) > end && row.cell_li[usize::from(row.occ) - 1].is_blank() {
           row.trim_occ();
         }
+      } else if cur_attr == 0 {
+        // Plain text with the default rendition: constant `attr`/`style_id` lets the fill
+        // vectorize to one wide store per four cells instead of three stores per cell.
+        let last_vis = chunk
+          .iter()
+          .rposition(|&b| b != b' ')
+          .map_or(0, |idx| col + idx + 1);
+        for (dst, &b) in dst_li.iter_mut().zip(chunk) {
+          *dst = Cell::new(char::from(b), STYLE_DEFAULT, 0);
+        }
+        if last_vis > usize::from(row.occ) {
+          row.occ = last_vis as u16;
+        } else if end + 1 >= usize::from(row.occ) {
+          row.trim_occ();
+        }
       } else {
-        let mut last_vis = 0usize;
-        for (idx, (dst, &b)) in dst_li.iter_mut().zip(chunk).enumerate() {
-          if b != b' ' {
-            last_vis = col + idx + 1;
-          }
+        // Locate the last visible cell once so the fill loop stays a plain store loop; terminal
+        // runs are almost always all-visible, where this is a single backward compare.
+        let last_vis = chunk
+          .iter()
+          .rposition(|&b| b != b' ')
+          .map_or(0, |idx| col + idx + 1);
+        for (dst, &b) in dst_li.iter_mut().zip(chunk) {
           *dst = Cell::new(char::from(b), sid, cur_attr);
         }
         if last_vis > usize::from(row.occ) {
@@ -900,13 +904,19 @@ impl Screen {
     let cur_attr = self.cursor.attr & !(attr::WIDE_CONT | attr::WIDE | attr::HAS_GRAPHEME);
     let mut rev = 0u64;
     let mut dirty_row: Option<usize> = None;
+    let insert_mode = self.has_mode(term_mode::INSERT);
     // Preserve ZWJ state across chunk boundaries when preceded immediately by U+200D.
     let mut after_zwj = self.last_ch == '\u{200D}';
 
     for ch in text.chars() {
       // Combining marks, variation selectors, ZWJ sequences and flag halves join the cell to the
       // left of the cursor instead of consuming a column of their own.
-      if !ch.is_ascii() && (after_zwj || is_extend_candidate(ch)) && self.try_attach_cluster(ch) {
+      // Ideographs are never extend candidates, so the common wide glyph skips that scan.
+      if !ch.is_ascii()
+        && !is_wide_ideograph(ch)
+        && (after_zwj || is_extend_candidate(ch))
+        && self.try_attach_cluster(ch)
+      {
         after_zwj = ch == '\u{200D}';
         self.last_ch = ch;
         continue;
@@ -955,7 +965,7 @@ impl Screen {
         rev = self.next_gen();
         dirty_row = Some(row_idx);
       }
-      if self.has_mode(term_mode::INSERT) {
+      if insert_mode {
         self.insert_gap(usize::from(w));
       }
       let row = self.row_mut(row_idx);

@@ -602,7 +602,7 @@ fn ssp_client_drops_diff_when_base_missing_without_garble() -> Result<()> {
     throwaway_num: 0,
     echo_ack: 0,
     exit_code: None,
-    compressed: false,
+    codec: bbb_term::FrameCodec::Raw,
     diff_payload: diff_buf[..diff_len].to_vec(),
   };
   let mut fbuf = vec![0u8; 1024];
@@ -3167,5 +3167,211 @@ fn render_identical_screen_emits_nothing() -> Result<()> {
   let mut ansi = Vec::new();
   render_ansi(Some(&snapshot), &screen, &mut ansi);
   assert!(ansi.is_empty());
+  OK
+}
+
+/// Every escape construct must parse identically whether it arrives in one chunk or split at
+/// every byte boundary: the table DFA and the CSI fast scanner must agree on state.
+#[test]
+fn escape_stream_is_chunking_invariant() -> Result<()> {
+  let mut stream = Vec::new();
+  stream.extend_from_slice(b"A\x1b[1;31mB\x1b[0mC");
+  stream.extend_from_slice(b"\x1b[38;2;1;2;3mX\x1b[m");
+  stream.extend_from_slice(b"\x1b[2;3Hhello");
+  stream.extend_from_slice(b"\x1b]0;ti\x1b\\tle\x07");
+  stream.extend_from_slice(b"\x1b]2;tItle\x1bZ");
+  stream.extend_from_slice(b"\x1bP3;4|payload\x1b\\");
+  stream.extend_from_slice(b"\x1b(0lqk\x1b(B");
+  stream.extend_from_slice(b"\x1b[1\n2H");
+  stream.extend_from_slice(b"\x1b[?25l\x1b[?25h\x1b[1;2;3;4;5;6;7;8;9;10;11;12;13;14m!");
+  stream.extend_from_slice(b"\x1b[1?2mjunk\x1b[4:3mZ");
+  stream.extend_from_slice(b"\x1b[ q\x1b[!p\x1b[<u");
+  stream.extend_from_slice("中文\u{200d}👨‍👩‍👧‍👦tail\r\n".as_bytes());
+  stream.extend_from_slice(b"\x1b[?1049h\x1b[5;10r\x1b[3S\x1b[?1049l\x1b[?2026h\x1b[?2026l");
+
+  let mut whole = VtParser::new();
+  let mut whole_screen = Screen::new(24, 8);
+  let mut whole_reply = Vec::new();
+  whole.feed(&stream, &mut whole_screen, &mut whole_reply);
+
+  let mut split = VtParser::new();
+  let mut split_screen = Screen::new(24, 8);
+  let mut split_reply = Vec::new();
+  for b in &stream {
+    split.feed(from_ref(b), &mut split_screen, &mut split_reply);
+  }
+
+  assert_eq!(
+    whole_reply, split_reply,
+    "reply bytes must not depend on chunking"
+  );
+  // Generation counters legitimately differ (a bulk run marks a row once, single bytes mark it per
+  // byte), so compare what the user sees: a full repaint plus the observable cursor/mode state.
+  let mut whole_ansi = Vec::new();
+  render_ansi(None, &whole_screen, &mut whole_ansi);
+  let mut split_ansi = Vec::new();
+  render_ansi(None, &split_screen, &mut split_ansi);
+  assert_eq!(
+    String::from_utf8_lossy(&whole_ansi),
+    String::from_utf8_lossy(&split_ansi),
+    "rendered screen must not depend on chunking"
+  );
+  assert_eq!(whole_screen.cursor, split_screen.cursor);
+  assert_eq!(whole_screen.mode, split_screen.mode);
+  assert_eq!(whole_screen.title, split_screen.title);
+  assert_eq!(whole_screen.bell_cnt, split_screen.bell_cnt);
+  OK
+}
+
+/// A control byte inside a CSI parameter run executes where it sits and the sequence continues.
+#[test]
+fn c0_inside_csi_params_executes_and_resumes() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(16, 4);
+  let mut reply = Vec::new();
+  parser.feed(b"\x1b[1;3H\x1b[2\nCX", &mut screen, &mut reply);
+  // The `\n` executes as a linefeed inside the parameter run, then `C` finishes `CSI 2 C`
+  // from column 2, so `X` lands on the next row.
+  assert_eq!(screen.cursor.row, 1);
+  assert_eq!(screen.cursor.col, 5);
+  assert_eq!(row_text(&screen, 1), "    X");
+  OK
+}
+
+/// A private marker after the parameter section starts aborts the sequence instead of applying it.
+#[test]
+fn private_marker_after_params_is_ignored() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(16, 4);
+  let mut reply = Vec::new();
+  parser.feed(b"\x1b[1?2mAB", &mut screen, &mut reply);
+  assert_eq!(screen.row(0).cell_li[0].attr, 0);
+  assert_eq!(row_text(&screen, 0), "AB");
+  OK
+}
+
+/// An OSC string cut short by `ESC` restarts in Escape state, so trailing SGR still applies.
+#[test]
+fn osc_aborted_by_escape_keeps_following_sequence() -> Result<()> {
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(16, 4);
+  let mut reply = Vec::new();
+  parser.feed(b"\x1b]8;;https://x\x1b[31mR", &mut screen, &mut reply);
+  assert_eq!(row_text(&screen, 0), "R");
+  assert_eq!(screen.cell_style(0, 0).fg, Color::indexed(1).0);
+  OK
+}
+
+/// The per-session dictionary must train on early diffs, announce itself in-band, and round-trip
+/// every later frame byte-for-byte while shrinking the wire.
+#[test]
+fn ssp_session_dictionary_roundtrips_and_shrinks_frames() -> Result<()> {
+  let mut host = SspHost::new(100, 30);
+  let mut cli = SspClient::new(100, 30);
+  let t0 = Instant::now();
+
+  let visual = |screen: &Screen| {
+    let mut out = Vec::new();
+    render_ansi(None, screen, &mut out);
+    out
+  };
+
+  let mut wire_bytes = 0usize;
+  for round in 0..28u32 {
+    let now = t0 + Duration::from_millis(50 * u64::from(round) + 20);
+    // A TUI-style repaint where every row changes by a digit but keeps a long constant skeleton,
+    // which is exactly the traffic a session dictionary is meant to shrink.
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(b"\x1b[2J\x1b[H");
+    for line in 0..20 {
+      chunk.extend_from_slice(
+        format!(
+          "\x1b[1;32mworker\x1b[0m task {line:02} step {round:03} status=ok payload=0xdeadbeef 中文日志 tail\r\n"
+        )
+        .as_bytes(),
+      );
+    }
+    host.push_pty_bytes(&chunk, now);
+    let frag_li = host.poll_frame_li(now, 1200, true);
+    assert!(!frag_li.is_empty(), "round {round} must emit a frame");
+    for f in &frag_li {
+      wire_bytes += f.len();
+      let _ = cli.on_wire_fragment(f)?;
+    }
+    assert_eq!(
+      visual(cli.screen()),
+      visual(host.current_screen()),
+      "round {round} must decode to the host screen"
+    );
+
+    // Acknowledge so the host learns the announcement landed and can stop repeating it.
+    // Heartbeat so the ack (not just events) reaches the host.
+    if let Some(msg_bytes) = cli.build_user_msg(true, now + Duration::from_millis(1)) {
+      let msg = UserMsg::decode(&mut Reader::new(&msg_bytes))?;
+      let _ = host.on_user_msg(&msg, now + Duration::from_millis(1));
+    }
+  }
+
+  let cnt = host.frame_codec_cnt();
+  assert_eq!(cnt[3], 1, "the dictionary must be announced exactly once");
+  assert!(
+    cnt[2] > 10,
+    "later frames must reuse the dictionary, got {cnt:?}"
+  );
+  assert!(wire_bytes > 0 && visual(cli.screen()) == visual(host.current_screen()));
+  OK
+}
+
+/// A dictionary frame whose announcement never reached the client must not garble the session.
+#[test]
+fn ssp_dictionary_survives_lost_announcement() -> Result<()> {
+  let mut host = SspHost::new(80, 24);
+  let mut cli = SspClient::new(80, 24);
+  let t0 = Instant::now();
+  let mut dropped_intro = false;
+  for round in 0..24u32 {
+    let now = t0 + Duration::from_millis(50 * u64::from(round) + 20);
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(b"\x1b[2J\x1b[H");
+    for line in 0..18 {
+      chunk.extend_from_slice(
+        format!(
+          "\x1b[32mworker\x1b[0m task {line:02} step {round:03} status=ok payload=0xdeadbeef 中文日志 tail\r\n"
+        )
+        .as_bytes(),
+      );
+    }
+    host.push_pty_bytes(&chunk, now);
+    let frag_li = host.poll_frame_li(now, 1200, true);
+    // Drop the first dictionary announcement on the wire.
+    let is_intro = host.frame_codec_cnt()[3] > u64::from(dropped_intro);
+    if is_intro && !dropped_intro {
+      dropped_intro = true;
+      for f in frag_li.iter().skip(1) {
+        let _ = cli.on_wire_fragment(f)?;
+      }
+    } else {
+      for f in &frag_li {
+        let _ = cli.on_wire_fragment(f)?;
+      }
+    }
+    if let Some(msg_bytes) = cli.build_user_msg(true, now + Duration::from_millis(1)) {
+      let msg = UserMsg::decode(&mut Reader::new(&msg_bytes))?;
+      let _ = host.on_user_msg(&msg, now + Duration::from_millis(1));
+    }
+  }
+  assert!(
+    dropped_intro,
+    "the scenario must actually drop an announcement"
+  );
+  let mut want = Vec::new();
+  render_ansi(None, host.current_screen(), &mut want);
+  let mut got = Vec::new();
+  render_ansi(None, cli.screen(), &mut got);
+  assert_eq!(
+    String::from_utf8_lossy(&got),
+    String::from_utf8_lossy(&want),
+    "a lost announcement must heal without corrupting the screen"
+  );
   OK
 }

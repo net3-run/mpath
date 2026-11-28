@@ -16,6 +16,7 @@ use crate::{
   bufencode::{ENCODE_BUF_MIN, encode_buf_with, encode_bytes_mut_with},
   diff::{decode_apply_diff, diff_is_full_screen, encode_diff_to_vec},
   error::{Error, Result},
+  fdict::{DictDecoder, DictEncoder},
   grid::{Screen, term_mode},
   parser::VtParser,
 };
@@ -29,7 +30,7 @@ const ACK_TIMEOUT_MAX: Duration = Duration::from_millis(1000);
 const ACK_DELAY: Duration = Duration::from_millis(25);
 const MAX_HOST_SNAPSHOT_CNT: usize = 32;
 const MAX_USER_EVENT_CNT: usize = 256;
-const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const FRAG_HDR_LEN: usize = 12;
 
 /// Smallest body a sender packs into one fragment (see `fragment_payload`), used to size the
@@ -143,6 +144,47 @@ impl<'de> Decode<'de> for UserMsg {
   }
 }
 
+/// Compression tag carried by every host frame in its existing one-byte field.
+///
+/// Both ends of a session run the same `bbb` build (version skew is rejected at the bootstrap in
+/// `bbb/src/proto.rs`), so the tag may grow new values without changing the frame layout: the
+/// dictionary is negotiated per session and announced in-band by [`FrameCodec::ZstdDictIntro`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FrameCodec {
+  /// Diff payload as-is.
+  Raw = 0,
+  /// Plain zstd frame.
+  Zstd = 1,
+  /// Zstd frame compressed with the session dictionary.
+  ZstdDict = 2,
+  /// Session dictionary announcement: `[u32 length][dictionary][ZstdDict diff]`.
+  ZstdDictIntro = 3,
+}
+
+impl FrameCodec {
+  #[must_use]
+  pub const fn from_tag(tag: u8) -> Option<Self> {
+    match tag {
+      0 => Some(Self::Raw),
+      1 => Some(Self::Zstd),
+      2 => Some(Self::ZstdDict),
+      3 => Some(Self::ZstdDictIntro),
+      _ => None,
+    }
+  }
+
+  #[must_use]
+  pub const fn tag(self) -> u8 {
+    self as u8
+  }
+
+  #[must_use]
+  pub const fn is_dict(self) -> bool {
+    matches!(self, Self::ZstdDict | Self::ZstdDictIntro)
+  }
+}
+
 /// Host-to-client state-sync frame (before fragmentation).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostFrame {
@@ -151,7 +193,7 @@ pub struct HostFrame {
   pub throwaway_num: u64,
   pub echo_ack: u64,
   pub exit_code: Option<i32>,
-  pub compressed: bool,
+  pub codec: FrameCodec,
   pub diff_payload: Vec<u8>,
 }
 
@@ -161,7 +203,7 @@ struct HostFrameRef<'a> {
   throwaway_num: u64,
   echo_ack: u64,
   exit_code: Option<i32>,
-  compressed: bool,
+  codec: FrameCodec,
   diff_payload: &'a [u8],
 }
 
@@ -177,7 +219,7 @@ fn write_host_frame(w: &mut Writer<'_>, frame: &HostFrameRef<'_>) -> CodecResult
     }
     None => w.u8(0)?,
   }
-  w.bool(frame.compressed)?;
+  w.u8(frame.codec.tag())?;
   let len = u32::try_from(frame.diff_payload.len()).map_err(|_| CodecError::BufferFull)?;
   w.u32_be(len)?;
   w.buf(frame.diff_payload)
@@ -193,7 +235,7 @@ fn decode_host_frame_ref<'de>(r: &mut Reader<'de>) -> CodecResult<HostFrameRef<'
     1 => Some(r.i32_be()?),
     _ => return Err(CodecError::Enum),
   };
-  let compressed = r.bool()?;
+  let codec = FrameCodec::from_tag(r.u8()?).ok_or(CodecError::Enum)?;
   let len = usize::try_from(r.u32_be()?).map_err(|_| CodecError::Truncated)?;
   if len > MAX_PAYLOAD_BYTES {
     return Err(CodecError::Truncated);
@@ -205,7 +247,7 @@ fn decode_host_frame_ref<'de>(r: &mut Reader<'de>) -> CodecResult<HostFrameRef<'
     throwaway_num,
     echo_ack,
     exit_code,
-    compressed,
+    codec,
     diff_payload,
   })
 }
@@ -218,7 +260,7 @@ impl Encode for HostFrame {
       throwaway_num: self.throwaway_num,
       echo_ack: self.echo_ack,
       exit_code: self.exit_code,
-      compressed: self.compressed,
+      codec: self.codec,
       diff_payload: &self.diff_payload,
     };
     write_host_frame(w, &frame_ref)
@@ -234,7 +276,7 @@ impl<'de> Decode<'de> for HostFrame {
       throwaway_num: raw.throwaway_num,
       echo_ack: raw.echo_ack,
       exit_code: raw.exit_code,
-      compressed: raw.compressed,
+      codec: raw.codec,
       diff_payload: raw.diff_payload.to_vec(),
     })
   }
@@ -279,6 +321,14 @@ pub struct SspHost {
   ack_diff_buf: Vec<u8>,
   /// Reused zstd envelope for the compressed diff payload.
   zstd_buf: Vec<u8>,
+  /// Session dictionary trainer and encoder; also owns the announcement buffer.
+  fdict: DictEncoder,
+  /// Payload buffer for the dictionary announcement frame.
+  dict_buf: Vec<u8>,
+  /// Frame number that announced the current dictionary, once it was sent.
+  dict_from_num: Option<u64>,
+  /// Emitted frame count per [`FrameCodec`] tag, for diagnostics and tests.
+  codec_cnt: [u64; 4],
   frame_buf: Vec<u8>,
   /// Single allocation holding every fragment of the current frame; each fragment is split off
   /// zero-copy with its 12-byte header written in place.
@@ -315,6 +365,10 @@ impl SspHost {
       diff_buf: Vec::with_capacity(ENCODE_BUF_MIN),
       ack_diff_buf: Vec::with_capacity(ENCODE_BUF_MIN),
       zstd_buf: Vec::with_capacity(ENCODE_BUF_MIN),
+      fdict: DictEncoder::new(),
+      dict_buf: Vec::with_capacity(ENCODE_BUF_MIN),
+      dict_from_num: None,
+      codec_cnt: [0; 4],
       frame_buf: Vec::with_capacity(ENCODE_BUF_MIN),
       frag_buf: BytesMut::with_capacity(ENCODE_BUF_MIN),
     }
@@ -371,6 +425,12 @@ impl SspHost {
       self.acked_num = msg.ack_host_num;
       while self.sent_li.len() > 1 && self.sent_li.front().is_some_and(|s| s.num < self.acked_num) {
         self.sent_li.pop_front();
+      }
+      if self
+        .dict_from_num
+        .is_some_and(|announced| self.acked_num >= announced)
+      {
+        self.fdict.mark_acked();
       }
     }
     if msg.event_li.is_empty() || msg.base_seq == 0 {
@@ -474,6 +534,8 @@ impl SspHost {
   }
 
   /// Emits fragmented state-sync datagrams if dirty past the coalesce/pacing gate or forced.
+  ///
+  /// [`Self::frame_codec_cnt`] reports how many of those frames used the session dictionary.
   pub fn poll_frame_li(
     &mut self,
     now: Instant,
@@ -602,31 +664,66 @@ impl SspHost {
       old_num = self.acked_num;
       mem::swap(&mut self.diff_buf, &mut self.ack_diff_buf);
     }
+    let new_num = self.cur_num.max(self.last_sent_num + u64::from(force_sync));
+    self.cur_num = new_num;
+
     // Screen diffs are latency-sensitive and often consist of long runs of identical prompt
     // rows. The adaptive planner can pick a high mzstd level for such a diff, and mzstd's lazy
     // binary-tree match finder degrades catastrophically (minutes of CPU, no frame emitted) on
     // those runs. A fixed fastest level is linear, still compresses terminal diffs, and keeps
     // the session responsive.
-    let (compressed, diff_payload): (bool, &[u8]) = if self.diff_buf.len() >= COMPRESS_MIN_BYTES {
-      let kind = autozstd::encode_into(&self.diff_buf, Level::Fastest, &mut self.zstd_buf);
-      if kind == Type::Zstd && self.zstd_buf.len() < self.diff_buf.len() {
-        (true, self.zstd_buf.as_slice())
-      } else {
-        (false, self.diff_buf.as_slice())
+    //
+    // A session dictionary is only safe once the client acknowledged the frame that announced it,
+    // and only for diffs based on a frame it is guaranteed to hold at or after that announcement.
+    if old_num != self.last_sent_num && self.last_sent_num != 0 {
+      // Falling back to an older base than the frame last sent means the peer may have skipped
+      // the announcement frame; hand it the dictionary again instead of assuming it landed.
+      self.fdict.reset_ack();
+      self.dict_from_num = None;
+    }
+    let dict_ready = self
+      .dict_from_num
+      .is_none_or(|announced| old_num >= announced);
+    let mut codec = FrameCodec::Raw;
+    // 0 = diff buffer, 1 = zstd envelope, 2 = announcement buffer.
+    let mut src = 0u8;
+    if self.diff_buf.len() >= COMPRESS_MIN_BYTES {
+      let use_dict = dict_ready && self.fdict.observe(&self.diff_buf);
+      let mut encoded = false;
+      if use_dict {
+        if self.fdict.should_announce() {
+          if self.fdict.announce_into(&self.diff_buf, &mut self.dict_buf) {
+            codec = FrameCodec::ZstdDictIntro;
+            self.dict_from_num = Some(new_num);
+            src = 2;
+            encoded = true;
+          }
+        } else if self.fdict.compress_into(&self.diff_buf, &mut self.zstd_buf) {
+          codec = FrameCodec::ZstdDict;
+          src = 1;
+          encoded = true;
+        }
       }
-    } else {
-      (false, self.diff_buf.as_slice())
+      if !encoded {
+        let kind = autozstd::encode_into(&self.diff_buf, Level::Fastest, &mut self.zstd_buf);
+        if kind == Type::Zstd && self.zstd_buf.len() < self.diff_buf.len() {
+          codec = FrameCodec::Zstd;
+          src = 1;
+        }
+      }
+    }
+    let diff_payload: &[u8] = match src {
+      1 => self.zstd_buf.as_slice(),
+      2 => self.dict_buf.as_slice(),
+      _ => self.diff_buf.as_slice(),
     };
-
-    let new_num = self.cur_num.max(self.last_sent_num + u64::from(force_sync));
-    self.cur_num = new_num;
     let frame_ref = HostFrameRef {
       new_num,
       old_num,
       throwaway_num,
       echo_ack: self.echo_ack,
       exit_code: self.exit_code,
-      compressed,
+      codec,
       diff_payload,
     };
     if let Err(err) = encode_buf_with(&mut self.frame_buf, ENCODE_BUF_MIN, |w| {
@@ -635,6 +732,7 @@ impl SspHost {
       log::warn!("bbb-term: frame encode failed: {err}");
       return;
     }
+    self.codec_cnt[usize::from(codec.tag())] += 1;
 
     if self.sent_li.back().is_none_or(|s| s.num < new_num) {
       if self.sent_li.len() >= MAX_HOST_SNAPSHOT_CNT {
@@ -706,6 +804,16 @@ impl SspHost {
   #[must_use]
   pub const fn current_screen(&self) -> &Screen {
     &self.current
+  }
+
+  /// Number of emitted frames per [`FrameCodec`] tag: `[raw, zstd, zstd+dict, dict intro]`.
+  ///
+  /// The dictionary only engages after it was trained, measured to shrink the next frame, and
+  /// acknowledged by the client, so a healthy session shows one non-zero intro slot followed by
+  /// dictionary frames when the traffic compresses better with it.
+  #[must_use]
+  pub const fn frame_codec_cnt(&self) -> [u64; 4] {
+    self.codec_cnt
   }
 }
 
@@ -844,6 +952,8 @@ pub struct SspClient {
   user_msg_buf: BytesMut,
   /// Reused destination for a decompressed host diff.
   decomp_buf: Vec<u8>,
+  /// Session dictionary installed from an in-band announcement.
+  fdict: DictDecoder,
 }
 
 impl SspClient {
@@ -869,6 +979,7 @@ impl SspClient {
       last_sent_at: None,
       user_msg_buf: BytesMut::with_capacity(ENCODE_BUF_MIN),
       decomp_buf: Vec::with_capacity(ENCODE_BUF_MIN),
+      fdict: DictDecoder::new(),
     }
   }
 
@@ -981,11 +1092,32 @@ impl SspClient {
       return Ok(None);
     }
 
-    let raw: &[u8] = if frame.compressed {
-      self.decomp_buf = decode_limit(frame.diff_payload, MAX_PAYLOAD_BYTES)?;
-      &self.decomp_buf
-    } else {
-      frame.diff_payload
+    let raw: &[u8] = match frame.codec {
+      FrameCodec::Raw => frame.diff_payload,
+      FrameCodec::Zstd => {
+        self.decomp_buf = decode_limit(frame.diff_payload, MAX_PAYLOAD_BYTES)?;
+        &self.decomp_buf
+      }
+      FrameCodec::ZstdDict => {
+        // A dictionary frame that cannot be opened means the announcement never landed here;
+        // drop it like a missing base so the host falls back instead of breaking the session.
+        if !self
+          .fdict
+          .decode_into(frame.diff_payload, &mut self.decomp_buf)
+        {
+          return Ok(None);
+        }
+        &self.decomp_buf
+      }
+      FrameCodec::ZstdDictIntro => {
+        let Some((dict, body)) = DictDecoder::split_announcement(frame.diff_payload) else {
+          return Ok(None);
+        };
+        if !self.fdict.install(dict) || !self.fdict.decode_into(body, &mut self.decomp_buf) {
+          return Ok(None);
+        }
+        &self.decomp_buf
+      }
     };
 
     let base_opt = self
