@@ -102,16 +102,17 @@ impl OwnedBuf for HeadBuf {
     }
   }
 
-  fn prepend(&mut self, prefix: &[u8]) {
+  fn prepend(&mut self, prefix: &[u8]) -> bool {
     if self.unadvance(prefix.len()) {
       self.as_mut_slice()[..prefix.len()].copy_from_slice(prefix);
-      return;
+      return true;
     }
     let tail = self.as_slice().to_vec();
     self.head = 0;
     self.raw.clear();
     self.raw.extend_from_slice(prefix);
     self.raw.extend_from_slice(&tail);
+    true
   }
 }
 

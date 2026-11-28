@@ -94,7 +94,15 @@ where
       len: len16,
     }
     .encode_to(&mut hdr);
-    buf.prepend(&hdr);
+    if !buf.ensure_cap(payload_len.saturating_add(CHANNEL_HDR_LEN)) || !buf.prepend(&hdr) {
+      return (
+        Err(LinkError::MsgTooLarge {
+          max: buf.capacity(),
+          got: payload_len.saturating_add(CHANNEL_HDR_LEN),
+        }),
+        buf,
+      );
+    }
 
     let (res, returned) = self.inner.send_to(&self.relay_addr, buf).await;
     let out = res.map(|sent| sent.saturating_sub(CHANNEL_HDR_LEN));

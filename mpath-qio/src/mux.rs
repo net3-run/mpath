@@ -58,6 +58,15 @@ const MUX_DISCONNECT_DRAIN_MAX: Duration = Duration::from_millis(300);
 /// Bound on flushing queued stream bytes after an explicit `close()` request.
 const MUX_CLOSE_FLUSH_MAX: Duration = Duration::from_secs(5);
 
+/// Largest obfuscated frame accepted from a carrier: the link MTU payload plus
+/// the obfs header, never below the attach handshake frame.
+#[inline]
+fn obfs_rx_cap(mtu: u16) -> usize {
+  usize::from(mtu)
+    .saturating_add(OBFS_HDR_LEN)
+    .max(OBFS_HDR_LEN + MUX_ATTACH_FRAME_LEN)
+}
+
 #[derive(Clone)]
 enum MuxTarget {
   Udp { link: Rc<QioUdpLink> },
@@ -124,6 +133,31 @@ impl TxSink for ObfsMuxTxSink<'_> {
       self.pool.put(page);
     }
   }
+}
+
+/// Routing state reused across the segments of one coalesced GRO receive.
+///
+/// All segments of a GRO run share `(udp_idx, src)`, so the session id and its
+/// resolved path stay valid for the whole run: the entry map is borrowed once
+/// and `udp_path_map` is probed once instead of per segment.
+#[derive(Default)]
+struct UdpSegRx {
+  sid: u64,
+  path_id: Option<usize>,
+}
+
+/// Lookup context for one inbound UDP datagram or GRO run.
+///
+/// Created once per receive (one `entry_map` borrow, one link `Rc` clone) and
+/// handed to every segment of the run.
+struct UdpRx<'a> {
+  map: &'a mut HashMap<u64, MuxEntry>,
+  cache: UdpSegRx,
+  udp_idx: usize,
+  link: Rc<QioUdpLink>,
+  src: LinkAddr,
+  ecn: u8,
+  now: Instant,
 }
 
 struct MuxEntry {
@@ -675,22 +709,17 @@ impl MuxInner {
     }
   }
 
-  fn process_udp_segment(
-    self: &Rc<Self>,
-    udp_idx: usize,
-    src: LinkAddr,
-    ecn: u8,
-    seg: &mut [u8],
-    now: Instant,
-  ) {
+  fn process_udp_segment(self: &Rc<Self>, rx: &mut UdpRx<'_>, seg: &mut [u8]) {
     let Some(sid) = ObfsKey::peek_session_id(seg) else {
+      rx.cache.path_id = None;
       return;
     };
-    let mut map = self.entry_map.borrow_mut();
-    let Some(entry) = map.get_mut(&sid) else {
+    let Some(entry) = rx.map.get_mut(&sid) else {
+      rx.cache.path_id = None;
       return;
     };
     let Ok(plain) = entry.key.open_in_place(seg) else {
+      rx.cache.path_id = None;
       return;
     };
     if plain.len() == PUNCH_PKT_LEN
@@ -701,53 +730,59 @@ impl MuxInner {
         let ctr = entry.tx_ctr;
         entry.tx_ctr = ctr.wrapping_add(1);
         let key = entry.key;
-        drop(map);
         let mut resp = [0u8; OBFS_HDR_LEN + PUNCH_PKT_LEN];
         if pong.encode_to(&mut resp[OBFS_HDR_LEN..]).is_ok()
           && let Ok(n) = key.seal_in_place(false, ctr, &mut resp, PUNCH_PKT_LEN)
+          && rx.link.try_send_to(&rx.src, &resp[..n]).is_none()
+          && let Some(mut reply_page) = self.pool.take_for(n)
         {
-          let link = Rc::clone(&self.udp_li[udp_idx]);
-          if link.try_send_to(&src, &resp[..n]).is_none()
-            && let Some(mut reply_page) = self.pool.take_for(n)
-          {
-            reply_page.copy_from(&resp[..n]);
-            let inner_c = Rc::clone(self);
-            spawn_local(async move {
-              let (_, ret) = link.send_to(&src, reply_page).await;
-              inner_c.pool.put(ret);
-            })
-            .detach();
-          }
+          reply_page.copy_from(&resp[..n]);
+          let inner_c = Rc::clone(self);
+          let link_c = Rc::clone(&rx.link);
+          let src = rx.src;
+          spawn_local(async move {
+            let (_, ret) = link_c.send_to(&src, reply_page).await;
+            inner_c.pool.put(ret);
+          })
+          .detach();
         }
       }
       return;
     }
 
-    let link = Rc::clone(&self.udp_li[udp_idx]);
-    if let Some(path_id) = entry.route_udp(udp_idx, &link, src, plain, now) {
-      let mut arena = self.rx_arena.borrow_mut();
-      entry.deliver_plain(path_id, plain, ecn, &mut arena, now);
-      Self::enqueue_dirty_locked(sid, entry, &self.dirty_q);
-    }
+    let path_id = match rx.cache.path_id {
+      Some(path_id) if rx.cache.sid == sid => path_id,
+      _ => {
+        rx.cache.sid = sid;
+        match entry.route_udp(rx.udp_idx, &rx.link, rx.src, plain, rx.now) {
+          Some(path_id) => {
+            rx.cache.path_id = Some(path_id);
+            path_id
+          }
+          None => {
+            rx.cache.path_id = None;
+            return;
+          }
+        }
+      }
+    };
+    let mut arena = self.rx_arena.borrow_mut();
+    entry.deliver_plain(path_id, plain, rx.ecn, &mut arena, rx.now);
+    Self::enqueue_dirty_locked(sid, entry, &self.dirty_q);
   }
 
-  fn process_udp_segment_bytes(
-    self: &Rc<Self>,
-    udp_idx: usize,
-    src: LinkAddr,
-    ecn: u8,
-    mut seg: BytesMut,
-    now: Instant,
-  ) {
+  fn process_udp_segment_bytes(self: &Rc<Self>, rx: &mut UdpRx<'_>, mut seg: BytesMut) {
     let Some(sid) = ObfsKey::peek_session_id(&seg) else {
+      rx.cache.path_id = None;
       return;
     };
-    let mut map = self.entry_map.borrow_mut();
-    let Some(entry) = map.get_mut(&sid) else {
+    let Some(entry) = rx.map.get_mut(&sid) else {
+      rx.cache.path_id = None;
       return;
     };
     let seg_len = seg.len();
     let Ok(plain) = entry.key.open_in_place(seg.as_mut()) else {
+      rx.cache.path_id = None;
       return;
     };
     let plain_len = plain.len();
@@ -760,35 +795,46 @@ impl MuxInner {
         let ctr = entry.tx_ctr;
         entry.tx_ctr = ctr.wrapping_add(1);
         let key = entry.key;
-        drop(map);
         let mut resp = [0u8; OBFS_HDR_LEN + PUNCH_PKT_LEN];
         if pong.encode_to(&mut resp[OBFS_HDR_LEN..]).is_ok()
           && let Ok(n) = key.seal_in_place(false, ctr, &mut resp, PUNCH_PKT_LEN)
+          && rx.link.try_send_to(&rx.src, &resp[..n]).is_none()
+          && let Some(mut reply_page) = self.pool.take_for(n)
         {
-          let link = Rc::clone(&self.udp_li[udp_idx]);
-          if link.try_send_to(&src, &resp[..n]).is_none()
-            && let Some(mut reply_page) = self.pool.take_for(n)
-          {
-            reply_page.copy_from(&resp[..n]);
-            let inner_c = Rc::clone(self);
-            spawn_local(async move {
-              let (_, ret) = link.send_to(&src, reply_page).await;
-              inner_c.pool.put(ret);
-            })
-            .detach();
-          }
+          reply_page.copy_from(&resp[..n]);
+          let inner_c = Rc::clone(self);
+          let link_c = Rc::clone(&rx.link);
+          let src = rx.src;
+          spawn_local(async move {
+            let (_, ret) = link_c.send_to(&src, reply_page).await;
+            inner_c.pool.put(ret);
+          })
+          .detach();
         }
       }
       return;
     }
 
-    let link = Rc::clone(&self.udp_li[udp_idx]);
-    if let Some(path_id) = entry.route_udp(udp_idx, &link, src, plain, now) {
-      let mut body = seg.split_off(plain_start);
-      body.truncate(plain_len);
-      entry.deliver_plain_bytes(path_id, body.freeze(), ecn, now);
-      Self::enqueue_dirty_locked(sid, entry, &self.dirty_q);
-    }
+    let path_id = match rx.cache.path_id {
+      Some(path_id) if rx.cache.sid == sid => path_id,
+      _ => {
+        rx.cache.sid = sid;
+        match entry.route_udp(rx.udp_idx, &rx.link, rx.src, plain, rx.now) {
+          Some(path_id) => {
+            rx.cache.path_id = Some(path_id);
+            path_id
+          }
+          None => {
+            rx.cache.path_id = None;
+            return;
+          }
+        }
+      }
+    };
+    let mut body = seg.split_off(plain_start);
+    body.truncate(plain_len);
+    entry.deliver_plain_bytes(path_id, body.freeze(), rx.ecn, rx.now);
+    Self::enqueue_dirty_locked(sid, entry, &self.dirty_q);
   }
 
   fn handle_inbound_udp_bytes(
@@ -798,15 +844,28 @@ impl MuxInner {
     mut bytes: BytesMut,
     now: Instant,
   ) {
+    let Some(link) = self.udp_li.get(udp_idx).cloned() else {
+      return;
+    };
     let seg_len = usize::from(meta.gso_seg);
+    let mut map = self.entry_map.borrow_mut();
+    let mut rx = UdpRx {
+      map: &mut map,
+      cache: UdpSegRx::default(),
+      udp_idx,
+      link,
+      src: meta.src,
+      ecn: meta.ecn,
+      now,
+    };
     if seg_len > 0 && bytes.len() > seg_len {
       while !bytes.is_empty() {
         let take = seg_len.min(bytes.len());
         let seg = bytes.split_to(take);
-        self.process_udp_segment_bytes(udp_idx, meta.src, meta.ecn, seg, now);
+        self.process_udp_segment_bytes(&mut rx, seg);
       }
     } else {
-      self.process_udp_segment_bytes(udp_idx, meta.src, meta.ecn, bytes, now);
+      self.process_udp_segment_bytes(&mut rx, bytes);
     }
   }
 
@@ -817,15 +876,30 @@ impl MuxInner {
     mut page: SlabPage,
     now: Instant,
   ) {
-    let slice = page.as_mut_slice();
+    let Some(link) = self.udp_li.get(udp_idx).cloned() else {
+      self.pool.put(page);
+      return;
+    };
     let seg_len = usize::from(meta.gso_seg);
+    let mut map = self.entry_map.borrow_mut();
+    let mut rx = UdpRx {
+      map: &mut map,
+      cache: UdpSegRx::default(),
+      udp_idx,
+      link,
+      src: meta.src,
+      ecn: meta.ecn,
+      now,
+    };
+    let slice = page.as_mut_slice();
     if seg_len > 0 && slice.len() > seg_len {
       for seg in slice.chunks_mut(seg_len) {
-        self.process_udp_segment(udp_idx, meta.src, meta.ecn, seg, now);
+        self.process_udp_segment(&mut rx, seg);
       }
     } else {
-      self.process_udp_segment(udp_idx, meta.src, meta.ecn, slice, now);
+      self.process_udp_segment(&mut rx, slice);
     }
+    drop(rx);
     self.pool.put(page);
   }
 
@@ -922,8 +996,13 @@ impl MuxInner {
       desired = Some(desired.map_or(close_dl, |cur| cur.min(close_dl)));
     }
     if entry.pending_chunk.is_some() && !entry.chunk_tx.is_full() {
-      let retry = now + MUX_SPIN_FLOOR;
-      desired = Some(desired.map_or(retry, |cur| cur.min(retry)));
+      // A full `chunk_tx` deferred a decoded chunk; retry the delivery now that
+      // the receiver drained, and only fall back to a spin timer if it refills.
+      entry.deliver_chunk_li();
+      if entry.pending_chunk.is_some() {
+        let retry = now + MUX_SPIN_FLOOR;
+        desired = Some(desired.map_or(retry, |cur| cur.min(retry)));
+      }
     }
 
     if desired.is_some_and(|t| t <= now) {
@@ -1741,8 +1820,9 @@ async fn spawn_mux_tcp_rx(
   // Pump inbound obfuscated frames on this attached TCP connection until closed or unregistered.
   let mut stop_fut = pin!(inner.stop.aborted());
   let mut sess_stop_fut = pin!(sess_stop.aborted());
+  let rx_cap = obfs_rx_cap(link_rc.meta().mtu);
   loop {
-    let Some(page) = inner.pool.take_for(2048) else {
+    let Some(page) = inner.pool.take_for(rx_cap) else {
       break;
     };
     let rx_fut = link_rc.recv_from(page);

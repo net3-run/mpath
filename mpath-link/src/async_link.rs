@@ -67,7 +67,13 @@ pub trait OwnedBuf: Sized + 'static {
   }
 
   /// Prepends `prefix` ahead of existing initialized bytes in-place.
-  fn prepend(&mut self, prefix: &[u8]);
+  ///
+  /// Returns `false` without mutating the buffer when the prefix does not fit
+  /// in the remaining capacity. Callers must treat `false` as a fatal size
+  /// error, never as permission to continue with a partially written frame.
+  /// This is fallible because the workspace builds with
+  /// `panic = "immediate-abort"`, so an oversized ingress frame must not abort.
+  fn prepend(&mut self, prefix: &[u8]) -> bool;
 }
 
 impl OwnedBuf for Vec<u8> {
@@ -111,12 +117,16 @@ impl OwnedBuf for Vec<u8> {
   }
 
   #[inline]
-  fn prepend(&mut self, prefix: &[u8]) {
+  fn prepend(&mut self, prefix: &[u8]) -> bool {
     let old_len = self.len();
     let p_len = prefix.len();
-    self.resize(old_len + p_len, 0);
+    let Some(new_len) = old_len.checked_add(p_len) else {
+      return false;
+    };
+    self.resize(new_len, 0);
     self.copy_within(0..old_len, p_len);
     self[..p_len].copy_from_slice(prefix);
+    true
   }
 }
 

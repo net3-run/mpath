@@ -28,18 +28,16 @@ impl SlabPage {
   }
 
   /// Replaces the initialized contents with `src`, reusing the backing block.
+  /// Oversized input is clamped to the block capacity instead of aborting, since
+  /// this in-traits method cannot report an error.
   #[inline]
   pub fn copy_from(&mut self, src: &[u8]) {
     self.head = 0;
-    let n = src.len();
     let cap = self.buf.cap();
-    assert!(
-      n <= cap,
-      "SlabPage copy_from ({n}) exceeds capacity ({cap})"
-    );
+    let n = src.len().min(cap);
     let uninit = IoBufMut::as_uninit(&mut self.buf);
-    // SAFETY: `n <= cap <= uninit.len()` was asserted above; `src` is valid for
-    // `n` bytes and cannot overlap the heap/arena buffer inside `self.buf`.
+    // SAFETY: `n <= cap <= uninit.len()`; `src` is valid for `n` bytes and cannot
+    // overlap the heap/arena buffer inside `self.buf`.
     unsafe {
       ptr::copy_nonoverlapping(src.as_ptr(), uninit.as_mut_ptr().cast::<u8>(), n);
       self.buf.set_len(n);
@@ -266,25 +264,23 @@ impl OwnedBuf for SlabPage {
   }
 
   #[inline]
-  fn prepend(&mut self, prefix: &[u8]) {
+  fn prepend(&mut self, prefix: &[u8]) -> bool {
     let p_len = prefix.len();
     if self.unadvance(p_len) {
       self.as_mut_slice()[..p_len].copy_from_slice(prefix);
-      return;
+      return true;
     }
     let old_len = self.len();
-    let new_len = old_len
-      .checked_add(p_len)
-      .expect("SlabPage prepend length overflow");
-    assert!(
-      new_len <= self.capacity(),
-      "SlabPage prepend ({new_len}) exceeds capacity ({})",
-      self.capacity()
-    );
+    let Some(new_len) = old_len.checked_add(p_len) else {
+      return false;
+    };
+    if new_len > self.capacity() {
+      return false;
+    }
     let head = self.head;
     let uninit = IoBufMut::as_uninit(&mut self.buf);
     uninit.copy_within(head..head + old_len, head + p_len);
-    // SAFETY: `p_len + old_len <= self.capacity()` was asserted above,
+    // SAFETY: `p_len + old_len <= self.capacity()` was checked above,
     // `prefix` does not overlap `self.buf`, and existing bytes shifted right above.
     unsafe {
       ptr::copy_nonoverlapping(
@@ -294,6 +290,7 @@ impl OwnedBuf for SlabPage {
       );
       self.buf.set_len(head + new_len);
     }
+    true
   }
 }
 
