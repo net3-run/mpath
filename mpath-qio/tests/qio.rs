@@ -12,7 +12,7 @@ use std::{
 };
 
 use aok::{OK, Void, anyhow};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use ihash::{HashSet, HashSetExt, hash64};
 use mpath_core::{Chunk, MpConfig, Role, StreamClass};
 use mpath_link::{
@@ -21,7 +21,7 @@ use mpath_link::{
 };
 use mpath_punch::PunchedPath;
 use mpath_qio::{
-  LocalSlabPool, MpShardHandle, QioMpConn, QioMpListener, QioUdpLink, SLAB_CAP, SlabPage,
+  LocalSlabPool, MpShardHandle, QioLink, QioMpConn, QioMpListener, QioUdpLink, SLAB_CAP, SlabPage,
 };
 use qio::{
   Runtime, RuntimeBuilder,
@@ -875,6 +875,30 @@ fn qio_udp_link_mtu_and_caps() -> Void {
     // A zero MTU keeps the previously advertised hint.
     let link = link.with_mtu(0);
     assert_eq!(link.meta().mtu, 1200);
+    OK
+  })
+}
+
+/// `QioLink::Udp` must forward `recv_meta_bytes` so punched paths keep the
+/// zero-copy and batch receive pipeline.
+#[test]
+fn qio_link_forwards_bytes_receive() -> Void {
+  Runtime::new()?.block_on(async {
+    let recv = QioLink::Udp(QioUdpLink::bind("127.0.0.1:0".parse()?)?);
+    let send = QioLink::Udp(QioUdpLink::bind("127.0.0.1:0".parse()?)?);
+    let payload = b"qio-link-bytes-receive";
+    let peer = recv.meta().local;
+    let sent = send
+      .try_send_to(&peer, payload)
+      .expect("UDP send is non-blocking")?;
+    assert_eq!(sent, payload.len());
+
+    let (res, buf) = recv
+      .recv_meta_bytes(BytesMut::with_capacity(payload.len() + 64))
+      .await;
+    let meta = res?;
+    assert_eq!(meta.len, payload.len());
+    assert_eq!(&buf[..], payload);
     OK
   })
 }
