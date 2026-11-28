@@ -797,6 +797,49 @@ fn mock_ssh_kex_both_ciphers_ctl_and_exit_127() -> Void {
   })
 }
 
+/// `close` must return without joining a writer parked in `write_all`; the
+/// detached thread can only exit after the blocked write finally returns.
+#[test]
+fn stdio_pipe_close_does_not_join_stuck_writer() -> Void {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let writer = GateWriter {
+      seen_prelude: false,
+      gate_open: false,
+      entered_tx,
+      gate_rx,
+      closed_tx,
+    };
+    let ctl = StdioControlChannel::from_pipes(PeerEndpoint::ssh(b"close"), io::empty(), writer)?;
+    for req_id in 0..64u32 {
+      ctl
+        .send(&ControlMsg::new(0x0101, req_id, b"payload".to_vec()))
+        .await?;
+    }
+    entered_rx
+      .recv_timeout(Duration::from_secs(2))
+      .expect("writer never entered write_all");
+
+    let started = Instant::now();
+    let res = timeout(Duration::from_secs(1), ctl.close()).await;
+    let waited = started.elapsed();
+    let _ = gate_tx.send(());
+    res.expect("close must not wait for a writer stuck in write_all")?;
+    assert!(
+      waited < Duration::from_millis(500),
+      "close must be non-blocking (took {waited:?})"
+    );
+    closed_rx
+      .recv_timeout(Duration::from_secs(2))
+      .expect("writer thread must exit after the blocked write returns");
+    drop(ctl);
+    OK
+  })
+}
+
 #[test]
 fn strict_kex_rejects_pre_newkeys_ignore_and_validates_alias_hostname() -> Void {
   let rt = Runtime::new()?;

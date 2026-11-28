@@ -638,15 +638,15 @@ impl ControlChannel for StdioControlChannel {
       StdioBackend::Pipes { tx, tx_thread, .. } => {
         let sender_opt = tx.borrow_mut().take();
         if let Some(sender) = sender_opt {
-          let _ = sender.send(None).await;
+          // Best-effort wake marker. A full queue means the writer is already
+          // draining frames; once it observes the dropped sender it exits.
+          let _ = sender.try_send(None);
         }
-        let handle_opt = tx_thread.borrow_mut().take();
-        if let Some(handle) = handle_opt {
-          let _ = spawn_blocking(move || {
-            let _ = handle.join();
-          })
-          .await;
-        }
+        // Never join: the caller-supplied writer may be parked inside
+        // `Write::write_all` indefinitely (e.g. a full OS pipe). Detaching the
+        // handle keeps `close` non-blocking; the thread exits on its own once
+        // the write returns and the closed channel ends its `recv` loop.
+        drop(tx_thread.borrow_mut().take());
         Ok(())
       }
     }

@@ -515,6 +515,9 @@ pub fn parse_jump_spec(raw: &str) -> (Option<String>, String, Option<u16>) {
 
 impl SshTarget {
   /// Resolves `host` against `~/.ssh/config`, applying optional CLI overrides.
+  ///
+  /// May perform blocking disk I/O on a cold cache. Async callers should use
+  /// [`Self::resolve_async`] so the reactor core never touches the filesystem.
   #[must_use]
   pub fn resolve(
     host: &str,
