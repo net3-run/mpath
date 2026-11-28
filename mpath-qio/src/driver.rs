@@ -855,7 +855,34 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
     let mut rx_buf = RxDrainBuf::new(link.meta(), 0);
     let mut bytes_buf = BytesRxDrainBuf::new(link.meta(), 0);
     let is_reliable = link.meta().caps.contains(LinkCaps::RELIABLE_STREAM);
+    let mut bytes_ok = link.meta().caps.contains(LinkCaps::BATCH_RECV);
     loop {
+      if bytes_ok {
+        let mut should_notify = false;
+        match bytes_buf.drain_after_first(link.as_ref(), |bytes, extra_meta| {
+          let mut inbox = core.inbox.borrow_mut();
+          should_notify |= inbox.is_empty();
+          inbox.push(InPkt {
+            link_idx,
+            src: extra_meta.src,
+            gso_seg: extra_meta.gso_seg,
+            ecn: extra_meta.ecn,
+            buf: InBuf::Bytes(bytes.freeze()),
+          });
+        }) {
+          Some(n) if n > 0 => {
+            if should_notify {
+              core.local_notify.notify_one();
+            }
+            if core.stop.is_aborted() {
+              break;
+            }
+            continue;
+          }
+          Some(_) => {}
+          None => bytes_ok = false,
+        }
+      }
       let page = rx_buf.alloc_page(&core.pool);
       let Either::Right((res, mut page)) =
         select(core.stop.aborted(), link.recv_meta_from(page)).await
@@ -899,18 +926,23 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         });
         was_empty
       };
-      let drained = bytes_buf.drain_after_first(link.as_ref(), |bytes, extra_meta| {
-        let mut inbox = core.inbox.borrow_mut();
-        should_notify |= inbox.is_empty();
-        inbox.push(InPkt {
-          link_idx,
-          src: extra_meta.src,
-          gso_seg: extra_meta.gso_seg,
-          ecn: extra_meta.ecn,
-          buf: InBuf::Bytes(bytes.freeze()),
+      if bytes_ok {
+        let drained = bytes_buf.drain_after_first(link.as_ref(), |bytes, extra_meta| {
+          let mut inbox = core.inbox.borrow_mut();
+          should_notify |= inbox.is_empty();
+          inbox.push(InPkt {
+            link_idx,
+            src: extra_meta.src,
+            gso_seg: extra_meta.gso_seg,
+            ecn: extra_meta.ecn,
+            buf: InBuf::Bytes(bytes.freeze()),
+          });
         });
-      });
-      if !drained {
+        if drained.is_none() {
+          bytes_ok = false;
+        }
+      }
+      if !bytes_ok {
         rx_buf.drain_after_first(link.as_ref(), &core.pool, |extra_page, extra_meta| {
           let mut inbox = core.inbox.borrow_mut();
           should_notify |= inbox.is_empty();

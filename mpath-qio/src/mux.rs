@@ -18,7 +18,7 @@ use mpath_core::{
   StreamClass, TxSink,
   wire::{CloseReason, Header, PacketKind},
 };
-use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkId, RxMeta};
+use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, RxMeta};
 use mpath_obfs::{OBFS_HDR_LEN, ObfsKey, ObfsLink};
 use mpath_punch::{PUNCH_PKT_LEN, PunchPacket, PunchProbeKind};
 use qio::{
@@ -1401,7 +1401,24 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
       let mut stop_fut = pin!(inner_c.stop.aborted());
       let mut rx_buf = RxDrainBuf::new(link_c.meta(), OBFS_HDR_LEN);
       let mut bytes_buf = BytesRxDrainBuf::new(link_c.meta(), OBFS_HDR_LEN);
+      let mut bytes_ok = link_c.meta().caps.contains(LinkCaps::BATCH_RECV);
       loop {
+        if bytes_ok {
+          let now = Instant::now();
+          match bytes_buf.drain_after_first(link_c.as_ref(), |bytes, extra_meta| {
+            inner_c.handle_inbound_udp_bytes(udp_idx, extra_meta, bytes, now);
+          }) {
+            Some(n) if n > 0 => {
+              inner_c.wake();
+              if inner_c.stop.is_aborted() {
+                break;
+              }
+              continue;
+            }
+            Some(_) => {}
+            None => bytes_ok = false,
+          }
+        }
         let page = rx_buf.alloc_page(&inner_c.pool);
         let rx_fut = link_c.recv_meta_from(page);
         let Either::Right((res, mut page)) = select(stop_fut.as_mut(), rx_fut).await else {
@@ -1412,10 +1429,15 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
             let now = Instant::now();
             page.truncate(meta.len);
             inner_c.handle_inbound_udp(udp_idx, meta, page, now);
-            let drained = bytes_buf.drain_after_first(link_c.as_ref(), |bytes, extra_meta| {
-              inner_c.handle_inbound_udp_bytes(udp_idx, extra_meta, bytes, now);
-            });
-            if !drained {
+            if bytes_ok {
+              let drained = bytes_buf.drain_after_first(link_c.as_ref(), |bytes, extra_meta| {
+                inner_c.handle_inbound_udp_bytes(udp_idx, extra_meta, bytes, now);
+              });
+              if drained.is_none() {
+                bytes_ok = false;
+              }
+            }
+            if !bytes_ok {
               rx_buf.drain_after_first(link_c.as_ref(), &inner_c.pool, |extra_page, extra_meta| {
                 inner_c.handle_inbound_udp(udp_idx, extra_meta, extra_page, now);
               });

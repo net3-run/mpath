@@ -79,15 +79,15 @@ impl BytesRxDrainBuf {
     }
   }
 
-  /// Drains queued datagrams into mutable slices. Returns false when
-  /// batch receive is unsupported, letting the caller fall back to pages.
+  /// Drains queued datagrams into mutable slices. Returns `None` when batch
+  /// receive is unsupported, letting the caller fall back to pages.
   pub(crate) fn drain_after_first<L: AsyncLink<SlabPage>>(
     &mut self,
     link: &L,
     mut on_pkt: impl FnMut(BytesMut, RxMeta),
-  ) -> bool {
+  ) -> Option<usize> {
     if !self.use_mmsg {
-      return false;
+      return None;
     }
     let mut drained = 0usize;
     while drained < RX_DRAIN_MAX {
@@ -128,12 +128,12 @@ impl BytesRxDrainBuf {
         }
         None => {
           self.use_mmsg = false;
-          return false;
+          return None;
         }
         Some(Err(_)) => break,
       }
     }
-    true
+    Some(drained)
   }
 }
 /// Max non-blocking UDP datagrams drained per RX completion wakeup.
