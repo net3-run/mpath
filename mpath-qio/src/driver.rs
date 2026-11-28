@@ -27,8 +27,8 @@ use qio::{
 
 use super::{
   pump::{
-    RX_ARENA_CAP, RxDrainBuf, TxProgress, close_due, flush_queue_async, flush_queue_sync,
-    is_fatal_rx_err, tx_drained,
+    BytesRxDrainBuf, RX_ARENA_CAP, RxDrainBuf, TxProgress, close_due, flush_queue_async,
+    flush_queue_sync, is_fatal_rx_err, tx_drained,
   },
   shard::{CloseTx, CmdRx, DgramTx, ShardCmd, SigRx},
   slab::{LocalSlabPool, SlabPage},
@@ -104,13 +104,20 @@ impl<L: AsyncLink<SlabPage>> TxSink for SlabTxSink<'_, L> {
   }
 }
 
+/// Inbound storage: a pooled page for the first async completion, or a frozen
+/// `Bytes` slice from the zero-copy batch drain.
+pub(crate) enum InBuf {
+  Page(SlabPage),
+  Bytes(Bytes),
+}
+
 /// One inbound datagram (or GRO-coalesced run) waiting for the driver.
 pub(crate) struct InPkt {
   link_idx: usize,
   src: LinkAddr,
   gso_seg: u16,
   ecn: u8,
-  page: SlabPage,
+  buf: InBuf,
 }
 
 /// Driver-published snapshot for callers outside the reactor thread.
@@ -454,23 +461,58 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
     }
   }
 
+  /// Delivers a frozen batch-drain packet without copying its Data payload.
+  fn deliver_owned(&self, path_id: usize, raw: Bytes, ecn: u8, now: Instant) {
+    let accepted = self
+      .session
+      .borrow_mut()
+      .on_datagram_bytes(path_id, raw, now);
+    if let Ok(n) = accepted
+      && n > 0
+      && (ecn & 0x03) == 0x03
+    {
+      self.session.borrow_mut().on_ecn_ce(path_id, now);
+    }
+  }
+
   /// Feeds inbound datagrams (including kernel `UDP_GRO` coalesced batches)
   /// into the session and returns slab pages to the pool.
   fn drain_inbox(&self, now: Instant) {
     let mut inbox = mem::take(&mut *self.inbox.borrow_mut());
     for pkt in inbox.drain(..) {
-      let slice = pkt.page.as_slice();
-      let seg_len = usize::from(pkt.gso_seg);
-      if seg_len > 0 && slice.len() > seg_len {
-        for seg in slice.chunks(seg_len) {
-          if let Some(path_id) = self.route(pkt.link_idx, pkt.src, seg, now) {
-            self.deliver_datagram(path_id, seg, pkt.ecn, now);
+      match pkt.buf {
+        InBuf::Page(page) => {
+          let slice = page.as_slice();
+          let seg_len = usize::from(pkt.gso_seg);
+          if seg_len > 0 && slice.len() > seg_len {
+            for seg in slice.chunks(seg_len) {
+              if let Some(path_id) = self.route(pkt.link_idx, pkt.src, seg, now) {
+                self.deliver_datagram(path_id, seg, pkt.ecn, now);
+              }
+            }
+          } else if let Some(path_id) = self.route(pkt.link_idx, pkt.src, slice, now) {
+            self.deliver_datagram(path_id, slice, pkt.ecn, now);
+          }
+          self.pool.put(page);
+        }
+        InBuf::Bytes(mut bytes) => {
+          let seg_len = usize::from(pkt.gso_seg);
+          while !bytes.is_empty() {
+            let take = if seg_len > 0 {
+              seg_len.min(bytes.len())
+            } else {
+              bytes.len()
+            };
+            let seg = bytes.split_to(take);
+            if let Some(path_id) = self.route(pkt.link_idx, pkt.src, &seg, now) {
+              self.deliver_owned(path_id, seg, pkt.ecn, now);
+            }
+            if seg_len == 0 {
+              break;
+            }
           }
         }
-      } else if let Some(path_id) = self.route(pkt.link_idx, pkt.src, slice, now) {
-        self.deliver_datagram(path_id, slice, pkt.ecn, now);
       }
-      self.pool.put(pkt.page);
     }
     let mut cur = self.inbox.borrow_mut();
     if cur.is_empty() {
@@ -811,6 +853,7 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
       return;
     };
     let mut rx_buf = RxDrainBuf::new(link.meta(), 0);
+    let mut bytes_buf = BytesRxDrainBuf::new(link.meta(), 0);
     let is_reliable = link.meta().caps.contains(LinkCaps::RELIABLE_STREAM);
     loop {
       let page = rx_buf.alloc_page(&core.pool);
@@ -852,11 +895,11 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
           src,
           gso_seg,
           ecn,
-          page,
+          buf: InBuf::Page(page),
         });
         was_empty
       };
-      rx_buf.drain_after_first(link.as_ref(), &core.pool, |extra_page, extra_meta| {
+      let drained = bytes_buf.drain_after_first(link.as_ref(), |bytes, extra_meta| {
         let mut inbox = core.inbox.borrow_mut();
         should_notify |= inbox.is_empty();
         inbox.push(InPkt {
@@ -864,9 +907,22 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
           src: extra_meta.src,
           gso_seg: extra_meta.gso_seg,
           ecn: extra_meta.ecn,
-          page: extra_page,
+          buf: InBuf::Bytes(bytes.freeze()),
         });
       });
+      if !drained {
+        rx_buf.drain_after_first(link.as_ref(), &core.pool, |extra_page, extra_meta| {
+          let mut inbox = core.inbox.borrow_mut();
+          should_notify |= inbox.is_empty();
+          inbox.push(InPkt {
+            link_idx,
+            src: extra_meta.src,
+            gso_seg: extra_meta.gso_seg,
+            ecn: extra_meta.ecn,
+            buf: InBuf::Page(extra_page),
+          });
+        });
+      }
       if should_notify {
         core.local_notify.notify_one();
       }

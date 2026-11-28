@@ -1,5 +1,6 @@
 use std::{array, collections::VecDeque, io::ErrorKind, time::Instant};
 
+use bytes::BytesMut;
 #[cfg(unix)]
 use libc::{EBADF, EMSGSIZE};
 use mpath_core::MpSession;
@@ -13,6 +14,128 @@ pub(crate) const SLAB_PREALLOC: usize = 64;
 pub(crate) const GRO_RX_CAP: usize = 65_536;
 /// Contiguous arena chunk capacity for zero-copy inbound data slicing.
 pub(crate) const RX_ARENA_CAP: usize = 32 * 1024;
+/// Reusable `BytesMut` receive pages for zero-copy datagram draining.
+pub(crate) struct BytesRxDrainBuf {
+  use_gro: bool,
+  page_cap: usize,
+  rx_mtu_cap: usize,
+  mmsg_batch: usize,
+  use_mmsg: bool,
+  page_li: Vec<BytesMut>,
+  meta_arr: [RxMeta; RX_MMSG_BATCH],
+}
+
+impl BytesRxDrainBuf {
+  pub(crate) fn new(meta: &LinkMeta, extra_hdr: usize) -> Self {
+    let use_gro = meta.caps.contains(LinkCaps::GRO);
+    let mmsg_batch = if use_gro {
+      GRO_MMSG_BATCH
+    } else {
+      RX_MMSG_BATCH
+    };
+    let rx_mtu_cap = usize::from(meta.mtu)
+      .saturating_add(extra_hdr)
+      .saturating_add(64);
+    let page_cap = if use_gro {
+      GRO_RX_CAP
+    } else {
+      RX_ARENA_CAP.max(rx_mtu_cap)
+    };
+    Self {
+      use_gro,
+      page_cap,
+      rx_mtu_cap,
+      mmsg_batch,
+      use_mmsg: true,
+      page_li: Vec::with_capacity(mmsg_batch),
+      meta_arr: [RxMeta {
+        len: 0,
+        src: LinkAddr::unspec(LinkKind::UdpV4),
+        gso_seg: 0,
+        ecn: 0,
+      }; RX_MMSG_BATCH],
+    }
+  }
+
+  fn new_page(cap: usize) -> BytesMut {
+    let mut page = BytesMut::with_capacity(cap);
+    page.resize(cap, 0);
+    page
+  }
+
+  fn ensure_pages(&mut self, need: usize) {
+    let required = if self.use_gro {
+      self.page_cap
+    } else {
+      self.rx_mtu_cap
+    };
+    while self.page_li.len() < need {
+      self.page_li.push(Self::new_page(self.page_cap));
+    }
+    for page in &mut self.page_li[..need] {
+      if page.len() < required {
+        *page = Self::new_page(self.page_cap);
+      }
+    }
+  }
+
+  /// Drains queued datagrams into mutable slices. Returns false when
+  /// batch receive is unsupported, letting the caller fall back to pages.
+  pub(crate) fn drain_after_first<L: AsyncLink<SlabPage>>(
+    &mut self,
+    link: &L,
+    mut on_pkt: impl FnMut(BytesMut, RxMeta),
+  ) -> bool {
+    if !self.use_mmsg {
+      return false;
+    }
+    let mut drained = 0usize;
+    while drained < RX_DRAIN_MAX {
+      // Grow the batch with observed traffic instead of pre-allocating up to
+      // `mmsg_batch * page_cap` (2 MiB) on an idle socket.
+      let target = self.page_li.len().clamp(4, self.mmsg_batch);
+      let need = (RX_DRAIN_MAX - drained).min(target);
+      self.ensure_pages(need);
+      let mmsg_res = {
+        let mut it = self.page_li.iter_mut();
+        let mut slice_arr: [&mut [u8]; RX_MMSG_BATCH] =
+          array::from_fn(|_| it.next().map_or(&mut [][..], BytesMut::as_mut));
+        link.try_recv_mmsg(&mut slice_arr[..need], &mut self.meta_arr[..need])
+      };
+      match mmsg_res {
+        Some(Ok(n)) => {
+          let take = n.min(need);
+          drained += take;
+          for idx in 0..take {
+            let meta = self.meta_arr[idx];
+            let len = meta.len.min(self.page_li[idx].len());
+            let packet = self.page_li[idx].split_to(len);
+            on_pkt(packet, meta);
+          }
+          if take < need {
+            break;
+          }
+          if self.page_li.len() < self.mmsg_batch {
+            let grow = self
+              .page_li
+              .len()
+              .saturating_mul(2)
+              .clamp(4, self.mmsg_batch);
+            while self.page_li.len() < grow {
+              self.page_li.push(Self::new_page(self.page_cap));
+            }
+          }
+        }
+        None => {
+          self.use_mmsg = false;
+          return false;
+        }
+        Some(Err(_)) => break,
+      }
+    }
+    true
+  }
+}
 /// Max non-blocking UDP datagrams drained per RX completion wakeup.
 pub(crate) const RX_DRAIN_MAX: usize = 64;
 /// Batch size for non-blocking `recvmmsg` / `sendmmsg` calls (matches `qio_udp::BATCH_CAP`).
