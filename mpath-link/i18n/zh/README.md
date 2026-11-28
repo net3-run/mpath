@@ -45,7 +45,7 @@ fn main() -> aok::Result<()> {
 
 基于所有权归还的异步零拷贝链路特征，不依赖特定异步运行时：
 
-- `OwnedBuf`：所有权归还式缓冲特征（如 `SlabPage` 或 `Vec<u8>`），提供连续可读切片与可变可写区间。
+- `OwnedBuf`：所有权归还式缓冲特征（如 `SlabPage` 或 `Vec<u8>`），提供连续可读切片与可变可写区间；`try_copy_from` 在目标容量不足时返回 `false`，避免静默截断。
 - `meta`：返回链路标识、地址族类、MTU、GSO 最大分段数与本地地址 `LinkMeta`。
 - `send_to(dst, buf)`：发送数据报至目标 `LinkAddr`，完成后原路归还缓冲 `B` 的所有权与实发字节数。
 - `recv_from(buf)`：接收数据报写入缓冲 `B`，返回 `((实收字节数, 对端地址), B)`。

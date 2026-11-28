@@ -39,6 +39,7 @@ fn main() -> aok::Result<()> {
 - `ObfsKey::peek_session_id(pkt)`：不解密负载即从 20 字节包头恢复 `session_id()`。
 - `seal_in_place` / `seal_into`：生成方向区分 nonce、异或密钥流与 32 位标签，输出可直接发送的混淆报文。
 - `open_in_place` / `open_shift`：校验会话 ID 与 32 位标签并原地脱混淆。
+- `open_in_place_table`：在上述校验上增加方向位与多发送者重放表，适合服务端为同一会话的漫游路径复用一张表。
 
 ### `ObfsLink` 链路包装器
 
@@ -47,4 +48,5 @@ fn main() -> aok::Result<()> {
 - 收发过程在调用方归还的 `OwnedBuf` 内完成原地加密级特征消除与校验，不额外分配堆缓冲。
 - `recv_meta_bytes` 直接在 `BytesMut` 上原地解包，GRO 分段共享同一块接收内存。
 - 所有构造器默认启用方向校验与 2048 位滑动重放窗口；仅在上层已做同等校验时才用 `without_replay_guard` 关闭。
+- `ihash` 与 AEAD 构造器都为每条链路分配独立发送者 ID，同一会话的兄弟路径不会复用 nonce。
 - 透传底层链路的 `send_many` 与 Linux GSO 批量发送能力。
