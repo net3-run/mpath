@@ -16,7 +16,10 @@ use std::{
 use bytes::Bytes;
 use fastrand::Rng;
 use ihash::{HashMap, HashMapExt};
-use mpath_core::{MpSession, Role};
+use mpath_core::{
+  MpSession, Role,
+  wire::{Header, PacketKind},
+};
 use mpath_ctl::{ControlChannel, ControlMsg, PeerEndpoint, Result as CtlResult};
 use mpath_link::{
   AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta, OwnedBuf,
@@ -111,6 +114,15 @@ impl PartialOrd for InflightPkt {
   }
 }
 
+/// One transmitted datagram's decoded header identity, recorded while tracing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SimPacketTrace {
+  pub node_id: usize,
+  pub kind: PacketKind,
+  pub pkt_seq: u32,
+  pub len: usize,
+}
+
 struct SimSocket {
   node_id: usize,
   local_port: u16,
@@ -152,6 +164,7 @@ pub struct SimWorldInner {
   inflight: BinaryHeap<Reverse<InflightPkt>>,
   pending_tcp_syn: Vec<PendingTcpSyn>,
   pcap: Option<PcapWriter<Vec<u8>>>,
+  trace: Option<Vec<SimPacketTrace>>,
   seq_id: u64,
   next_link_id: u32,
 }
@@ -176,6 +189,7 @@ impl SimWorld {
         inflight: BinaryHeap::new(),
         pending_tcp_syn: Vec::new(),
         pcap: None,
+        trace: None,
         seq_id: 0,
         next_link_id: 1,
       })),
@@ -199,6 +213,17 @@ impl SimWorld {
       .pcap
       .take()
       .map(PcapWriter::into_inner)
+  }
+
+  /// Enables per-datagram header tracing for FEC/overhead assertions.
+  pub fn enable_trace(&self) {
+    self.inner.borrow_mut().trace = Some(Vec::new());
+  }
+
+  /// Consumes the recorded datagram traces if tracing was enabled.
+  #[must_use]
+  pub fn take_trace(&self) -> Vec<SimPacketTrace> {
+    self.inner.borrow_mut().trace.take().unwrap_or_default()
   }
 
   /// Registers a simulated node behind `nat` with `pub_ip` and shared link `profile`.
@@ -506,6 +531,20 @@ impl SimWorld {
     let ext_src = inner.node_li[src_node]
       .nat
       .on_outbound(src_port, is_tcp, dst_sa, &mut inner.rng);
+
+    // Trace every datagram the sender actually offers to the wire, including
+    // ones the shaper later drops: FEC overhead is a sender-side property.
+    if let Some(trace) = inner.trace.as_mut() {
+      let mut r = mpath_codec::Reader::new(&payload);
+      if let Ok(hdr) = Header::decode(&mut r) {
+        trace.push(SimPacketTrace {
+          node_id: src_node,
+          kind: hdr.kind,
+          pkt_seq: hdr.pkt_seq,
+          len: payload.len(),
+        });
+      }
+    }
 
     let delivery = if inner.sock_li[sock_id].shaper.is_some() {
       inner.sock_li[sock_id]
@@ -1159,6 +1198,16 @@ fn route_or_add_path(
   None
 }
 
+/// One client/server [`MpSession`] pair plus the links carrying its paths.
+/// Several flows can share one [`SimWorld`] node (and thus one bottleneck
+/// shaper) to model a dumbbell cross-traffic scenario.
+pub struct SimFlow<'a> {
+  pub cli: &'a mut MpSession,
+  pub srv: &'a mut MpSession,
+  pub cli_link_li: &'a [SimLink],
+  pub srv_link_li: &'a [SimLink],
+}
+
 /// Pumps two sans-I/O [`MpSession`] endpoints over paired [`SimLink`] arrays in virtual time.
 pub fn drive_sessions(
   world: &SimWorld,
@@ -1169,6 +1218,41 @@ pub fn drive_sessions(
   step: Duration,
 ) {
   let now = world.now();
+  let wake = pump_pair(world, cli, srv, cli_link_li, srv_link_li, now, step);
+  advance(world, Some(wake), step);
+}
+
+/// Pumps several session pairs that may share one bottleneck node, advancing
+/// virtual time once per round so the queue is shared in arrival order.
+pub fn drive_flow_li(world: &SimWorld, flow_li: &mut [SimFlow<'_>], step: Duration) {
+  let now = world.now();
+  let mut wake: Option<Instant> = None;
+  for flow in flow_li.iter_mut() {
+    let pair_wake = pump_pair(
+      world,
+      flow.cli,
+      flow.srv,
+      flow.cli_link_li,
+      flow.srv_link_li,
+      now,
+      step,
+    );
+    wake = Some(wake.map_or(pair_wake, |cur| cur.min(pair_wake)));
+  }
+  advance(world, wake, step);
+}
+
+/// Drains inbound datagrams and emits one transmit round for a session pair,
+/// returning the earliest timer either endpoint wants to wake on.
+fn pump_pair(
+  world: &SimWorld,
+  cli: &mut MpSession,
+  srv: &mut MpSession,
+  cli_link_li: &[SimLink],
+  srv_link_li: &[SimLink],
+  now: Instant,
+  step: Duration,
+) -> Instant {
   for (link_idx, link) in cli_link_li.iter().enumerate() {
     while let Some((src, data, ecn)) = world.try_recv_meta(link) {
       if let Some(path_id) = route_or_add_path(cli, link_idx, link.meta.caps, src, now) {
@@ -1219,12 +1303,21 @@ pub fn drive_sessions(
   let next_wake = [cli.next_timer(now), srv.next_timer(now)]
     .into_iter()
     .flatten()
-    .min()
-    .map(|t| {
+    .min();
+  now
+    + next_wake.map_or(step, |t| {
       t.saturating_duration_since(now)
         .max(Duration::from_micros(100))
-    });
-  let step_dur = next_wake.map_or(step, |d| d.min(step));
+        .min(step)
+    })
+}
+
+fn advance(world: &SimWorld, wake: Option<Instant>, step: Duration) {
+  let step_dur = wake.map_or(step, |t| {
+    t.saturating_duration_since(world.now())
+      .max(Duration::from_micros(100))
+      .min(step)
+  });
   let step_us = u64::try_from(step_dur.as_micros()).unwrap_or(1000).max(100);
   if !world.step(step_us) {
     world.inner.borrow_mut().clock.advance_by(step_dur);
