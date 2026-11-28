@@ -1,12 +1,11 @@
 use std::{
   cell::RefCell,
   future::{Future, poll_fn},
-  pin::Pin,
   task::Poll,
   time::{Duration, Instant},
 };
 
-use mpath_link::{AsyncLink, LinkAddr, LinkKind, OwnedBuf, Result as LinkResult};
+use mpath_link::{AsyncLink, LinkAddr, LinkKind, OwnedBuf};
 
 use crate::{
   coord::{PunchContext, PunchedPath},
@@ -98,9 +97,6 @@ where
   Ok(out)
 }
 
-type RxOut<B> = (LinkResult<(usize, LinkAddr)>, B);
-type RxSlot<'a, B> = Option<Pin<Box<dyn Future<Output = RxOut<B>> + 'a>>>;
-
 async fn drive_rx<H, S>(
   ctx: &PunchContext<'_, H, S>,
   link_li: &[H::Link],
@@ -113,26 +109,31 @@ where
   H: PunchHost,
   S: PunchSignal,
 {
-  let mut fut_li: Vec<RxSlot<'_, H::Buf>> = Vec::with_capacity(link_li.len());
+  // One concrete receive future per socket, boxed exactly once. Each slot is
+  // re-armed in place via `Pin::set`, so steady-state packet handling performs
+  // no heap allocation and no dynamic dispatch.
+  let mut fut_li = Vec::with_capacity(link_li.len());
+  let mut armed_li = Vec::with_capacity(link_li.len());
   for link in link_li {
     let buf = ctx.host.alloc_buf();
-    fut_li.push(Some(Box::pin(link.recv_from(buf))));
+    fut_li.push(Box::pin(link.recv_from(buf)));
+    armed_li.push(true);
   }
   let mut pong_buf = ctx.host.alloc_buf();
   let local_nonce = ctx.local.nonce;
 
   while matched_li.borrow().len() < target_cnt {
     let completed = poll_fn(|cx| {
-      for (idx, slot) in fut_li.iter_mut().enumerate() {
-        let Some(fut) = slot.as_mut() else {
+      for (idx, fut) in fut_li.iter_mut().enumerate() {
+        if !armed_li[idx] {
           continue;
-        };
+        }
         if let Poll::Ready(res) = fut.as_mut().poll(cx) {
-          *slot = None;
+          armed_li[idx] = false;
           return Poll::Ready(Some((idx, res)));
         }
       }
-      if fut_li.iter().all(Option::is_none) {
+      if armed_li.iter().all(|armed| !*armed) {
         return Poll::Ready(None);
       }
       Poll::Pending
@@ -168,7 +169,8 @@ where
 
     // Re-arm the same socket without closing or reallocating.
     if !done_mask.borrow()[idx] {
-      fut_li[idx] = Some(Box::pin(link_li[idx].recv_from(buf)));
+      fut_li[idx].as_mut().set(link_li[idx].recv_from(buf));
+      armed_li[idx] = true;
     } else {
       ctx.host.recycle_buf(buf);
     }

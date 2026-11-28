@@ -1,12 +1,14 @@
 use std::{
   collections::VecDeque,
   env, fs,
-  io::{Read, Write},
+  io::{self, Read, Write},
   net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream},
   path::PathBuf,
   process,
   rc::Rc,
   str,
+  sync::mpsc::{self, Receiver, Sender},
+  thread,
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -1258,6 +1260,110 @@ Host kv-edge
 }
 
 #[test]
+fn config_parser_table() -> Void {
+  type KvCase = (
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+    Option<u16>,
+    &'static [&'static str],
+  );
+  // (line, hostname, user, port, identity files)
+  let case_li: &[KvCase] = &[
+    ("HostName=10.0.0.1", Some("10.0.0.1"), None, None, &[]),
+    ("HostName = \"10.0.0.2\"", Some("10.0.0.2"), None, None, &[]),
+    ("HostName \"a=b\"", Some("a=b"), None, None, &[]),
+    (
+      "HostName 10.0.0.3#frag",
+      Some("10.0.0.3#frag"),
+      None,
+      None,
+      &[],
+    ),
+    ("User=a=b", None, Some("a=b"), None, &[]),
+    ("User \"a b\"", None, Some("a b"), None, &[]),
+    ("User \"a#b\" # tail", None, Some("a#b"), None, &[]),
+    ("User=a#b", None, Some("a#b"), None, &[]),
+    ("User \"x\" # c", None, Some("x"), None, &[]),
+    ("Port = 2200", None, None, Some(2200), &[]),
+    ("Port 2222 # comment", None, None, Some(2222), &[]),
+    ("IdentityFile=/tmp/a=b", None, None, None, &["/tmp/a=b"]),
+    (
+      "IdentityFile \"/tmp/a b#c=d\"",
+      None,
+      None,
+      None,
+      &["/tmp/a b#c=d"],
+    ),
+    ("IdentityFile /tmp/key#1", None, None, None, &["/tmp/key#1"]),
+    (
+      "IdentityFile \"/tmp/a\\\"b#c\"",
+      None,
+      None,
+      None,
+      &["/tmp/a\\\"b#c"],
+    ),
+  ];
+
+  for (line, hostname, user, port, identity_li) in case_li {
+    let txt = format!("Host edge\n  {line}\n");
+    let rule_li = mpath_ssh::parse_ssh_config_in_dir(&txt, None);
+    let rule = rule_li.first().expect("edge rule");
+    assert_eq!(rule.hostname.as_deref(), *hostname, "hostname of {line}");
+    assert_eq!(rule.user.as_deref(), *user, "user of {line}");
+    assert_eq!(rule.port, *port, "port of {line}");
+    let got_li = rule
+      .identity_li
+      .iter()
+      .map(|p| p.to_string_lossy().into_owned())
+      .collect::<Vec<_>>();
+    assert_eq!(got_li, *identity_li, "identity files of {line}");
+  }
+
+  // A full-line comment never contributes a directive.
+  let rule_li = mpath_ssh::parse_ssh_config_in_dir("# HostName bad\nHost ok\n  User u\n", None);
+  assert_eq!(rule_li.first().and_then(|r| r.hostname.as_deref()), None);
+  assert_eq!(rule_li.first().and_then(|r| r.user.as_deref()), Some("u"));
+  OK
+}
+
+#[test]
+fn auth_debug_redacts_secret_material() {
+  let auth = SshAuthConfig {
+    password: Some("pw-super-secret".into()),
+    passphrase: Some("pp-super-secret".into()),
+    inline_key_li: vec!["-----BEGIN OPENSSH PRIVATE KEY-----\nkey-body\n".into()],
+    handshake_timeout: Some(Duration::from_secs(7)),
+    rekey_byte_limit: Some(4096),
+  };
+  let shown = format!("{auth:?}");
+  for secret in ["pw-super-secret", "pp-super-secret", "key-body"] {
+    assert!(!shown.contains(secret), "leaked {secret} in {shown}");
+  }
+  assert!(shown.contains("SshAuthConfig"));
+  assert!(shown.contains("<redacted>"));
+  assert!(shown.contains("Some(4096)"));
+}
+
+#[test]
+fn proxy_jump_chain_rejects_explosive_lists() -> Void {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let mut target = SshTarget::resolve_with_rules("leaf", None, None, None, None, &[]);
+    target.proxy_jump_li = (0..20).map(|i| format!("hop{i}")).collect();
+    let err = SshClient::connect(&target, &SshAuthConfig::default())
+      .await
+      .err()
+      .expect("expected ProxyJump guard");
+    match err {
+      Error::Config(msg) => assert!(msg.contains("ProxyJump"), "unexpected message: {msg}"),
+      other => panic!("unexpected error: {other}"),
+    }
+  });
+  OK
+}
+
+#[test]
 fn proxy_jump_direct_tcpip_zero_loopback() -> Void {
   let rt = Runtime::new()?;
   rt.block_on(async {
@@ -1658,6 +1764,100 @@ fn handshake_timeout_returns_timeout_error() -> Void {
     );
     assert!(started.elapsed() < Duration::from_secs(1));
     let _ = srv_task.await;
+    OK
+  })
+}
+
+/// Bounded writer that parks inside its first `write` until released, and flips
+/// `closed` when the writer thread drops it.
+struct GateWriter {
+  seen_prelude: bool,
+  gate_open: bool,
+  entered_tx: Sender<()>,
+  gate_rx: Receiver<()>,
+  closed_tx: Sender<()>,
+}
+
+impl Write for GateWriter {
+  fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    // Write 0 is the `MPCTL1\n` prelude emitted by the constructor; frame
+    // writes start at 1 and park here until the test releases the gate.
+    if self.seen_prelude {
+      if !self.gate_open {
+        let _ = self.entered_tx.send(());
+        // A closed gate channel also opens the gate so a panicking test
+        // cannot wedge this thread forever.
+        self.gate_open = true;
+        let _ = self.gate_rx.recv();
+      }
+    } else {
+      self.seen_prelude = true;
+    }
+    Ok(buf.len())
+  }
+
+  fn flush(&mut self) -> io::Result<()> {
+    Ok(())
+  }
+}
+
+impl Drop for GateWriter {
+  fn drop(&mut self) {
+    let _ = self.closed_tx.send(());
+  }
+}
+
+/// `drop` must never join the writer thread: with a full queue and a writer
+/// parked inside `write_all`, the old `try_send(None)` + `join` path hung.
+#[test]
+fn stdio_pipe_drop_cancels_stuck_writer() -> Void {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let writer = GateWriter {
+      seen_prelude: false,
+      gate_open: false,
+      entered_tx,
+      gate_rx,
+      closed_tx,
+    };
+    let ctl = StdioControlChannel::from_pipes(PeerEndpoint::ssh(b"drop"), io::empty(), writer)?;
+
+    // Fill the bounded queue; the writer thread pulls the first frame and parks.
+    for req_id in 0..64u32 {
+      ctl
+        .send(&ControlMsg::new(0x0101, req_id, b"payload".to_vec()))
+        .await?;
+    }
+    entered_rx
+      .recv_timeout(Duration::from_secs(2))
+      .expect("writer never entered write_all");
+
+    // Watchdog: if `drop` regresses to joining the parked writer, release the
+    // gate on timeout so `drop` returns and the assertion below fails instead
+    // of hanging the test process.
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let gate_tx_watchdog = gate_tx.clone();
+    let watchdog = thread::spawn(move || {
+      if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+        let _ = gate_tx_watchdog.send(());
+      }
+    });
+    let started = Instant::now();
+    drop(ctl);
+    let elapsed = started.elapsed();
+    let _ = done_tx.send(());
+    let _ = gate_tx.send(());
+    watchdog.join().unwrap();
+    assert!(
+      elapsed < Duration::from_millis(500),
+      "drop must not join a writer stuck in write_all (took {elapsed:?})"
+    );
+    closed_rx
+      .recv_timeout(Duration::from_secs(2))
+      .expect("writer thread must exit after the blocked write returns");
     OK
   })
 }

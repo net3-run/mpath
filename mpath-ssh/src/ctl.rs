@@ -470,12 +470,14 @@ impl Drop for StdioControlChannel {
       #[cfg(unix)]
       StdioBackend::AsyncUnix { close, .. } => close.abort(),
       StdioBackend::Pipes { tx, tx_thread, .. } => {
-        if let Some(sender) = tx.borrow_mut().take() {
-          let _ = sender.try_send(None);
-        }
-        if let Some(handle) = tx_thread.borrow_mut().take() {
-          let _ = handle.join();
-        }
+        // Drop the sender so the blocking `recv()` wakes with `Closed`
+        // instead of parking forever.
+        drop(tx.borrow_mut().take());
+        // Never join: the caller-supplied writer may be stuck inside
+        // `Write::write_all`. Once it returns, the next `recv()` sees the
+        // closed channel and the thread exits on its own; dropping the handle
+        // only detaches it, so `drop` stays non-blocking.
+        drop(tx_thread.borrow_mut().take());
       }
     }
   }

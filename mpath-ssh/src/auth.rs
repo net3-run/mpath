@@ -1,4 +1,4 @@
-use std::{fs, path::Path, time::Duration};
+use std::{fmt, fs, path::Path, time::Duration};
 
 use qio::spawn_blocking;
 use signature::Signer;
@@ -28,13 +28,29 @@ const SSH_MSG_USERAUTH_BANNER: u8 = 53;
 const SSH_MSG_USERAUTH_PK_OK: u8 = 60;
 
 /// Authentication credentials supplementing `~/.ssh/config` and `ssh-agent`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct SshAuthConfig {
   pub password: Option<String>,
   pub passphrase: Option<String>,
   pub inline_key_li: Vec<String>,
   pub handshake_timeout: Option<Duration>,
   pub rekey_byte_limit: Option<u64>,
+}
+
+impl fmt::Debug for SshAuthConfig {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let secret = |value: &Option<String>| value.as_ref().map(|_| "<redacted>");
+    f.debug_struct("SshAuthConfig")
+      .field("password", &secret(&self.password))
+      .field("passphrase", &secret(&self.passphrase))
+      .field(
+        "inline_key_li",
+        &format_args!("{} <redacted>", self.inline_key_li.len()),
+      )
+      .field("handshake_timeout", &self.handshake_timeout)
+      .field("rekey_byte_limit", &self.rekey_byte_limit)
+      .finish()
+  }
 }
 
 impl SshAuthConfig {

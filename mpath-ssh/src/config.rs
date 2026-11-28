@@ -487,7 +487,11 @@ pub(crate) async fn load_ssh_config_cached_async() -> Rc<Vec<SshConfigRule>> {
     Ok(None) => cached_pair
       .map(|(_, r)| r)
       .unwrap_or_else(|| Rc::new(Vec::new())),
-    Err(_) => Rc::new(Vec::new()),
+    // The blocking pool can fail transiently; stale rules are better than silently dropping a
+    // host's configuration.
+    Err(_) => cached_pair
+      .map(|(_, r)| r)
+      .unwrap_or_else(|| Rc::new(Vec::new())),
   }
 }
 
@@ -520,6 +524,27 @@ impl SshTarget {
     policy_override: Option<HostKeyPolicy>,
   ) -> Self {
     let rule_li = load_ssh_config_cached();
+    Self::resolve_with_rules(
+      host,
+      user_override,
+      port_override,
+      identity_override,
+      policy_override,
+      &rule_li,
+    )
+  }
+
+  /// Resolves `host` like [`Self::resolve`], but loads and revalidates `~/.ssh/config` on the
+  /// blocking pool so a reactor core never performs disk I/O.
+  #[must_use]
+  pub async fn resolve_async(
+    host: &str,
+    user_override: Option<&str>,
+    port_override: Option<u16>,
+    identity_override: Option<&Path>,
+    policy_override: Option<HostKeyPolicy>,
+  ) -> Self {
+    let rule_li = load_ssh_config_cached_async().await;
     Self::resolve_with_rules(
       host,
       user_override,
@@ -591,12 +616,7 @@ impl SshTarget {
     if identity_li.is_empty()
       && let Some(home) = home_dir()
     {
-      for default_name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-        let p = home.join(".ssh").join(default_name);
-        if p.exists() {
-          identity_li.push(p);
-        }
-      }
+      identity_li.extend_from_slice(&default_identity_li(&home));
     }
 
     let known_hosts_path = home_dir().map(|h| h.join(".ssh").join("known_hosts"));
@@ -643,36 +663,116 @@ fn expand_tilde(raw: &str) -> PathBuf {
   PathBuf::from(raw)
 }
 
+/// Cuts a comment off a configuration line.
+///
+/// `#` only opens a comment when it starts the line or follows whitespace and is not inside a
+/// double-quoted value, so paths such as `/tmp/key#1` survive while quoted `"a#b"` and
+/// backslash-escaped `\"` stay intact.
 fn strip_comment(line: &str) -> &str {
+  let bytes = line.as_bytes();
   let mut in_quote = false;
-  for (idx, b) in line.bytes().enumerate() {
+  let mut escaped = false;
+  for (idx, &b) in bytes.iter().enumerate() {
+    if escaped {
+      escaped = false;
+      continue;
+    }
     match b {
+      b'\\' => escaped = true,
       b'"' => in_quote = !in_quote,
-      b'#' if !in_quote => return &line[..idx],
+      b'#' if !in_quote && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) => {
+        return &line[..idx];
+      }
       _ => {}
     }
   }
   line
 }
 
+/// Splits `Key value`, `Key=value` or `Key = value` at the first separator outside quotes.
+///
+/// `=` inside the value (for example `User=a=b`) is preserved because scanning stops at the
+/// first separator, and a quoted value may itself contain spaces and `=`.
 fn split_kv(line: &str) -> Option<(&str, &str)> {
   let trimmed = line.trim();
-  let sep_idx = trimmed.find(|c: char| c.is_whitespace() || c == '=')?;
-  let k = &trimmed[..sep_idx];
-  let mut rest = trimmed[sep_idx..].trim_start();
-  if let Some(after_eq) = rest.strip_prefix('=') {
-    rest = after_eq.trim_start();
+  let bytes = trimmed.as_bytes();
+  let mut in_quote = false;
+  let mut escaped = false;
+  let mut sep = None;
+  for (idx, &b) in bytes.iter().enumerate() {
+    if escaped {
+      escaped = false;
+      continue;
+    }
+    match b {
+      b'\\' => escaped = true,
+      b'"' => in_quote = !in_quote,
+      b'=' | b' ' | b'\t' | b'\r' if !in_quote => {
+        sep = Some((idx, b == b'='));
+        break;
+      }
+      _ => {}
+    }
   }
-  let v = rest.trim_end();
-  (!k.is_empty() && !v.is_empty()).then_some((k, v))
+  let (sep_idx, is_eq) = sep?;
+  let k = &trimmed[..sep_idx];
+  if k.is_empty() {
+    return None;
+  }
+  let mut rest = &trimmed[sep_idx + usize::from(is_eq)..];
+  if !is_eq && let Some(after_eq) = rest.trim_start().strip_prefix('=') {
+    rest = after_eq;
+  }
+  let v = rest.trim();
+  (!v.is_empty()).then_some((k, v))
 }
 
+/// Removes one pair of surrounding double quotes unless an unescaped quote remains inside.
 fn trim_quotes(s: &str) -> &str {
-  if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') && !s[1..s.len() - 1].contains('"') {
-    &s[1..s.len() - 1]
-  } else {
-    s
+  let bytes = s.as_bytes();
+  let Some(inner) = bytes
+    .strip_prefix(b"\"")
+    .and_then(|b| b.strip_suffix(b"\""))
+  else {
+    return s;
+  };
+  let mut escaped = false;
+  for &b in inner {
+    if escaped {
+      escaped = false;
+    } else if b == b'\\' {
+      escaped = true;
+    } else if b == b'"' {
+      return s;
+    }
   }
+  &s[1..s.len() - 1]
+}
+
+thread_local! {
+  static DEFAULT_IDENTITY_CACHE: RefCell<Option<(PathBuf, Rc<Vec<PathBuf>>)>> =
+    const { RefCell::new(None) };
+}
+
+/// Cached list of the default OpenSSH identity files present for `home`.
+fn default_identity_li(home: &Path) -> Rc<Vec<PathBuf>> {
+  DEFAULT_IDENTITY_CACHE.with(|cell| {
+    let mut slot = cell.borrow_mut();
+    if let Some((cached_home, li)) = slot.as_ref()
+      && cached_home == home
+    {
+      return Rc::clone(li);
+    }
+    let li = Rc::new(
+      ["id_ed25519", "id_ecdsa", "id_rsa"]
+        .into_iter()
+        .map(|name| home.join(".ssh").join(name))
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>(),
+    );
+    *slot = Some((home.to_path_buf(), Rc::clone(&li)));
+    li
+  })
 }
 
 fn rule_matches(pattern_li: &[String], host: &str) -> bool {
