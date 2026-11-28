@@ -113,3 +113,14 @@
 - **GFNI 跳过理由**：现有 split-nibble `fearless_simd` 内核已向量化（约 2× 标量），GFNI 需 unsafe intrinsics + 运行时分发，对 R/K 开销路径收益边际，改为记录结论。
 - 测试：`mpath-core`/`mpath-cc`/`mpath-sim` 152 通过（新增 ack/FEC 阶梯/自适应/线格式 8 个）。
 - 剩余：BBRv3 多流公平仿真的 JFI 门禁收紧、FEC 自适应策略在 `mpath-sim` 的真实丢包模型下验证（当前无 FEC sim harness）。
+
+## loop round 4（子代理 r4-core，2026-11-28）
+
+- **FEC 仿真台**：新增 `mpath-sim/tests/sim_fec.rs`，真实 `MpSession` 对跑 1 MB/s DropTail（64 KiB）瓶颈，2% 独立丢包 + Gilbert-Elliott 突发（enter 2%、stay 60%），2 MiB 负载、K=8/R=1。`SimWorld::enable_trace` 记录每个发出报文的解码头，断言：逐字节送达、parity 全部 `pkt_seq == 0`、`una` 越过 SACK_MAX 且最大停顿 92.7 ms、阶梯升到 `(K,R,level)=(4,2,2)`、恢复 55 个空洞、overhead 42.7%（wire/payload 1.66×）。修复前该场景以「`una` 6.41 s 永久空洞」失败。
+- **丢包下重传/序号修复**（mpath-core，非改测试）：
+  - 重传原先要求零 pacing 等待且比新数据多几字节 EDT 额度，导致修复永远抢不到发送时刻；改为与数据路径同一 payload-budget 下限，EDT 仍按真实字节记账。
+  - wire seq 只在第一次修复尝试复用；后续尝试取新 seq 并用 `SkipSeq` 退休空洞，复用判据改用 min-RTT（不再被排队膨胀的 srtt 误导）。
+  - `SkipSeq` 骑在可丢的 Ack/Data 上，新增 `skip_pending` 记账：直到对端累计 `una` 覆盖才删除，按 RTT 重排、最多 12 次、上限 8192，批量与内联两条路径共用。
+- **公平性 JFI ≥ 0.90**（3 组 RTT/BDP，稳态窗口）：BBRv3 vs BBRv3 20/60/120 ms = 0.9337/0.9996/0.9998（前者修复前被饿死）；BBRv3 vs CUBIC = 0.9350/0.9887/0.9946。所有场景附带每流 `una` 进度守卫（max_stall ≤ 2 s，实测 0.15–0.52 s）。
+- 测试：158 通过（`mpath-core`/`mpath-cc`/`mpath-sim`）。`mpath-cc` 未改：现有 ProbeBW/drain/inflight_hi/lo/ExtraAcked 模型在调度修复后即达目标。
+- 遗留：20 ms 浅缓冲场景最紧（0.933）；~12% 突发丢包下 42.7% parity 偏保守（最密自适应档），可做 ratio 调参。

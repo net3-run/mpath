@@ -111,3 +111,11 @@
 - **GC**：`gc(root, dry_run)` 删除无引用 blob 并返回统计，`save_local_state` 在 checkpoint 后做非致命清扫。
 - 测试：`tests/cache_wal.rs` + 单元测试共 7 个（撕裂尾帧重放得 a+b 丢 c、校验和损坏停在最后好记录、二次打开幂等、LRU 水合等价、GC 保留存活块），`msync` 90/90。
 - 已知边界（下一轮）：macOS 用 `fsync` 而非 `F_BARRIERFSYNC`（掉电不保证刷盘，进程被杀安全）；`SyncCatalog` 仍按会话重建未持久化、`BaselineMap` 仍整文件原子写；`ChunkCache::open` 自愈未持 `.msync/state.lock`；GC 每次保存全分片目录扫描。
+
+## loop round 4（子代理 r4-msync，2026-11-28）
+
+- **BaselineMap / SyncCatalog 持久化**：复用 `cache_store` 的记录帧（`u32 len | body | ihash128`）。`BaselineMap` 原子 checkpoint `baseline.bin`（write+fsync+rename+dir sync），`baseline.log` 只追加增量（`set`/`remove` 合并），重放遇撕裂/坏校验尾即回退到最后一个 checkpoint 并折叠、截断；4 MiB 自动 checkpoint。`SyncCatalog` 同样得到 `catalog.bin`/`catalog.log` 与 `CatalogEntry` 编解码（重算 chunk 偏移与指纹），`to_bytes`/`from_bytes`/`load`/`save`/`replay`/`checkpoint`。
+- **单写者**：`ChunkCache::open` 在重放/自愈前用 `try_lock` 拿 `.msync/state.lock`，第二个打开者返回 `Error::StateLocked`；`StateLock` 存于 `CacheIo` 随缓存 drop 释放，`checkpoint` 惰性获取；全新根与 warm dry-run 不创建 `.msync/`。
+- **增量 GC**：`ChunkCache` 维护 `key_ref_cnt` 与 `dirty_shard`；`gc_dirty(root, dry_run)` 只扫变更分片，`gc(root, dry_run)` 保留全量清扫；`save_local_state` 改为 `checkpoint` + `gc_dirty`。
+- 测试：95/95（新增 baseline/catalog 撕裂尾回退、二次打开拒绝/释放后成功、增量 GC 等于全量且保留存活 blob、checkpoint 清空三类日志）。
+- 遗留：Catalog 持久化目前只是被测试的原语，引擎仍按会话重建（无 warm-start 消费者）；`.msync/` 不存在时跳过加锁（首个 checkpoint 前的新建竞争仍在）；macOS 仍用 `fsync`（进程崩溃安全、掉电不保证）；崩溃在 blob 写与日志追加之间留下的孤儿需显式 `gc` 回收。
