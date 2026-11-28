@@ -157,6 +157,8 @@ pub struct MpSession {
   /// re-queued until the peer's `una` passes it; otherwise a single dropped
   /// `SkipSeq` leaves a permanent hole that stalls the stream and window.
   skip_pending: Vec<SkipPending>,
+  /// Packed `(slot, seq)` keys mirroring `skip_pending` for O(1) dedupe.
+  skip_seen: HashSet<u64>,
   /// Relative nanosecond deadline for the next retirement retry sweep.
   skip_retry_ns: u64,
   /// Unreliable low-latency application datagrams waiting to transmit (bounded; drops oldest).
@@ -196,6 +198,12 @@ pub struct MpSession {
 struct SkipPending {
   skip: SkipSeq,
   tries: u8,
+}
+
+/// Packs a retirement key for the dedupe set.
+#[inline]
+const fn skip_key(skip: SkipSeq) -> u64 {
+  (skip.slot as u64) << 32 | skip.seq as u64
 }
 
 /// One pending cross-path reinjection.
@@ -291,6 +299,7 @@ impl MpSession {
       pending_ctl: VecDeque::new(),
       pending_skip: VecDeque::new(),
       skip_pending: Vec::new(),
+      skip_seen: HashSet::new(),
       skip_retry_ns: 0,
       pending_dgram: VecDeque::new(),
       ready_dgram: VecDeque::new(),
@@ -476,25 +485,31 @@ impl MpSession {
   /// Records a retirement that was actually emitted so it can be retried until
   /// the peer confirms it. Duplicate notes for one `(slot, seq)` collapse.
   pub(crate) fn note_skip_sent(&mut self, skip: SkipSeq) {
-    if self
-      .skip_pending
-      .iter()
-      .any(|p| p.skip.slot == skip.slot && p.skip.seq == skip.seq)
-    {
+    let key = skip_key(skip);
+    if !self.skip_seen.insert(key) {
       return;
     }
     if self.skip_pending.len() < PENDING_SKIP_CAP {
       self.skip_pending.push(SkipPending { skip, tries: 0 });
+    } else {
+      // Capacity refusal must not leave an untracked key behind.
+      self.skip_seen.remove(&key);
     }
   }
 
   /// Drops retirements the peer's cumulative `una` on `slot` has now covered.
   pub(crate) fn confirm_skip(&mut self, slot: u8, una: u32) {
-    if !self.skip_pending.is_empty() {
-      self
-        .skip_pending
-        .retain(|p| p.skip.slot != slot || p.skip.seq >= una);
+    if self.skip_pending.is_empty() {
+      return;
     }
+    let seen = &mut self.skip_seen;
+    self.skip_pending.retain(|p| {
+      let keep = p.skip.slot != slot || p.skip.seq >= una;
+      if !keep {
+        seen.remove(&skip_key(p.skip));
+      }
+      keep
+    });
   }
 
   /// Re-queues unconfirmed retirements once per RTT. A lost `Ack+SkipSeq`
@@ -527,7 +542,14 @@ impl MpSession {
       let skip = p.skip;
       self.pending_skip.push_back(skip);
     }
-    self.skip_pending.retain(|p| p.tries < SKIP_RETRY_MAX);
+    let seen = &mut self.skip_seen;
+    self.skip_pending.retain(|p| {
+      let keep = p.tries < SKIP_RETRY_MAX;
+      if !keep {
+        seen.remove(&skip_key(p.skip));
+      }
+      keep
+    });
   }
 
   #[must_use]

@@ -199,20 +199,22 @@ fn ge_burst_and_random_loss_fec_end_to_end() -> Void {
     "recovery demand did not raise the parity ladder (level={level})"
   );
   assert!(r >= 2, "adaptive parity stayed at the configured R={r}");
-  assert!(k <= 8, "adaptive block length widened to K={k}");
-
-  // Overhead is bounded. The densest adaptive step is `R == K` (100% of the
-  // data symbols), but the ladder only reaches it under sustained loss, and the
-  // measured parity share stays well below that. Retransmissions and headers
-  // keep the data lane around 1.16x the payload, so the whole wire must stay
-  // under 1.8x even with the densest parity step active.
   assert!(
-    parity_byte * 5 <= data_byte * 3,
-    "parity overhead above 60% of data: {parity_byte} vs {data_byte}"
+    k <= 14,
+    "adaptive block length widened past the ladder (K={k})"
+  );
+
+  // Overhead is bounded: the loss-driven ladder caps parity at 25% of the
+  // data lane (round 4 measured 42.7% when a single step jumped to the
+  // densest ratio). Retransmissions and headers keep the data lane around
+  // 1.2x the payload, so the whole wire must stay under 1.6x.
+  assert!(
+    parity_byte * 100 <= data_byte * 30,
+    "parity overhead above 30% of data: {parity_byte} vs {data_byte}"
   );
   assert!(
-    data_byte + parity_byte <= payload.len() as u64 * 9 / 5,
-    "wire overhead above 1.8x payload: {}",
+    data_byte + parity_byte <= payload.len() as u64 * 8 / 5,
+    "wire overhead above 1.6x payload: {}",
     data_byte + parity_byte
   );
   OK

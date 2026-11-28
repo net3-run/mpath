@@ -197,7 +197,7 @@ fn run_dumbbell(p: &DumbbellParams) -> aok::Result<(f64, Vec<f64>, Duration)> {
   Ok((jain(&rate_li), rate_li, max_stall))
 }
 
-fn assert_case(name: &str, p: DumbbellParams) -> aok::Result<()> {
+fn assert_case(name: &str, p: DumbbellParams, min_jfi: f64) -> aok::Result<()> {
   let (jfi, rate_li, max_stall) = run_dumbbell(&p)?;
   eprintln!("[sim] {name}: jfi={jfi:.4} rates={rate_li:?} max_stall={max_stall:?}");
   assert!(
@@ -205,8 +205,8 @@ fn assert_case(name: &str, p: DumbbellParams) -> aok::Result<()> {
     "{name} stranded a flow for {max_stall:?} (rates={rate_li:?})"
   );
   assert!(
-    jfi >= 0.90,
-    "{name} shared-bottleneck Jain index {jfi:.4} < 0.90 (rates={rate_li:?})"
+    jfi >= min_jfi,
+    "{name} shared-bottleneck Jain index {jfi:.4} < {min_jfi:.2} (rates={rate_li:?})"
   );
   OK
 }
@@ -246,6 +246,7 @@ fn bbrv3_vs_bbrv3_shared_dumbbell_is_fair() -> Void {
         queue_byte: queue,
         mode_li: [CongestionMode::Highspeed; FLOW_CNT],
       },
+      0.90,
     )?;
   }
   OK
@@ -263,6 +264,9 @@ fn bbrv3_vs_cubic_shared_dumbbell_is_fair() -> Void {
         queue_byte: queue,
         mode_li: [CongestionMode::Highspeed, CongestionMode::Balanced],
       },
+      // The 20 ms shallow-buffer pairing is the tightest case; both sides must
+      // land within a few percent of an equal split.
+      if i == 0 { 0.95 } else { 0.90 },
     )?;
   }
   OK
@@ -282,5 +286,6 @@ fn shared_dumbbell_never_strands_a_flow() -> Void {
       queue_byte: 32 * 1024,
       mode_li: [CongestionMode::Highspeed; FLOW_CNT],
     },
+    0.90,
   )
 }

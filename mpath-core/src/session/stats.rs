@@ -1,10 +1,13 @@
 use std::time::{Duration, Instant};
 
+use ihash::{HashSet, HashSetExt};
+
 use super::{MpSession, RATE_WIN};
 use crate::{
   class::StreamClass,
   stats::{PathStat, SessionStats},
   stream::Stream,
+  wire::SkipSeq,
 };
 
 impl MpSession {
@@ -92,6 +95,35 @@ impl MpSession {
       .path_li
       .get(path_id)
       .map_or(0, |p| p.rcv.fec_recovered_cnt)
+  }
+
+  /// Debug: `(tracked retirements, dedupe keys)` for the `SkipSeq` retry table.
+  /// The key count must always mirror the retirement count.
+  #[must_use]
+  pub fn debug_skip_state(&self) -> (usize, usize) {
+    (self.skip_pending.len(), self.skip_seen.len())
+  }
+
+  /// Debug: true when the retirement table holds a duplicate `(slot, seq)`.
+  #[must_use]
+  pub fn debug_skip_duplicate(&self) -> bool {
+    let mut key_li = HashSet::with_capacity(self.skip_pending.len());
+    self
+      .skip_pending
+      .iter()
+      .any(|p| !key_li.insert(super::skip_key(p.skip)))
+  }
+
+  /// Debug: note an emitted retirement exactly as the transmit path does.
+  #[doc(hidden)]
+  pub fn debug_skip_note(&mut self, slot: u8, seq: u32) {
+    self.note_skip_sent(SkipSeq { slot, seq });
+  }
+
+  /// Debug: apply the peer's cumulative `una` for `slot`.
+  #[doc(hidden)]
+  pub fn debug_skip_confirm(&mut self, slot: u8, una: u32) {
+    self.confirm_skip(slot, una);
   }
 
   /// Appends one [`PathStat`] per registered path to `out`, reusing its capacity.

@@ -79,7 +79,7 @@ fn ack_of(pkt: &[u8]) -> Option<AckFrame> {
 fn parity_recovery_feedback_raises_sender_parity() -> Void {
   let t0 = Instant::now();
   let cfg = MpConfig {
-    fec_group_len: 4,
+    fec_group_len: 8,
     fec_parity_cnt: 1,
     keepalive: Duration::from_secs(3600),
     ..Default::default()
@@ -107,8 +107,8 @@ fn parity_recovery_feedback_raises_sender_parity() -> Void {
       if let Some(hdr) = header_of(&pkt) {
         match hdr.kind {
           PacketKind::Data => {
-            // One deterministic loss per five data packets; with K=4 this
-            // leaves at most one hole per block, which parity can repair.
+            // One deterministic loss per five data packets; with K=8 most
+            // blocks carry one or two holes, which parity can repair.
             data_seen += 1;
             if data_seen % 5 == 0 {
               dropped += 1;
@@ -171,7 +171,10 @@ fn parity_recovery_feedback_raises_sender_parity() -> Void {
     "recovery demand did not raise the parity ladder"
   );
   assert_eq!(r, 2, "adaptive parity must add the spare P1 symbol");
-  assert_eq!(k, 2, "densest level halves the block (K={k})");
+  assert!(
+    u32::from(r) * 1_000_000 / u32::from(k) <= 400_000,
+    "density must track measured loss instead of the densest step (K={k})"
+  );
   OK
 }
 

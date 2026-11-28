@@ -27,14 +27,45 @@ const SYM_LEN_HDR: usize = 2;
 const RX_SYM_CACHE_CAP: usize = 32;
 /// Number of active RX FEC groups tracked per path.
 const RX_GROUP_CAP: usize = 4;
-/// Acked-packet horizon that classifies a recovery as recent demand.
-const FEC_DEMAND_WIN_ACK_PKT: u32 = 64;
-/// Acked packets without any recovery before one parity level decays.
+/// Acked data packets per loss-estimation window.
+const FEC_SAMPLE_ACK_PKT: u32 = 128;
+/// Quiet acked packets before the density rung decays one step.
 const FEC_DECAY_ACK_PKT: u32 = 1024;
-/// Lowest adaptive block length when sustained loss demands denser blocks.
-const FEC_MIN_ADAPT_K: u8 = 2;
-/// Top adaptive level: `1` = extra parity, `2` = extra parity + shorter blocks.
-const FEC_ADAPT_MAX: u8 = 2;
+/// Recovery demand is scaled up by `3/2` to cover bursty loss, where a single
+/// declared hole often hides a multi-packet burst.
+const FEC_DEMAND_NUM: u32 = 3;
+const FEC_DEMAND_DEN: u32 = 2;
+/// Hard cap on adaptive parity overhead. Up to 10% loss must stay within 25%;
+/// beyond that parity stays bounded and the residual falls back to repair.
+const FEC_MAX_OVERHEAD_PPM: u32 = 250_000;
+/// Density ladder ordered by strictly increasing parity overhead `R / K`.
+/// A target overhead picks the first rung at or above it, so density tracks
+/// observed demand in 1/14 steps instead of jumping to a single dense step.
+const FEC_LADDER: [(u8, u8); 13] = [
+  (16, 1),
+  (14, 1),
+  (12, 1),
+  (10, 1),
+  (8, 1),
+  (14, 2),
+  (12, 2),
+  (10, 2),
+  (8, 2),
+  (7, 2),
+  (6, 2),
+  (5, 2),
+  (4, 2),
+];
+
+/// Parity overhead of a `(K, R)` pair in parts per million.
+#[must_use]
+#[inline]
+const fn overhead_ppm(k: u8, r: u8) -> u32 {
+  if k == 0 {
+    return u32::MAX;
+  }
+  (r as u32 * 1_000_000) / k as u32
+}
 
 /// Primitive polynomial `0x11D` reduced without the `x^8` term (`0x1D`).
 const GF_POLY: u8 = 0x1D;
@@ -302,9 +333,13 @@ pub struct FecEncoder {
   parity_cnt: u8,
   base_group_len: u8,
   base_parity_cnt: u8,
-  adapt_level: u8,
+  /// Adaptive rungs above the configured `(K, R)`; `0` is the configured pair.
+  rung: u8,
   last_recovered: u64,
-  acked_since: u32,
+  win_acked: u32,
+  win_recovered: u32,
+  win_lost: u32,
+  quiet_acked: u32,
   next_group_id: u32,
   count: usize,
   max_sym_len: usize,
@@ -325,9 +360,12 @@ impl FecEncoder {
       parity_cnt: r,
       base_group_len: k,
       base_parity_cnt: r,
-      adapt_level: 0,
+      rung: 0,
       last_recovered: 0,
-      acked_since: 0,
+      win_acked: 0,
+      win_recovered: 0,
+      win_lost: 0,
+      quiet_acked: 0,
       next_group_id: 0,
       count: 0,
       max_sym_len: 0,
@@ -344,8 +382,8 @@ impl FecEncoder {
     let r = parity_cnt.min(FEC_MAX_PARITY as u8);
     self.base_group_len = k;
     self.base_parity_cnt = r;
-    self.adapt_level = 0;
-    self.acked_since = 0;
+    self.rung = 0;
+    self.reset_window();
     if self.group_len != k || self.parity_cnt != r {
       self.group_len = k;
       self.parity_cnt = r;
@@ -374,23 +412,24 @@ impl FecEncoder {
     self.base_parity_cnt
   }
 
-  /// Current adaptation level (`0` = configured ratio, `2` = densest).
+  /// Current adaptive rung (`0` = configured ratio, higher = denser).
   #[must_use]
   #[inline]
   pub const fn adapt_level(&self) -> u8 {
-    self.adapt_level
+    self.rung
   }
 
   /// True when the current block ratio differs from the configured ratio.
   #[must_use]
   #[inline]
   pub const fn is_adapted(&self) -> bool {
-    self.adapt_level > 0
+    self.rung > 0
   }
 
   /// Feeds the peer's cumulative FEC-recovered packet counter into the parity
-  /// ladder. Recovery inside the demand window raises the level immediately;
-  /// only a long quiet stretch of acked packets decays one level at a time.
+  /// ladder. Recovered holes and locally declared losses are accumulated over
+  /// an acked-packet window, so the density target follows the measured loss
+  /// rate instead of jumping to the densest step on the first recovery.
   pub fn on_ack_feedback(&mut self, recovered_cnt: u64, acked_pkt: u32) {
     if self.base_parity_cnt == 0 {
       return;
@@ -403,41 +442,108 @@ impl FecEncoder {
       return;
     };
     self.last_recovered = recovered_cnt;
-    if delta > 0 {
-      let recent = self.acked_since <= FEC_DEMAND_WIN_ACK_PKT;
-      self.acked_since = 0;
-      self.adapt_level = if recent {
-        (self.adapt_level + 1).min(FEC_ADAPT_MAX)
-      } else {
-        self.adapt_level.max(1)
-      };
-      return;
-    }
-    self.acked_since = self.acked_since.saturating_add(acked_pkt);
-    if self.adapt_level > 0
-      && self.acked_since >= FEC_DECAY_ACK_PKT.saturating_mul(u32::from(self.adapt_level))
-    {
-      self.acked_since = 0;
-      self.adapt_level -= 1;
-    }
+    self.win_acked = self.win_acked.saturating_add(acked_pkt);
+    self.win_recovered = self
+      .win_recovered
+      .saturating_add(u32::try_from(delta).unwrap_or(u32::MAX));
+    self.sample_loss();
   }
 
-  /// `(K, R)` target for the current adaptation level.
-  fn desired(&self) -> (u8, u8) {
-    let r = match self.adapt_level {
-      0 => self.base_parity_cnt,
-      1 => self
-        .base_parity_cnt
-        .saturating_add(1)
-        .min(FEC_MAX_PARITY as u8),
-      _ => FEC_MAX_PARITY as u8,
-    };
-    let k = if self.adapt_level >= FEC_ADAPT_MAX && self.base_group_len >= 4 {
-      (self.base_group_len / 2).max(FEC_MIN_ADAPT_K)
+  /// Records one data packet declared lost locally. Retransmitted holes that
+  /// parity could not repair are part of the true loss rate, so counting them
+  /// keeps the target from collapsing when bursts exceed the parity depth.
+  pub fn on_loss_signal(&mut self) {
+    if self.base_parity_cnt == 0 {
+      return;
+    }
+    self.win_lost = self.win_lost.saturating_add(1);
+  }
+
+  /// Configured parity overhead in ppm; zero when FEC is disabled.
+  fn base_ppm(&self) -> u32 {
+    overhead_ppm(self.base_group_len, self.base_parity_cnt)
+  }
+
+  /// `(K, R)` for rung `n`: `0` is the configured pair, `n > 0` walks the
+  /// density ladder in increasing overhead above the configured pair.
+  fn rung_param(&self, rung: u8) -> (u8, u8) {
+    if rung == 0 {
+      return (self.base_group_len, self.base_parity_cnt);
+    }
+    let base_ppm = self.base_ppm();
+    let mut n = 0u8;
+    for &(k, r) in &FEC_LADDER {
+      if overhead_ppm(k, r) > base_ppm {
+        n += 1;
+        if n == rung {
+          return (k, r);
+        }
+      }
+    }
+    FEC_LADDER[FEC_LADDER.len() - 1]
+  }
+
+  /// Smallest rung whose overhead covers `ppm`, or the densest rung.
+  fn rung_for_ppm(&self, ppm: u32) -> u8 {
+    let base_ppm = self.base_ppm();
+    if ppm <= base_ppm {
+      return 0;
+    }
+    let mut best = 0u8;
+    let mut n = 0u8;
+    for &(k, r) in &FEC_LADDER {
+      let step_ppm = overhead_ppm(k, r);
+      if step_ppm <= base_ppm {
+        continue;
+      }
+      n += 1;
+      best = n;
+      if step_ppm >= ppm {
+        break;
+      }
+    }
+    best
+  }
+
+  fn reset_window(&mut self) {
+    self.win_acked = 0;
+    self.win_recovered = 0;
+    self.win_lost = 0;
+  }
+
+  /// Re-evaluates the loss estimate once a full acked-packet window closed.
+  fn sample_loss(&mut self) {
+    if self.win_acked < FEC_SAMPLE_ACK_PKT {
+      return;
+    }
+    let hole = self.win_recovered.saturating_add(self.win_lost);
+    let total = self.win_acked.saturating_add(hole);
+    let loss_ppm = if total == 0 {
+      0
     } else {
-      self.base_group_len
+      u32::try_from(u64::from(hole) * 1_000_000 / u64::from(total)).unwrap_or(u32::MAX)
     };
-    (k, r)
+    let needed = loss_ppm.saturating_mul(FEC_DEMAND_NUM) / FEC_DEMAND_DEN;
+    let needed = needed.min(FEC_MAX_OVERHEAD_PPM);
+    let want = self.rung_for_ppm(needed);
+    if want > self.rung {
+      // One rung per sample: a single bursty window must not slam the ladder
+      // to its densest step, which would then take seconds of quiet to decay.
+      self.rung += 1;
+      self.quiet_acked = 0;
+    } else if self.rung > 0 {
+      self.quiet_acked = self.quiet_acked.saturating_add(self.win_acked);
+      if self.quiet_acked >= FEC_DECAY_ACK_PKT {
+        self.rung -= 1;
+        self.quiet_acked = 0;
+      }
+    }
+    self.reset_window();
+  }
+
+  /// `(K, R)` target for the current density rung.
+  fn desired(&self) -> (u8, u8) {
+    self.rung_param(self.rung)
   }
 
   /// Applies the ladder at a block boundary so no pending symbol is dropped.
