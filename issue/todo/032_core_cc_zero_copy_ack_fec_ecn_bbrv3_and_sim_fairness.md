@@ -97,3 +97,11 @@
 - `CoreState` 预计算 `ns_per_byte_q32` 定点倒数，`on_sent_at`/`on_sent`/`pacing_wait_for`/`burst_ns` 全部乘法+移位，去除每包变除数除法；`pacing_rate` 收敛为 `set_pacing_rate`/`pacing_rate()`。
 - 回归测试：`blocked_control_queue_does_not_spin_next_timer`、`window_blocked_datagram_does_not_spin_next_timer`、`edt_reciprocal_matches_exact_division`、`smooth_many_acks_in_one_rtt_do_not_collapse_window`（均已验证旧实现会失败）。
 - 剩余：零拷贝 ACK 迁移收尾、端到端 ECN（另一会话进行中）、FEC 序列号死锁与 GFNI、多流公平仿真。
+
+## loop round 2（子代理 r2-core，2026-11-28）
+
+- **ECN 闭环**：`Highspeed` 响应 CE 计数按冷却窗降速，拥塞信号只作用于观测到 CE 的 `LinkPath`；`LinkPath` 重排为热字段优先，接入 CoDel 队列标记，新增 `tests/suite/ecn.rs` 覆盖 CE 收敛与多路径隔离。
+- **FEC 序列号语义**：parity 包固定 wire seq 0 且不推进 `path.seq`，接收端位图不再累积永久空洞；新增 `Congestion::on_overhead_at` 只推进 EDT 债务、不计入 `inflight`（parity 永不被 ACK），并计入数据车道突发预算。
+- **帧布局**：`FecParityFrame`/`HelloAck` 装箱，`size_of::<Frame>()` 112 → 64 B；`DataFrame` 内联 `Bytes`(32 B) + 21 B 头是 56 B 地板，距 48 B 目标还需拆分控制/数据帧（下一轮 r3-frame）。
+- 回归：`fec_parity_never_consumes_reliable_seq`（600 KiB、每数据包 1 parity、>SACK_MAX 帧）、`ecn_*`；`mpath-core`/`mpath-cc`/`mpath-sim` 147 通过。
+- 剩余：`AckFrame.fec_recovered_cnt` 反馈与自适应 (K,R)、GFNI 内核、Frame 48 B、BBRv3 多流公平仿真收尾。

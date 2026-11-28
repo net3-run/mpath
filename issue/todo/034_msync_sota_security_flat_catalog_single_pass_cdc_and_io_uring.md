@@ -94,3 +94,12 @@
 - `FullStream` 停滞先发 `GetSig` 精准补缺，不再整文件重传；`ActiveFileDownload` 记录每文件解压在飞数。
 - `PackNeed` 命中已长大文件时返回显式 stale 列表并回 `ErrorMsg 409`（`Error::PackNeedStale`），不再静默跳过导致 Client 永久挂起；空 `IndexList`/全零 bitmask 不再退化成整文件重传。
 - `build_io_runtime` 移出 `run_serve_notify` 循环复用；补充 `.msync.part.*` 清理与恢复回归测试（69/69 通过）。
+
+## loop round 2（子代理 r2-msync，2026-11-28）
+
+- **finalize 校验**：落盘前对 staging 文件复核 `ihash128` 与长度，损坏即丢弃并重传，避免半写文件进入 catalog。
+- **状态缓存封印**：`state` 缓存追加 16 B `ihash128` 尾并在加载时校验，`sync_data`+`sync_dir` 保证重命名持久；`.msync/state.lock` 用 `try_lock` 实现单写者，第二个进程快速失败而不是互相覆盖。
+- **提交背压**：`pump_submit` 以 `max(4×BDP, 4 MiB)` 限制在飞提交数，避免大文件把队列打爆。
+- **review 修复**（另一会话审计发现）：空 `IndexList`/全零 bitmask 不再退化成整文件重传；`PendingSig` 增加 `sent_at`/`retry_cnt`，丢失的 `ChunkSig` 指数退避重发 `GetSig`，耗尽后返回 `SigExpired`；重试控制帧不再刷新进度看门狗，冻结传输仍按 `stall_timeout` 中止。
+- 测试：`msync` 83/83，含空索引、全零位图、`FullFile` 全分块、GetSig 退避/耗尽、finalize 损坏拒绝。
+- 剩余：WAL/journal 与懒加载 catalog、陈旧分块 GC、`io_uring` 零拷贝 TX/RX。

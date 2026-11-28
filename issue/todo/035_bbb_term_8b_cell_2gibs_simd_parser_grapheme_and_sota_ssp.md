@@ -269,3 +269,10 @@
   `host_merges_consecutive_resize_actions` 2 个集成测试；`bbb-term` + `bbb` 86/86 通过。
 - **基准（`term_hotpath --quick`，同机）**：`diff_encode` 19.9 µs、`diff_decode` 30.9 µs、
   `render_ansi` 26.5 µs、`mixed_ansi_utf8` 659 µs（428 MiB/s），较上一轮持平或略优。
+
+## loop round 2（子代理 r2-bbb，2026-11-28）
+
+- **Mosh 式预期重传**：仅对 `<1000 B` 的预测帧做 prospective resend，`ack_timeout = 4×rttvar + ACK_DELAY`，高抖动链路不再被固定超时误重传。
+- **缓冲复用**：zstd/frag/user_msg 缓冲与帧列表复用，resize 风暴在客户端与 `SspHost` 双侧合并，PTY 只收一次 ioctl 且键击保持顺序。
+- 测试：新增 7 个单元测试 + `prospective_resend_heals_lost_frame_without_rto`、`host_merges_consecutive_resize_actions`；`bbb-term`+`bbb` 86/86。
+- 剩余：链路层批量发送与渲染脏格差分（下一轮 r3-bbb）。
