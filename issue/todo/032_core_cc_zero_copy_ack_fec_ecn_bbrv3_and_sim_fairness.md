@@ -124,3 +124,11 @@
 - **公平性 JFI ≥ 0.90**（3 组 RTT/BDP，稳态窗口）：BBRv3 vs BBRv3 20/60/120 ms = 0.9337/0.9996/0.9998（前者修复前被饿死）；BBRv3 vs CUBIC = 0.9350/0.9887/0.9946。所有场景附带每流 `una` 进度守卫（max_stall ≤ 2 s，实测 0.15–0.52 s）。
 - 测试：158 通过（`mpath-core`/`mpath-cc`/`mpath-sim`）。`mpath-cc` 未改：现有 ProbeBW/drain/inflight_hi/lo/ExtraAcked 模型在调度修复后即达目标。
 - 遗留：20 ms 浅缓冲场景最紧（0.933）；~12% 突发丢包下 42.7% parity 偏保守（最密自适应档），可做 ratio 调参。
+
+## loop round 5（子代理 r5-core，2026-11-28）
+
+- **FEC 密度按实测丢包驱动**：阶梯改为 `recovered + 本地判定丢包` / 128 个已确认包窗口，13 档密度、25% 硬上限、每样本升 1 档、每 1024 个静默确认降 1 档。同一 GE 突发场景 parity 654 → 310 包（overhead 42.7% → **18.3%**，wire/payload 1.66× → 1.48×），2 MiB 仍逐字节送达、parity 仍 `pkt_seq == 0`、最大 `una` 停顿 92.7 → 65.9 ms。新增 `fec_overhead_bounded_at_two_loss_levels`：4% 丢包 → 12.5%，10% → 16.7%，均 ≤25%（旧阶梯直接跳到 50%）。
+- **20 ms 浅缓冲公平性**：CUBIC 乘性下降改为 RFC 9438 的 `beta = 0.7`（原 0.5），BBRv3 vs CUBIC 20 ms JFI **0.9350 → 0.9815**（该档门禁提到 0.95），60/120 ms 为 0.9905/0.9869；BBRv3 vs BBRv3 保持 0.9337/0.9996/0.9998。
+- **SkipSeq 去重**：`note_skip_sent` 的 O(n) 扫描（上限 8192）改为打包 `(slot, seq)` 的 `ihash::HashSet` O(1) 插入，`confirm_skip`/`retry_skip` 同步维护，新增 `tests/suite/skip.rs` 验证无重复、键行一致、3× 容量不越界、确认后可重新跟踪；`una` 防挂死语义不变。
+- 测试：`mpath-core`/`mpath-cc`/`mpath-sim` 160 通过。
+- 遗留：>10% 丢包时超出 25% 上限的部分依赖重传；BBRv3 vs BBRv3 @20 ms（0.9337）仍是最弱一档，但高于 0.90 门禁。

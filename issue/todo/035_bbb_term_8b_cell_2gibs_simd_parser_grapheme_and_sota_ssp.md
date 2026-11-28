@@ -296,3 +296,12 @@
 - 说明：18 B「16 可打印 + CRLF」夹具受每行一次整屏滚动（~10 ns）与 16 格存储（~2.6 ns）限制，实测下限 ~20 ns/行；2 GiB/s 目标在连续纯 ASCII 流上达成，行式夹具停在 ~700 MiB/s。
 - 测试：`bbb-term`+`bbb` 102/102。新增 `escape_stream_is_chunking_invariant`（整块 vs 逐字节喂入的渲染等价）、`c0_inside_csi_params_executes_and_resumes`、`private_marker_after_params_is_ignored`、`osc_aborted_by_escape_keeps_following_sequence`、`ssp_session_dictionary_roundtrips_and_shrinks_frames`、`ssp_dictionary_survives_lost_announcement`。
 - 剩余：`put_utf8_run` 每字符仍重复取行（`Rc::make_mut`）与边界检查，宽字符路径 13.6 ns/字符；混排基准的 SGR 序列仍占 ~40 ns/行；字典公告可考虑一次性控制通道以省掉重复公告。
+
+## loop round 5（子代理 r5-bbb，2026-11-28）
+
+- **`put_utf8_run`**：同一行连续 run 只借一次行（`set_cell`/`set_wide_pair` 直写、`mark_dirty` 合并到末尾），cluster、插入模式、宽字符换行前回退到光标路径；新增 CJK 重载基准与「run vs 逐字符等价」测试。
+- **重复 SGR 快路径**：缓存上一次完整 SGR 字节与前后 rendition，命中只需 memcmp 且要求前态一致；不同/畸形序列走原解析。新增 `repeated_sgr` 242.4 µs（834 MiB/s）与 `cjk_mixed` 1.525 ms 基准。
+- **字典公告收敛**：`ZstdDictIntro` 每会话只发一次并跟踪其帧号；确认窗口过期则回退到已确认基线重新公告。`PROTO_VER` 5 与「无法解开的字典帧按缺基线丢弃」语义不变。
+- **基准（`--quick`，同机）**：`pure_cjk` 464.4 → 402.6 µs（−13.3%）、`mixed_ansi_utf8` 696.5 → 483.7 µs（−30.6%，584 MiB/s）、`mixed_snapshot` 643.0 → 500.7 µs（−22.1%）、`pure_ascii` 104.3 → 100.6 µs（−3.6%）。
+- 测试：`bbb-term`+`bbb` 105/105。注：首版 `repeated_sgr_cache_preserves_renditions` 自身写错（循环复用固定期望值），已改为每次重置后比较首次应用状态，并补 `58:2:…`（下划线色）、`4:3`（下划线样式）缓存命中与 `…254`/`…255`、`38;5;20`/`38;5;200` 前缀反例。
+- 遗留：对端始终不确认时仍依赖链龄回退；混排解析 584 MiB/s，未达 2 GiB/s 目标。

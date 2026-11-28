@@ -119,3 +119,11 @@
 - **增量 GC**：`ChunkCache` 维护 `key_ref_cnt` 与 `dirty_shard`；`gc_dirty(root, dry_run)` 只扫变更分片，`gc(root, dry_run)` 保留全量清扫；`save_local_state` 改为 `checkpoint` + `gc_dirty`。
 - 测试：95/95（新增 baseline/catalog 撕裂尾回退、二次打开拒绝/释放后成功、增量 GC 等于全量且保留存活 blob、checkpoint 清空三类日志）。
 - 遗留：Catalog 持久化目前只是被测试的原语，引擎仍按会话重建（无 warm-start 消费者）；`.msync/` 不存在时跳过加锁（首个 checkpoint 前的新建竞争仍在）；macOS 仍用 `fsync`（进程崩溃安全、掉电不保证）；崩溃在 blob 写与日志追加之间留下的孤儿需显式 `gc` 回收。
+
+## loop round 5（子代理 r5-msync，2026-11-28）
+
+- **warm start**：`SyncCatalog::retain_fresh(root)` 丢弃 size/mtime 不匹配的条目与复活路径的墓碑（并记日志）；`load_local_state` 现返回 `(ChunkCache, BaselineMap, SyncCatalog)`；`merge_scan` 复用完全一致的持久条目、整树未变时零重建零日志，变更/消失路径记入日志待下次保存。`TransferCtx` 仅对未限定根的普通会话采用整树快照（scoped subdir 与 watch 会话保持会话内 catalog，不覆盖整树）。
+- **掉电屏障**：唯一 macOS `unsafe` helper `full_fsync`（`fcntl(F_FULLFSYNC)`，EINVAL/ENOTSUP 回退 `fsync`）；日志用 `sync_file_durable`，checkpoint/index/dir 用 `sync_file_all_durable`。chunk 记录改为每记录页缓存持久、checkpoint 时屏障，避免每记录 F_FULLFSYNC 让 2050 文件测试超时（批处理后 12.1/14.2 s，与基线相当）。
+- **崩溃孤儿清扫**：`<root>/.msync/clean` 干净退出标记（durable 写入），`ChunkCache::open` 消费之；缺失时把 256 个分片全标脏，使首次保存的 `gc_dirty` 回收「blob 已写、日志未追加」留下的孤儿；`.msync/` 不存在时不写标记（dry-run 目标保持干净）。
+- 测试：`msync` 100/100（warm merge 等于重建、retain_fresh、真实 load/save 路径、clean 标记有/无的孤儿行为、durable barrier 真实 fd）。
+- 遗留：`SyncCatalog::load` 打开时会重放/压缩日志（dry-run 触碰既有 `.msync/` 可能重写 catalog 日志）；订阅/连接会话会读但不采用 catalog；mtime+size 仍是新鲜度判据。
