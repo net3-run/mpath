@@ -366,8 +366,8 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
   fn enqueue_send(&self, stream: u32, data: Bytes, fin: bool) -> StdResult<(), (Error, Bytes)> {
     let mut session = self.session.borrow_mut();
     session.queue_send_or_return(stream, data)?;
-    if fin {
-      let _ = session.finish_stream(stream);
+    if fin && let Err(err) = session.finish_stream(stream) {
+      log::warn!("stream {stream} finish dropped: {err:?}");
     }
     Ok(())
   }
@@ -376,10 +376,14 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
   fn apply_cmd_li(&self, now: Instant) {
     let mut pending = mem::take(&mut *self.pending_send.borrow_mut());
     while let Some((stream, data, fin)) = pending.pop_front() {
-      if let Err((Error::WindowFull, returned)) = self.enqueue_send(stream, data, fin) {
-        pending.push_front((stream, returned, fin));
-        *self.pending_send.borrow_mut() = pending;
-        return;
+      match self.enqueue_send(stream, data, fin) {
+        Err((Error::WindowFull, returned)) => {
+          pending.push_front((stream, returned, fin));
+          *self.pending_send.borrow_mut() = pending;
+          return;
+        }
+        Err((err, _)) => log::warn!("stream {stream} send dropped: {err:?}"),
+        Ok(()) => {}
       }
     }
     if self.disconnected_deadline.get().is_some() {
@@ -391,15 +395,17 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
     };
     loop {
       match cmd_rx.try_recv() {
-        Ok(ShardCmd::Send { stream, data, fin }) => {
-          if let Err((Error::WindowFull, returned)) = self.enqueue_send(stream, data, fin) {
+        Ok(ShardCmd::Send { stream, data, fin }) => match self.enqueue_send(stream, data, fin) {
+          Err((Error::WindowFull, returned)) => {
             self
               .pending_send
               .borrow_mut()
               .push_back((stream, returned, fin));
             return;
           }
-        }
+          Err((err, _)) => log::warn!("stream {stream} send dropped: {err:?}"),
+          Ok(()) => {}
+        },
         Ok(ShardCmd::SendDgram(data)) => {
           let _ = self.session.borrow_mut().queue_datagram(data);
         }
@@ -440,11 +446,12 @@ impl<L: AsyncLink<SlabPage> + 'static> Core<L> {
     let accepted = if slice.len() >= 2 && slice[1] == PacketKind::Data.to_u8() {
       let raw = {
         let mut arena = self.rx_arena.borrow_mut();
-        if arena.capacity() < slice.len() {
+        if arena.capacity() - arena.len() < slice.len() {
           *arena = BytesMut::with_capacity(RX_ARENA_CAP.max(slice.len()));
         }
+        let len = slice.len();
         arena.extend_from_slice(slice);
-        arena.split().freeze()
+        arena.split_to(len).freeze()
       };
       self
         .session

@@ -158,17 +158,21 @@ struct MuxEntry {
 impl MuxEntry {
   fn enqueue_send(&mut self, stream: u32, data: Bytes, fin: bool) -> StdResult<(), (Error, Bytes)> {
     self.session.queue_send_or_return(stream, data)?;
-    if fin {
-      let _ = self.session.finish_stream(stream);
+    if fin && let Err(err) = self.session.finish_stream(stream) {
+      log::warn!("stream {stream} finish dropped: {err:?}");
     }
     Ok(())
   }
 
   fn apply_cmd_li(&mut self, now: Instant) {
     while let Some((stream, data, fin)) = self.pending_send.pop_front() {
-      if let Err((Error::WindowFull, returned)) = self.enqueue_send(stream, data, fin) {
-        self.pending_send.push_front((stream, returned, fin));
-        return;
+      match self.enqueue_send(stream, data, fin) {
+        Err((Error::WindowFull, returned)) => {
+          self.pending_send.push_front((stream, returned, fin));
+          return;
+        }
+        Err((err, _)) => log::warn!("stream {stream} send dropped: {err:?}"),
+        Ok(()) => {}
       }
     }
     if self.disconnected_deadline.is_some() {
@@ -176,12 +180,14 @@ impl MuxEntry {
     }
     loop {
       match self.cmd_rx.try_recv() {
-        Ok(ShardCmd::Send { stream, data, fin }) => {
-          if let Err((Error::WindowFull, returned)) = self.enqueue_send(stream, data, fin) {
+        Ok(ShardCmd::Send { stream, data, fin }) => match self.enqueue_send(stream, data, fin) {
+          Err((Error::WindowFull, returned)) => {
             self.pending_send.push_back((stream, returned, fin));
             return;
           }
-        }
+          Err((err, _)) => log::warn!("stream {stream} send dropped: {err:?}"),
+          Ok(()) => {}
+        },
         Ok(ShardCmd::SendDgram(data)) => {
           let _ = self.session.queue_datagram(data);
         }
@@ -371,11 +377,12 @@ impl MuxEntry {
     let accepted = if plain.len() >= 2
       && (plain[1] == PacketKind::Data.to_u8() || plain[1] == PacketKind::Datagram.to_u8())
     {
-      if rx_arena.capacity() < plain.len() {
+      if rx_arena.capacity() - rx_arena.len() < plain.len() {
         *rx_arena = BytesMut::with_capacity(RX_ARENA_CAP.max(plain.len()));
       }
+      let len = plain.len();
       rx_arena.extend_from_slice(plain);
-      let frozen = rx_arena.split().freeze();
+      let frozen = rx_arena.split_to(len).freeze();
       self.session.on_datagram_bytes(path_id, frozen, now)
     } else {
       self.session.on_datagram(path_id, plain, now)

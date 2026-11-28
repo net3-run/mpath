@@ -66,6 +66,7 @@ const SHARD_DGRAM_CAP: usize = 256;
 /// Last-resort bound on waiting for reactor teardown after `Close`; the reactor
 /// normally drops `close_tx` as soon as its bounded drain completes.
 const CLOSE_ACK_TIMEOUT_MAX: Duration = Duration::from_secs(8);
+const CLOSE_ENQUEUE_MAX: Duration = Duration::from_secs(2);
 /// Refill watermark that wakes the driver after the application drains half.
 const SHARD_CHUNK_WAKE_LOW: usize = SHARD_CHUNK_CAP / 2;
 
@@ -185,9 +186,8 @@ impl MpShardHandle {
 
   /// Closes the session gracefully and waits for Close frames and socket teardown.
   pub async fn close(&self) -> Result<()> {
-    if let Some(tx) = self.cmd_tx.as_ref()
-      && tx.send(ShardCmd::Close).await.is_ok()
-    {
+    if let Some(tx) = self.cmd_tx.as_ref() {
+      let _ = timeout(CLOSE_ENQUEUE_MAX, tx.send(ShardCmd::Close)).await;
       self.wake();
     }
     // Guard against external `AsyncLink` implementations whose receive future
