@@ -339,7 +339,11 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     ctx.sync_net_speed(&conn);
     ports_used = ports_used.max(super::active_port_cnt(&conn));
 
-    run_opt_stall(progress.as_ref(), tx_sched.pump_submit(&mut ctx, handle)).await?;
+    run_opt_stall(
+      progress.as_ref(),
+      tx_sched.pump_submit(&mut ctx, handle, conn.stats()),
+    )
+    .await?;
     while let Some(out) = ctx.pool.try_recv() {
       last_wire_active = Instant::now();
       run_opt_stall(

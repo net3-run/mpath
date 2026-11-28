@@ -595,7 +595,7 @@ pub(crate) async fn execute_sync<L: AsyncLink<SlabPage> + 'static>(
 
   loop {
     ctx.sync_net_speed(conn);
-    tx_sched.pump_submit(ctx, handle).await?;
+    tx_sched.pump_submit(ctx, handle, conn.stats()).await?;
     while let Some(out) = ctx.pool.try_recv() {
       last_progress = Instant::now();
       min_backlog = u64::MAX;
