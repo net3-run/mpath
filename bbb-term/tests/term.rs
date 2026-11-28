@@ -3431,50 +3431,64 @@ fn repeated_sgr_cache_preserves_renditions() -> Result<()> {
     "\x1b[38;5;200m",
     "\x1b[4:3m",
     "\x1b[7;9;58;2;1;2;3m",
+    "\x1b[58:2:10:20:30m",
   ];
-  for seq in seqs {
-    let mut parser = VtParser::new();
-    let mut screen = Screen::new(8, 2);
-    let mut reply = Vec::new();
-    parser.feed(seq.as_bytes(), &mut screen, &mut reply);
-    let want = (
+  let state = |screen: &Screen| {
+    (
       screen.cursor.fg,
       screen.cursor.bg,
       screen.cursor.ul,
       screen.cursor.attr,
-    );
-    for _ in 0..4 {
-      parser.feed(seq.as_bytes(), &mut screen, &mut reply);
-      assert_eq!(
-        (
-          screen.cursor.fg,
-          screen.cursor.bg,
-          screen.cursor.ul,
-          screen.cursor.attr,
-        ),
-        want,
-        "repeat of {seq:?} must be a no-op"
-      );
-    }
-    // Another sequence that starts with the cached bytes but differs in the parameters must not
-    // be swallowed by the cache.
+    )
+  };
+  for seq in seqs {
+    let mut parser = VtParser::new();
+    let mut screen = Screen::new(8, 2);
+    let mut reply = Vec::new();
+    // Reset first so the cached pre-state is the default rendition: every repeat below then hits
+    // the repeated-sequence fast path instead of being a plain idempotent re-parse.
     parser.feed(b"\x1b[0m", &mut screen, &mut reply);
-    parser.feed(b"\x1b[38;2;120;200;255m", &mut screen, &mut reply);
+    parser.feed(seq.as_bytes(), &mut screen, &mut reply);
+    let want = state(&screen);
+    for _ in 0..4 {
+      parser.feed(b"\x1b[0m", &mut screen, &mut reply);
+      parser.feed(seq.as_bytes(), &mut screen, &mut reply);
+      assert_eq!(state(&screen), want, "cached repeat of {seq:?}");
+    }
+  }
+
+  // Colon sub-parameters must survive the cache with their full rendition: `58:2:r:g:b` sets the
+  // underline colour, which the cached post-state has to restore.
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(8, 2);
+  let mut reply = Vec::new();
+  let rgb = Color::rgb(10, 20, 30).0;
+  for _ in 0..3 {
+    parser.feed(b"\x1b[0m\x1b[58:2:10:20:30m", &mut screen, &mut reply);
+    assert_eq!(screen.cursor.ul, rgb, "cached 58 colon sub-parameters");
+  }
+  for _ in 0..3 {
+    parser.feed(b"\x1b[0m\x1b[4:3m", &mut screen, &mut reply);
     assert_eq!(
-      (
-        screen.cursor.fg,
-        screen.cursor.bg,
-        screen.cursor.ul,
-        screen.cursor.attr
-      ),
-      want
-    );
-    parser.feed(b"\x1b[38;2;120;200;254m", &mut screen, &mut reply);
-    assert_ne!(
-      screen.cursor.fg, want.0,
-      "differing parameters must re-parse"
+      attr::underline_style(screen.cursor.attr),
+      3,
+      "cached 4:3 underline style"
     );
   }
+
+  // A cached sequence must not swallow a sequence with the same leading parameters but different
+  // trailing ones, or one that is a strict prefix before its final `m`.
+  let mut parser = VtParser::new();
+  let mut screen = Screen::new(8, 2);
+  let mut reply = Vec::new();
+  parser.feed(b"\x1b[0m\x1b[38;2;120;200;255m", &mut screen, &mut reply);
+  let blue = screen.cursor.fg;
+  parser.feed(b"\x1b[0m\x1b[38;2;120;200;254m", &mut screen, &mut reply);
+  assert_ne!(screen.cursor.fg, blue, "differing parameters must re-parse");
+  parser.feed(b"\x1b[0m\x1b[38;5;20m", &mut screen, &mut reply);
+  let short = screen.cursor.fg;
+  parser.feed(b"\x1b[0m\x1b[38;5;200m", &mut screen, &mut reply);
+  assert_ne!(screen.cursor.fg, short, "shorter parameter must re-parse");
 
   // A cache hit requires the same pre-rendition: bold first, then red, then bold again must keep
   // the red and only re-assert bold.
