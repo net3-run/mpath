@@ -3,6 +3,7 @@ use std::fs;
 #[cfg(target_os = "linux")]
 use std::os::fd::RawFd;
 use std::{
+  cell::RefCell,
   cmp::Ordering,
   mem::size_of,
   path::{Path as FsPath, PathBuf},
@@ -15,6 +16,7 @@ use mpath_codec::{Decode, Encode, Error as CodecError, Reader, varint};
 
 use crate::{
   Error, Result,
+  cache_store::{Wal, truncate_file, write_atomic},
   catalog::CatalogEntry,
   ignore::{PART_PREFIX, STATE_DIR},
   model::{Area, Entry, Path, PayloadDigest, PrivateInterest, SubspaceId, Timestamp},
@@ -27,6 +29,12 @@ const BASELINE_VERSION: u8 = 1;
 /// Fixed leading bytes: magic plus one-byte version.
 const BASELINE_PREFIX_LEN: usize = BASELINE_MAGIC.len() + 1;
 const BASELINE_FILE_NAME: &str = "baseline.bin";
+/// Delta journal beside the checkpoint; same framing as the chunk cache.
+const BASELINE_LOG_NAME: &str = "baseline.log";
+/// Journal size that folds into an atomic checkpoint.
+const BASELINE_COMPACT_BYTES: u64 = 4 * 1024 * 1024;
+const BASELINE_OP_SET: u8 = 1;
+const BASELINE_OP_REMOVE: u8 = 2;
 
 /// Three-dimensional sync scope pairing Willow [`Area`] with [`PrivateInterest`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,9 +73,20 @@ impl SyncScope {
 
 /// Last-synced digest baseline persisted under `<root>/.msync/baseline.bin`
 /// so true concurrent edits can be distinguished from clean fast-forwards.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct BaselineMap {
   digest_map: HashMap<String, PayloadDigest>,
+  /// `Some(digest)` upserts, `None` removes, journaled on the next save.
+  pending: RefCell<HashMap<String, Option<PayloadDigest>>>,
+}
+
+impl Clone for BaselineMap {
+  fn clone(&self) -> Self {
+    Self {
+      digest_map: self.digest_map.clone(),
+      pending: RefCell::new(self.pending.borrow().clone()),
+    }
+  }
 }
 
 impl BaselineMap {
@@ -76,6 +95,7 @@ impl BaselineMap {
   pub fn new() -> Self {
     Self {
       digest_map: HashMap::new(),
+      pending: RefCell::new(HashMap::new()),
     }
   }
 
@@ -83,6 +103,12 @@ impl BaselineMap {
   #[must_use]
   pub fn file_path(root: &FsPath) -> PathBuf {
     root.join(STATE_DIR).join(BASELINE_FILE_NAME)
+  }
+
+  /// Delta journal path inside `<root>/.msync/`.
+  #[must_use]
+  pub fn journal_path(root: &FsPath) -> PathBuf {
+    root.join(STATE_DIR).join(BASELINE_LOG_NAME)
   }
 
   /// Returns the baseline digest for `rel_path`, if any.
@@ -93,12 +119,19 @@ impl BaselineMap {
 
   /// Records a converged digest for `rel_path`.
   pub fn set(&mut self, rel_path: String, digest: PayloadDigest) {
-    self.digest_map.insert(rel_path, digest);
+    if self.digest_map.get(&rel_path) == Some(&digest) {
+      return;
+    }
+    self.digest_map.insert(rel_path.clone(), digest);
+    self.pending.borrow_mut().insert(rel_path, Some(digest));
   }
 
   /// Removes a deleted path from the baseline map.
   pub fn remove(&mut self, rel_path: &str) {
-    self.digest_map.remove(rel_path);
+    if self.digest_map.remove(rel_path).is_none() {
+      return;
+    }
+    self.pending.borrow_mut().insert(rel_path.to_owned(), None);
   }
 
   /// Iterates over all tracked relative paths in the baseline.
@@ -155,7 +188,115 @@ impl BaselineMap {
       let digest = PayloadDigest::decode(&mut r)?;
       digest_map.insert(path, digest);
     }
-    Ok(Self { digest_map })
+    Ok(Self {
+      digest_map,
+      pending: RefCell::new(HashMap::new()),
+    })
+  }
+
+  /// Replays the delta journal over the loaded checkpoint.
+  ///
+  /// Stops at the first torn or checksum-mismatched trailing record, then
+  /// folds the durable prefix into a fresh atomic checkpoint so a later append
+  /// cannot land behind a half-written frame.
+  pub fn replay(&mut self, root: &FsPath) -> Result<()> {
+    let wal = Wal::new(Self::journal_path(root));
+    let replay = wal.replay()?;
+    let mut clean = !replay.torn;
+    for body in &replay.record_li {
+      if !self.apply_record(body) {
+        clean = false;
+        break;
+      }
+    }
+    if !clean || !replay.record_li.is_empty() {
+      self.checkpoint(root)?;
+    }
+    Ok(())
+  }
+
+  /// Journals pending changes with one `fsync`; compacts when the log grows.
+  pub fn save(&self, root: &FsPath) -> Result<()> {
+    let pending = self.pending.borrow();
+    if pending.is_empty() {
+      return Ok(());
+    }
+    let body_li: Vec<Vec<u8>> = pending
+      .iter()
+      .map(|(path, digest)| encode_record(path, *digest))
+      .collect();
+    drop(pending);
+    let mut wal = Wal::new(Self::journal_path(root));
+    wal.append_batch(body_li.iter().map(Vec::as_slice))?;
+    self.pending.borrow_mut().clear();
+    if wal.file_len() > BASELINE_COMPACT_BYTES {
+      self.checkpoint(root)?;
+    }
+    Ok(())
+  }
+
+  /// Atomically rewrites the checkpoint and truncates the delta journal.
+  pub fn checkpoint(&self, root: &FsPath) -> Result<()> {
+    write_atomic(&Self::file_path(root), &self.to_bytes())?;
+    truncate_file(&Self::journal_path(root))?;
+    self.pending.borrow_mut().clear();
+    Ok(())
+  }
+
+  fn apply_record(&mut self, body: &[u8]) -> bool {
+    let mut reader = Reader::new(body);
+    let Ok(op) = reader.u8() else {
+      return false;
+    };
+    match op {
+      BASELINE_OP_SET => {
+        let Ok(path) = String::decode(&mut reader) else {
+          return false;
+        };
+        let Ok(digest) = PayloadDigest::decode(&mut reader) else {
+          return false;
+        };
+        if !reader.is_empty() {
+          return false;
+        }
+        self.digest_map.insert(path, digest);
+        true
+      }
+      BASELINE_OP_REMOVE => {
+        let Ok(path) = String::decode(&mut reader) else {
+          return false;
+        };
+        if !reader.is_empty() {
+          return false;
+        }
+        self.digest_map.remove(&path);
+        true
+      }
+      _ => false,
+    }
+  }
+}
+
+fn encode_record(path: &str, digest: Option<PayloadDigest>) -> Vec<u8> {
+  match digest {
+    Some(digest) => {
+      let cap =
+        1 + varint::encoded_len(path.len() as u64) + path.len() + size_of::<PayloadDigest>();
+      mpath_codec::encode_vec_uninit(cap, |w| {
+        w.u8(BASELINE_OP_SET)?;
+        path.encode(w)?;
+        digest.encode(w)
+      })
+      .unwrap_or_default()
+    }
+    None => {
+      let cap = 1 + varint::encoded_len(path.len() as u64) + path.len();
+      mpath_codec::encode_vec_uninit(cap, |w| {
+        w.u8(BASELINE_OP_REMOVE)?;
+        path.encode(w)
+      })
+      .unwrap_or_default()
+    }
   }
 }
 

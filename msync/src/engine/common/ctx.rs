@@ -37,7 +37,6 @@ use crate::{
     encode_wire_frame,
   },
   space::{BaselineMap, part_path_for_target, rel_to_fs_path_cached},
-  state::StateLock,
 };
 
 const NET_SPEED_WARM_WIRE_MIN: u64 = 256 * 1024;
@@ -103,9 +102,6 @@ pub struct TransferCtx {
   pub verified_dir_set: HashSet<PathBuf>,
   pub next_req_id: u32,
   pub logical_progress: Rc<Cell<u64>>,
-  /// Exclusive `.msync/state.lock`, acquired on the first state write so dry
-  /// runs never create the state directory.
-  _state_lock: StateLock,
 }
 
 impl TransferCtx {
@@ -114,7 +110,6 @@ impl TransferCtx {
   /// The writer lock is created lazily on the first save, so a dry run or a
   /// read-only session leaves the sync root untouched.
   pub async fn init(root: PathBuf, pool: ComputePool, upload_limit_kbps: u64) -> Result<Self> {
-    let state_lock = StateLock::new(&root);
     let (cache, baseline) = load_local_state(&root).await?;
     Ok(Self {
       root,
@@ -140,7 +135,6 @@ impl TransferCtx {
       verified_dir_set: HashSet::new(),
       next_req_id: 1,
       logical_progress: Rc::new(Cell::new(0)),
-      _state_lock: state_lock,
     })
   }
 
@@ -232,7 +226,7 @@ impl TransferCtx {
   /// Acquires the writer lock on first use so a competing writer fails here
   /// instead of silently overwriting this session's cache.
   pub async fn save_local_state(&self) -> Result<()> {
-    self._state_lock.ensure()?;
+    self.cache.ensure_state_lock(&self.root)?;
     save_local_state(&self.root, &self.cache, &self.baseline).await
   }
 
@@ -565,7 +559,7 @@ impl TransferCtx {
       if let Err(err) = result {
         let _ = async_remove_optional(part_path).await;
         self.cache.remove(rel_path);
-        self._state_lock.ensure()?;
+        self.cache.ensure_state_lock(&self.root)?;
         let _ = save_local_state(&self.root, &self.cache, &self.baseline).await;
         return Err(err);
       }

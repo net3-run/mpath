@@ -8,9 +8,9 @@ use std::path::PathBuf;
 use bytes::Bytes;
 pub(crate) use fs_io::{
   async_copy_atomic, async_prepare_part_with_reuse, async_read_file_batch, async_read_optional,
-  async_read_slice_file, async_remove_optional, async_rename_part, async_save_state_file,
-  async_sync_part, async_write_atomic, async_write_atomic_batch, async_write_chunk,
-  is_valid_sync_rel, set_open_file_mtime,
+  async_read_slice_file, async_remove_optional, async_rename_part, async_sync_part,
+  async_write_atomic, async_write_atomic_batch, async_write_chunk, is_valid_sync_rel,
+  set_open_file_mtime,
 };
 pub use pool::ComputePool;
 use qio::{Runtime, RuntimeBuilder, topo::allowed_cpu_li};

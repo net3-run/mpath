@@ -116,6 +116,11 @@ impl Wal {
     self.bytes
   }
 
+  /// Current journal length on disk (`0` when it does not exist yet).
+  pub(crate) fn file_len(&self) -> u64 {
+    fs::metadata(&self.path).map_or(0, |meta| meta.len())
+  }
+
   /// Reads every intact record and reports where the durable prefix ends.
   pub(crate) fn replay(&self) -> Result<Replay> {
     let raw = match fs::read(&self.path) {
@@ -167,30 +172,48 @@ impl Wal {
 
   /// Appends one framed record and `fsync`s it before returning.
   pub(crate) fn append(&mut self, body: &[u8]) -> Result<()> {
-    if body.is_empty() || body.len() > MAX_RECORD_LEN {
-      return Err(Error::Protocol);
-    }
-    if self.file.is_none() {
-      if let Some(parent) = self.path.parent() {
-        fs::create_dir_all(parent)?;
+    self.append_batch([body])
+  }
+
+  /// Appends many framed records with a single data sync.
+  ///
+  /// Used by delta state saves so a session's changed entries reach disk in one
+  /// barrier instead of one `fsync` per key.
+  pub(crate) fn append_batch<'a>(
+    &mut self,
+    bodies: impl IntoIterator<Item = &'a [u8]>,
+  ) -> Result<()> {
+    let mut wrote = false;
+    for body in bodies {
+      if body.is_empty() || body.len() > MAX_RECORD_LEN {
+        return Err(Error::Protocol);
       }
-      self.file = Some(
-        OpenOptions::new()
-          .create(true)
-          .append(true)
-          .open(&self.path)?,
-      );
+      if self.file.is_none() {
+        if let Some(parent) = self.path.parent() {
+          fs::create_dir_all(parent)?;
+        }
+        self.file = Some(
+          OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?,
+        );
+      }
+      let Some(file) = self.file.as_mut() else {
+        return Err(Error::Protocol);
+      };
+      let len = u32::try_from(body.len()).unwrap_or(u32::MAX).to_be_bytes();
+      file.write_all(&len)?;
+      file.write_all(body)?;
+      file.write_all(&hash128(body).to_be_bytes())?;
+      self.bytes = self
+        .bytes
+        .saturating_add(4 + body.len() as u64 + RECORD_TAIL_LEN as u64);
+      wrote = true;
     }
-    let Some(file) = self.file.as_mut() else {
-      return Err(Error::Protocol);
-    };
-    let mut frame = Vec::with_capacity(4 + body.len() + RECORD_TAIL_LEN);
-    frame.extend_from_slice(&u32::try_from(body.len()).unwrap_or(u32::MAX).to_be_bytes());
-    frame.extend_from_slice(body);
-    frame.extend_from_slice(&hash128(body).to_be_bytes());
-    file.write_all(&frame)?;
-    sync_file_data(file)?;
-    self.bytes = self.bytes.saturating_add(frame.len() as u64);
+    if let (true, Some(file)) = (wrote, self.file.as_ref()) {
+      sync_file_data(file)?;
+    }
     Ok(())
   }
 
@@ -388,26 +411,41 @@ impl BlobStore {
 }
 
 /// Sweeps `chunks_dir`, deleting blob (and leftover temp) files whose key is
-/// not in `referenced`. Returns counters; `dry_run` only measures.
+/// not live. `shard_li` restricts the walk to those shard directories, which
+/// lets a normal save sweep only shards that changed. `dry_run` only measures.
 pub(crate) fn gc_dir(
   chunks_dir: &FsPath,
-  referenced: &HashSet<u128>,
+  referenced_cnt: usize,
+  is_live: impl Fn(u128) -> bool,
+  shard_li: Option<&HashSet<u8>>,
   dry_run: bool,
 ) -> Result<GcStats> {
   let mut stats = GcStats {
-    referenced_cnt: referenced.len(),
+    referenced_cnt,
     dry_run,
     ..GcStats::default()
   };
-  let shard_li = match fs::read_dir(chunks_dir) {
+  let dir_li = match fs::read_dir(chunks_dir) {
     Ok(iter) => iter,
     Err(err) if err.kind() == ErrorKind::NotFound => return Ok(stats),
     Err(err) => return Err(err.into()),
   };
-  for shard in shard_li {
+  for shard in dir_li {
     let shard = shard?;
     if !shard.file_type()?.is_dir() {
       continue;
+    }
+    if let Some(shard_li) = shard_li {
+      let Some(shard_id) = shard
+        .file_name()
+        .to_str()
+        .and_then(|name| u8::from_str_radix(name, 16).ok())
+      else {
+        continue;
+      };
+      if !shard_li.contains(&shard_id) {
+        continue;
+      }
     }
     for entry in fs::read_dir(shard.path())? {
       let entry = entry?;
@@ -423,7 +461,7 @@ pub(crate) fn gc_dir(
         .strip_suffix(".cnk")
         .filter(|hex| hex.len() == 32)
         .and_then(|hex| u128::from_str_radix(hex, 16).ok())
-        .is_some_and(|key| referenced.contains(&key));
+        .is_some_and(&is_live);
       if live {
         continue;
       }
