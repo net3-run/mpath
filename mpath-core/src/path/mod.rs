@@ -815,9 +815,14 @@ impl LinkPath {
 
   #[must_use]
   fn reuse_guard(&self, sent: &SentPacket, now_ns: u64) -> bool {
-    let srtt_ns = (u64::from(self.sensor.srtt_us()) * 1_000).max(20_000_000);
-    let var_ns = (u64::from(self.sensor.rttvar_us()) * 2_000).max(10_000_000);
-    now_ns.saturating_sub(sent.sent_ns) >= srtt_ns.saturating_add(var_ns)
+    // A reused wire seq retransmits a known hole on its home path. Judge it by
+    // the path's propagation RTT, not the queue-inflated `srtt`: under drops
+    // the smoothed RTT bloats, and gating re-detection on it stranded holes for
+    // hundreds of milliseconds or longer.
+    let base_us = self.sensor.min_rtt_us().max(1_000);
+    let rtt_ns = (u64::from(base_us) * 1_000).max(20_000_000);
+    let var_ns = (u64::from(self.sensor.rttvar_us()) * 2_000).clamp(5_000_000, 10_000_000);
+    now_ns.saturating_sub(sent.sent_ns) >= rtt_ns.saturating_add(var_ns)
   }
 
   #[must_use]

@@ -230,11 +230,18 @@ pub(crate) fn rtx_tier(
       RtxTier::Blocked
     };
   }
-  if !lane.pacing_wait_for(need_u64, now).is_zero() {
-    return RtxTier::Blocked;
-  }
+  // Pacing is accounted by `on_sent_at` when the packet is emitted, exactly
+  // like fresh data. A strict `pacing_wait_for` gate here made retransmissions
+  // need a few more bytes of EDT credit than the data path, so fresh data
+  // always won the release instant and a queued retransmission starved forever.
   if headroom >= need_u64 {
-    if budget.avail(session, path_id, class, now) >= need_u64 {
+    // Fresh data gates on its payload budget, not the full wire size; use the
+    // same credit floor so a retransmission is not a few bytes stricter and
+    // loses the release instant to a new-data packet forever.
+    let floor = u64::try_from(session.path_payload_budget(path_id))
+      .unwrap_or(0)
+      .max(1);
+    if budget.avail(session, path_id, class, now) >= need_u64.min(floor) {
       RtxTier::InWindow
     } else {
       RtxTier::Blocked

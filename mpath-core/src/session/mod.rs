@@ -152,6 +152,13 @@ pub struct MpSession {
   pub(crate) pending_ctl: VecDeque<(usize, PacketKind, CtlFrames)>,
   /// Reliable `SkipSeq` retirements flushed in batched `Ack+SkipSeq` packets.
   pub(crate) pending_skip: VecDeque<SkipSeq>,
+  /// Wire-seq retirements already emitted but not yet covered by a cumulative
+  /// `una`. `Ack`/`Skip` packets are lossy, so an unconfirmed retirement is
+  /// re-queued until the peer's `una` passes it; otherwise a single dropped
+  /// `SkipSeq` leaves a permanent hole that stalls the stream and window.
+  skip_pending: Vec<SkipPending>,
+  /// Relative nanosecond deadline for the next retirement retry sweep.
+  skip_retry_ns: u64,
   /// Unreliable low-latency application datagrams waiting to transmit (bounded; drops oldest).
   pub(crate) pending_dgram: VecDeque<Bytes>,
   /// Unreliable application datagrams delivered by the receive path.
@@ -184,6 +191,13 @@ pub struct MpSession {
   cc_mode: Option<CongestionMode>,
 }
 
+/// One wire-seq retirement awaiting peer confirmation.
+#[derive(Clone, Copy)]
+struct SkipPending {
+  skip: SkipSeq,
+  tries: u8,
+}
+
 /// One pending cross-path reinjection.
 pub(crate) struct RtxJob {
   pub kind: PacketKind,
@@ -210,6 +224,12 @@ const WND_ANNOUNCE_STEP: u64 = 1024 * 1024;
 const PENDING_CTL_CAP: usize = 64;
 /// Cap on reliable wire-seq retirements awaiting batched transmission.
 const PENDING_SKIP_CAP: usize = 8_192;
+/// Retry cap for an unconfirmed wire-seq retirement (per RTT sweep).
+const SKIP_RETRY_MAX: u8 = 12;
+/// Floor for the retirement retry interval.
+const SKIP_RETRY_FLOOR_NS: u64 = 10_000_000;
+/// Ceiling for the retirement retry interval.
+const SKIP_RETRY_CEIL_NS: u64 = 250_000_000;
 /// Cap on queued outbound unreliable datagrams (drops oldest when full).
 const PENDING_DGRAM_CAP: usize = 64;
 /// Cap on buffered inbound unreliable datagrams.
@@ -270,6 +290,8 @@ impl MpSession {
       rtx_li: VecDeque::new(),
       pending_ctl: VecDeque::new(),
       pending_skip: VecDeque::new(),
+      skip_pending: Vec::new(),
+      skip_retry_ns: 0,
       pending_dgram: VecDeque::new(),
       ready_dgram: VecDeque::new(),
       ready: VecDeque::new(),
@@ -449,6 +471,63 @@ impl MpSession {
     if self.pending_skip.len() < PENDING_SKIP_CAP {
       self.pending_skip.push_back(skip);
     }
+  }
+
+  /// Records a retirement that was actually emitted so it can be retried until
+  /// the peer confirms it. Duplicate notes for one `(slot, seq)` collapse.
+  pub(crate) fn note_skip_sent(&mut self, skip: SkipSeq) {
+    if self
+      .skip_pending
+      .iter()
+      .any(|p| p.skip.slot == skip.slot && p.skip.seq == skip.seq)
+    {
+      return;
+    }
+    if self.skip_pending.len() < PENDING_SKIP_CAP {
+      self.skip_pending.push(SkipPending { skip, tries: 0 });
+    }
+  }
+
+  /// Drops retirements the peer's cumulative `una` on `slot` has now covered.
+  pub(crate) fn confirm_skip(&mut self, slot: u8, una: u32) {
+    if !self.skip_pending.is_empty() {
+      self
+        .skip_pending
+        .retain(|p| p.skip.slot != slot || p.skip.seq >= una);
+    }
+  }
+
+  /// Re-queues unconfirmed retirements once per RTT. A lost `Ack+SkipSeq`
+  /// packet must never leave a permanent hole, so retries are bounded only by
+  /// the per-entry try cap and the queue capacity.
+  pub(crate) fn retry_skip(&mut self, now_ns: u64) {
+    if self.skip_pending.is_empty() || now_ns < self.skip_retry_ns {
+      return;
+    }
+    let srtt_ns = self
+      .path_li
+      .iter()
+      .map(|p| u64::try_from(p.sensor.srtt().as_nanos()).unwrap_or(u64::MAX))
+      .filter(|&ns| ns > 0)
+      .min()
+      .unwrap_or(SKIP_RETRY_FLOOR_NS);
+    self.skip_retry_ns =
+      now_ns.saturating_add(srtt_ns.clamp(SKIP_RETRY_FLOOR_NS, SKIP_RETRY_CEIL_NS));
+    for i in 0..self.skip_pending.len() {
+      if self.pending_skip.len() >= PENDING_SKIP_CAP {
+        break;
+      }
+      let Some(p) = self.skip_pending.get_mut(i) else {
+        break;
+      };
+      if p.tries >= SKIP_RETRY_MAX {
+        continue;
+      }
+      p.tries += 1;
+      let skip = p.skip;
+      self.pending_skip.push_back(skip);
+    }
+    self.skip_pending.retain(|p| p.tries < SKIP_RETRY_MAX);
   }
 
   #[must_use]
