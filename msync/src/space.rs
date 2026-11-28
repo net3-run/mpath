@@ -19,6 +19,7 @@ use crate::{
   ignore::{PART_PREFIX, STATE_DIR},
   model::{Area, Entry, Path, PayloadDigest, PrivateInterest, SubspaceId, Timestamp},
   proto::ConflictPolicy,
+  state::{STATE_TAIL_LEN, open_state, seal_state},
 };
 
 const BASELINE_MAGIC: [u8; 4] = *b"MPSB";
@@ -105,10 +106,12 @@ impl BaselineMap {
     self.digest_map.keys().map(String::as_str)
   }
 
-  /// Serializes the baseline map into compact binary format.
+  /// Serializes the baseline map into compact binary format with a trailing
+  /// 16-byte `ihash128` integrity tail.
   #[must_use]
   pub fn to_bytes(&self) -> Vec<u8> {
-    let mut cap = BASELINE_PREFIX_LEN + varint::encoded_len(self.digest_map.len() as u64);
+    let mut cap =
+      BASELINE_PREFIX_LEN + varint::encoded_len(self.digest_map.len() as u64) + STATE_TAIL_LEN;
     for path in self.digest_map.keys() {
       cap += varint::encoded_len(path.len() as u64) + path.len() + size_of::<PayloadDigest>();
     }
@@ -123,11 +126,16 @@ impl BaselineMap {
       Ok(())
     });
     debug_assert!(res.is_ok(), "BaselineMap::to_bytes exceeded reserved cap");
-    res.unwrap_or_default()
+    seal_state(res.unwrap_or_default())
   }
 
-  /// Deserializes a baseline map from raw bytes.
+  /// Deserializes a baseline map, rejecting a truncated body or a bad
+  /// integrity tail with [`Error::Protocol`].
   pub fn from_bytes(raw: &[u8]) -> Result<Self> {
+    if raw.is_empty() {
+      return Ok(Self::new());
+    }
+    let raw = open_state(raw)?;
     if raw.is_empty() {
       return Ok(Self::new());
     }

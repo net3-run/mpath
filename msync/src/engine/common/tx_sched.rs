@@ -2,7 +2,7 @@ use std::{collections::VecDeque, rc::Rc};
 
 use ihash::{HashMap, HashMapExt};
 use log::trace;
-use mpath_core::StreamClass;
+use mpath_core::{SessionStats, StreamClass};
 use mpath_link::AsyncLink;
 use mpath_qio::{MpShardHandle, QioMpConn, SlabPage};
 use qio::fs::{File, OpenOpt};
@@ -19,6 +19,21 @@ use crate::{
 const MAX_TX_COMPRESS_INFLIGHT: usize = 8;
 const MAX_TX_SUBMIT_PER_PUMP: usize = 4;
 const MAX_PACK_INFLIGHT: usize = 4;
+/// Minimum outbound backlog before backpressure stops enqueuing new work.
+const MIN_TX_BACKLOG_BYTE: u64 = 4 * 1024 * 1024;
+
+/// Backlog ceiling: four bandwidth-delay products, floored at 4 MiB.
+///
+/// Queueing more than a few BDPs only adds bufferbloat on slow WAN paths and
+/// delays cancellation, so `pump_submit` pauses while the transport queue is
+/// at or above this window.
+#[must_use]
+fn send_queue_limit(st: &SessionStats) -> u64 {
+  let rate = st.delivery_rate_bps.max(st.pacing_rate_bps);
+  let srtt_us = u64::try_from(st.srtt.as_micros()).unwrap_or(u64::MAX);
+  let bdp = rate.saturating_mul(srtt_us) / 1_000_000;
+  bdp.saturating_mul(4).max(MIN_TX_BACKLOG_BYTE)
+}
 
 /// Parameters for enqueuing a pooled large-file response stream on the server.
 pub(crate) struct PooledTxReq {
@@ -66,6 +81,8 @@ pub(crate) struct TxScheduler {
   queued_pack: VecDeque<(u32, Vec<CatalogEntry>)>,
   pack_job_map: HashMap<u64, (u32, u64)>,
   next_batch_id: u32,
+  /// Set by `pump_submit` when the transport backlog exceeds its window.
+  send_full: bool,
 }
 
 impl TxScheduler {
@@ -82,6 +99,7 @@ impl TxScheduler {
       queued_pack: VecDeque::new(),
       pack_job_map: HashMap::new(),
       next_batch_id: 1,
+      send_full: false,
     }
   }
 
@@ -166,9 +184,10 @@ impl TxScheduler {
 
   #[must_use]
   pub(crate) fn has_submittable(&self) -> bool {
-    (self.chunk_job_map.len() < MAX_TX_COMPRESS_INFLIGHT
-      && (!self.active_large.is_empty() || !self.queued_large.is_empty()))
-      || (self.pack_job_map.len() < MAX_PACK_INFLIGHT && !self.queued_pack.is_empty())
+    !self.send_full
+      && ((self.chunk_job_map.len() < MAX_TX_COMPRESS_INFLIGHT
+        && (!self.active_large.is_empty() || !self.queued_large.is_empty()))
+        || (self.pack_job_map.len() < MAX_PACK_INFLIGHT && !self.queued_pack.is_empty()))
   }
 
   async fn acquire_pooled_stream(
@@ -219,7 +238,14 @@ impl TxScheduler {
     &mut self,
     ctx: &mut TransferCtx,
     handle: &MpShardHandle,
+    st: SessionStats,
   ) -> Result<()> {
+    // Slow WAN links must not fill the bounded TX queue with megabytes of
+    // compressed chunks; wait for the wire to drain instead.
+    self.send_full = st.send_queue >= send_queue_limit(&st);
+    if self.send_full {
+      return Ok(());
+    }
     while self.active_large.len() < MAX_ACTIVE_LARGE_FILES {
       let Some(queued) = self.queued_large.pop_front() else {
         break;
@@ -391,4 +417,37 @@ fn filter_valid_index_li(entry: &CatalogEntry, mut index_li: Vec<u32>) -> Vec<u3
   let limit = entry.chunk_li.len();
   index_li.retain(|&idx| (idx as usize) < limit);
   index_li
+}
+
+#[cfg(test)]
+mod tests {
+  use std::time::Duration;
+
+  use super::{MIN_TX_BACKLOG_BYTE, TxScheduler, send_queue_limit};
+
+  #[test]
+  fn send_queue_limit_floors_at_4mib() {
+    let st = mpath_core::SessionStats::default();
+    assert_eq!(send_queue_limit(&st), MIN_TX_BACKLOG_BYTE);
+  }
+
+  #[test]
+  fn send_queue_limit_tracks_four_bdp() {
+    let st = mpath_core::SessionStats {
+      delivery_rate_bps: 100 * 1024 * 1024,
+      srtt: Duration::from_millis(100),
+      ..mpath_core::SessionStats::default()
+    };
+    // 100 MB/s * 100 ms = 10 MiB BDP, so the ceiling is 40 MiB.
+    assert_eq!(send_queue_limit(&st), 40 * 1024 * 1024);
+  }
+
+  #[test]
+  fn send_full_suppresses_submittable_work() {
+    let mut sched = TxScheduler::new();
+    sched.queued_pack.push_back((0, Vec::new()));
+    assert!(sched.has_submittable());
+    sched.send_full = true;
+    assert!(!sched.has_submittable());
+  }
 }

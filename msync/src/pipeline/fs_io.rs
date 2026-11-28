@@ -21,7 +21,7 @@ use libc::{UTIME_OMIT, c_long, futimens, timespec};
 use qio::yield_now;
 use qio::{
   buf::{ByteBuf, IoBufMutExt},
-  fs::{File, OpenOpt, create_dir_all, read as fs_read, remove_file, rename},
+  fs::{File, OpenOpt, create_dir_all, read as fs_read, remove_file, rename, sync_dir},
   spawn_local,
 };
 
@@ -216,6 +216,11 @@ pub async fn async_write_atomic_batch(
 }
 
 /// Writes a staging file atomically to `target` (used for `.msync/` state files).
+///
+/// The payload is flushed with `sync_data`, the rename is made durable with a
+/// parent-directory `sync_dir`, and a failed write leaves no orphan `.part`
+/// file behind. State files carry their own 16-byte integrity tail, so a
+/// torn write is rejected on the next load.
 pub async fn async_save_state_file(path: &FsPath, data: Vec<u8>, nonce: u64) -> Result<()> {
   if let Some(parent) = path.parent() {
     create_dir_all(parent).await?;
@@ -224,10 +229,8 @@ pub async fn async_save_state_file(path: &FsPath, data: Vec<u8>, nonce: u64) -> 
     .file_name()
     .and_then(|n| n.to_str())
     .unwrap_or("state.bin");
-  let part = path
-    .parent()
-    .unwrap_or(path)
-    .join(format!("{file_name}.part.{nonce:016x}"));
+  let parent = path.parent().unwrap_or(path);
+  let part = parent.join(format!("{file_name}.part.{nonce:016x}"));
   let mut file = OpenOpt::new()
     .create(true)
     .write(true)
@@ -239,8 +242,10 @@ pub async fn async_save_state_file(path: &FsPath, data: Vec<u8>, nonce: u64) -> 
       let (wres, _) = file.write_all_at(data, 0).await;
       wres?;
     }
+    file.sync_data().await?;
     file.close().await?;
     rename(&part, path).await?;
+    sync_dir(parent).await?;
     Ok(())
   }
   .await;

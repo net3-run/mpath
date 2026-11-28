@@ -21,6 +21,7 @@ mod proto;
 mod security;
 mod slab;
 mod space;
+mod state;
 
 #[cfg(feature = "cli")]
 pub mod cli;

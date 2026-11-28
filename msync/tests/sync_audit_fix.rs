@@ -336,6 +336,74 @@ fn verify_file_blake3_worker_lane_reuses_buffer_and_preserves_error() -> Void {
   })
 }
 
+/// Regression guard for the `finalize_part` invariant: whole-file BLAKE3
+/// verification is dispatched to the dedicated scan lane and reuses a single
+/// worker-local read buffer across empty, small, and large staging files, so
+/// Core 0 never reads or hashes the file itself. Tampered content must still
+/// surface [`Error::DigestMismatch`] with no in-flight job left behind.
+#[test]
+fn verify_file_blake3_scan_lane_reuses_buffer_and_preserves_error() -> Void {
+  Runtime::new()?.block_on(async {
+    assert!(
+      ComputeTask::VerifyFileBlake3 {
+        job_id: 0,
+        path: PathBuf::new(),
+        expected_root: PayloadDigest::ZERO,
+      }
+      .is_scan(),
+      "VerifyFileBlake3 must be routed to the scan lane, never Core 0"
+    );
+
+    let dir = TempDir::new("verify-scan")?;
+    let empty_path = dir.path().join("empty.bin");
+    fs::write(&empty_path, [])?;
+    let small_path = dir.path().join("small.bin");
+    let small_data = b"msync scan-lane verify".repeat(512);
+    fs::write(&small_path, &small_data)?;
+    let large_path = dir.path().join("large.bin");
+    let large_data = make_random_payload(8 * 1024 * 1024 + 5, 0x5EED_1234_0042);
+    fs::write(&large_path, &large_data)?;
+
+    let mut pool = ComputePool::new(false, 2, None)?;
+    let empty_job = pool.next_id();
+    let small_job = pool.next_id();
+    let large_job = pool.next_id();
+    let tampered_job = pool.next_id();
+    for (job_id, path, expected_root) in [
+      (empty_job, empty_path, payload_root(&[])),
+      (small_job, small_path.clone(), payload_root(&small_data)),
+      (large_job, large_path, payload_root(&large_data)),
+      (tampered_job, small_path, PayloadDigest::ZERO),
+    ] {
+      pool
+        .submit(ComputeTask::VerifyFileBlake3 {
+          job_id,
+          path,
+          expected_root,
+        })
+        .await?;
+    }
+
+    // Out-of-order receipt exercises `pending` buffering on the scan lane too.
+    for job_id in [large_job, empty_job, small_job] {
+      match pool.recv_job(job_id).await? {
+        ComputeOutput::VerifyFileBlake3 { job_id: id, result } if id == job_id => result?,
+        _ => return Err(anyhow!("unexpected compute output for job {job_id}")),
+      }
+    }
+    match pool.recv_job(tampered_job).await? {
+      ComputeOutput::VerifyFileBlake3 {
+        job_id: id,
+        result: Err(Error::DigestMismatch),
+      } if id == tampered_job => {}
+      _ => return Err(anyhow!("tampered content must surface DigestMismatch")),
+    }
+    assert_eq!(pool.in_flight_job_cnt(), 0);
+    pool.shutdown();
+    OK
+  })
+}
+
 #[test]
 fn duplicate_and_ooo_data_frames_avoid_digest_mismatch() -> Void {
   Runtime::new()?.block_on(async {

@@ -128,6 +128,9 @@ pub enum Error {
   )]
   MissingSecret,
 
+  #[error("another msync writer holds the state lock: {0}")]
+  StateLocked(PathBuf),
+
   #[error(
     "remote host '{host}' does not have `{bin}` installed ({stderr}); install `{bin}` on '{host}' or pass --remote-bin <PATH>"
   )]

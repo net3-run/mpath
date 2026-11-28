@@ -194,7 +194,7 @@ async fn retry_stalled_active_dl<L: AsyncLink<SlabPage> + 'static>(
   ctrl_tx: u32,
   pending_sig_map: &mut HashMap<u32, PendingSig>,
 ) -> Result<()> {
-  let retry_li = ctx.stalled_retry_li(conn.srtt());
+  let retry_li = ctx.stalled_retry_li(conn.srtt(), pending_sig_map);
   let handle = conn.handle();
   for action in retry_li {
     match action {
@@ -233,13 +233,7 @@ async fn retry_stalled_active_dl<L: AsyncLink<SlabPage> + 'static>(
           active.chunk_avg_len,
           empty_chunk_li(),
         );
-        pending_sig_map.insert(
-          file_id,
-          PendingSig {
-            remote,
-            stream_class: StreamClass::Highspeed,
-          },
-        );
+        pending_sig_map.insert(file_id, PendingSig::new(remote, StreamClass::Highspeed));
         let req_id = ctx.alloc_req_id();
         ctx
           .send_frame(
@@ -252,6 +246,27 @@ async fn retry_stalled_active_dl<L: AsyncLink<SlabPage> + 'static>(
             },
           )
           .await?;
+      }
+      StalledRetry::ResendSig {
+        file_id,
+        expected_root,
+      } => {
+        let req_id = ctx.alloc_req_id();
+        ctx
+          .send_frame(
+            handle,
+            ctrl_tx,
+            &SyncFrame::GetSig {
+              req_id,
+              file_id,
+              expected_root,
+            },
+          )
+          .await?;
+      }
+      StalledRetry::SigExpired { file_id } => {
+        pending_sig_map.remove(&file_id);
+        return Err(Error::Timeout);
       }
     }
   }
@@ -339,7 +354,11 @@ pub async fn run_server_conn<L: AsyncLink<SlabPage> + 'static, A: SyncAuth + 'st
     ctx.sync_net_speed(&conn);
     ports_used = ports_used.max(super::active_port_cnt(&conn));
 
-    run_opt_stall(progress.as_ref(), tx_sched.pump_submit(&mut ctx, handle)).await?;
+    run_opt_stall(
+      progress.as_ref(),
+      tx_sched.pump_submit(&mut ctx, handle, conn.stats()),
+    )
+    .await?;
     while let Some(out) = ctx.pool.try_recv() {
       last_wire_active = Instant::now();
       run_opt_stall(

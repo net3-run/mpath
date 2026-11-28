@@ -21,7 +21,7 @@ use crate::{
   catalog::{CatalogEntry, SyncCatalog},
   chunk::{ChunkCache, DeltaPlan, FileChunkIndex, rc_chunk_li},
   engine::common::{
-    ActiveFileDownload, DownloadChunks, EarlyDataFrame, MAX_EAGER_RETRY_CNT, PartGuard,
+    ActiveFileDownload, DownloadChunks, EarlyDataFrame, MAX_EAGER_RETRY_CNT, PartGuard, PendingSig,
     RETRY_BASE_WAIT, StalledRetry, TransferCounter, UploadPacer, load_local_state, now_ns,
     random_nonce, save_local_state,
   },
@@ -37,6 +37,7 @@ use crate::{
     encode_wire_frame,
   },
   space::{BaselineMap, part_path_for_target, rel_to_fs_path_cached},
+  state::StateLock,
 };
 
 const NET_SPEED_WARM_WIRE_MIN: u64 = 256 * 1024;
@@ -102,11 +103,18 @@ pub struct TransferCtx {
   pub verified_dir_set: HashSet<PathBuf>,
   pub next_req_id: u32,
   pub logical_progress: Rc<Cell<u64>>,
+  /// Exclusive `.msync/state.lock`, acquired on the first state write so dry
+  /// runs never create the state directory.
+  _state_lock: StateLock,
 }
 
 impl TransferCtx {
   /// Initializes state and loads persisted `ChunkCache` + `BaselineMap`.
+  ///
+  /// The writer lock is created lazily on the first save, so a dry run or a
+  /// read-only session leaves the sync root untouched.
   pub async fn init(root: PathBuf, pool: ComputePool, upload_limit_kbps: u64) -> Result<Self> {
+    let state_lock = StateLock::new(&root);
     let (cache, baseline) = load_local_state(&root).await?;
     Ok(Self {
       root,
@@ -132,6 +140,7 @@ impl TransferCtx {
       verified_dir_set: HashSet::new(),
       next_req_id: 1,
       logical_progress: Rc::new(Cell::new(0)),
+      _state_lock: state_lock,
     })
   }
 
@@ -219,7 +228,11 @@ impl TransferCtx {
   }
 
   /// Persists `ChunkCache` and `BaselineMap` atomically.
+  ///
+  /// Acquires the writer lock on first use so a competing writer fails here
+  /// instead of silently overwriting this session's cache.
   pub async fn save_local_state(&self) -> Result<()> {
+    self._state_lock.ensure()?;
     save_local_state(&self.root, &self.cache, &self.baseline).await
   }
 
@@ -496,11 +509,13 @@ impl TransferCtx {
   /// peer's mtime.
   ///
   /// `verify_root` is skipped only when every byte was individually checked
-  /// against the authenticated chunk list. On BLAKE3 mismatch the corrupt
-  /// `.msync.part.*` staging file is removed, `rel_path` is invalidated in
-  /// `self.cache`, the cleaned cache is persisted, and `DigestMismatch` is
-  /// returned so tampered local baselines never slip through `(mtime, size)`
-  /// collisions.
+  /// against the authenticated chunk list. Verification is submitted to the
+  /// `ComputePool` scan lane *before* the durability sync, so the hashing pass
+  /// overlaps `fsync` and Core 0 never reads or hashes the staging file itself.
+  /// On BLAKE3 mismatch the corrupt `.msync.part.*` staging file is removed,
+  /// `rel_path` is invalidated in `self.cache`, the cleaned cache is persisted,
+  /// and `DigestMismatch` is returned so tampered local baselines never slip
+  /// through `(mtime, size)` collisions.
   pub(crate) async fn finalize_part(&mut self, req: FinalizeReq<'_>) -> Result<()> {
     let FinalizeReq {
       part_file,
@@ -516,11 +531,11 @@ impl TransferCtx {
       let _ = async_remove_optional(part_path).await;
       return Err(err);
     }
-    if let Err(err) = async_sync_part(part_file).await {
-      let _ = async_remove_optional(part_path).await;
-      return Err(err);
-    }
-    if verify_root {
+    // Dispatch verification first so the scan-lane hashing of a large staging
+    // file runs concurrently with the durability sync below instead of after
+    // it. All chunk writes have completed before `finalize_part`, so the read
+    // pass observes stable content; a failing sync still wins and aborts.
+    let verify_job = if verify_root {
       let job_id = self.pool.next_id();
       if let Err(err) = self
         .pool
@@ -534,6 +549,15 @@ impl TransferCtx {
         let _ = async_remove_optional(part_path).await;
         return Err(err);
       }
+      Some(job_id)
+    } else {
+      None
+    };
+    if let Err(err) = async_sync_part(part_file).await {
+      let _ = async_remove_optional(part_path).await;
+      return Err(err);
+    }
+    if let Some(job_id) = verify_job {
       let ComputeOutput::VerifyFileBlake3 { result, .. } = self.pool.recv_job(job_id).await? else {
         let _ = async_remove_optional(part_path).await;
         return Err(Error::Protocol);
@@ -541,6 +565,7 @@ impl TransferCtx {
       if let Err(err) = result {
         let _ = async_remove_optional(part_path).await;
         self.cache.remove(rel_path);
+        self._state_lock.ensure()?;
         let _ = save_local_state(&self.root, &self.cache, &self.baseline).await;
         return Err(err);
       }
@@ -676,11 +701,19 @@ impl TransferCtx {
     })
   }
 
-  /// Collects stalled active downloads and books one retry attempt for each.
+  /// Collects stalled active downloads and pending signature exchanges and
+  /// books one retry attempt for each.
   ///
   /// A download is stalled only when its own decompression queue is empty, so
-  /// a slow chunk of another file cannot mask or delay its retry.
-  pub(crate) fn stalled_retry_li(&mut self, srtt: Duration) -> Vec<StalledRetry> {
+  /// a slow chunk of another file cannot mask or delay its retry. A pending
+  /// `GetSig` whose `ChunkSig` was lost is re-sent with the same backoff; after
+  /// `MAX_EAGER_RETRY_CNT` attempts it surfaces `SigExpired` so the caller
+  /// aborts instead of waiting for the session watchdog.
+  pub(crate) fn stalled_retry_li(
+    &mut self,
+    srtt: Duration,
+    pending_sig_map: &mut HashMap<u32, PendingSig>,
+  ) -> Vec<StalledRetry> {
     let base = srtt.saturating_mul(4).max(RETRY_BASE_WAIT);
     let mut retry_li = Vec::new();
     let now = Instant::now();
@@ -720,9 +753,9 @@ impl TransferCtx {
       active.retry_cnt = active.retry_cnt.saturating_add(1);
       retry_li.push(action);
     }
+    retry_li.extend(stalled_sig_retry_li(pending_sig_map, base, now));
     retry_li
   }
-
   /// Compresses and sends a list of [`SyncEntryMeta`] as `ManifestBatch` frames
   /// partitioned by a 2 MiB raw-byte budget.
   pub async fn send_manifest_batch_li(
@@ -816,5 +849,92 @@ impl TransferCtx {
         .await?;
     }
     Ok(())
+  }
+}
+
+/// Re-sends or expires pending `GetSig` exchanges that never produced a
+/// `ChunkSig`, using the same exponential backoff as active downloads.
+fn stalled_sig_retry_li(
+  pending_sig_map: &mut HashMap<u32, PendingSig>,
+  base: Duration,
+  now: Instant,
+) -> Vec<StalledRetry> {
+  let mut retry_li = Vec::new();
+  for (&file_id, pending) in pending_sig_map.iter_mut() {
+    let wait = base.saturating_mul(1u32 << pending.retry_cnt.min(3));
+    if pending.sent_at.elapsed() < wait {
+      continue;
+    }
+    if pending.retry_cnt >= MAX_EAGER_RETRY_CNT {
+      retry_li.push(StalledRetry::SigExpired { file_id });
+      continue;
+    }
+    pending.sent_at = now;
+    pending.retry_cnt = pending.retry_cnt.saturating_add(1);
+    retry_li.push(StalledRetry::ResendSig {
+      file_id,
+      expected_root: pending.remote.lengthy.entry.payload_digest,
+    });
+  }
+  retry_li
+}
+
+#[cfg(test)]
+mod tests {
+  use std::time::Duration;
+
+  use mpath_core::StreamClass;
+
+  use super::*;
+  use crate::chunk::empty_chunk_li;
+
+  fn pending_sig(sent_at: Instant, retry_cnt: u8) -> PendingSig {
+    let entry = Entry::new(
+      SubspaceId::MIN,
+      WillowPath::parse("a.bin").expect("valid path"),
+      Timestamp::new(0),
+      10,
+      PayloadDigest::ZERO,
+    );
+    let mut pending = PendingSig::new(
+      CatalogEntry::live(entry, 10, empty_chunk_li()),
+      StreamClass::Highspeed,
+    );
+    pending.sent_at = sent_at;
+    pending.retry_cnt = retry_cnt;
+    pending
+  }
+
+  #[test]
+  fn stalled_get_sig_is_resent_with_backoff() {
+    let now = Instant::now();
+    let base = Duration::from_millis(100);
+    let mut map = HashMap::new();
+    map.insert(7, pending_sig(now - Duration::from_secs(5), 0));
+
+    let retry_li = stalled_sig_retry_li(&mut map, base, now);
+    assert!(matches!(
+      retry_li.as_slice(),
+      [StalledRetry::ResendSig { file_id: 7, .. }]
+    ));
+    assert_eq!(map[&7].retry_cnt, 1);
+    assert_eq!(map[&7].sent_at, now);
+    // A fresh send timestamp suppresses the next scan.
+    assert!(stalled_sig_retry_li(&mut map, base, now).is_empty());
+  }
+
+  #[test]
+  fn exhausted_get_sig_expires() {
+    let now = Instant::now();
+    let mut map = HashMap::new();
+    map.insert(
+      9,
+      pending_sig(now - Duration::from_secs(5), MAX_EAGER_RETRY_CNT),
+    );
+    let retry_li = stalled_sig_retry_li(&mut map, Duration::from_millis(100), now);
+    assert!(matches!(
+      retry_li.as_slice(),
+      [StalledRetry::SigExpired { file_id: 9 }]
+    ));
   }
 }
