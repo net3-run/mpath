@@ -47,6 +47,6 @@ fn main() -> aok::Result<()> {
 
 - 收发过程在调用方归还的 `OwnedBuf` 内完成原地加密级特征消除与校验，不额外分配堆缓冲。
 - `recv_meta_bytes` 直接在 `BytesMut` 上原地解包，GRO 分段共享同一块接收内存。
-- 所有构造器默认启用方向校验与 2048 位滑动重放窗口；仅在上层已做同等校验时才用 `without_replay_guard` 关闭。
+- 所有构造器默认启用方向校验与 2048 位滑动重放窗口，每张表跟踪 64 个活跃 sender；仅在上层已做同等校验时才用 `without_replay_guard` 关闭。
 - `ihash` 与 AEAD 构造器都为每条链路分配独立发送者 ID，同一会话的兄弟路径不会复用 nonce。
 - 透传底层链路的 `send_many` 与 Linux GSO 批量发送能力。

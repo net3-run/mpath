@@ -25,7 +25,13 @@ const REPLAY_CTR_MASK: u64 = !DIR_SERVER_BIT;
 /// Width of the RFC 6479 sliding replay bitmap.
 pub const REPLAY_WIN_BITS: u32 = 2048;
 const REPLAY_WIN_WORD_CNT: usize = (REPLAY_WIN_BITS / 64) as usize;
-const MAX_REPLAY_SENDER_CNT: usize = 16;
+/// Active sender slots per table. Must cover the largest normal path fan-out:
+/// `path_max` (32) plus recent hole-punch probes, so active paths are not
+/// displaced by short-lived probe senders.
+const MAX_REPLAY_SENDER_CNT: usize = 64;
+/// Open-addressed sender index; two buckets per slot keep probing short.
+const REPLAY_INDEX_LEN: usize = MAX_REPLAY_SENDER_CNT * 2;
+const REPLAY_INDEX_EMPTY: u8 = u8::MAX;
 
 /// Packet protection mode offered by [`crate::ObfsLink`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -154,12 +160,15 @@ struct ReplaySlot {
   win: ReplayWindow,
 }
 
-/// Multi-sender sliding anti-replay table tracking up to 16 concurrent sender slots
+/// Multi-sender sliding anti-replay table tracking up to 64 concurrent sender slots
 /// (`23`-bit `sender_id` in bits `[62..40]` and `40`-bit sequence in `[39..0]`)
 /// with LRU eviction so active paths are never displaced by stale probes.
 #[derive(Clone, Debug)]
 pub struct ReplayTable {
   slot_li: [Option<ReplaySlot>; MAX_REPLAY_SENDER_CNT],
+  /// `slot_li` index plus one, or [`REPLAY_INDEX_EMPTY`]; keyed by a hash of
+  /// `sender_id` so the per-packet lookup stays O(1) at 64 slots.
+  index: [u8; REPLAY_INDEX_LEN],
   tick: u64,
 }
 
@@ -174,7 +183,49 @@ impl ReplayTable {
   pub fn new() -> Self {
     Self {
       slot_li: [None; MAX_REPLAY_SENDER_CNT],
+      index: [REPLAY_INDEX_EMPTY; REPLAY_INDEX_LEN],
       tick: 0,
+    }
+  }
+
+  #[inline]
+  fn bucket(sender_id: u32) -> usize {
+    (sender_id.wrapping_mul(0x9E37_79B1) >> 25) as usize & (REPLAY_INDEX_LEN - 1)
+  }
+
+  #[inline]
+  fn index_get(&self, idx: usize) -> Option<usize> {
+    let slot = self.index[idx];
+    (slot != REPLAY_INDEX_EMPTY).then_some(usize::from(slot))
+  }
+
+  #[inline]
+  fn find_slot(&self, sender_id: u32) -> Option<usize> {
+    let mut idx = Self::bucket(sender_id);
+    for _ in 0..REPLAY_INDEX_LEN {
+      let slot_idx = self.index_get(idx)?;
+      if self.slot_li[slot_idx].is_some_and(|slot| slot.sender_id == sender_id) {
+        return Some(slot_idx);
+      }
+      idx = (idx + 1) & (REPLAY_INDEX_LEN - 1);
+    }
+    None
+  }
+
+  fn index_insert(&mut self, slot_idx: usize, sender_id: u32) {
+    let mut idx = Self::bucket(sender_id);
+    while self.index_get(idx).is_some() {
+      idx = (idx + 1) & (REPLAY_INDEX_LEN - 1);
+    }
+    self.index[idx] = slot_idx as u8;
+  }
+
+  fn rebuild_index(&mut self) {
+    self.index.fill(REPLAY_INDEX_EMPTY);
+    for slot_idx in 0..MAX_REPLAY_SENDER_CNT {
+      if let Some(slot) = self.slot_li[slot_idx] {
+        self.index_insert(slot_idx, slot.sender_id);
+      }
     }
   }
 
@@ -186,10 +237,8 @@ impl ReplayTable {
     let sender_id = (masked >> SENDER_SEQ_BITS) as u32;
     let seq = masked & SENDER_SEQ_MASK;
     self
-      .slot_li
-      .iter()
-      .flatten()
-      .find(|slot| slot.sender_id == sender_id)
+      .find_slot(sender_id)
+      .and_then(|idx| self.slot_li[idx])
       .is_none_or(|slot| slot.win.peek_fresh(seq))
   }
 
@@ -201,27 +250,30 @@ impl ReplayTable {
     let seq = masked & SENDER_SEQ_MASK;
     self.tick = self.tick.wrapping_add(1);
 
-    let mut target_idx = 0usize;
-    let mut oldest_tick = u64::MAX;
-    let mut empty_idx = None;
-    for (idx, slot_opt) in self.slot_li.iter_mut().enumerate() {
-      match slot_opt {
-        Some(slot) if slot.sender_id == sender_id => {
-          slot.last_tick = self.tick;
-          slot.win.commit(seq);
-          return;
-        }
-        Some(slot) if empty_idx.is_none() && slot.last_tick < oldest_tick => {
-          oldest_tick = slot.last_tick;
-          target_idx = idx;
-        }
-        Some(_) => {}
-        None if empty_idx.is_none() => empty_idx = Some(idx),
-        None => {}
-      }
+    if let Some(idx) = self.find_slot(sender_id)
+      && let Some(slot) = self.slot_li[idx].as_mut()
+    {
+      slot.last_tick = self.tick;
+      slot.win.commit(seq);
+      return;
     }
 
-    let insert_idx = empty_idx.unwrap_or(target_idx);
+    let insert_idx = self
+      .slot_li
+      .iter()
+      .position(Option::is_none)
+      .unwrap_or_else(|| {
+        let oldest = self
+          .slot_li
+          .iter()
+          .enumerate()
+          .filter_map(|(idx, slot)| slot.map(|slot| (idx, slot.last_tick)))
+          .min_by_key(|&(_, tick)| tick)
+          .map_or(0, |(idx, _)| idx);
+        self.slot_li[oldest] = None;
+        self.rebuild_index();
+        oldest
+      });
     let mut win = ReplayWindow::new();
     win.commit(seq);
     self.slot_li[insert_idx] = Some(ReplaySlot {
@@ -229,6 +281,7 @@ impl ReplayTable {
       last_tick: self.tick,
       win,
     });
+    self.index_insert(insert_idx, sender_id);
   }
 
   /// Accepts `ctr` only if strictly fresh inside the matching `sender_id` window.

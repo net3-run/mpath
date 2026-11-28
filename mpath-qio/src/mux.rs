@@ -53,6 +53,9 @@ const MUX_TCP_ATTACH_TIMEOUT: Duration = Duration::from_secs(3);
 const MUX_TCP_ATTACH_MAGIC: [u8; 4] = *b"UMXA";
 const MUX_TCP_ATTACH_ACK: [u8; 4] = *b"UMXK";
 const MUX_ATTACH_FRAME_LEN: usize = 12;
+/// Recent TCP attach counters retained per session; replayed attach frames must
+/// stay rejected even after the replay table evicts a dead sender slot.
+const MUX_ATTACH_CTR_MAX: usize = 64;
 const MUX_PUB_INTERVAL: Duration = Duration::from_millis(20);
 const MUX_SHRINK_INTERVAL: Duration = Duration::from_secs(5);
 const MUX_DISCONNECT_DRAIN_MAX: Duration = Duration::from_millis(300);
@@ -173,6 +176,7 @@ struct UdpRx<'a> {
 struct MuxEntry {
   key: ObfsKey,
   rx_replay: ReplayTable,
+  attach_ctr_li: VecDeque<u64>,
   session: MpSession,
   tx_ctr: u64,
   bind_li: Vec<(MuxTarget, LinkAddr)>,
@@ -1291,6 +1295,7 @@ impl QioMpMux {
     let entry = MuxEntry {
       key,
       rx_replay: ReplayTable::new(),
+      attach_ctr_li: VecDeque::new(),
       session,
       tx_ctr: 0,
       bind_li: Vec::new(),
@@ -1729,36 +1734,44 @@ async fn handle_mux_tcp_conn(inner: Rc<MuxInner>, link: TcpLink) {
     inner.pool.put(page);
     return;
   };
-  let key_opt = {
+  let attach_opt = {
     let mut map = inner.entry_map.borrow_mut();
-    map.get_mut(&sid).map(|e| {
-      let ctr = e.tx_ctr;
-      e.tx_ctr = ctr.wrapping_add(1);
-      (e.key, ctr)
-    })
-  };
-  let Some((key, ctr)) = key_opt else {
-    inner.pool.put(page);
-    return;
-  };
-  let ok_attach = inner
-    .entry_map
-    .borrow_mut()
-    .get_mut(&sid)
-    .is_some_and(|entry| {
-      entry
+    let Some(entry) = map.get_mut(&sid) else {
+      drop(map);
+      inner.pool.put(page);
+      return;
+    };
+    let Some((from_client, attach_ctr)) = entry.key.extract_nonce_ctr(page.as_slice()) else {
+      drop(map);
+      inner.pool.put(page);
+      return;
+    };
+    let seen = !from_client || entry.attach_ctr_li.contains(&attach_ctr);
+    let ok = !seen
+      && entry
         .key
-        .open_in_place_table(page.as_mut_slice(), true, &mut entry.rx_replay)
+        .open_in_place(page.as_mut_slice())
         .is_ok_and(|plain| {
           plain.len() == MUX_ATTACH_FRAME_LEN
             && plain[..4] == MUX_TCP_ATTACH_MAGIC
             && plain[4..12] == sid.to_le_bytes()
-        })
-    });
+        });
+    if ok {
+      if entry.attach_ctr_li.len() == MUX_ATTACH_CTR_MAX {
+        entry.attach_ctr_li.pop_front();
+      }
+      entry.attach_ctr_li.push_back(attach_ctr);
+      let ctr = entry.tx_ctr;
+      entry.tx_ctr = ctr.wrapping_add(1);
+      Some((entry.key, ctr))
+    } else {
+      None
+    }
+  };
   inner.pool.put(page);
-  if !ok_attach {
+  let Some((key, ctr)) = attach_opt else {
     return;
-  }
+  };
 
   let Some(mut ack_page) = inner.pool.take_for(64) else {
     return;
