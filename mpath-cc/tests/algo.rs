@@ -200,13 +200,13 @@ fn bucket_cap_tiers_ecn_ce_and_spurious_refund_work() -> Void {
   let t0 = Instant::now();
   let cfg = CongestionConfig::default();
   let mut core = CoreState::new(cfg, t0, CongestionState::SlowStart);
-  core.pacing_rate = 100_000;
+  core.set_pacing_rate(100_000);
   assert_eq!(core.bucket_cap(), 2 * MSS_BYTE);
-  core.pacing_rate = 300_000;
+  core.set_pacing_rate(300_000);
   assert_eq!(core.bucket_cap(), 4 * MSS_BYTE);
-  core.pacing_rate = 10_000_000;
+  core.set_pacing_rate(10_000_000);
   assert_eq!(core.bucket_cap(), 20_000);
-  core.pacing_rate = 100_000_000;
+  core.set_pacing_rate(100_000_000);
   assert_eq!(core.bucket_cap(), u64::from(cfg.burst_byte_max));
 
   for mode in [
@@ -378,7 +378,7 @@ fn edt_small_packet_pacing_precision() -> Void {
   };
   let mut core = CoreState::new(cfg, t0, CongestionState::CongestionAvoidance);
   core.cwnd = 1_000_000;
-  core.pacing_rate = 1_000_000; // 1 MB/s
+  core.set_pacing_rate(1_000_000); // 1 MB/s
   core.restart_pacing(t0);
 
   let cap = core.bucket_cap();
@@ -392,13 +392,94 @@ fn edt_small_packet_pacing_precision() -> Void {
     core.inflight = 0;
   }
   let paced_bytes = (500 * 64u64).saturating_sub(cap);
-  let expect_us = mul_div(paced_bytes, 1_000_000, core.pacing_rate);
+  let expect_us = mul_div(paced_bytes, 1_000_000, core.pacing_rate());
   let actual_us = now.saturating_duration_since(t0).as_micros() as u64;
   let err_pct = actual_us.abs_diff(expect_us) * 100 / expect_us.max(1);
   assert!(
     err_pct <= 3,
     "EDT small-packet pacing drifted: actual={actual_us}us expect={expect_us}us"
   );
+  OK
+}
+
+#[test]
+fn edt_reciprocal_matches_exact_division() -> Void {
+  let t0 = Instant::now();
+  let cfg = CongestionConfig {
+    max_cwnd: 1_000_000,
+    ..CongestionConfig::default()
+  };
+  let mut core = CoreState::new(cfg, t0, CongestionState::CongestionAvoidance);
+  core.cwnd = 1_000_000;
+  // A rate that does not divide 1e9, so floor(reciprocal) errors would show.
+  let rate = 3_333_333u64;
+  core.set_pacing_rate(rate);
+  core.restart_pacing(t0);
+  // Drain the full bucket so the next byte waits for its own transmission.
+  let cap = core.bucket_cap();
+  core.on_sent_at(cap, t0);
+  for byte in [1u64, 64, 1_337, 9_999, 65_535] {
+    let wait_ns = u64::try_from(core.pacing_wait_for(byte, t0).as_nanos())?;
+    let exact_ns = mul_div(byte, 1_000_000_000, rate);
+    assert!(
+      wait_ns.abs_diff(exact_ns) <= 1,
+      "reciprocal drift for {byte} B: got {wait_ns} ns, exact {exact_ns} ns"
+    );
+  }
+  OK
+}
+
+#[test]
+fn smooth_many_acks_in_one_rtt_do_not_collapse_window() -> Void {
+  let t0 = Instant::now();
+  let cfg = CongestionConfig::default();
+  let mut cc = Congestion::new(CongestionMode::Smooth, cfg, t0);
+  let base = Duration::from_millis(20);
+  for step in 1..=4u64 {
+    let now = t0 + Duration::from_millis(step * 20);
+    cc.on_ack_with(
+      AckSample {
+        now,
+        pkt_num: step,
+        acked_byte: 1_200,
+        rtt: base,
+        ack_delay: Duration::ZERO,
+        delivered: step * 1_200,
+        delivered_time: now,
+      },
+      Some(base),
+      false,
+    );
+  }
+  let before = cc.cwnd();
+  // One whole RTT of ACKs at 12 ms of queueing over the 10 ms target. The
+  // correct LEDBAT++ decrease is `acked * excess / target` per ACK, so a full
+  // window of ACKs removes only ~`cwnd * excess / target` in total. Applying
+  // `cwnd * excess / target` to every ACK would halve the window ten times.
+  let queued = base + Duration::from_millis(12);
+  let acked = u32::try_from(before / 10)?;
+  let now = t0 + Duration::from_millis(120);
+  for step in 5..=14u64 {
+    cc.on_ack_with(
+      AckSample {
+        now,
+        pkt_num: step,
+        acked_byte: acked,
+        rtt: queued,
+        ack_delay: Duration::ZERO,
+        delivered: step * u64::from(acked),
+        delivered_time: now,
+      },
+      Some(queued),
+      false,
+    );
+  }
+  let after = cc.cwnd();
+  assert!(
+    after.saturating_mul(2) >= before,
+    "one RTT of ACKs collapsed cwnd: {before} -> {after}"
+  );
+  assert!(after >= cfg.min_cwnd);
   OK
 }
 

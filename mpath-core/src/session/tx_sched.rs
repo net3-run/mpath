@@ -412,7 +412,10 @@ pub(crate) fn next_timer(session: &MpSession, now: Instant) -> Option<Instant> {
       }
     }};
   }
-  if session.close_pending() || !session.pending_ctl.is_empty() || !session.pending_skip.is_empty()
+  if session.close_pending() {
+    push!(now);
+  }
+  if (!session.pending_ctl.is_empty() || !session.pending_skip.is_empty()) && ctl_sendable(session)
   {
     push!(now);
   }
@@ -555,6 +558,10 @@ pub(crate) fn next_timer(session: &MpSession, now: Instant) -> Option<Instant> {
 /// path wakes immediately; a pacing debt schedules its release time, and a cwnd
 /// or anti-amplification block waits for inbound packets (ACKs) to wake the loop.
 fn dgram_wake(session: &MpSession, now: Instant) -> Option<Instant> {
+  // `refill_ctl` credits whole microseconds, so a one-microsecond floor is
+  // enough to release the first byte of a deficit.
+  const CTL_REFILL_NS_MIN: u64 = 1_000;
+  const NANO_PER_SEC: u64 = 1_000_000_000;
   let data = session.pending_dgram.front()?;
   let need = HEADER_LEN + 3 + data.len();
   let need_u64 = u64::try_from(need).unwrap_or(u64::MAX);
@@ -565,21 +572,53 @@ fn dgram_wake(session: &MpSession, now: Instant) -> Option<Instant> {
     }
     let budget = session.path_payload_budget(idx);
     let max_need = u64::try_from(DATA_HEAD_LEN + budget).unwrap_or(u64::MAX);
-    if !path.ctl_afford(max_need) || !anti_amp_ok(session, path, need_u64) {
+    let ctl_wait_ns = if path.ctl_afford(max_need) {
+      0
+    } else if session.cfg.control_bps == 0 {
+      // The bucket never refills; only `control_bps` can fix this.
+      continue;
+    } else {
+      let deficit = max_need.saturating_sub(path.ctl_byte);
+      mul_div(deficit, NANO_PER_SEC, session.cfg.control_bps).max(CTL_REFILL_NS_MIN)
+    };
+    if !anti_amp_ok(session, path, need_u64) {
       continue;
     }
     let lane = path.lane_of(StreamClass::Control);
     let decision = lane.decision(now);
-    if decision.can_send && decision.cwnd.saturating_sub(decision.inflight) >= need_u64 {
+    if !decision.can_send || decision.cwnd.saturating_sub(decision.inflight) < need_u64 {
+      // Only an ACK can reopen the window; never schedule a timer for it.
+      continue;
+    }
+    if ctl_wait_ns == 0 {
       return Some(now);
     }
-    let wait = lane.pacing_wait_for(need_u64, now);
-    if wait > Duration::ZERO {
-      let at = now + wait.max(PACING_WAKE_FLOOR);
+    let pace_wait_ns =
+      u64::try_from(lane.pacing_wait_for(need_u64, now).as_nanos()).unwrap_or(u64::MAX);
+    let wait_ns = ctl_wait_ns.max(pace_wait_ns);
+    if wait_ns > 0 {
+      let at = now + Duration::from_nanos(wait_ns).max(PACING_WAKE_FLOOR);
       if best.is_none_or(|cur| at < cur) {
         best = Some(at);
       }
     }
   }
   best
+}
+
+/// Whether a queued control packet or `SkipSeq` can leave right now.
+///
+/// `flush_pending_ctl`/`flush_pending_skip` only fail on anti-amplification
+/// (or a missing path), which no timer can lift: only inbound bytes grow the
+/// 3x allowance. Waking at `now` in that state busy-spins the driver, so the
+/// caller must let an inbound packet schedule the retry instead.
+fn ctl_sendable(session: &MpSession) -> bool {
+  for path in &session.path_li {
+    // A control packet never exceeds one full wire packet.
+    let need = u64::from(HEADER_LEN as u16).saturating_add(u64::from(path.mtu));
+    if anti_amp_ok(session, path, need) {
+      return true;
+    }
+  }
+  false
 }
