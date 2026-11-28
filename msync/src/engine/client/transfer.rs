@@ -14,13 +14,13 @@ use qio::{Either, select, time::timeout};
 use crate::{
   Error, Result,
   catalog::CatalogEntry,
-  chunk::SMALL_FILE_MAX,
+  chunk::{SMALL_FILE_MAX, empty_chunk_li},
   engine::{
     SyncConfig,
     client::plan::{SyncPlan, queue_push_entry},
     common::{
       EarlyDataFrame, InboundChunkSig, MAX_ACTIVE_LARGE_FILES, MAX_EAGER_PUSH_BYTES,
-      MAX_RX_PIPELINE, PendingSig, TransferCtx, TxScheduler, random_nonce,
+      MAX_RX_PIPELINE, PendingSig, StalledRetry, TransferCtx, TxScheduler, random_nonce,
     },
   },
   model::{Path as WillowPath, PayloadDigest, SubspaceId},
@@ -202,6 +202,78 @@ async fn pump_large_pulls(
           },
         )
         .await?;
+    }
+  }
+  Ok(())
+}
+
+/// Re-requests chunks for pulls that stopped receiving data. A full-stream
+/// download switches to an authenticated `GetSig` so only missing blocks are
+/// retransmitted instead of the whole file.
+async fn retry_stalled_pulls(
+  ctx: &mut TransferCtx,
+  handle: &MpShardHandle,
+  ctrl_tx: u32,
+  conn: &QioMpConn<impl AsyncLink<SlabPage> + 'static>,
+  pull_state: &mut ClientPullState,
+) -> Result<()> {
+  for action in ctx.stalled_retry_li(conn.srtt()) {
+    match action {
+      StalledRetry::ChunkNeed {
+        file_id,
+        expected_root,
+        selection,
+      } => {
+        let req_id = pull_state.alloc_need_id();
+        ctx
+          .send_frame(
+            handle,
+            ctrl_tx,
+            &SyncFrame::ChunkNeed {
+              req_id,
+              file_id,
+              expected_root,
+              stream_class: StreamClass::Highspeed,
+              retry: true,
+              selection,
+            },
+          )
+          .await?;
+      }
+      StalledRetry::GetSig {
+        file_id,
+        expected_root,
+      } => {
+        let Some(active) = ctx.active_dl_map.remove(&file_id) else {
+          continue;
+        };
+        ctx.discard_early_data(file_id);
+        let remote = CatalogEntry::live_with_avg(
+          active.entry.clone(),
+          active.entry.payload_len,
+          active.chunk_avg_len,
+          empty_chunk_li(),
+        );
+        pull_state.pending_sig_map.insert(
+          file_id,
+          PendingSig {
+            remote,
+            stream_class: StreamClass::Highspeed,
+          },
+        );
+        let req_id = pull_state.alloc_need_id();
+        ctx
+          .send_frame(
+            handle,
+            ctrl_tx,
+            &SyncFrame::GetSig {
+              req_id,
+              file_id,
+              expected_root,
+            },
+          )
+          .await?;
+      }
     }
   }
   Ok(())
@@ -539,6 +611,7 @@ pub(crate) async fn execute_sync<L: AsyncLink<SlabPage> + 'static>(
         .await?;
       }
     }
+    retry_stalled_pulls(ctx, handle, streams.ctrl_tx, conn, &mut pull_state).await?;
 
     if !conflict_flushed && pull_state.is_done(ctx, plan) {
       ctx.remote_meta_map.clear();
@@ -823,6 +896,8 @@ pub(crate) fn map_remote_error(code: u16, message: String) -> Error {
     Error::Permission(message)
   } else if code == 404 {
     Error::NotFound(message)
+  } else if code == 409 {
+    Error::PackNeedStale(message)
   } else {
     Error::Protocol
   }

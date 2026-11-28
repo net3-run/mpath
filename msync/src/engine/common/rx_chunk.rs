@@ -72,6 +72,7 @@ impl TransferCtx {
       return Ok(None);
     }
     active.last_rx_at = Instant::now();
+    active.decompress_inflight_cnt = active.decompress_inflight_cnt.saturating_add(1);
     let job_id = self.pool.next_id();
     self
       .pool
@@ -179,6 +180,9 @@ impl TransferCtx {
     chunk_digest: [u8; 16],
     result: Result<Bytes>,
   ) -> Result<Option<WillowPath>> {
+    if let Some(active) = self.active_dl_map.get_mut(&file_id) {
+      active.decompress_inflight_cnt = active.decompress_inflight_cnt.saturating_sub(1);
+    }
     let raw = result?;
     if raw.len() != raw_len as usize {
       return Err(Error::DigestMismatch);

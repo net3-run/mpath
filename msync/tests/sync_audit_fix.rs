@@ -24,7 +24,7 @@ use msync::{
   empty_chunk_li, encode_chunk_list, encode_manifest_list, encode_wire_frame, hash_file_blake3,
   payload_root, run_bidi_sync, run_pull, run_push, serve_conn,
 };
-use qio::{Runtime, fs::set_time, spawn_local};
+use qio::{Runtime, fs::set_time, spawn_local, time::timeout};
 
 #[ctor::ctor(unsafe)]
 fn _log_init() {
@@ -247,6 +247,90 @@ fn compute_pool_recv_job_preserves_ooo_outputs() -> Void {
     assert!(matches!(out1, ComputeOutput::CompressBlob { tag: 11, .. }));
     let out2 = pool.recv_job(j2).await?;
     assert!(matches!(out2, ComputeOutput::CompressBlob { tag: 22, .. }));
+    pool.shutdown();
+    OK
+  })
+}
+
+/// Regression guard for the `finalize_part` invariant: whole-file BLAKE3
+/// verification must run on the dedicated scan lane (never inline on Core 0),
+/// sharing one worker-local read buffer across empty, small, and large staging
+/// files while preserving `DigestMismatch` on tampered content.
+#[test]
+fn verify_file_blake3_worker_lane_reuses_buffer_and_preserves_error() -> Void {
+  Runtime::new()?.block_on(async {
+    let dir = TempDir::new("verify-worker")?;
+    let empty_path = dir.path().join("empty.bin");
+    fs::write(&empty_path, [])?;
+    let small_path = dir.path().join("small.bin");
+    let small_data = b"msync worker verify".repeat(1024);
+    fs::write(&small_path, &small_data)?;
+    let large_path = dir.path().join("large.bin");
+    let large_data = make_random_payload(20 * 1024 * 1024 + 3, 0x5EED_1234_0002);
+    fs::write(&large_path, &large_data)?;
+
+    assert!(
+      ComputeTask::VerifyFileBlake3 {
+        job_id: 0,
+        path: PathBuf::new(),
+        expected_root: PayloadDigest::ZERO,
+      }
+      .is_scan(),
+      "VerifyFileBlake3 must be dispatched to the scan lane"
+    );
+
+    let mut pool = ComputePool::new(false, 2, None)?;
+    let empty_job = pool.next_id();
+    let small_job = pool.next_id();
+    let large_job = pool.next_id();
+    let tampered_job = pool.next_id();
+    pool
+      .submit(ComputeTask::VerifyFileBlake3 {
+        job_id: empty_job,
+        path: empty_path,
+        expected_root: payload_root(&[]),
+      })
+      .await?;
+    pool
+      .submit(ComputeTask::VerifyFileBlake3 {
+        job_id: small_job,
+        path: small_path.clone(),
+        expected_root: payload_root(&small_data),
+      })
+      .await?;
+    pool
+      .submit(ComputeTask::VerifyFileBlake3 {
+        job_id: large_job,
+        path: large_path,
+        expected_root: payload_root(&large_data),
+      })
+      .await?;
+    pool
+      .submit(ComputeTask::VerifyFileBlake3 {
+        job_id: tampered_job,
+        path: small_path,
+        expected_root: PayloadDigest::ZERO,
+      })
+      .await?;
+
+    // Out-of-order receipt also exercises `pending` buffering on the scan lane.
+    for job_id in [large_job, empty_job, small_job] {
+      let out = pool.recv_job(job_id).await?;
+      assert!(
+        matches!(out, ComputeOutput::VerifyFileBlake3 { job_id: id, result: Ok(()) } if id == job_id),
+        "expected successful verification for job {job_id}"
+      );
+    }
+    let out = pool.recv_job(tampered_job).await?;
+    assert!(
+      matches!(
+        out,
+        ComputeOutput::VerifyFileBlake3 { job_id: id, result: Err(Error::DigestMismatch) }
+          if id == tampered_job
+      ),
+      "tampered content must surface DigestMismatch"
+    );
+    assert_eq!(pool.in_flight_job_cnt(), 0);
     pool.shutdown();
     OK
   })
@@ -1685,35 +1769,77 @@ fn eager_sent_drop_recovers_via_retry_chunk_need() -> Void {
 
     let mut initial_req_id = None;
     let deadline = Instant::now() + Duration::from_secs(4);
-    let retry_req_id = loop {
+    let sig_req_id = loop {
       assert!(
         Instant::now() < deadline,
-        "server did not emit ChunkNeed {{ retry: true }} within timeout"
+        "server did not emit GetSig for a stalled full stream within timeout"
       );
       let chunk = handle.recv().await.ok_or_else(|| anyhow!("eof"))?;
       let mut found = None;
       for frame in mux.push_bytes(chunk.stream, chunk.data)? {
-        if let SyncFrame::ChunkNeed {
-          req_id,
-          retry,
-          file_id: 1,
-          ..
-        } = frame
-        {
-          if !retry && initial_req_id.is_none() {
+        match frame {
+          SyncFrame::ChunkNeed {
+            req_id,
+            retry,
+            file_id: 1,
+            selection: ChunkSelection::FullFile,
+            ..
+          } => {
+            assert!(!retry, "full stream retry must switch to GetSig");
+            // Ignore initial request so the download stalls.
             initial_req_id = Some(req_id);
-            // Ignore initial request so server download stalls and triggers retry watchdog.
-          } else if retry {
+          }
+          SyncFrame::GetSig {
+            req_id, file_id: 1, ..
+          } => {
+            assert!(
+              initial_req_id.is_some(),
+              "GetSig must follow the stalled stream"
+            );
             found = Some(req_id);
             break;
           }
+          _ => {}
         }
       }
       if let Some(rid) = found {
         break rid;
       }
     };
-    assert_ne!(Some(retry_req_id), initial_req_id);
+    assert_ne!(Some(sig_req_id), initial_req_id);
+
+    let chunk_avg_len =
+      u32::try_from(adaptive_chunk_spec(payload.len() as u64).1).unwrap_or(65_536);
+    handle
+      .send(
+        ctrl_tx,
+        encode_wire_frame(&SyncFrame::ChunkSig {
+          req_id: sig_req_id,
+          file_id: 1,
+          root_digest: root,
+          chunk_avg_len,
+          comp_type: 0,
+          payload: Bytes::from(encode_chunk_list(&chunk_li)?),
+        })?,
+        false,
+      )
+      .await?;
+    let retry_req_id = loop {
+      let chunk = handle.recv().await.ok_or_else(|| anyhow!("eof"))?;
+      let mut found = None;
+      for frame in mux.push_bytes(chunk.stream, chunk.data)? {
+        if let SyncFrame::ChunkNeed {
+          req_id, file_id: 1, ..
+        } = frame
+        {
+          found = Some(req_id);
+          break;
+        }
+      }
+      if let Some(rid) = found {
+        break rid;
+      }
+    };
 
     let offset_li = chunk_offset_li(&chunk_li);
     for (idx, meta) in chunk_li.iter().enumerate() {
@@ -1848,4 +1974,365 @@ fn secret_material_is_redacted_from_debug() {
   assert!(!text.contains("debug-secret"));
   let key = SessionKey::dev();
   assert_eq!(format!("{key:?}"), "SessionKey([REDACTED])");
+}
+
+fn root_slice() -> AreaSlice {
+  AreaSlice {
+    subspace: None,
+    path_prefix: WillowPath::root(),
+    range: ReconciliationRange {
+      start: ReconciliationIndex {
+        timestamp: Timestamp::ZERO,
+        path: WillowPath::root(),
+        subspace: SubspaceId::MIN,
+      },
+      end: None,
+    },
+  }
+}
+
+fn has_part_file(dir: &Path) -> aok::Result<bool> {
+  for entry in fs::read_dir(dir)? {
+    let name = entry?.file_name();
+    if name
+      .to_str()
+      .is_some_and(|name| name.starts_with(".msync.part."))
+    {
+      return Ok(true);
+    }
+  }
+  Ok(false)
+}
+
+#[test]
+fn pack_need_for_grown_entry_returns_explicit_error() -> Void {
+  Runtime::new()?.block_on(async {
+    let srv_dir = TempDir::new("packneed-stale")?;
+    // Larger than SMALL_FILE_MAX (32 KiB): a stale small-file plan must not
+    // leave the peer waiting for a PackBatch that will never arrive.
+    let payload = make_random_payload(96 * 1024, 0x9A11_0BEE_0000_0001);
+    let root = payload_root(&payload);
+    fs::write(srv_dir.path().join("big.bin"), &payload)?;
+
+    let mut srv_cfg = SyncConfig::new(srv_dir.path().to_path_buf());
+    srv_cfg.pin_cpu = false;
+    srv_cfg.seed_policy = SeedPolicy::Public;
+    srv_cfg.io_timeout = Duration::from_secs(5);
+    let srv_auth = StandaloneSecretAuth::with_node_seed(b"packneed-secret", b"srv");
+    let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
+    let peer_addrs = srv_conn.local_addr_li();
+    let srv_task = spawn_local(async move { serve_conn(srv_conn, srv_cfg, srv_auth).await });
+
+    let cli_auth = StandaloneSecretAuth::with_node_seed(b"packneed-secret", b"cli");
+    let link_li = QioUdpLink::bind_pool(loopback_addr(), 4)?;
+    let key = SessionKey::dev();
+    let secure_li = link_li
+      .into_iter()
+      .map(|link| key.wrap_udp(link, true))
+      .collect();
+    let conn = QioMpConn::connect(secure_li, peer_addrs, MpConfig::default())?;
+    conn.wait_established(Duration::from_secs(10)).await?;
+    let handle = conn.handle();
+    let ctrl_tx = handle.open_stream(StreamClass::Control, true).await?;
+    let mut mux = StreamFrameMux::new();
+
+    let challenge_nonce = loop {
+      let chunk = handle.recv().await.ok_or_else(|| anyhow!("eof"))?;
+      if let Some(SyncFrame::AuthChallenge { nonce, .. }) = mux
+        .push_bytes(chunk.stream, chunk.data)?
+        .into_iter()
+        .find(|f| matches!(f, SyncFrame::AuthChallenge { .. }))
+      {
+        break nonce;
+      }
+    };
+    let mut client_nonce = [0u8; 32];
+    getrandom::fill(&mut client_nonce)?;
+    handle
+      .send(
+        ctrl_tx,
+        encode_wire_frame(&SyncFrame::HandshakeReq {
+          version: PROTO_VERSION,
+          subspace: cli_auth.local_subspace(),
+          client_nonce,
+          proof: cli_auth.make_hello_proof(&challenge_nonce)?,
+          scope_prefix: WillowPath::root(),
+          mode: SyncMode::Pull,
+          conflict_policy: ConflictPolicy::Newest,
+        })?,
+        false,
+      )
+      .await?;
+    loop {
+      let chunk = handle.recv().await.ok_or_else(|| anyhow!("eof"))?;
+      if mux
+        .push_bytes(chunk.stream, chunk.data)?
+        .into_iter()
+        .any(|f| matches!(f, SyncFrame::HandshakeAck { accepted: true, .. }))
+      {
+        break;
+      }
+    }
+
+    // Force a manifest so the server allocates local file_id 1 for big.bin.
+    handle
+      .send(
+        ctrl_tx,
+        encode_wire_frame(&SyncFrame::RbsrRangeReq {
+          req_id: 1,
+          slice: root_slice(),
+          summary: Summary::neutral(),
+        })?,
+        false,
+      )
+      .await?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+      assert!(Instant::now() < deadline, "no RBSR response");
+      let chunk = handle.recv().await.ok_or_else(|| anyhow!("eof"))?;
+      if mux
+        .push_bytes(chunk.stream, chunk.data)?
+        .into_iter()
+        .any(|f| matches!(f, SyncFrame::RbsrRangeResp { .. }))
+      {
+        break;
+      }
+    }
+
+    // An explicitly empty IndexList must not degrade into a whole-file resend.
+    handle
+      .send(
+        ctrl_tx,
+        encode_wire_frame(&SyncFrame::ChunkNeed {
+          req_id: 2,
+          file_id: 1,
+          expected_root: root,
+          stream_class: StreamClass::Highspeed,
+          retry: false,
+          selection: ChunkSelection::IndexList(Vec::new()),
+        })?,
+        false,
+      )
+      .await?;
+    let quiet_deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < quiet_deadline {
+      match timeout(Duration::from_millis(100), handle.recv()).await {
+        Ok(Some(chunk)) => {
+          for frame in mux.push_bytes(chunk.stream, chunk.data)? {
+            assert!(
+              !matches!(frame, SyncFrame::DataFrame { file_id: 1, .. }),
+              "empty IndexList must not retransmit the whole file"
+            );
+          }
+        }
+        Ok(None) => break,
+        Err(_) => {}
+      }
+    }
+
+    handle
+      .send(
+        ctrl_tx,
+        encode_wire_frame(&SyncFrame::PackNeed {
+          req_id: 3,
+          stream_class: StreamClass::Highspeed,
+          item_li: vec![(1, root)],
+        })?,
+        false,
+      )
+      .await?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let code = loop {
+      assert!(
+        Instant::now() < deadline,
+        "stale PackNeed was silently skipped"
+      );
+      let chunk = handle.recv().await.ok_or_else(|| anyhow!("eof"))?;
+      let mut found = None;
+      for frame in mux.push_bytes(chunk.stream, chunk.data)? {
+        match frame {
+          SyncFrame::ErrorMsg { code, message } => {
+            assert!(message.contains("no longer small"), "message: {message}");
+            found = Some(code);
+            break;
+          }
+          SyncFrame::DataFrame { file_id: 1, .. } => {
+            panic!("stale PackNeed must not fall back to a data stream");
+          }
+          _ => {}
+        }
+      }
+      if let Some(code) = found {
+        break code;
+      }
+    };
+    assert_eq!(code, 409);
+    let _ = handle.close().await;
+    let _ = srv_task.await;
+    OK
+  })
+}
+
+#[test]
+fn client_retries_stalled_pull_and_cleans_part() -> Void {
+  Runtime::new()?.block_on(async {
+    let srv_dir = TempDir::new("cli-retry-srv")?;
+    let cli_dir = TempDir::new("cli-retry-cli")?;
+    let payload = make_random_payload(160 * 1024, 0xC11E_4700_0000_0001);
+    let (root, chunk_li) = chunk_bytes(&payload);
+    let chunk_avg_len =
+      u32::try_from(adaptive_chunk_spec(payload.len() as u64).1).unwrap_or(65_536);
+
+    let mut srv_cfg = SyncConfig::new(srv_dir.path().to_path_buf());
+    srv_cfg.pin_cpu = false;
+    let srv_conn = bind_listener(loopback_addr(), &srv_cfg).await?;
+    let peer_addrs = srv_conn.local_addr_li();
+
+    let srv_task = spawn_local(async move {
+      let srv_auth = StandaloneSecretAuth::with_node_seed(b"cli-retry-secret", b"srv");
+      srv_conn.wait_established(Duration::from_secs(10)).await?;
+      let handle = srv_conn.handle();
+      let ctrl_tx = handle.open_stream(StreamClass::Control, true).await?;
+      let mut mux = StreamFrameMux::new();
+
+      let srv_nonce = [0x77u8; 32];
+      handle
+        .send(
+          ctrl_tx,
+          encode_wire_frame(&SyncFrame::AuthChallenge {
+            version: PROTO_VERSION,
+            subspace: srv_auth.local_subspace(),
+            nonce: srv_nonce,
+          })?,
+          false,
+        )
+        .await?;
+      let client_nonce = loop {
+        let chunk = handle.recv().await.ok_or_else(|| anyhow!("eof"))?;
+        let mut found = None;
+        for frame in mux.push_bytes(chunk.stream, chunk.data)? {
+          if let SyncFrame::HandshakeReq { client_nonce, .. } = frame {
+            found = Some(client_nonce);
+            break;
+          }
+        }
+        if let Some(client_nonce) = found {
+          break client_nonce;
+        }
+      };
+      handle
+        .send(
+          ctrl_tx,
+          encode_wire_frame(&SyncFrame::HandshakeAck {
+            accepted: true,
+            server_subspace: srv_auth.local_subspace(),
+            server_proof: srv_auth.make_hello_proof(&client_nonce)?,
+            seed_policy: SeedPolicy::Public,
+            reason: String::new(),
+          })?,
+          false,
+        )
+        .await?;
+
+      let entry = Entry::new(
+        srv_auth.local_subspace(),
+        WillowPath::parse("retry-client.bin")?,
+        Timestamp::new(1_700_000_000_000_000_000),
+        payload.len() as u64,
+        root,
+      );
+      let meta = SyncEntryMeta {
+        file_id: 1,
+        chunk_avg_len,
+        lengthy: LengthyEntry::new(entry, payload.len() as u64),
+        tombstone: false,
+      };
+      let manifest_payload = Bytes::from(encode_manifest_list(&[meta])?);
+
+      let mut saw_initial_need = false;
+      loop {
+        let chunk = handle.recv().await.ok_or_else(|| anyhow!("eof"))?;
+        let mut retried = false;
+        for frame in mux.push_bytes(chunk.stream, chunk.data)? {
+          match frame {
+            SyncFrame::RbsrRangeReq { req_id, .. } => {
+              handle
+                .send(
+                  ctrl_tx,
+                  encode_wire_frame(&SyncFrame::ManifestBatch {
+                    batch_id: 1,
+                    is_last: true,
+                    comp_type: 0,
+                    payload: manifest_payload.clone(),
+                  })?,
+                  false,
+                )
+                .await?;
+              handle
+                .send(
+                  ctrl_tx,
+                  encode_wire_frame(&SyncFrame::RbsrRangeResp {
+                    req_id,
+                    matched: false,
+                    subslice_li: Vec::new(),
+                  })?,
+                  false,
+                )
+                .await?;
+            }
+            SyncFrame::GetSig {
+              req_id, file_id, ..
+            } => {
+              handle
+                .send(
+                  ctrl_tx,
+                  encode_wire_frame(&SyncFrame::ChunkSig {
+                    req_id,
+                    file_id,
+                    root_digest: root,
+                    chunk_avg_len,
+                    comp_type: 0,
+                    payload: Bytes::from(encode_chunk_list(&chunk_li)?),
+                  })?,
+                  false,
+                )
+                .await?;
+            }
+            SyncFrame::ChunkNeed { retry, .. } => {
+              if retry {
+                retried = true;
+                break;
+              }
+              saw_initial_need = true;
+            }
+            _ => {}
+          }
+        }
+        if retried {
+          assert!(saw_initial_need, "retry must follow an unfilled request");
+          break;
+        }
+      }
+      let _ = handle.close().await;
+      Ok::<(), aok::Error>(())
+    });
+
+    let mut cli_cfg = SyncConfig::new(cli_dir.path().to_path_buf());
+    cli_cfg.pin_cpu = false;
+    cli_cfg.io_timeout = Duration::from_secs(3);
+    cli_cfg.stall_timeout = Duration::ZERO;
+    let cli_auth = StandaloneSecretAuth::with_node_seed(b"cli-retry-secret", b"cli");
+    let cli_task = spawn_local(async move { run_pull(peer_addrs, cli_cfg, cli_auth).await });
+
+    srv_task
+      .await
+      .map_err(|_| anyhow!("raw server panicked"))??;
+    let cli_res = cli_task.await.map_err(|_| anyhow!("client panicked"))?;
+    assert!(cli_res.is_err(), "aborted pull must surface an error");
+    assert!(
+      !has_part_file(cli_dir.path())?,
+      "abandoned ActiveFileDownload must drop its .msync.part staging file"
+    );
+    OK
+  })
 }
