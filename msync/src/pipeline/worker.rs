@@ -5,7 +5,8 @@ use crate::{
   Error, Result,
   catalog::CatalogEntry,
   chunk::{
-    SMALL_FILE_MAX, chunk_file_streaming_with_buf_and_avg, verify_chunk_digest, verify_file_blake3,
+    SMALL_FILE_MAX, chunk_file_streaming_with_buf_and_avg, verify_chunk_digest,
+    verify_file_blake3_with_buf,
   },
   ignore::{IgnoreFilter, is_reserved_rel},
   model::{Entry, Path as WillowPath, PayloadDigest, SubspaceId, Timestamp},
@@ -23,6 +24,7 @@ pub(crate) fn execute_task(
   codec: &mut WorkerCodec,
   small_buf: &mut Vec<u8>,
   chunk_buf: &mut Vec<u8>,
+  verify_buf: &mut Vec<u8>,
 ) -> (ComputeOutput, Vec<CompressTelemetry>) {
   match task {
     ComputeTask::ChunkFile {
@@ -160,7 +162,7 @@ pub(crate) fn execute_task(
     } => (
       ComputeOutput::VerifyFileBlake3 {
         job_id,
-        result: verify_file_blake3(&path, expected_root),
+        result: verify_file_blake3_with_buf(&path, expected_root, verify_buf),
       },
       Vec::new(),
     ),

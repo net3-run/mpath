@@ -397,23 +397,34 @@ impl StreamingCutter {
   }
 }
 
-fn hash_file_blake3_path(path: &FsPath, expected_len: u64) -> Result<PayloadDigest> {
+fn hash_file_blake3_path_with_buf(
+  path: &FsPath,
+  expected_len: u64,
+  buf: &mut Vec<u8>,
+) -> Result<PayloadDigest> {
   let len = fs::metadata(path)?.len();
   if expected_len > 0 && len != expected_len {
     return Err(Error::UnexpectedEof);
   }
   let mut file = File::open(path)?.take(len);
   let buf_len = usize::try_from(len.min(256 * 1024)).unwrap_or(256 * 1024);
-  let mut buf = vec![0u8; buf_len.max(1)];
+  let buf_len = buf_len.max(1);
+  if buf.len() < buf_len {
+    buf.resize(buf_len, 0);
+  }
   let mut hasher = Hasher::new();
   loop {
-    let n = file.read(&mut buf)?;
+    let n = file.read(&mut buf[..buf_len])?;
     if n == 0 {
       break;
     }
     hasher.update(&buf[..n]);
   }
   Ok(PayloadDigest::from(*hasher.finalize().as_bytes()))
+}
+
+fn hash_file_blake3_path(path: &FsPath, expected_len: u64) -> Result<PayloadDigest> {
+  hash_file_blake3_path_with_buf(path, expected_len, &mut Vec::new())
 }
 
 /// Computes the exact BLAKE3 digest of a file on disk in one streaming pass.
@@ -428,6 +439,19 @@ pub fn hash_file_blake3(path: &FsPath) -> Result<PayloadDigest> {
 /// Verifies a file on disk against its expected whole-file BLAKE3 root digest.
 pub fn verify_file_blake3(path: &FsPath, expected_root: PayloadDigest) -> Result<()> {
   if hash_file_blake3(path)? == expected_root {
+    Ok(())
+  } else {
+    Err(Error::DigestMismatch)
+  }
+}
+
+/// Verifies a file while reusing a caller-owned read buffer across files.
+pub(crate) fn verify_file_blake3_with_buf(
+  path: &FsPath,
+  expected_root: PayloadDigest,
+  buf: &mut Vec<u8>,
+) -> Result<()> {
+  if hash_file_blake3_path_with_buf(path, 0, buf)? == expected_root {
     Ok(())
   } else {
     Err(Error::DigestMismatch)

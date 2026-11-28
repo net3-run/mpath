@@ -67,6 +67,7 @@ fn spawn_worker_group(
         let mut codec = WorkerCodec::new();
         let mut small_buf = Vec::with_capacity(SMALL_FILE_MAX);
         let mut chunk_buf = Vec::new();
+        let mut verify_buf = Vec::new();
         while let Ok(job) = rx.recv() {
           let (output, telemetry_li) = execute_task(
             job.task,
@@ -74,6 +75,7 @@ fn spawn_worker_group(
             &mut codec,
             &mut small_buf,
             &mut chunk_buf,
+            &mut verify_buf,
           );
           if done
             .send((is_scan, idx, job.job_bytes, telemetry_li, output))
