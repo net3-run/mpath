@@ -68,7 +68,9 @@
 - 新增 `msync/bench/run_matrix.js`：部署一次后跑全部可达有向链路，失败链路记入 `failed_li` 但不中断其余链路；新增 `msync/bench/netns_sim.sh`：单机双 network namespace + `tc netem` 复现高 RTT/丢包链路，msync 与 rsync daemon 同向 `push` 对比。
 - 修复基准可信度问题：`serve`/`push`/`pull` 统一补 `--insecure-dev-secret`；rsync daemon 启动重试 3 次；高 RTT 主机 SSH 哈希/目录探测超时放宽；`bench.js` 支持 `MSYNC_BENCH_NO_AUX=1` 并在慢检查前落盘部分结果；rsync daemon 以 `uid/gid = root` 运行且改为同向 push（旧脚本实际在空目录上自拷，对照无效）。
 - 11 条有向链路、48 个有效场景：逐链路几何平均 1.16–3.88x，9 条链路 ≥2x；n1→sea 的 rsync 三个场景全部 30 s 超时，msync 13–15 s 完成。完整表格与瓶颈分析见 `msync/i18n/zh/bench/pairwise.md`。
-- 仿真（100 ms RTT、16 MiB 单文件、4 端口）：0% 丢包 msync 1.55 s / rsync 2.31 s（1.49x）；1% 丢包 1.64 s / 2.78 s（1.70x）；1% 丢包下 `highspeed`/`balanced`/`smooth` 为 80/4.9/3.65 Mbps；5% 丢包 1/2/4 端口为 4.26/2.14/1.82 s（30/59/70 Mbps），单端口已慢于 rsync 3.64 s；1% 丢包 8 端口 1.62 s，较 4 端口无增益。
-- 初始窗口 32 MSS 在 0% 丢包下把 1.55 s 降到 1.34 s，但 `mpath-core` PMTUD 黑洞回退从 0.26 s 退化到约 3 s（`mpath-cc`/`mpath-core` 测试失败）；代价高于收益，已回退，库与 `MpConfig` 均保持 10 MSS。
+- 仿真（10 MSS 基线，100 ms RTT、16 MiB 单文件、4 端口）：0% 丢包 msync 1.55 s / rsync 2.31 s（1.49x）；1% 丢包 1.64 s / 2.78 s（1.70x）；1% 丢包下 `highspeed`/`balanced`/`smooth` 为 80/4.9/3.65 Mbps；5% 丢包 1/2/4 端口为 4.26/2.14/1.82 s（30/59/70 Mbps），单端口已慢于 rsync 3.64 s；1% 丢包 8 端口 1.62 s，较 4 端口无增益。
+- `PmtudState` 新增小包确认：连续 3 个大包丢失且无近期小包 ACK 时，路径主动发一个小于 MTU 的 Ping；收到 Pong 后标记“小包可达”，黑洞快速回退不再依赖应用层小包流量。`mixed_traffic_blackhole` 在 32 MSS 下由约 3 s 恢复到 0.26 s，`general_loss` 仍不误判。
+- `msync` 同步会话的初始窗口取 16 MSS，`mpath-core` 库默认仍为 IW10：0/1/5% 丢包分别 1.46/1.53/1.68 s，较 10 MSS 的 1.55/1.64/1.82 s 快 6%/7%/8%，且四路径均匀使用。20 MSS 在 0% 更快（1.41 s）但 5% 退化到 1.97 s；24 MSS 以上会使 128 KiB 传输挤在一条路径，故不采用。
+- 真实公网 A/B（同一 15.13 MiB 文件，新旧客户端交替 5 轮，取 `elapsed_ms` 中位）：c1→sea 3783 → 3550 ms（配对几何 1.08x，4/5 胜），c2→n1 1142 → 1091 ms（1.035x，4/5 胜）；实测丢包 9–27% / 5–12%，16 MSS 仍为 4/5 轮更快。
 - FEC 1/2 奇偶包在 1% 丢包下把线上字节放大 1.8/3.0 倍，完成时间 3.50/2.50 s，无稳定收益；不纳入 `--fec-parity` 参数，避免误用。
 - 门禁：`cargo +nightly fmt --check`、`cargo clippy -p msync -p mpath-cc -p mpath-core --all-targets -- -D warnings`、`./test.sh` 全通过。

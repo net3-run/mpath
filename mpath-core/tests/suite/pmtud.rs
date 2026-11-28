@@ -402,6 +402,52 @@ fn may_fragment_suppresses_upward_probing() -> Void {
 }
 
 #[test]
+fn wide_initial_cwnd_blackhole_uses_small_probe() -> Void {
+  let mut cfg = small_cfg();
+  cfg.mtu_base = MTU_MIN;
+  cfg.mtu_max = MTU_MAX_V4;
+  // 32 MSS fills the test's whole small queue in one flight, so no small data
+  // packet follows the first large loss.
+  cfg.cc.initial_cwnd = 32 * 1_200;
+  let mut sim = Sim::new_with_hint(cfg, MTU_MIN);
+  sim.set_path_loss([0, 0]);
+
+  let mut cliff_at: Option<Instant> = None;
+  let mut queued = 0usize;
+  let mut hi_sid = 0u32;
+  let mut ctrl_sid = 0u32;
+  let mut step_idx = 0u64;
+  let t_drop = sim.run_until(|s| {
+    let now = s.t0 + Duration::from_millis(step_idx * 2);
+    step_idx += 1;
+    if cliff_at.is_none() && s.client().path_mtu(0) == Some(MTU_MAX_V4) {
+      cliff_at = Some(now);
+      s.set_path_mtu_cap(0, 1_280);
+      s.client().on_path_lost(1, now);
+      hi_sid = s.client().open_stream(StreamClass::Highspeed, true);
+      ctrl_sid = s.client().open_stream(StreamClass::Smooth, true);
+    }
+    if cliff_at.is_some() && queued < 8 {
+      queued += 1;
+      s.client()
+        .queue_send(hi_sid, fill_block(0x7100 + queued as u32, 4 * 1024))
+        .expect("queue large");
+      s.client()
+        .queue_send(ctrl_sid, fill_block(0x8100 + queued as u32, 256))
+        .expect("queue small");
+    }
+    cliff_at.is_some() && s.client().path_mtu(0) == Some(MTU_MIN)
+  });
+  let t_start = cliff_at.expect("path never climbed to 1472");
+  assert!(
+    t_drop - t_start < Duration::from_secs(1),
+    "wide-window blackhole took {:?}",
+    t_drop - t_start
+  );
+  OK
+}
+
+#[test]
 fn mixed_traffic_blackhole_triggers_fast_while_general_loss_does_not() -> Void {
   let mut cfg = small_cfg();
   cfg.mtu_base = MTU_MIN;

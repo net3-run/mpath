@@ -443,6 +443,13 @@ fn dispatch(session: &mut MpSession, path_id: usize, frame: Frame, now: Instant)
       if (ts_us & PING_ECHO_BIT) == 0 {
         let frame_li = vec![Frame::Ping(ts_us | PING_ECHO_BIT)];
         session.queue_ctl(path_id, PacketKind::Ping, frame_li);
+      } else {
+        let now_ns = session.rel_ns(now);
+        if let Some(path) = session.path_li.get_mut(path_id) {
+          path
+            .pmtud
+            .note_small_probe_ack(ts_us & !PING_ECHO_BIT, now_ns);
+        }
       }
     }
     Frame::SkipSeq(skip) => on_skip_seq(session, path_id, skip),

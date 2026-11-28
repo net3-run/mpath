@@ -134,6 +134,7 @@ pub(crate) fn poll_transmit<S: TxSink>(
   flush_pending_skip(session, &mut txo, now, now_ns);
   flush_ack_li(session, &mut txo, now, now_ns);
   flush_probe(session, &mut txo, now, now_ns);
+  flush_pmtud_confirm(session, &mut txo, now, now_ns);
   flush_activate(session, &mut txo, now, now_ns);
   let mut budget = LaneBudget::new(session.path_li.len());
   flush_keepalive(session, &mut txo, now, now_ns, &mut budget);
@@ -387,6 +388,41 @@ fn flush_probe<S: TxSink>(session: &mut MpSession, txo: &mut TxOut<S>, now: Inst
       return;
     }
     session.path_li[path_id].pmtud.on_sent(size, token, now_ns);
+  }
+}
+
+fn flush_pmtud_confirm<S: TxSink>(
+  session: &mut MpSession,
+  txo: &mut TxOut<S>,
+  now: Instant,
+  now_ns: u64,
+) {
+  if !session.is_active() {
+    return;
+  }
+  let now_us = (u32::try_from(now_ns / 1_000).unwrap_or(u32::MAX)) & !PING_ECHO_BIT;
+  for path_id in 0..session.path_li.len() {
+    if txo.blocked() {
+      return;
+    }
+    let need = session.path_li.get(path_id).is_some_and(|path| {
+      path.state == PathState::Active
+        && !path.reliable
+        && path.pmtud.needs_small_probe(now_ns, now_us)
+    });
+    if !need {
+      continue;
+    }
+    let ts = session.ts_us(now) & !PING_ECHO_BIT;
+    if ts == 0 {
+      continue;
+    }
+    let frame_li = [Frame::Ping(ts)];
+    if session.send_control_packet(path_id, PacketKind::Ping, &frame_li, now, Some(txo))
+      && let Some(path) = session.path_li.get_mut(path_id)
+    {
+      path.pmtud.note_small_probe_sent(ts);
+    }
   }
 }
 

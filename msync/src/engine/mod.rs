@@ -11,7 +11,7 @@ use std::{
 
 use autozstd::Level;
 pub use client::run_client_conn;
-use mpath_cc::CongestionMode;
+use mpath_cc::{CongestionMode, MSS_BYTE};
 use mpath_core::{MTU_HARD_MAX, MpConfig};
 use mpath_link::{AsyncLink, LinkAddr};
 use mpath_qio::{QioMpConn, QioUdpLink, SlabPage};
@@ -107,6 +107,11 @@ impl SyncConfig {
   /// Creates a default configuration rooted at `root`.
   #[must_use]
   pub fn new(root: PathBuf) -> Self {
+    let mut mp = MpConfig::default();
+    // A sync session moves a large backlog immediately, so 10 MSS of slow
+    // start wastes an RTT per 12 KiB. Start at 16 MSS; 24 MSS leaves a small
+    // 128 KiB transfer on one path instead of spreading it across all four.
+    mp.cc.initial_cwnd = 16 * MSS_BYTE;
     Self {
       root,
       subdir: None,
@@ -122,7 +127,7 @@ impl SyncConfig {
       worker_cnt: 0,
       port_cnt: DEFAULT_UDP_PORT_CNT,
       tcp_conn_cnt: DEFAULT_TCP_CONN_CNT,
-      mp: MpConfig::default(),
+      mp,
       cc_mode: CongestionMode::Highspeed,
       compression_level: None,
       compress_disabled: false,
