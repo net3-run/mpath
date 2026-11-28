@@ -6,6 +6,7 @@ mod pmtud;
 mod reliable;
 mod sched;
 mod sim;
+mod skip;
 mod stream;
 mod udp;
 mod wire;
