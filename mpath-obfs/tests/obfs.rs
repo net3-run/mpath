@@ -17,7 +17,7 @@ use mpath_link::{
 };
 use mpath_obfs::{
   Error as ObfsError, OBFS_AEAD_HDR_LEN, OBFS_HDR_LEN, ObfsKey, ObfsLink, ReplayWindow,
-  SENDER_SEQ_MASK,
+  SENDER_SEQ_BITS, SENDER_SEQ_MASK,
 };
 
 fn block_ready<F: Future>(fut: F) -> F::Output {
@@ -953,6 +953,54 @@ fn aead256_directional_auth_replay_and_multi_sender() -> Result<()> {
     let (res, out) = block_ready(srv.recv_meta_from(HeadBuf::with_cap(128)));
     assert_eq!(res?.len, expect.len());
     assert_eq!(out.as_slice(), expect);
+  }
+  OK
+}
+
+#[test]
+fn obfs_ihash_sibling_links_share_key_but_not_nonce() -> Result<()> {
+  let net = MockNet::new();
+  let key = ObfsKey::from_uuid([0x5A; 16]);
+  let dst = udp_loopback(32000);
+  let a = ObfsLink::new(net.link(32001), key, true);
+  let b = ObfsLink::new(net.link(32002), key, true);
+  let payload = b"same-plaintext";
+
+  a.try_send_to(&dst, payload).expect("sync send a")?;
+  b.try_send_to(&dst, payload).expect("sync send b")?;
+
+  let (wire_a, wire_b) = {
+    let mut q = net.queue_map.borrow_mut();
+    let q = q.get_mut(&dst.port_hint).expect("queued wires");
+    (q.pop_front().expect("wire a").1, q.pop_front().expect("wire b").1)
+  };
+
+  // Sibling paths share the session key; starting both sequences at 0 would
+  // reuse the same keystream. Distinct sender ids keep nonces disjoint.
+  let (_, ctr_a) = key.extract_nonce_ctr(&wire_a).expect("nonce a");
+  let (_, ctr_b) = key.extract_nonce_ctr(&wire_b).expect("nonce b");
+  assert_eq!(ctr_a & SENDER_SEQ_MASK, 0);
+  assert_eq!(ctr_b & SENDER_SEQ_MASK, 0);
+  assert_ne!(
+    ctr_a >> SENDER_SEQ_BITS,
+    ctr_b >> SENDER_SEQ_BITS,
+    "sibling links must not share a sender id"
+  );
+  assert_ne!(&wire_a[8..16], &wire_b[8..16], "nonces must differ");
+
+  // A single receiver must accept both senders via the multi-sender table.
+  let rx = ObfsLink::new(net.link(32003), key, false);
+  {
+    let mut q = net.queue_map.borrow_mut();
+    let src = udp_loopback(32001);
+    for wire in [wire_a, wire_b] {
+      q.entry(32003).or_default().push_back((src, wire));
+    }
+  }
+  let mut out = [0u8; 64];
+  for _ in 0..2 {
+    let (len, _) = rx.try_recv_from(&mut out).expect("rx")?;
+    assert_eq!(&out[..len], payload);
   }
   OK
 }

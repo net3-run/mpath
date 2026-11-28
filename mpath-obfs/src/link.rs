@@ -129,13 +129,17 @@ where
   /// Wraps `inner` with per-session `ihash` obfuscation `key` and direction flag `dir_client`.
   #[must_use]
   pub fn new(inner: L, key: ObfsKey, dir_client: bool) -> Self {
+    // Every link needs its own 23-bit sender id even in `ihash` mode: sibling
+    // paths share the session key, and a per-link sequence starting at 0 would
+    // reuse the same keystream (nonce) across paths.
+    let tx_ctr = u64::from(next_sender_id()) << SENDER_SEQ_BITS;
     Self::build(
       inner,
       key,
       ObfsMode::Ihash,
       AeadCipher::None,
       dir_client,
-      0,
+      tx_ctr,
       Some(ReplayTable::new()),
     )
   }
