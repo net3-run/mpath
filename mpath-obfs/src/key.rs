@@ -525,6 +525,18 @@ impl ObfsKey {
     self.open_in_place_inner(pkt, Some((expect_client, replay)))
   }
 
+  /// Verifies session id, direction bit, tag, and the multi-path replay table
+  /// before decrypting. Servers accept client-roamed sender ids through one table.
+  #[inline]
+  pub fn open_in_place_table<'a>(
+    &self,
+    pkt: &'a mut [u8],
+    expect_client: bool,
+    replay: &mut ReplayTable,
+  ) -> Result<&'a mut [u8]> {
+    self.open_in_place_inner(pkt, Some((expect_client, replay)))
+  }
+
   /// Verifies session id, direction bit, tag, and multi-sender replay table before decrypting.
   #[inline]
   pub(crate) fn open_in_place_with_guard<'a, G: ReplayChecker>(

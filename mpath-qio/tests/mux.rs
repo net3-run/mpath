@@ -9,11 +9,16 @@ use ctor::ctor;
 use ihash::{HashSet, HashSetExt};
 use mpath_core::{Error, MpConfig, Role, StreamClass};
 use mpath_link::{AsyncLink, LinkAddr, LinkId};
-use mpath_obfs::{ObfsKey, ObfsLink};
+use mpath_obfs::{OBFS_HDR_LEN, ObfsKey, ObfsLink};
+use mpath_punch::{PUNCH_PKT_LEN, PunchPacket};
 use mpath_qio::{
   LocalSlabPool, QioLink, QioMpConn, QioMpMux, QioUdpLink, SlabPage, TcpListener, dial_mux_tcp,
 };
-use qio::{Runtime, time::sleep, yield_now};
+use qio::{
+  Runtime,
+  time::{sleep, timeout},
+  yield_now,
+};
 
 #[ctor(unsafe)]
 fn init() {
@@ -278,6 +283,74 @@ fn udp_bind_reuse_port_smoke() -> Result<()> {
     let sa = a.local().to_socket_addr().map_err(|_| Error::NoPath)?;
     let b = QioUdpLink::bind_reuse_port(sa, LinkId(1))?;
     assert_eq!(b.local().to_socket_addr().map_err(|_| Error::NoPath)?, sa);
+    OK
+  })
+}
+
+#[test]
+fn mux_drops_replayed_and_reflected_punch_probes() -> Result<()> {
+  Runtime::new()?.block_on(async {
+    let udp_srv = QioUdpLink::bind("127.0.0.1:0".parse()?)?;
+    let srv_addr = *udp_srv.local();
+    let mux = QioMpMux::new(vec![udp_srv], Vec::new())?;
+    let key = ObfsKey::from_uuid([0x5A; 16]);
+    let _srv = mux.register(key, MpConfig::default())?;
+    let rogue = QioUdpLink::bind("127.0.0.1:0".parse()?)?;
+    let sid = key.session_id();
+
+    let mut probe = [0u8; OBFS_HDR_LEN + PUNCH_PKT_LEN];
+    PunchPacket::ping(sid, 7, 1)
+      .encode_to(&mut probe[OBFS_HDR_LEN..])
+      .map_err(|_| Error::Frame)?;
+    let probe_len = key
+      .seal_in_place(true, 1, &mut probe, PUNCH_PKT_LEN)
+      .map_err(|_| Error::Frame)?;
+    assert!(matches!(
+      AsyncLink::<SlabPage>::try_send_to(&rogue, &srv_addr, &probe[..probe_len]),
+      Some(Ok(_))
+    ));
+
+    let pool = LocalSlabPool::new(2);
+    let page = pool.take_for(64).ok_or(Error::NoPath)?;
+    let (res, page) = timeout(Duration::from_secs(2), rogue.recv_from(page))
+      .await
+      .expect("punch pong timed out");
+    let (pong_len, _) = res?;
+    assert_eq!(pong_len, OBFS_HDR_LEN + PUNCH_PKT_LEN);
+    pool.put(page);
+
+    // Replaying the exact wire bytes must not produce a second pong.
+    assert!(matches!(
+      AsyncLink::<SlabPage>::try_send_to(&rogue, &srv_addr, &probe[..probe_len]),
+      Some(Ok(_))
+    ));
+    let replay_page = pool.take_for(64).ok_or(Error::NoPath)?;
+    assert!(
+      timeout(Duration::from_millis(300), rogue.recv_from(replay_page))
+        .await
+        .is_err(),
+      "replayed punch probe was accepted"
+    );
+
+    // A server-direction seal is a reflection of our own reply and must be dropped too.
+    let mut reflected = [0u8; OBFS_HDR_LEN + PUNCH_PKT_LEN];
+    PunchPacket::ping(sid, 7, 2)
+      .encode_to(&mut reflected[OBFS_HDR_LEN..])
+      .map_err(|_| Error::Frame)?;
+    let reflected_len = key
+      .seal_in_place(false, 2, &mut reflected, PUNCH_PKT_LEN)
+      .map_err(|_| Error::Frame)?;
+    assert!(matches!(
+      AsyncLink::<SlabPage>::try_send_to(&rogue, &srv_addr, &reflected[..reflected_len]),
+      Some(Ok(_))
+    ));
+    let reflect_page = pool.take_for(64).ok_or(Error::NoPath)?;
+    assert!(
+      timeout(Duration::from_millis(300), rogue.recv_from(reflect_page))
+        .await
+        .is_err(),
+      "server-direction probe was reflected"
+    );
     OK
   })
 }

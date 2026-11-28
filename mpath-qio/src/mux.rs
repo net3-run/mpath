@@ -19,7 +19,7 @@ use mpath_core::{
   wire::{CloseReason, Header, PacketKind},
 };
 use mpath_link::{AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, RxMeta};
-use mpath_obfs::{OBFS_HDR_LEN, ObfsKey, ObfsLink};
+use mpath_obfs::{OBFS_HDR_LEN, ObfsKey, ObfsLink, ReplayTable};
 use mpath_punch::{PUNCH_PKT_LEN, PunchPacket, PunchProbeKind};
 use qio::{
   Either,
@@ -172,6 +172,7 @@ struct UdpRx<'a> {
 
 struct MuxEntry {
   key: ObfsKey,
+  rx_replay: ReplayTable,
   session: MpSession,
   tx_ctr: u64,
   bind_li: Vec<(MuxTarget, LinkAddr)>,
@@ -728,7 +729,10 @@ impl MuxInner {
       rx.cache.path_id = None;
       return;
     };
-    let Ok(plain) = entry.key.open_in_place(seg) else {
+    let Ok(plain) = entry
+      .key
+      .open_in_place_table(seg, true, &mut entry.rx_replay)
+    else {
       rx.cache.path_id = None;
       return;
     };
@@ -791,7 +795,10 @@ impl MuxInner {
       return;
     };
     let seg_len = seg.len();
-    let Ok(plain) = entry.key.open_in_place(seg.as_mut()) else {
+    let Ok(plain) = entry
+      .key
+      .open_in_place_table(seg.as_mut(), true, &mut entry.rx_replay)
+    else {
       rx.cache.path_id = None;
       return;
     };
@@ -1283,6 +1290,7 @@ impl QioMpMux {
     let last_pub_busy = view.publish(&session);
     let entry = MuxEntry {
       key,
+      rx_replay: ReplayTable::new(),
       session,
       tx_ctr: 0,
       bind_li: Vec::new(),
@@ -1733,11 +1741,20 @@ async fn handle_mux_tcp_conn(inner: Rc<MuxInner>, link: TcpLink) {
     inner.pool.put(page);
     return;
   };
-  let ok_attach = key.open_in_place(page.as_mut_slice()).is_ok_and(|plain| {
-    plain.len() == MUX_ATTACH_FRAME_LEN
-      && plain[..4] == MUX_TCP_ATTACH_MAGIC
-      && plain[4..12] == sid.to_le_bytes()
-  });
+  let ok_attach = inner
+    .entry_map
+    .borrow_mut()
+    .get_mut(&sid)
+    .is_some_and(|entry| {
+      entry
+        .key
+        .open_in_place_table(page.as_mut_slice(), true, &mut entry.rx_replay)
+        .is_ok_and(|plain| {
+          plain.len() == MUX_ATTACH_FRAME_LEN
+            && plain[..4] == MUX_TCP_ATTACH_MAGIC
+            && plain[4..12] == sid.to_le_bytes()
+        })
+    });
   inner.pool.put(page);
   if !ok_attach {
     return;
@@ -1864,7 +1881,11 @@ async fn spawn_mux_tcp_rx(
         inner.pool.put(page);
         break;
       };
-      if let Ok(plain) = entry.key.open_in_place(page.as_mut_slice()) {
+      if let Ok(plain) =
+        entry
+          .key
+          .open_in_place_table(page.as_mut_slice(), true, &mut entry.rx_replay)
+      {
         let mut arena = inner.rx_arena.borrow_mut();
         entry.deliver_plain(path_id, plain, 0, &mut arena, Instant::now());
         MuxInner::enqueue_dirty_locked(sid, entry, &inner.dirty_q);
@@ -1900,11 +1921,17 @@ fn deliver_session_udp_pkt(
   let seg_len = usize::from(meta.gso_seg);
   if seg_len > 0 && slice.len() > seg_len {
     for seg in slice.chunks_mut(seg_len) {
-      if let Ok(plain) = entry.key.open_in_place(seg) {
+      if let Ok(plain) = entry
+        .key
+        .open_in_place_table(seg, true, &mut entry.rx_replay)
+      {
         entry.deliver_plain(pid, plain, meta.ecn, &mut arena, now);
       }
     }
-  } else if let Ok(plain) = entry.key.open_in_place(slice) {
+  } else if let Ok(plain) = entry
+    .key
+    .open_in_place_table(slice, true, &mut entry.rx_replay)
+  {
     entry.deliver_plain(pid, plain, meta.ecn, &mut arena, now);
   }
   MuxInner::enqueue_dirty_locked(sid, entry, &inner.dirty_q);
