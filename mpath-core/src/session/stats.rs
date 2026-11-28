@@ -75,6 +75,25 @@ impl MpSession {
     self.stream_of.values().map(Stream::block_cnt).sum()
   }
 
+  /// Debug: `(K, R, adapt_level)` of the path's adaptive FEC encoder.
+  #[must_use]
+  pub fn debug_fec_parity(&self, path_id: usize) -> Option<(u8, u8, u8)> {
+    self
+      .path_li
+      .get(path_id)
+      .and_then(|p| p.fec_enc.as_ref())
+      .map(|enc| (enc.group_len(), enc.parity_cnt(), enc.adapt_level()))
+  }
+
+  /// Debug: cumulative data packets repaired by FEC on `path_id`.
+  #[must_use]
+  pub fn debug_fec_recovered(&self, path_id: usize) -> u64 {
+    self
+      .path_li
+      .get(path_id)
+      .map_or(0, |p| p.rcv.fec_recovered_cnt)
+  }
+
   /// Appends one [`PathStat`] per registered path to `out`, reusing its capacity.
   pub fn path_stat_into(&self, out: &mut Vec<PathStat>) {
     out.clear();

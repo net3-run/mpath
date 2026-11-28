@@ -14,7 +14,7 @@ use bytes::Bytes;
 use mpath_codec::Reader;
 use mpath_core::{
   MpConfig, MpSession, Role, StreamClass,
-  wire::{Header, PacketKind, SACK_MAX},
+  wire::{AckFrame, Header, PacketKind, SACK_MAX},
 };
 use mpath_link::LinkAddr;
 
@@ -64,6 +64,115 @@ fn pair(now: Instant, cfg: MpConfig) -> Result<(MpSession, MpSession)> {
 fn header_of(pkt: &[u8]) -> Option<Header> {
   let mut r = Reader::new(pkt);
   Header::decode(&mut r).ok()
+}
+
+fn ack_of(pkt: &[u8]) -> Option<AckFrame> {
+  let mut r = Reader::new(pkt);
+  let hdr = Header::decode(&mut r).ok()?;
+  if hdr.kind != PacketKind::Ack || r.u8().ok()? != PacketKind::Ack.to_u8() {
+    return None;
+  }
+  AckFrame::decode(&mut r).ok()
+}
+
+#[test]
+fn parity_recovery_feedback_raises_sender_parity() -> Void {
+  let t0 = Instant::now();
+  let cfg = MpConfig {
+    fec_group_len: 4,
+    fec_parity_cnt: 1,
+    keepalive: Duration::from_secs(3600),
+    ..Default::default()
+  };
+  let (mut cli, mut srv) = pair(t0, cfg)?;
+  let total = 600_000usize;
+  let stream = cli.open_stream(StreamClass::Highspeed, true);
+  cli.queue_send(stream, Bytes::from(vec![0x3c; total]))?;
+  cli.finish_stream(stream)?;
+
+  let mut data_seen = 0usize;
+  let mut dropped = 0usize;
+  let mut parity_cnt = 0usize;
+  let mut ack_recovered_max = 0u64;
+  let mut got = 0usize;
+  let mut now = t0;
+  let mut pkt_li = Vec::new();
+  for _ in 0..20_000 {
+    now += Duration::from_millis(1);
+    cli.poll_transmit(now, &mut |_, buf| {
+      pkt_li.push(buf.to_vec());
+      buf.len()
+    });
+    for pkt in pkt_li.drain(..) {
+      if let Some(hdr) = header_of(&pkt) {
+        match hdr.kind {
+          PacketKind::Data => {
+            // One deterministic loss per five data packets; with K=4 this
+            // leaves at most one hole per block, which parity can repair.
+            data_seen += 1;
+            if data_seen % 5 == 0 {
+              dropped += 1;
+              continue;
+            }
+          }
+          PacketKind::FecParity => {
+            parity_cnt += 1;
+            assert_eq!(hdr.pkt_seq, 0, "parity consumed a reliable wire seq");
+          }
+          _ => {}
+        }
+      }
+      srv.on_datagram(0, &pkt, now)?;
+    }
+    srv.poll_transmit(now, &mut |_, buf| {
+      pkt_li.push(buf.to_vec());
+      buf.len()
+    });
+    for pkt in pkt_li.drain(..) {
+      if let Some(ack) = ack_of(&pkt) {
+        ack_recovered_max = ack_recovered_max.max(ack.fec_recovered_cnt);
+      }
+      cli.on_datagram(0, &pkt, now)?;
+    }
+    while let Some(chunk) = srv.poll_chunk() {
+      got += chunk.data.len();
+    }
+    if got == total {
+      break;
+    }
+  }
+
+  assert_eq!(got, total, "stream stalled: {got}/{total} bytes delivered");
+  assert!(dropped > 0, "test setup must drop data packets");
+  assert!(parity_cnt > 0, "test setup must emit parity");
+
+  // Receiver repaired real holes and reports them cumulatively on the wire.
+  let recovered = srv.debug_fec_recovered(0);
+  assert!(
+    recovered > 0,
+    "parity repaired nothing, feedback stays silent"
+  );
+  assert!(
+    recovered <= dropped as u64,
+    "recovered {recovered} exceeds {dropped} dropped data packets"
+  );
+  assert!(
+    ack_recovered_max > 0,
+    "ACK never carried the recovered-parity counter"
+  );
+
+  // Sender adapted: parity rose above the configured ratio, staying at or
+  // below the parity cap and never widening the block.
+  let (k, r, level) = cli
+    .debug_fec_parity(0)
+    .expect("FEC-enabled sender path must own an encoder");
+  assert!(
+    level >= 1,
+    "recovery demand did not raise the parity ladder"
+  );
+  assert_eq!(r, 2, "adaptive parity must add the spare P1 symbol");
+  assert_eq!(k, 2, "densest level halves the block (K={k})");
+  OK
 }
 
 #[test]

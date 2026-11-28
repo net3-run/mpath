@@ -205,6 +205,7 @@ fn deliver_fec_recovered(
       let slot = path.rcv.peer_slot.unwrap_or(0);
       let novel = record_seq(path, *rec_seq, slot, now_ns);
       if novel {
+        path.rcv.fec_recovered_cnt = path.rcv.fec_recovered_cnt.saturating_add(1);
         path.rcv.ack_due = true;
         path.rcv.ack_eliciting_cnt = path.rcv.ack_eliciting_cnt.saturating_add(1);
         if path.rcv.ack_from_ns == UNSET_NS {

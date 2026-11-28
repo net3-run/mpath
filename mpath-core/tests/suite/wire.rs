@@ -489,6 +489,38 @@ fn ack_trim_keeps_frame_within_path_mtu() -> Void {
 }
 
 #[test]
+fn ack_carries_cumulative_fec_recovered_cnt() -> Void {
+  let mut ack = AckFrame::new(42, 7);
+  ack.fec_recovered_cnt = 0x1_2345;
+  let mut buf = [0u8; 256];
+  let len = {
+    let mut w = Writer::new(&mut buf);
+    ack.encode(&mut w)?;
+    w.position()
+  };
+  assert_eq!(len, ack.encoded_len());
+  let back = AckFrame::decode(&mut Reader::new(&buf[..len]))?;
+  assert_eq!(back.fec_recovered_cnt, ack.fec_recovered_cnt);
+  assert_eq!(back.una, ack.una);
+
+  // The counter must be budgeted by `trim_sack_to_fit`, otherwise a full ACK
+  // silently overflows the path MTU once FEC feedback is enabled.
+  let mut full = AckFrame::new(0, 0);
+  full.fec_recovered_cnt = VARINT_MAX;
+  full.wnd_bytes = VARINT_MAX;
+  for idx in 0..SACK_MAX {
+    full.push_sack(idx as u32 * 10, 5);
+  }
+  let budget = HEADER_LEN + 1 + 80;
+  assert!(full.trim_sack_to_fit(budget));
+  assert!(
+    full.encoded_len() <= budget,
+    "FEC counter escaped the budget"
+  );
+  OK
+}
+
+#[test]
 fn ack_frame_stays_out_of_the_hot_path_copy_budget() {
   // SACK ranges live behind one Vec; moving an ACK must never copy 1.5 KiB.
   assert!(

@@ -428,6 +428,8 @@ pub struct PathRecv {
   pub ect1_cnt: u64,
   /// Datagrams received with CE on this path.
   pub ce_cnt: u64,
+  /// Cumulative data packets whose hole was repaired by FEC on this path.
+  pub fec_recovered_cnt: u64,
   /// Counter used to keep periodic RTT-measuring clean ACKs on slow active paths.
   pub clean_ack_cnt: u32,
   /// Hole epoch at the time of that last SNACK.
@@ -458,6 +460,7 @@ impl Default for PathRecv {
       ect0_cnt: 0,
       ect1_cnt: 0,
       ce_cnt: 0,
+      fec_recovered_cnt: 0,
       clean_ack_cnt: 0,
       snack_hole_epoch: 0,
       snack_una: None,
