@@ -903,7 +903,6 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
           Some(_) => {}
           None => {
             batch_ok = false;
-            bytes_ok = false;
           }
         }
       }
@@ -1004,7 +1003,6 @@ pub(crate) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
         });
         if drained.is_none() {
           batch_ok = false;
-          bytes_ok = false;
         }
       }
       if !batch_ok {

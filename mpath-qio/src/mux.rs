@@ -1420,7 +1420,6 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
             Some(_) => {}
             None => {
               batch_ok = false;
-              bytes_ok = false;
             }
           }
         }
@@ -1486,7 +1485,6 @@ fn spawn_mux_tasks(inner: Rc<MuxInner>, wake_rx: SigRx) {
               });
               if drained.is_none() {
                 batch_ok = false;
-                bytes_ok = false;
               }
             }
             if !batch_ok {
