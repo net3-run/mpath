@@ -16,7 +16,7 @@ use bytes::{Bytes, BytesMut};
 use ihash::{HashSet, HashSetExt, hash64};
 use mpath_core::{Chunk, MpConfig, Role, StreamClass};
 use mpath_link::{
-  AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta,
+  AsyncLink, Error as LinkError, LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta, OwnedBuf,
   Result as LinkResult, RxMeta,
 };
 use mpath_punch::PunchedPath;
@@ -36,6 +36,8 @@ fn _log_init() {
 }
 
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
+/// Reserved headroom used by the slab prepend regression test.
+const OBFS_LIKE_HDR: usize = 32;
 
 fn make_payload(total: usize, seed: u64) -> Vec<u8> {
   let mut buf = Vec::with_capacity(total);
@@ -502,6 +504,36 @@ fn qio_cross_thread_shard_handle() -> Void {
     server.handle().close().await?;
     OK
   })
+}
+
+/// (e) `OwnedBuf::prepend`/`copy_from` on a full page must reject/clamp instead
+/// of aborting the process (`panic = "immediate-abort"`).
+#[test]
+fn slab_page_prepend_overflow_is_rejected() {
+  let pool = LocalSlabPool::new(2);
+  let mut page = pool.take();
+  let cap = page.capacity();
+  let full = vec![0xA5u8; cap];
+  page.copy_from(&full);
+  assert_eq!(page.len(), cap);
+  assert_eq!(page.as_slice(), full.as_slice());
+
+  // No headroom left: the prefix must be refused and the payload preserved.
+  assert!(!page.prepend(b"hdr"));
+  assert_eq!(page.as_slice(), full.as_slice());
+
+  // A prefix that fits the reserved headroom is applied in place.
+  let mut headed = pool.take();
+  headed.reserve_head(OBFS_LIKE_HDR, 16);
+  headed.as_mut_slice()[..4].copy_from_slice(b"body");
+  headed.truncate(4);
+  assert!(headed.prepend(b"hdr"));
+  assert_eq!(headed.as_slice(), b"hdrbody");
+
+  // Oversized `copy_from` clamps to the block capacity without aborting.
+  let mut clamped = pool.take();
+  clamped.copy_from(&vec![0x5Au8; cap + 128]);
+  assert_eq!(clamped.len(), cap);
 }
 
 /// (d) Zero-leak `LocalSlabPool` checkout/recycle and `IoBuf`/`IoBufMut` traits.

@@ -78,8 +78,8 @@ impl OwnedBuf for SimPage {
     OwnedBuf::ensure_cap(&mut self.0, cap)
   }
 
-  fn prepend(&mut self, prefix: &[u8]) {
-    OwnedBuf::prepend(&mut self.0, prefix);
+  fn prepend(&mut self, prefix: &[u8]) -> bool {
+    OwnedBuf::prepend(&mut self.0, prefix)
   }
 }
 

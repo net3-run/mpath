@@ -495,7 +495,12 @@ where
         });
       }
       let zero_hdr = [0u8; OBFS_AEAD_HDR_LEN];
-      buf.prepend(&zero_hdr[..hdr_len]);
+      if !buf.prepend(&zero_hdr[..hdr_len]) {
+        return Err(LinkError::MsgTooLarge {
+          max: buf.capacity(),
+          got: total,
+        });
+      }
     }
     let _ = self.seal_in_place_buf(buf.as_mut_slice(), plain_len)?;
     Ok(())
