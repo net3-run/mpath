@@ -496,11 +496,13 @@ impl TransferCtx {
   /// peer's mtime.
   ///
   /// `verify_root` is skipped only when every byte was individually checked
-  /// against the authenticated chunk list. On BLAKE3 mismatch the corrupt
-  /// `.msync.part.*` staging file is removed, `rel_path` is invalidated in
-  /// `self.cache`, the cleaned cache is persisted, and `DigestMismatch` is
-  /// returned so tampered local baselines never slip through `(mtime, size)`
-  /// collisions.
+  /// against the authenticated chunk list. Verification is submitted to the
+  /// `ComputePool` scan lane *before* the durability sync, so the hashing pass
+  /// overlaps `fsync` and Core 0 never reads or hashes the staging file itself.
+  /// On BLAKE3 mismatch the corrupt `.msync.part.*` staging file is removed,
+  /// `rel_path` is invalidated in `self.cache`, the cleaned cache is persisted,
+  /// and `DigestMismatch` is returned so tampered local baselines never slip
+  /// through `(mtime, size)` collisions.
   pub(crate) async fn finalize_part(&mut self, req: FinalizeReq<'_>) -> Result<()> {
     let FinalizeReq {
       part_file,
@@ -516,11 +518,11 @@ impl TransferCtx {
       let _ = async_remove_optional(part_path).await;
       return Err(err);
     }
-    if let Err(err) = async_sync_part(part_file).await {
-      let _ = async_remove_optional(part_path).await;
-      return Err(err);
-    }
-    if verify_root {
+    // Dispatch verification first so the scan-lane hashing of a large staging
+    // file runs concurrently with the durability sync below instead of after
+    // it. All chunk writes have completed before `finalize_part`, so the read
+    // pass observes stable content; a failing sync still wins and aborts.
+    let verify_job = if verify_root {
       let job_id = self.pool.next_id();
       if let Err(err) = self
         .pool
@@ -534,6 +536,15 @@ impl TransferCtx {
         let _ = async_remove_optional(part_path).await;
         return Err(err);
       }
+      Some(job_id)
+    } else {
+      None
+    };
+    if let Err(err) = async_sync_part(part_file).await {
+      let _ = async_remove_optional(part_path).await;
+      return Err(err);
+    }
+    if let Some(job_id) = verify_job {
       let ComputeOutput::VerifyFileBlake3 { result, .. } = self.pool.recv_job(job_id).await? else {
         let _ = async_remove_optional(part_path).await;
         return Err(Error::Protocol);
