@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `reserve_head` / `advance` / `unadvance`：افزودن/حذف سر روی زنجیره به‌صورت درجا، بدون جابه‌جایی بار.
 - `prepare_for_rx` / `prepare_len`：آماده‌سازی طول و بازهٔ نوشتنی پیش از دریافت.
 
-`LocalSlabPool::new(prealloc)` arena را از پیش تخصیص می‌دهد، `take` صفحهٔ پیش‌فرض را برمی‌گرداند، `take_for(cap)` کوچک‌ترین صفحه‌ای را می‌گیرد که `cap` را گنجاند، `put` فوراً پس می‌دهد و `trim_idle_rss` هنگام بیکاری صفحات فیزیکی را به سیستم برمی‌گرداند.
+`LocalSlabPool::new(prealloc)` آرنا را از پیش تخصیص می‌دهد، `take` صفحه پیش‌فرض را می‌گیرد، `take_for(cap)` کوچک‌ترین صفحه‌ای را می‌گیرد که بتواند `cap` را در خود جای دهد، `SlabPage` با `Drop` بلافاصله به استخر بازگردانده می‌شود، و `trim_idle_rss` در زمان بیکاری صفحات فیزیکی را به سیستم بازمی‌گرداند.
 
 ### حامل UDP و TCP
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - در زمان ساخت، GSO و `UDP_GRO` لینوکس شناسایی می‌شوند؛ `with_mtu` MTU اعلام‌شدهٔ مسیر را برمی‌زند.
 - `set_ttl` TTL در IPv4 یا تعداد پرش در IPv6 را تنظیم می‌کند و `set_ecn` نشانگر ECN خروجی را جابه‌جا می‌کند.
 
-`TcpLink` جریانی مطمئن با فریم‌بندی `[u16_be طول | بار]` فراهم می‌کند و `LinkCaps::RELIABLE_STREAM` را اعلام می‌دارد. `connect` زنجیره را برقرار می‌کند، `connect_reuse` و `sim_open_reuse` هم‌زمان‌باز TCP را پشتیبانی می‌کنند، `TcpListener::bind` و `accept` اتصال را می‌پذیرند. `TcpError` و `TcpResult` خطاها را جمع‌بندی می‌کنند.
+`TcpLink` جریان قابل اعتماد با قاب‌بندی `[u16_be 长度 | 负载]` را فراهم می‌کند، `LinkCaps::RELIABLE_STREAM` را اعلام می‌کند و از طریق سرآیند رزروشده 2 بایتی و `hio::buf::ByteBufMut` ارسال و دریافت قاب‌بندی‌شده بدون کپی را پشتیبانی می‌کند (همچنین `recv_frame_bytes_mut` را برای برش مستقیم قاب قابل کنترل `BytesMut` ارائه می‌دهد). `connect` پیوند برقرار می‌کند، `connect_reuse` و `sim_open_reuse` باز شدن همزمان TCP را پشتیبانی می‌کنند، و `TcpListener::bind` و `accept` اتصال‌ها را می‌پذیرند. `TcpError` و `TcpResult` خطاها را جمع‌آوری می‌کنند.
 
 ### `HioMpConn` و `HioMpListener`
 

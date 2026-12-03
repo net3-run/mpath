@@ -73,7 +73,7 @@ Kumpletong code ay makikita sa [examples/basic.rs](https://atomgit.com/net3/mpat
 - `reserve_head` / `advance` / `unadvance`: in-place na pagdadagdag at pagtatanggal ng header sa link, walang paglipat ng payload.
 - `prepare_for_rx` / `prepare_len`: pagsasaayos ng haba at writable range bago ang reception.
 
-`LocalSlabPool::new(prealloc)` ay nagpapaalam ng arena, `take` ay kumuha ng default page, `take_for(cap)` ay kumuha ng pinakamaliit na page na kayang magsagawa ng `cap`, `put` ay agad na ibinabalik, `trim_idle_rss` ay ibinabalik ang physical pages sa system kapag idle.
+`LocalSlabPool::new(prealloc)` ay nagpapaalaga ng arena sa unahan, `take` ay kumuha ng default na page, `take_for(cap)` ay kumuha ng pinakamaliit na page na kakayanang maglalaman ng `cap`, ang `SlabPage` ay agad na ibinabalik sa pool kapag napatupad ang `Drop`, ang `trim_idle_rss` ay ibinabalik ang mga physical page sa sistema kapag idle.
 
 ### UDP at TCP Carriers
 
@@ -84,7 +84,7 @@ Kumpletong code ay makikita sa [examples/basic.rs](https://atomgit.com/net3/mpat
 - Sa pag-co-construct, sinusukat ang GSO at Linux `UDP_GRO`; `with_mtu` ay i-override ang advertised path MTU.
 - `set_ttl` ay mag-set ng IPv4 TTL o IPv6 hop count, `set_ecn` ay i-toggle ang outbound ECN marking.
 
-`TcpLink` ay nag-aalok ng reliable stream na may `[u16_be length | payload]` framing, nag-declare ng `LinkCaps::RELIABLE_STREAM`. `connect` ay bumubuo ng link, `connect_reuse` at `sim_open_reuse` ay sumusuporta sa simultaneous TCP open, `TcpListener::bind` at `accept` ay nag-accept ng connection. `TcpError` at `TcpResult` ay naglalaman ng mga error.
+Ang `TcpLink` ay nagbibigay ng reliable stream na may framing base sa `[u16_be haba | payload]`, inideklara ang `LinkCaps::RELIABLE_STREAM` at isinuportahan ang zero-copy framing sa pagpadala at pagtanggap gamit ang 2-byte reserved header at `hio::buf::ByteBufMut` (karagdagang nagbibigay ng `recv_frame_bytes_mut` para direktang magslice ng kontrollable na `BytesMut` frame). Ang `connect` ay bumubuo ng link, ang `connect_reuse` at `sim_open_reuse` ay sumusuporta sa TCP simultaneous open, ang `TcpListener::bind` at `accept` ay tumatanggap ng koneksyon. Ang `TcpError` at `TcpResult` ang naglilingkod bilang error summary.
 
 ### `HioMpConn` at `HioMpListener`
 

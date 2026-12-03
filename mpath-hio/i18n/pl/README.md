@@ -73,7 +73,7 @@ Pełny kod: [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-h
 - `reserve_head` / `advance` / `unadvance`: dodawanie i usuwanie nagłówka w miejscu na łańcuchu, bez przemieszczania obciążenia.
 - `prepare_for_rx` / `prepare_len`: przygotowanie długości i zakresu zapisywalnego przed przyjęciem.
 
-`LocalSlabPool::new(prealloc)` wstępnie przydziela arena; `take` pobiera stronę domyślną; `take_for(cap)` pobiera najmniejszą stronę pomieściącą `cap`; `put` zwraca od razu; `trim_idle_rss` w czasie bezczynności zwraca fizyczne strony systemowi.
+`LocalSlabPool::new(prealloc)` wstępnie alokuje arenę, `take` pobiera domyślną stronę, `take_for(cap)` pobiera najmniejszą stronę mogącą pomieścić `cap`, `SlabPage` przy `Drop` natychmiast zwraca się do puli, a `trim_idle_rss` w czasie bezczynności zwraca strony fizyczne systemowi.
 
 ### Nośniki UDP i TCP
 
@@ -84,7 +84,7 @@ Pełny kod: [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-h
 - Przy konstrukcji wykrywa GSO i Linux `UDP_GRO`; `with_mtu` nadpisuje zgłoszony MTU ścieżki.
 - `set_ttl` ustawia TTL IPv4 lub liczbę skoków IPv6; `set_ecn` przełącza oznaczenie ECN ruchu wyjściowego.
 
-`TcpLink` dostarcza wiarygodny strumień z ramowaniem `[u16_be długość | obciążenie]`, deklaruje `LinkCaps::RELIABLE_STREAM`. `connect` tworzy połączenie; `connect_reuse` i `sim_open_reuse` obsługują jednoczesne otwarcie TCP; `TcpListener::bind` i `accept` akceptują połączenia. `TcpError` i `TcpResult` agregują błędy.
+`TcpLink` zapewnia niezawodny strumień z ramkowaniem `[u16_be długość | ładunek]`, deklaruje `LinkCaps::RELIABLE_STREAM` i poprzez 2-bajtowy nagłówek rezerwowy oraz `hio::buf::ByteBufMut` obsługuje zero-kopiowe ramkowane wysyłanie i odbiór (dodatkowo udostępnia `recv_frame_bytes_mut` do bezpośredniego wycinania kontrolowalnych ramek `BytesMut`). `connect` nawiązuje połączenie, `connect_reuse` i `sim_open_reuse` obsługują jednoczesne otwarcie TCP, `TcpListener::bind` i `accept` przyjmują połączenia. `TcpError` i `TcpResult` agregują błędy.
 
 ### `HioMpConn` i `HioMpListener`
 

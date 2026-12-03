@@ -73,7 +73,7 @@ Il codice completo è in [examples/basic.rs](https://atomgit.com/net3/mpath/tree
 - `reserve_head` / `advance` / `unadvance`: aggiunge o rimuove l'intestazione in-place sul link senza spostare il payload.
 - `prepare_for_rx` / `prepare_len`: prepara lunghezza e intervallo scrivibile prima della ricezione.
 
-`LocalSlabPool::new(prealloc)` prealloca l'arena; `take` restituisce la pagina predefinita, `take_for(cap)` restituisce la pagina minima in grado di contenere `cap`, `put` la riconsegna immediatamente, `trim_idle_rss` in idle restituisce le pagine fisiche al sistema.
+`LocalSlabPool::new(prealloc)` prealloca l'arena, `take` preleva la pagina predefinita, `take_for(cap)` preleva la pagina più piccola in grado di contenere `cap`, `SlabPage` viene restituita immediatamente al pool al `Drop`, `trim_idle_rss` restituisce le pagine fisiche al sistema quando è inattivo.
 
 ### Vettori UDP e TCP
 
@@ -84,7 +84,7 @@ Il codice completo è in [examples/basic.rs](https://atomgit.com/net3/mpath/tree
 - Allo stato di costruzione rileva GSO e `UDP_GRO` di Linux; `with_mtu` sovrascrive l'MTU del percorso annunciato.
 - `set_ttl` imposta il TTL IPv4 o il hop-count IPv6; `set_ecn` commuta il marcatore ECN in uscita.
 
-`TcpLink` offre un flusso affidabile con framing `[u16_be lunghezza | payload]` e dichiara `LinkCaps::RELIABLE_STREAM`. `connect` stabilisce il link; `connect_reuse` e `sim_open_reuse` supportano il TCP simultaneous open; `TcpListener::bind` e `accept` accettano connessioni. `TcpError` e `TcpResult` aggregano gli errori.
+`TcpLink` fornisce un flusso affidabile con framing `[u16_be lunghezza | payload]`, dichiara `LinkCaps::RELIABLE_STREAM` e supporta l'invio e la ricezione con framing zero-copy tramite un'intestazione riservata di 2 byte e `hio::buf::ByteBufMut` (offre inoltre `recv_frame_bytes_mut` per ritagliare direttamente un frame `BytesMut` controllabile). `connect` stabilisce la connessione, `connect_reuse` e `sim_open_reuse` supportano l'apertura simultanea TCP, `TcpListener::bind` e `accept` accettano le connessioni. `TcpError` e `TcpResult` raccolgono gli errori.
 
 ### `HioMpConn` e `HioMpListener`
 

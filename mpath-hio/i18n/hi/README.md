@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `reserve_head` / `advance` / `unadvance`：लिंक पर इन-प्लेस हेड जोड़ना/हटाना, पेयलोड का स्थानांतरण नहीं।
 - `prepare_for_rx` / `prepare_len`：प्राप्ति से पहले लंबाई और लेखन-योग्य इंटरवल का संचालन।
 
-`LocalSlabPool::new(prealloc)` आरना पूर्व-आवंटन करता है, `take` डिफ़ॉल्ट पेज लेता है, `take_for(cap)` `cap` समायोजन करने वाला न्यूनतम पेज लेता है, `put` तुरंत वापस करता है, `trim_idle_rss` सुविधा-समय पर भौतिक पेज प्रणाली को वापस करता है।
+`LocalSlabPool::new(prealloc)` एरिना पूर्व-आवंटित करता है, `take` डिफ़ॉल्ट पेज लेता है, `take_for(cap)` वह न्यूनतम पेज लेता है जो `cap` को समा सके, `SlabPage` `Drop` के साथ तुरंत पूल में वापस लौट जाता है, `trim_idle_rss` निष्क्रिय समय में भौतिक पेजों को सिस्टम को वापस देता है।
 
 ### UDP और TCP किराएदार
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - निर्माण पर GSO और Linux `UDP_GRO` का अन्वेषण; `with_mtu` संकेतित पैथ MTU को ओवरराइट करता है।
 - `set_ttl` IPv4 TTL या IPv6 होप काउंट सेट करता है, `set_ecn` आउटबाउंड ECN मार्किंग टॉगल करता है।
 
-`TcpLink` `[u16_be लंबाई | पेयलोड]` फ्रेमिंग वाली विश्वसनीय स्ट्रीम प्रदान करता है, `LinkCaps::RELIABLE_STREAM` घोषित करता है। `connect` लिंक बनाता है, `connect_reuse` और `sim_open_reuse` TCP सिमल्टेनियस ऑपन का समर्थन करते हैं, `TcpListener::bind` और `accept` कनेक्शन स्वीकार करते हैं। `TcpError` और `TcpResult` त्रुटियों का सारांश करते हैं।
+`TcpLink` `[u16_be लंबाई | पेलोड]` फ़्रेमिंग वाली विश्वसनीय स्ट्रीम प्रदान करता है, `LinkCaps::RELIABLE_STREAM` घोषित करता है और 2-बाइट आरक्षित हेडर तथा `hio::buf::ByteBufMut` के माध्यम से शून्य-कॉपी फ़्रेमिंग भेजना/प्राप्त करना समर्थित करता है (इसके अतिरिक्त `recv_frame_bytes_mut` प्रदान करता है जो सीधे नियंत्रणीय `BytesMut` फ़्रेम काटता है)। `connect` लिंक स्थापित करता है, `connect_reuse` और `sim_open_reuse` TCP साथ-साथ खोलने (simultaneous open) का समर्थन करते हैं, `TcpListener::bind` और `accept` कनेक्शन स्वीकार करते हैं। `TcpError` और `TcpResult` त्रुटियों को एकत्रित करते हैं।
 
 ### `HioMpConn` और `HioMpListener`
 

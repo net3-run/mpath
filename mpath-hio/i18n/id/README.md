@@ -73,7 +73,7 @@ Kode lengkap dapat dilihat di [examples/basic.rs](https://atomgit.com/net3/mpath
 - `reserve_head` / `advance` / `unadvance`: menambah dan menghapus header secara in-place di link, tanpa memindahkan payload.
 - `prepare_for_rx` / `prepare_len`: mengatur panjang dan interval yang dapat ditulis sebelum menerima.
 
-`LocalSlabPool::new(prealloc)` melakukan pra-aloasi arena, `take` mengambil halaman default, `take_for(cap)` mengambil halaman terkecil yang mampu menampung `cap`, `put` mengembalikannya segera, `trim_idle_rss` mengembalikan halaman fisik ke sistem saat idle.
+`LocalSlabPool::new(prealloc)` mengalokasikan arena secara prealokasi, `take` mengambil halaman default, `take_for(cap)` mengambil halaman terkecil yang mampu menampung `cap`, `SlabPage` segera dikembalikan ke pool saat `Drop`, dan `trim_idle_rss` mengembalikan halaman fisik ke sistem saat idle.
 
 ### Pembawa UDP dan TCP
 
@@ -84,7 +84,7 @@ Kode lengkap dapat dilihat di [examples/basic.rs](https://atomgit.com/net3/mpath
 - Saat konstruksi, mendeteksi GSO dan `UDP_GRO` Linux; `with_mtu` menimpa MTU jalur yang diumumkan.
 - `set_ttl` mengatur TTL IPv4 atau hop count IPv6, `set_ecn` menoggle penanda ECN keluar.
 
-`TcpLink` menyediakan aliran andal dengan framing `[u16_be panjang | payload]`, mendeklarasikan `LinkCaps::RELIABLE_STREAM`. `connect` membangun link, `connect_reuse` dan `sim_open_reuse` mendukung TCP simultaneous open, `TcpListener::bind` dan `accept` menerima koneksi. `TcpError` dan `TcpResult` merangkum kesalahan.
+`TcpLink` menyediakan aliran andal dengan framing `[u16_be panjang | payload]`, mendeklarasikan `LinkCaps::RELIABLE_STREAM` dan mendukung pengiriman/penerimaan framing zero-copy melalui header cadangan 2 byte serta `hio::buf::ByteBufMut` (juga menyediakan `recv_frame_bytes_mut` untuk langsung memotong frame `BytesMut` yang dapat dikendalikan). `connect` membangun koneksi, `connect_reuse` dan `sim_open_reuse` mendukung TCP simultaneous open, `TcpListener::bind` dan `accept` menerima koneksi. `TcpError` dan `TcpResult` merangkum error.
 
 ### `HioMpConn` dan `HioMpListener`
 

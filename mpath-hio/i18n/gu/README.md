@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `reserve_head` / `advance` / `unadvance`: લિંક પર ઓન-સિટ હેડ ઉમેરવું/કાઢવું, પેલોડ ખસેતર્યા વિના.
 - `prepare_for_rx` / `prepare_len`: પ્રાપ્તિ પહેલા લંબાઈ અને લખવા-આધારીત અંતર વ્યવસ્થિત કરવું.
 
-`LocalSlabPool::new(prealloc)` એરેના પૂર્વ-વિભાજિત કરે છે, `take` ડિફોલ્ટ પેજ મેળવે છે, `take_for(cap)` `cap` મુકી શકે તેટલો નાનાત્તમ પેજ મેળવે છે, `put` તરત પાછો આપે છે, `trim_idle_rss` આંદોળન સમયે ફિઝિકલ પેજ સિસ્ટમને પાછો આપે છે.
+`LocalSlabPool::new(prealloc)` દ્વારા arena ની પૂર્વ-અલ્લોકેશન થાય છે, `take` ડિફૌલ્ટ પેજ મેળવે છે, `take_for(cap)` `cap` વાહન કરી શકે એવું સૌથી નાનું પેજ મેળવે છે, `SlabPage` `Drop` પર તરત જ પૂલમાં પરત થાય છે, અને `trim_idle_rss` ખાલી સમયે ભૌતિક પેજ સિસ્ટમને પરત કરે છે。
 
 ### UDP અને TCP વેહિકલ
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - કન્સ્ટ્રક્શન સમયે GSO અને લિનક્સ `UDP_GRO` ની કોષિષ્ટ કરે છે; `with_mtu` જાહેર કરેલ પાથ MTUને ઓવરરાઇટ કરે છે.
 - `set_ttl` IPv4 TTL અથવા IPv6 હોપ કાઉન્ટ સેટ કરે છે, `set_ecn` આઉટબાઉન્ડ ECN માર્કિંગ ટૂગલ કરે છે.
 
-`TcpLink` `[u16_be લંબાઈ | પેલોડ]` ફ્રેમિંગવાળી વિશ્વસનીય સ્ટ્રીમ પૂરું પાડે છે, `LinkCaps::RELIABLE_STREAM` ઘોષિત કરે છે. `connect` લિંક સ્થાપિત કરે છે, `connect_reuse` અને `sim_open_reuse` TCP સમકાલીન ઓપનિંગ સમર્થિત કરે છે, `TcpListener::bind` અને `accept` કનેક્શન સ્વીકારે છે. `TcpError` અને `TcpResult` ખામીઓ સમાવેશિત કરે છે.
+`TcpLink` `[u16_be લંબાઈ | લોડ]` ફ્રેમિંગ ધરાવતી નિર્ભર પ્રવાહ પૂરી પાડે છે, `LinkCaps::RELIABLE_STREAM` ઘોષિત કરે છે, અને 2 બાઈટના રિઝર્વડ હેડર તથા `hio::buf::ByteBufMut` દ્વારા ઝેરો-કોપી ફ્રેમિંગ આપ-પ્રદાન સમર્થિત કરે છે (વધારામાં `recv_frame_bytes_mut` દ્વારા સીધી રીતે નિયંત્રિત `BytesMut` ફ્રેમ કાપી શકાય છે). `connect` લિંક બનાવે છે, `connect_reuse` અને `sim_open_reuse` TCP સામસામી અભિકરણ (simultaneous open) સમર્થિત કરે છે, `TcpListener::bind` અને `accept` કનેક્શન સ્વીકારે છે. `TcpError` અને `TcpResult` ભૂલો સંકલિત કરે છે。
 
 ### `HioMpConn` અને `HioMpListener`
 

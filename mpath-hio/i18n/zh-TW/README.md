@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `reserve_head` / `advance` / `unadvance`：在鏈路上原地加頭、去頭，不搬移載荷。
 - `prepare_for_rx` / `prepare_len`：接收前整理長度與可寫區間。
 
-`LocalSlabPool::new(prealloc)` 預分配 arena，`take` 取預設頁，`take_for(cap)` 取能容納 `cap` 的最小頁，`put` 立即歸還，`trim_idle_rss` 在閒置時把實體頁還給系統。
+`LocalSlabPool::new(prealloc)` 預分配 arena，`take` 取預設頁，`take_for(cap)` 取能容納 `cap` 的最小頁，`SlabPage` 隨 `Drop` 立即歸還池中，`trim_idle_rss` 在閒置時把實體頁還給系統。
 
 ### UDP 與 TCP 載體
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - 建構時探測 GSO 與 Linux `UDP_GRO`；`with_mtu` 覆蓋通告的路徑 MTU。
 - `set_ttl` 設定 IPv4 TTL 或 IPv6 跳數，`set_ecn` 切換出站 ECN 標記。
 
-`TcpLink` 提供 `[u16_be 長度 | 載荷]` 分幀的可靠流，宣告 `LinkCaps::RELIABLE_STREAM`。`connect` 建鏈，`connect_reuse` 與 `sim_open_reuse` 支援 TCP 同時開啟，`TcpListener::bind` 與 `accept` 接受連線。`TcpError` 與 `TcpResult` 彙總錯誤。
+`TcpLink` 提供 `[u16_be 長度 | 負載]` 分幀的可靠流，宣告 `LinkCaps::RELIABLE_STREAM` 並透過 2 位元組預留標頭與 `hio::buf::ByteBufMut` 支援零拷貝分幀收發（另提供 `recv_frame_bytes_mut` 直接切出可控 `BytesMut` 幀）。`connect` 建鏈，`connect_reuse` 與 `sim_open_reuse` 支援 TCP 同時開啟，`TcpListener::bind` 與 `accept` 接受連線。`TcpError` 與 `TcpResult` 彙總錯誤。
 
 ### `HioMpConn` 與 `HioMpListener`
 

@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `reserve_head` / `advance` / `unadvance`: pridanie a odstránenie hlavičky na mieste v kanáli bez presúvania zaťaže.
 - `prepare_for_rx` / `prepare_len`: úprava dĺžky a zapisovateľného intervalu pred prijatím.
 
-`LocalSlabPool::new(prealloc)` predalokuje arena, `take` vezme predvolenú stránku, `take_for(cap)` vezme najmenšiu stránku, ktorá zmestí `cap`, `put` okamžite vráti stránku, `trim_idle_rss` v nečinnosti vráti fyzické stránky systému.
+`LocalSlabPool::new(prealloc)` predalokuje arenu, `take` získa výchozu stránku, `take_for(cap)` získa najmenšiu stránku, do ktorej sa zmestí `cap`, `SlabPage` sa pri `Drop` okamžite vráti do poolu a `trim_idle_rss` pri nečinnosti vráti fyzické stránky do systému.
 
 ### Prenášače UDP a TCP
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - Konštrukcia deteguje GSO a Linux `UDP_GRO`; `with_mtu` prepíše ohlásenú MTU cesty.
 - `set_ttl` nastaví TTL pre IPv4 alebo počet skokov pre IPv6, `set_ecn` prepne odísťu značku ECN.
 
-`TcpLink` poskytuje spoľahlivý prúd s rozhranovaním `[u16_be dĺžka | záťaž]` a deklaruje `LinkCaps::RELIABLE_STREAM`. `connect` vytvorí kanál, `connect_reuse` a `sim_open_reuse` podporujú súčasné otvorenie TCP, `TcpListener::bind` a `accept` prijímajú spojenia. `TcpError` a `TcpResult` zhrňujú chyby.
+`TcpLink` poskytuje spoľahlivý prúd s rozdeľovaním na rámce podľa schémy `[dĺžka u16_be | záťaž]`, deklaruje `LinkCaps::RELIABLE_STREAM` a prostredníctvom 2-bytového rezervovaného hlavičkového poľa a `hio::buf::ByteBufMut` podporuje bezkopírovú odoberanie i odosielanie rámcov (ďalej poskytuje `recv_frame_bytes_mut`, ktoré priamo vytiahne ovládateľný rámec `BytesMut`). `connect` vytvorí spojenie, `connect_reuse` a `sim_open_reuse` podporujú súbežné otváranie TCP, `TcpListener::bind` a `accept` prijímajú spojenia. `TcpError` a `TcpResult` zhrňujú chyby.
 
 ### `HioMpConn` a `HioMpListener`
 

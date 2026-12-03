@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `reserve_head` / `advance` / `unadvance`: προσθήκη/αφαίρεση κεφαλής in-place στη σύνδεση, χωρίς μετακίνηση φορτίου.
 - `prepare_for_rx` / `prepare_len`: διαμόρφωση μήκους και γραφίμου διαστήματος πριν τη λήψη.
 
-Το `LocalSlabPool::new(prealloc)` προ-διανομέυει το arena, το `take` επιστρέφει σελίδα προεπιλογής, το `take_for(cap)` επιστρέφει τη μικρότερη σελίδα που χωρά `cap`, το `put` επιστρέφει αμέσως και το `trim_idle_rss` επιστρέφει σελίδες στο σύστημα κατά την αδράνεια.
+`LocalSlabPool::new(prealloc)` προκαταχωρεί το arena, `take` λαμβάνει τη σελίδα προεπιλογής, `take_for(cap)` λαμβάνει τη μικρότερη σελίδα που χωράει `cap`, `SlabPage` επιστρέφει άμεσα στη δεξαμενή κατά το `Drop`, `trim_idle_rss` επιστρέφει τις φυσικές σελίδες στο σύστημα κατά την αδράνεια.
 
 ### Φορείς UDP και TCP
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - Κατά την κατασκευή, ανίχνευση GSO και Linux `UDP_GRO`· το `with_mtu` υπερανοίγει το διαδιδόμενο MTU διαδρομής.
 - Το `set_ttl` ορίζει το TTL IPv4 ή τα hops IPv6, το `set_ecn` εναλλάσσει τον εξερχόμενο ECN.
 
-Το `TcpLink` παρέχει αξιόπιστη ροή με στρογγυλοποίηση `[u16_be μήκος | φορτίο]`, δηλώνοντας `LinkCaps::RELIABLE_STREAM`. Το `connect` δημιουργεί σύνδεση, το `connect_reuse` και το `sim_open_reuse` υποστηρίζουν ταυτόχρονο άνοιγμα TCP, το `TcpListener::bind` και `accept` δέχονται συνδέσεις. Το `TcpError` και `TcpResult` συνοψίζουν σφάλματα.
+`TcpLink` προσφέρει αξιόπιστο ρεύμα με πλαισίωση `[u16_be μήκος | φορτίο]`, δηλώνει `LinkCaps::RELIABLE_STREAM` και υποστηρίζει μη-αντιγραφή (zero-copy) πλαισίωση εκπομπής/λαβής μέσω κεφαλίδας 2 βαρύτων (reserved) και `hio::buf::ByteBufMut` (παρέχεται επίσης `recv_frame_bytes_mut` για άμεση εξαγωγή ελεγχόμενου πλαισίου `BytesMut`). `connect` δημιουργεί σύνδεση, `connect_reuse` και `sim_open_reuse` υποστηρίζουν ταυτόχρονο άνοιγμα TCP, `TcpListener::bind` και `accept` αποδέχονται συνδέσεις. `TcpError` και `TcpResult` συνοψίζουν τα σφάλματα.
 
 ### `HioMpConn` και `HioMpListener`
 

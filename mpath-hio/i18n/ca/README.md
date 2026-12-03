@@ -73,7 +73,7 @@ El codi complet es troba a [examples/basic.rs](https://atomgit.com/net3/mpath/tr
 - `reserve_head` / `advance` / `unadvance`: afegeix i treu capçaleres in situ a l'enllaç, sense moure la càrrega.
 - `prepare_for_rx` / `prepare_len`: prepara la longitud i l'interval escrivible abans de la recepció.
 
-`LocalSlabPool::new(prealloc)` preassegna l'arena; `take` agafa la pàgina per defecte, `take_for(cap)` agafa la pàgina més petita que pot contenir `cap`, `put` retorna immediatament i `trim_idle_rss` devuelve les pàgines físiques inactives al sistema.
+`LocalSlabPool::new(prealloc)` prealloca una arena, `take` obté la pàgina per defecte, `take_for(cap)` obté la pàgina més petita que pot contenir `cap`, `SlabPage` torna immediatament al pool en `Drop`, `trim_idle_rss` retorna les pàgines físiques al sistema quan està inactiu.
 
 ### Portadors UDP i TCP
 
@@ -84,7 +84,7 @@ El codi complet es troba a [examples/basic.rs](https://atomgit.com/net3/mpath/tr
 - En construir, detecta GSO i `UDP_GRO` de Linux; `with_mtu` anul·la el MTU de ruta anunciat.
 - `set_ttl` estableix el TTL d'IPv4 o el nombre de salts d'IPv6; `set_ecn` commuta el marcador ECN de sortida.
 
-`TcpLink` ofereix fluxos fiables amb emmarcament `[longitud u16_be | càrrega]` i declara `LinkCaps::RELIABLE_STREAM`. `connect` estableix l'enllaç; `connect_reuse` i `sim_open_reuse` admeten l'obertura simultània de TCP; `TcpListener::bind` i `accept` accepten connexions. `TcpError` i `TcpResult` agrupen els errors.
+`TcpLink` proporciona un flux fiable amb frammentació `[u16_be longitud | càrrega]`, declara `LinkCaps::RELIABLE_STREAM` i, mitjançant una capçalera reservada de 2 bytes i `hio::buf::ByteBufMut`, admet enviament i recepció de frames sense còpia (també ofereix `recv_frame_bytes_mut` per retallar directament un frame `BytesMut` controlable). `connect` estableix la connexió, `connect_reuse` i `sim_open_reuse` admeten l'obertura simultània de TCP, i `TcpListener::bind` i `accept` accepten connexions. `TcpError` i `TcpResult` agrupen els errors.
 
 ### `HioMpConn` i `HioMpListener`
 

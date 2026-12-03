@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `reserve_head` / `advance` / `unadvance`: přidávání a odebírání záhlaví in-place na vazbě bez přepisu dat.
 - `prepare_for_rx` / `prepare_len`: příprava délky a zápisného intervalu před přijetím.
 
-`LocalSlabPool::new(prealloc)` předalokuje arena, `take` vrátí výchozí stránku, `take_for(cap)` vrátí nejmenší stránku pojme `cap`, `put` okamžitě vrátí, `trim_idle_rss` při nečinnosti vrací fyzické stránky systému.
+`LocalSlabPool::new(prealloc)` předem alokuje arénu, `take` vezme výchozí stránku, `take_for(cap)` vezme nejmenší stránku schopnou pojmout `cap`, `SlabPage` se při `Drop` okamžitě vrací do poolu, `trim_idle_rss` při nečinnosti vrací fyzické stránky systému.
 
 ### Nosné vrstvy UDP a TCP
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - Při konstrukci detekuje GSO a Linux `UDP_GRO`; `with_mtu` přepíše ohlášenou MTU cesty.
 - `set_ttl` nastaví IPv4 TTL nebo IPv6 skok, `set_ecn` přepne odchozí ECN označení.
 
-`TcpLink` poskytuje spolehlivý proud s rámováním `[u16_be délka | data]`, deklaruje `LinkCaps::RELIABLE_STREAM`. `connect` vytváří vazbu, `connect_reuse` a `sim_open_reuse` podporují současné otevření TCP, `TcpListener::bind` a `accept` přijímají spojení. `TcpError` a `TcpResult` shrnují chyby.
+`TcpLink` poskytuje spolehlivý stream s rámováním `[u16_be délka | užitečné zatížení]`, deklaruje `LinkCaps::RELIABLE_STREAM` a prostřednictvím 2bajtové rezervované hlavičky a `hio::buf::ByteBufMut` podporuje zero-copy příjem a odesílání po rámcích (dále nabízí `recv_frame_bytes_mut`, které přímo vyřízne ovladatelný rámec `BytesMut`). `connect` navazuje spojení, `connect_reuse` a `sim_open_reuse` podporují současné otevření TCP, `TcpListener::bind` a `accept` přijímají spojení. `TcpError` a `TcpResult` shrnují chyby.
 
 ### `HioMpConn` a `HioMpListener`
 

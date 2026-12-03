@@ -73,7 +73,7 @@ Codul complet este în [examples/basic.rs](https://atomgit.com/net3/mpath/tree/m
 - `reserve_head` / `advance` / `unadvance`: adaugă/elimină antetul pe loc pe legătură, fără a muta încărcătura.
 - `prepare_for_rx` / `prepare_len`: pregătește lungimea și intervalul scriabil înaintea recepției.
 
-`LocalSlabPool::new(prealloc)` pre-aloacă arena, `take` ia pagina implicită, `take_for(cap)` ia cea mai mică pagină care poate conține `cap`, `put` returnează imediat, `trim_idle_rss` dă înapoi sistemului paginile fizice în stare de repaus.
+`LocalSlabPool::new(prealloc)` prealocă arena, `take` obține pagina implicită, `take_for(cap)` obține cea mai mică pagă care poate găzdui `cap`, `SlabPage` este restituită imediat în pool la `Drop`, iar `trim_idle_rss` returnează paginile fizice către sistem în stare de așteptare.
 
 ### Suporturi UDP și TCP
 
@@ -84,7 +84,7 @@ Codul complet este în [examples/basic.rs](https://atomgit.com/net3/mpath/tree/m
 - La construcție detectează GSO și `UDP_GRO` Linux; `with_mtu` suprascrie MTU-ul de cale anunțat.
 - `set_ttl` setează TTL IPv4 sau numărul de hop-uri IPv6, `set_ecn` comută marcajul ECN în ieșire.
 
-`TcpLink` oferă fluxuri fiabile cu cadru de tip `[u16_be lungime | încărcătură]` și declară `LinkCaps::RELIABLE_STREAM`. `connect` stabilește legătura, `connect_reuse` și `sim_open_reuse` suportă deschiderea simultană TCP, `TcpListener::bind` și `accept` acceptă conexiuni. `TcpError` și `TcpResult` centralizează erorile.
+`TcpLink` oferă un flux fiabil cu încadrare `[u16_be length | payload]`, declară `LinkCaps::RELIABLE_STREAM` și suportă trimitere și primire cu încadrare zero-copy printr-un antet rezervat de 2 octeți și `hio::buf::ByteBufMut` (oferă de asemenea `recv_frame_bytes_mut` pentru decupare directă a unui cadru `BytesMut` controlabil). `connect` stabilește legătura, `connect_reuse` și `sim_open_reuse` suportă deschiderea simultană TCP, `TcpListener::bind` și `accept` acceptă conexiuni. `TcpError` și `TcpResult` agregă erorile.
 
 ### `HioMpConn` și `HioMpListener`
 

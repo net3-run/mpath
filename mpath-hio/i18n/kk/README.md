@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `reserve_head` / `advance` / `unadvance`: желіде орында бас қосып, бас алып тастайды, жүкті көшірмейді.
 - `prepare_for_rx` / `prepare_len`: қабылдау алдында ұзындық пен жазу аралығын реттейді.
 
-`LocalSlabPool::new(prealloc)` аренаны алдын ала бөледі, `take` — жетексіз бетті алады, `take_for(cap)` — `cap`-ты сыйғыза ең кішкентай бетті алады, `put` — бірден қайтарады, `trim_idle_rss` — бос кезде физикалық беттерді жүйеге қайтарады.
+`LocalSlabPool::new(prealloc)` arena-ны алдын ала бөледі, `take` әдепкі бетті алады, `take_for(cap)` `cap`-ты сыйатын ең кіші бетті алады, `SlabPage` `Drop` орындалғанда бірден қорға қайтарылады, `trim_idle_rss` бос тұрғанда физикалық беттерді жүйеге қайтарады.
 
 ### UDP мен TCP тасымалдағыштары
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - Конструция кезінде GSO мен Linux `UDP_GRO` анықталады; `with_mtu` хабарланған жол MTU-ін басқарады.
 - `set_ttl` IPv4 TTL немесе IPv6 секісу санын орнатады, `set_ecn` шығатын ECN белгісін ауыстырады.
 
-`TcpLink` `[u16_be ұзындық | жүк]` кадрлауымен сенімді ағым қамтамасыз етеді, `LinkCaps::RELIABLE_STREAM` жариялайды. `connect` желі құрады, `connect_reuse` мен `sim_open_reuse` TCP бір мезгілде ашуды қолдайды, `TcpListener::bind` мен `accept` қосылымды қабылдайды. `TcpError` мен `TcpResult` қателерді жинайды.
+`TcpLink` `[u16_be ұзындық | жүктеме]` кадрлау арқылы сенімді ағын ұсынады, `LinkCaps::RELIABLE_STREAM` декларациялайды және 2 байтлық резервтелген басыпана мен `hio::buf::ByteBufMut` арқылы нөлдік көшірулі кадрлау жіберу/қабылдауды қолдайды (қосымша `recv_frame_bytes_mut` басқарылатын `BytesMut` кадрды тікелей бөліп алу мүмкіндігін ұсынады). `connect` тізбекті құрады, `connect_reuse` және `sim_open_reuse` TCP бір мезетте ашуды қолдайды, `TcpListener::bind` және `accept` қосылуларды қабылдайды. `TcpError` және `TcpResult` қателерді жинақтайды.
 
 ### `HioMpConn` мен `HioMpListener`
 

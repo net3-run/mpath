@@ -73,7 +73,7 @@ A teljes kód itt található: [examples/basic.rs](https://atomgit.com/net3/mpat
 - `reserve_head` / `advance` / `unadvance`: a csatornán helyben ad hozzá vagy levág a fejlécből, a terhet nem mozgatja.
 - `prepare_for_rx` / `prepare_len`: a fogadás előtt rendezi a hosszúságot és az írásintervallumot.
 
-`LocalSlabPool::new(prealloc)` előreszegedi az arénát, `take` a helyőrségi oldalt adja, `take_for(cap)` a `cap` befogadásához szükséges legkisebb oldalt adja, `put` azonnali visszaadást jelent, `trim_idle_rss` idle állapotban visszajuttatja a fizikai oldalakat a rendszerbe.
+A `LocalSlabPool::new(prealloc)` előre lefoglalja az arena-t, a `take` az alapértelmezett oldalt veszi ki, a `take_for(cap)` a `cap` befogadására képes legkisebb oldalt veszi ki, a `SlabPage` `Drop` esetén azonnal visszakerül a poolba, a `trim_idle_rss` tétlenség esetén visszaadja a fizikai oldalakat az operációs rendszernek.
 
 ### UDP és TCP hordozók
 
@@ -84,7 +84,7 @@ A teljes kód itt található: [examples/basic.rs](https://atomgit.com/net3/mpat
 - Konstrukciókor detektálja a GSO-t és a Linux `UDP_GRO`-t; `with_mtu` felülbírálja a közölt útvonal-MTU-t.
 - `set_ttl`: beállítja az IPv4 TTL-t vagy az IPv6 ugrásszámot, `set_ecn`: átváltja a kimeneti ECN jelölést.
 
-`TcpLink`: `[u16_be hossz | terh]` keretezésű megbízható streamet biztosít, `LinkCaps::RELIABLE_STREAM` deklarációval. `connect`: csatornát nyit, `connect_reuse` és `sim_open_reuse`: TCP egyszeri megnyitást támogat, `TcpListener::bind` és `accept`: csatolásokat fogad. `TcpError` és `TcpResult`: hibákat aggregál.
+A `TcpLink` egy `[u16_be hossz | hasznos terhelés]` keretezésű megbízható adatfolyamot biztosít, deklarálja a `LinkCaps::RELIABLE_STREAM` képességet, és egy 2 bájtos fenntartott fejléccel, valamint a `hio::buf::ByteBufMut` segítségével támogatja a nulla másolású keretezett küldést és fogadást (emellett `recv_frame_bytes_mut`-et is biztosít, amellyel közvetlenül kivágható egy irányítható `BytesMut` keret). A `connect` kapcsolatot létesít, a `connect_reuse` és a `sim_open_reuse` támogatják a TCP egyidejű megnyitását, a `TcpListener::bind` és az `accept` fogadják a kapcsolatokat. A `TcpError` és a `TcpResult` összesítik a hibákat.
 
 ### `HioMpConn` és `HioMpListener`
 

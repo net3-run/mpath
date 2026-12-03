@@ -73,7 +73,7 @@ Se komplet kode i [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/m
 - `reserve_head` / `advance` / `unadvance`: Tilføjer og fjerner hoved in-place på linket uden at flytte payload.
 - `prepare_for_rx` / `prepare_len`: Forbereder længde og skriveinterval før modtagelse.
 
-`LocalSlabPool::new(prealloc)` forudtildeler arena, `take` henter standardside, `take_for(cap)` henter den mindste side, der kan rumme `cap`, `put` returnerer straks, og `trim_idle_rss` returnerer fysiske sider til systemet ved inaktivitet.
+`LocalSlabPool::new(prealloc)` forudtildeler arena, `take` henter standardside, `take_for(cap)` henter den mindste side, der kan rumme `cap`, `SlabPage` tilbagegives umiddelbart til poolen ved `Drop`, `trim_idle_rss` returnerer fysiske sider til systemet ved inaktivitet.
 
 ### UDP- og TCP-bærere
 
@@ -84,7 +84,7 @@ Se komplet kode i [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/m
 - Ved konstruktion opdages GSO og Linux `UDP_GRO`; `with_mtu` overstyrer den annoncerede sti-MTU.
 - `set_ttl` sætter IPv4 TTL eller IPv6 hopantal, `set_ecn` skifter udgående ECN-mærkning.
 
-`TcpLink` giver en pålidelig stream med `[u16_be længde | payload]`-rammeforfatning og deklarerer `LinkCaps::RELIABLE_STREAM`. `connect` etablerer link, `connect_reuse` og `sim_open_reuse` understøtter TCP-samtidig åbning, `TcpListener::bind` og `accept` accepterer forbindelser. `TcpError` og `TcpResult` samler fejl.
+`TcpLink` leverer en rammesat pålidelig strøm med formatet `[u16_be længde | payload]`, erklærer `LinkCaps::RELIABLE_STREAM` og understøtter nul-kopi rammesending og -modtagelse via 2 bytes reserveret header og `hio::buf::ByteBufMut` (yderligere leveres `recv_frame_bytes_mut` for direkte udskæring af en kontrollerbar `BytesMut`-ramme). `connect` opretter tilslutning, `connect_reuse` og `sim_open_reuse` understøtter TCP-samtidig åbning, `TcpListener::bind` og `accept` accepterer forbindelser. `TcpError` og `TcpResult` samler fejltyper.
 
 ### `HioMpConn` og `HioMpListener`
 

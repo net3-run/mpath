@@ -73,7 +73,7 @@ Toʻliq kod [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-h
 - `reserve_head` / `advance` / `unadvance`: kanalda joyida sarlavha qoʻshish/olib tashlash, yukni koʻchirmaydi.
 - `prepare_for_rx` / `prepare_len`: qabul qilishdan oldin uzunlik va yozilish oraligʻini tayyorlaydi.
 
-`LocalSlabPool::new(prealloc)` arenani oldindan ajratadi, `take` standart sahifani oladi, `take_for(cap)` `cap` sigʻimiga mos eng kichik sahifani oladi, `put` darhol qaytaradi, `trim_idle_rss` boʻshqinlikda fizik sahifalarni tizimga qaytaradi.
+`LocalSlabPool::new(prealloc)` oromni oldindan ajratib olish, `take` standart sahifani olish, `take_for(cap)` `cap` sig'adigan eng kichik sahifani olish, `SlabPage` `Drop` orqali darhol pulga qaytariladi, `trim_idle_rss` bo'sh turganda fizik sahifalarni tizimga qaytaradi.
 
 ### UDP va TCP noziyori
 
@@ -84,7 +84,7 @@ Toʻliq kod [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-h
 - Qurilishda GSO va Linux `UDP_GRO` aniqlanadi; `with_mtu` e'lon qilingan yoʻl MTU'ni qoplash uchun ishlatiladi.
 - `set_ttl` IPv4 TTL yoki IPv6 sakrashlar sonini oʻrnatadi, `set_ecn` chiqish ECN belgisini almashtiradi.
 
-`TcpLink` `[u16_be uzunlik | yuk]` framalang ishonchli oqimni taqdim etadi, `LinkCaps::RELIABLE_STREAM` ni e'lon qiladi. `connect` kanalni oʻrnatadi, `connect_reuse` va `sim_open_reuse` TCP bir vaqtda ochishni qoʻllab-quvvatlaydi, `TcpListener::bind` va `accept` ulanishlarni qabul qiladi. `TcpError` va `TcpResult` xatolarni jamlab beradi.
+`TcpLink` `[u16_be uzunlik | yuklama]` formatida kadrllashtirilgan ishonchli oqimni taqdim etadi, `LinkCaps::RELIABLE_STREAM` e'lon qiladi va 2 baytli zaxira sarlavha hamda `hio::buf::ByteBufMut` yordamida noldan nusxalanish bilan kadrllashtirilgan yuborish-qabul qilishni qo'llab-quvvatlaydi (qo'shimcha ravishda `recv_frame_bytes_mut` boshqariladigan `BytesMut` kadrini to'g'ridan-to'ri ajratib beradi). `connect` aloqani o'rnatadi, `connect_reuse` va `sim_open_reuse` TCP bir vaqtda ochishni qo'llab-quvvatlaydi, `TcpListener::bind` va `accept` ulanishlarni qabul qiladi. `TcpError` va `TcpResult` xatoliklarni umumlashtiradi.
 
 ### `HioMpConn` va `HioMpListener`
 

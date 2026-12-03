@@ -73,7 +73,7 @@ Kompletan kod vidi u [examples/basic.rs](https://atomgit.com/net3/mpath/tree/mai
 - `reserve_head` / `advance` / `unadvance`: dodaju i skidaju zaglavlje na vezi na licu mjesta, bez premještavanja opterećenja.
 - `prepare_for_rx` / `prepare_len`: pripreme duljine i pisivih područja prije prijema.
 
-`LocalSlabPool::new(prealloc)` predodređuje arenu, `take` uzima zadano stranicu, `take_for(cap)` uzima najmanju stranicu koja može primiti `cap`, `put` odmah vraća, `trim_idle_rss` u praznom stanju vraća fizičke stranice sustavu.
+`LocalSlabPool::new(prealloc)` unaprijed alocira arenu, `take` uzima zadanu stranicu, `take_for(cap)` uzima najmanju stranicu koja može primiti `cap`, `SlabPage` se odmah vraća u pool pri `Drop`, `trim_idle_rss` vraća fizičke stranice sustavu dok je neaktivan.
 
 ### UDP i TCP nosači
 
@@ -84,7 +84,7 @@ Kompletan kod vidi u [examples/basic.rs](https://atomgit.com/net3/mpath/tree/mai
 - Pri izgradnji otkriva GSO i Linux `UDP_GRO`; `with_mtu` prekriva objavljeni putni MTU.
 - `set_ttl` postavlja IPv4 TTL ili IPv6 skok, `set_ecn` prebacuje izlazni ECN označitelj.
 
-`TcpLink` pruža pouzdani tok s frejmovanjem `[u16_be duljina | opterećenje]`, deklarira `LinkCaps::RELIABLE_STREAM`. `connect` uspostavlja vezu, `connect_reuse` i `sim_open_reuse` podržavaju TCP istovremeno otvaranje, `TcpListener::bind` i `accept` prihvaćaju veze. `TcpError` i `TcpResult` sumiraju pogreške.
+`TcpLink` pruža pouzdan tok s uokvirivanjem `[u16_be duljina | korisni teret]`, deklarira `LinkCaps::RELIABLE_STREAM` i putem 2-bajtnog rezerviranog zaglavlja i `hio::buf::ByteBufMut` podržava zero-copy uokvireno slanje i primanje (također pruža `recv_frame_bytes_mut` za izravno izdvajanje kontroliranog `BytesMut` okvira). `connect` uspostavlja vezu, `connect_reuse` i `sim_open_reuse` podržavaju istovremeno otvaranje TCP-a, `TcpListener::bind` i `accept` prihvaćaju veze. `TcpError` i `TcpResult` sažimaju pogreške.
 
 ### `HioMpConn` i `HioMpListener`
 

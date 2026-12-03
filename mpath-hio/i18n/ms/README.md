@@ -73,7 +73,7 @@ Kod lengkap terdapat di [examples/basic.rs](https://atomgit.com/net3/mpath/tree/
 - `reserve_head` / `advance` / `unadvance`: tambah dan kurangkan header pada pautan di tempat asal, tanpa memindah muatan.
 - `prepare_for_rx` / `prepare_len`: susun atur panjang dan selang boleh tulis sebelum penerimaan.
 
-`LocalSlabPool::new(prealloc)` melakukan pralokasi arena, `take` ambil halaman lalai, `take_for(cap)` ambil halaman terkecil yang mampu memuatkan `cap`, `put` kembalikan serta-merta, `trim_idle_rss` kembalikan halaman fizikal kepada sistem semasa menganggur.
+`LocalSlabPool::new(prealloc)` memperuntukkan arena terlebih dahulu, `take` mengambil halaman lalai, `take_for(cap)` mengambil halaman terkecil yang dapat memuat `cap`, `SlabPage` dikembalikan segera ke kolam semasa `Drop`, `trim_idle_rss` mengembalikan halaman fizikal kepada sistem apabila melahu.
 
 ### Pemikul UDP dan TCP
 
@@ -84,7 +84,7 @@ Kod lengkap terdapat di [examples/basic.rs](https://atomgit.com/net3/mpath/tree/
 - Semasa pembinaan, deteksi GSO dan `UDP_GRO` Linux; `with_mtu` mengatasi MTU laluan yang diumumkan.
 - `set_ttl` tetapkan TTL IPv4 atau bilangan lompat IPv6, `set_ecn` togol tanda ECN keluar.
 
-`TcpLink` menyediakan aliran boleh dipercayai dengan pembingkaian `[u16_be panjang | muatan]`, mengisytiharkan `LinkCaps::RELIABLE_STREAM`. `connect` bina pautan, `connect_reuse` dan `sim_open_reuse` menyokong pembukaan serentak TCP, `TcpListener::bind` dan `accept` terima sambungan. `TcpError` dan `TcpResult` ringkaskan ralat.
+`TcpLink` menyediakan aliran boleh dipercayai berbingkai `[u16_be panjang | muatan]`, mengisytiharkan `LinkCaps::RELIABLE_STREAM` dan melalui pengepala rizab 2 bait serta `hio::buf::ByteBufMut` menyokong penghantaran dan penerimaan berbingkai tanpa salinan (juga menyediakan `recv_frame_bytes_mut` untuk terus mengeluarkan bingkai `BytesMut` yang boleh dikawal). `connect` menubuhkan pautan, `connect_reuse` dan `sim_open_reuse` menyokong pembukaan serentak TCP, `TcpListener::bind` dan `accept` menerima sambungan. `TcpError` dan `TcpResult` merangkum ralat.
 
 ### `HioMpConn` dan `HioMpListener`
 

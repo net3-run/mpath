@@ -73,7 +73,7 @@ Xem mã nguồn đầy đủ tại [examples/basic.rs](https://atomgit.com/net3/
 - `reserve_head` / `advance` / `unadvance`: thêm/bỏ đầu tại chỗ trên liên kết, không di chuyển tải.
 - `prepare_for_rx` / `prepare_len`: chuẩn bị độ dài và khoảng có thể ghi trước khi nhận.
 
-`LocalSlabPool::new(prealloc)` phân bổ trước arena, `take` lấy trang mặc định, `take_for(cap)` lấy trang nhỏ nhất chứa được `cap`, `put` trả lại ngay lập tức, `trim_idle_rss` trả trang vật lý về hệ thống khi nhàn rỗi.
+`LocalSlabPool::new(prealloc)` cấp phát trước arena, `take` lấy trang mặc định, `take_for(cap)` lấy trang nhỏ nhất có thể chứa `cap`, `SlabPage` được trả lại pool ngay khi `Drop`, `trim_idle_rss` trả các trang vật lý về hệ thống khi nhàn rỗi。
 
 ### Phương tiện UDP và TCP
 
@@ -84,7 +84,7 @@ Xem mã nguồn đầy đủ tại [examples/basic.rs](https://atomgit.com/net3/
 - Khi khởi tạo, dò GSO và `UDP_GRO` trên Linux; `with_mtu` ghi đè MTU đường đã thông báo.
 - `set_ttl` đặt TTL IPv4 hoặc số nhảy IPv6, `set_ecn` bật/tắt đánh dấu ECN ra.
 
-`TcpLink` cung cấp luồng đáng tin cậy phân khung `[u16_be độ dài | tải]`, khai báo `LinkCaps::RELIABLE_STREAM`. `connect` thiết lập liên kết, `connect_reuse` và `sim_open_reuse` hỗ trợ TCP mở đồng thời, `TcpListener::bind` và `accept` chấp nhận kết nối. `TcpError` và `TcpResult` tổng hợp lỗi.
+`TcpLink` cung cấp luồng tin cậy được đóng khung theo `[u16_be độ dài | payload]`, khai báo `LinkCaps::RELIABLE_STREAM` và hỗ trợ gửi/nhận đóng khung zero-copy qua header dự phòng 2 byte cùng `hio::buf::ByteBufMut` (ngoài ra còn cung cấp `recv_frame_bytes_mut` để trực tiếp cắt ra frame `BytesMut` có thể kiểm soát)。`connect` thiết lập kết nối, `connect_reuse` và `sim_open_reuse` hỗ trợ TCP mở đồng thời, `TcpListener::bind` và `accept` chấp nhận kết nối。`TcpError` và `TcpResult` tổng hợp lỗi。
 
 ### `HioMpConn` và `HioMpListener`
 

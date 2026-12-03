@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `reserve_head` / `advance` / `unadvance`: добавяне и премахване на заглавка на място върху връзката, без преместване на полезния товар.
 - `prepare_for_rx` / `prepare_len`: подреждане на дължината и записваемия интервал преди приемане.
 
-`LocalSlabPool::new(prealloc)` предразделя arena, `take` взема страницата по подразбиране, `take_for(cap)` взема най-малката страница, която побира `cap`, `put` я връща веднага, `trim_idle_rss` връща физическите страници на системата при бездействие.
+`LocalSlabPool::new(prealloc)` предварително отделя arena, `take` взима страницата по подразбиране, `take_for(cap)` взима най-малката страница, която побира `cap`, `SlabPage` се връща веднага в пула при `Drop`, а `trim_idle_rss` при бездействие връща свободните физически страници на системата.
 
 ### UDP и TCP носещи
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - При инициализация се откриват GSO и Linux `UDP_GRO`; `with_mtu` заобикаля обявената пътечна MTU.
 - `set_ttl` задава IPv4 TTL или брой скокове за IPv6, `set_ecn` превключва изходящата ECN маркировка.
 
-`TcpLink` осигурява надежден поток с рамкиране `[u16_be дължина | полезен товар]` и декларира `LinkCaps::RELIABLE_STREAM`. `connect` установява връзка, `connect_reuse` и `sim_open_reuse` поддържат едновременно отваряне на TCP, `TcpListener::bind` и `accept` приемат връзки. `TcpError` и `TcpResult` агрегират грешките.
+`TcpLink` осигурява надежден поток с кадриране `[u16_be дължина | натоварване]`, декларира `LinkCaps::RELIABLE_STREAM` и чрез 2-байтен запазен заглавен ред и `hio::buf::ByteBufMut` поддържа zero-copy кадриране за изпращане и приемане (също така предлага `recv_frame_bytes_mut`, който директно изрязва контролируем `BytesMut` кадър). `connect` изгражда връзката, `connect_reuse` и `sim_open_reuse` поддържат едновременно отваряне на TCP, а `TcpListener::bind` и `accept` приемат връзки. `TcpError` и `TcpResult` агрегират грешките.
 
 ### `HioMpConn` и `HioMpListener`
 

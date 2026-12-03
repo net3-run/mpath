@@ -73,7 +73,7 @@ Kodi kamili iko katika [examples/basic.rs](https://atomgit.com/net3/mpath/tree/m
 - `reserve_head` / `advance` / `unadvance`: kuongeza kichwa kwenye kifaa bila kugeuza mizigo.
 - `prepare_for_rx` / `prepare_len`: kudhibiti urefu na nafasi ya kuandika kabla ya kupokea.
 
-`LocalSlabPool::new(prealloc)` inaweza arena, `take` kuchukua kurasa chache, `take_for(cap)` kuchukua kurasa ndogo inayofaa `cap`, `put` kurejesha mara, `trim_idle_rss` kurejesha kurasa ya kiasili kwa mfumo wakati wa kupumzika.
+`LocalSlabPool::new(prealloc)` hutenga arena mapema, `take` huchukua ukurasa chaguo-msingi, `take_for(cap)` huchukua ukurasa mdogo zaidi unaoweza kubeba `cap`, `SlabPage` hurejeshwa kwenye hifadhi mara moja `Drop` inapotokea, `trim_idle_rss` hurudisha kurasa halisi kwa mfumo wakati hakuna shughuli.
 
 ### Mabawa ya UDP na TCP
 
@@ -84,7 +84,7 @@ Kodi kamili iko katika [examples/basic.rs](https://atomgit.com/net3/mpath/tree/m
 - Kwakutengwa, inakamua GSO na `UDP_GRO` ya Linux; `with_mtu` inabadilisha MTU ya njia iliyotangaziwa.
 - `set_ttl` kuweka TTL ya IPv4 au umbali wa IPv6, `set_ecn` kubadilisha alama ya ECN ya kutuma.
 
-`TcpLink` inatoa mtiririko wenye uaminifu wa kugawanya `[u16_be urefu | mizigo]`, inayodai `LinkCaps::RELIABLE_STREAM`. `connect` kujenga uhusiano, `connect_reuse` na `sim_open_reuse` kusaidia kufungua TCP kwa pamoja, `TcpListener::bind` na `accept` kukubali uhusiano. `TcpError` na `TcpResult` kufichua makosa.
+`TcpLink` hutoa mtiririko unaotegemewa wenye fremu za `[u16_be 长度 | 负载]`, hutangaza `LinkCaps::RELIABLE_STREAM` na kupitia kichwa cha akiba cha baiti 2 na `hio::buf::ByteBufMut` huwezesha utumaji na upokeaji wa fremu bila kunakili (pia hutoa `recv_frame_bytes_mut` ili kukata moja kwa moja fremu ya `BytesMut` inayodhibitiwa). `connect` huunda kiungo, `connect_reuse` na `sim_open_reuse` huwezesha ufunguzi wa wakati mmoja wa TCP, `TcpListener::bind` na `accept` hupokea miunganisho. `TcpError` na `TcpResult` hujumuisha makosa.
 
 ### `HioMpConn` na `HioMpListener`
 

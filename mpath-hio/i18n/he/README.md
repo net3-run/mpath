@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `reserve_head` / `advance` / `unadvance`: הוספת וסילוק header במקום על הקישור, ללא העברת עומס.
 - `prepare_for_rx` / `prepare_len`: עיגון האורך והמקטע הכתב לפני קליטה.
 
-`LocalSlabPool::new(prealloc)` מַקצה מראש את ה־arena, `take` לוקח דף ברירת מחדל, `take_for(cap)` לוקח את הדף המינימלי המכיל `cap`, `put` מחזיר מיד, `trim_idle_rss` מחזיר דפים פיזיים למערכת בזמן רגוע.
+`LocalSlabPool::new(prealloc)` מקצה מראש arena, `take` לוקח דף ברירת מחדל, `take_for(cap)` לוקח את הדף הקטן ביותר שמכיל `cap`, `SlabPage` מוחזר מיד לבריכה עם `Drop`, `trim_idle_rss` מחזיר דפים פיזיים למערכת בזמן חוסר פעילות.
 
 ### נושאי UDP ו־TCP
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - בחיוון נבדקים GSO ו־`UDP_GRO` ב־Linux; `with_mtu` דורש את ה־MTU של הנתיב המודע.
 - `set_ttl` קובע TTL ל־IPv4 או ספירת קפיצות ל־IPv6, `set_ecn` מתג את סימון ECN היוצא.
 
-`TcpLink` מספק זרם אמין עם מסגור `[u16_be אורך | עומס]`, מודיע `LinkCaps::RELIABLE_STREAM`. `connect` מקים קישור, `connect_reuse` ו־`sim_open_reuse` תומכים פתיחה סימולטנית של TCP, `TcpListener::bind` ו־`accept` מקבלים חיבורים. `TcpError` ו־`TcpResult` מאגדים שגיאות.
+`TcpLink` מספק זרם אמין עם חלוקה למסגרות של `[u16_be אורך | מטען]`, מצהיר על `LinkCaps::RELIABLE_STREAM` ותומך בשליחה וקבלה של מסגרות ללא העתקה באמצעות כותרת שמורה של 2 בתים ו-`hio::buf::ByteBufMut` (בנוסף מספק `recv_frame_bytes_mut` לחיתוך ישיר של מסגרות `BytesMut` נשלטות). `connect` יוצר חיבור, `connect_reuse` ו-`sim_open_reuse` תומכים בפתיחה סימולטנית של TCP, `TcpListener::bind` ו-`accept` מקבלים חיבורים. `TcpError` ו-`TcpResult` מרכזים שגיאות.
 
 ### `HioMpConn` ו־`HioMpListener`
 

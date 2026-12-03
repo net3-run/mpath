@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `reserve_head` / `advance` / `unadvance`: लिंकवर in-place header जोडणे, काढणे — payload move न करता.
 - `prepare_for_rx` / `prepare_len`: receive आधी length आणि writable range तयार करते.
 
-`LocalSlabPool::new(prealloc)` arena pre-allocate करते; `take` default पेज घेते; `take_for(cap)` `cap` समेटणारे लहान पेज घेते; `put` लगेच परत देते; `trim_idle_rss` idle असताना physical पेज system ला परत देते.
+`LocalSlabPool::new(prealloc)` आधीच arena पूर्व-वाटप करते, `take` डीफॉल्ट पान घेते, `take_for(cap)` `cap` सामावून घेऊ शकणारे सर्वात लहान पान घेते, `SlabPage` `Drop` होताच लगेच पूलमध्ये परत होते, `trim_idle_rss` निष्क्रिय असताना भौतिक पाने सिस्टमला परत करते.
 
 ### UDP आणि TCP कॅरियर
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - Constructor वर GSO आणि Linux `UDP_GRO` detect करते; `with_mtu` announced path MTU override करते.
 - `set_ttl` IPv4 TTL किंवा IPv6 hop count set करते; `set_ecn` outbound ECN marking switch करते.
 
-`TcpLink` `[u16_be length | payload]` framing असलेली reliable stream देतो; `LinkCaps::RELIABLE_STREAM` declare करते. `connect` link तयार करते; `connect_reuse` आणि `sim_open_reuse` TCP simultaneous open समर्थन करतात; `TcpListener::bind` आणि `accept` connection स्वीकारतात. `TcpError` आणि `TcpResult` errors समेटवतात.
+`TcpLink` `[u16_be लांबी | पेलोड]` फ्रेमिंगसह विश्वासार्ह स्ट्रीम पुरवते, `LinkCaps::RELIABLE_STREAM` घोषित करते आणि 2-बाइट राखीव हेडर व `hio::buf::ByteBufMut` द्वारे शून्य-कॉपी फ्रेम्ड पाठवणे-घेणे समर्थित करते (शिवाय नियंत्रित `BytesMut` फ्रेम थेट कापून देण्यासाठी `recv_frame_bytes_mut` पुरवते). `connect` कनेक्शन तयार करते, `connect_reuse` आणि `sim_open_reuse` TCP एकाच वेळी उघडणे समर्थित करतात, `TcpListener::bind` आणि `accept` कनेक्शन स्वीकारतात. `TcpError` आणि `TcpResult` त्रुटी एकत्रित करतात.
 
 ### `HioMpConn` आणि `HioMpListener`
 

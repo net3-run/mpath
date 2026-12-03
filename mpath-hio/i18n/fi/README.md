@@ -73,7 +73,7 @@ Koko koodi löytyy osoitteesta [examples/basic.rs](https://atomgit.com/net3/mpat
 - `reserve_head` / `advance` / `unadvance`: lisää tai poistaa otsakeen väylässä paikallaan ilman kuorman siirtämistä.
 - `prepare_for_rx` / `prepare_len`: järjestää pituuden ja kirjoitettavan väliltä vastaanotusta ennen.
 
-`LocalSlabPool::new(prealloc)`: esivaraa areenan, `take`: hakee oletussivun, `take_for(cap)`: hakee pienimmän sivun, joka mahtuu `cap`, `put`: palauttaa välittömästi, `trim_idle_rss`: palauttaa fyysiset sivut järjestelmälle tyhjyyden yhteydessä.
+`LocalSlabPool::new(prealloc)` esivarallitsee areenan, `take` ottaa oletussivun, `take_for(cap)` ottaa pienimmän sivun, johon `cap` mahtuu, `SlabPage` palautetaan välittömästi takaisin altaaseen `Drop`:n yhteydessä ja `trim_idle_rss` palauttaa fyysiset sivut järjestelmälle joutilaana ollessa.
 
 ### UDP- ja TCP-alaväylät
 
@@ -84,7 +84,7 @@ Koko koodi löytyy osoitteesta [examples/basic.rs](https://atomgit.com/net3/mpat
 - Rakenteessa tarkistaa GSO:n ja Linuxin `UDP_GRO`:n; `with_mtu` ohittaa ilmoitetun polun MTU:n.
 - `set_ttl` asettaa IPv4-TTL:n tai IPv6-hypyn, ja `set_ecn` kytkee lähetys ECN-merkinnän päälle tai pois.
 
-`TcpLink` tarjoaa `[u16_be-pituus | kuorma]` -puitteen kautta jaetut kehykset sisältävän luotettavan virtauksen ja ilmoittaa `LinkCaps::RELIABLE_STREAM`. `connect`: luo yhteyden, `connect_reuse` ja `sim_open_reuse` tukevat TCP:n samanaikaisen avauksen, `TcpListener::bind` ja `accept`: hyväksyy yhteydet. `TcpError` ja `TcpResult` kokoavat virheet.
+`TcpLink` tarjoaa luotettavan virran, joka kehystetään muodossa `[u16_be pituus | hyötykuorma]`, ilmoittaa `LinkCaps::RELIABLE_STREAM` ja tukee nollakopioista kehystettyä lähetystä ja vastaanottoa 2 tavun varatun otsakkeen ja `hio::buf::ByteBufMut`:n avulla (lisäksi tarjolla `recv_frame_bytes_mut`, joka leikkaa suoraan hallittavan `BytesMut`-kehyksen). `connect` muodostaa yhteyden, `connect_reuse` ja `sim_open_reuse` tukevat TCP:n samanaikaista avaamista, `TcpListener::bind` ja `accept` ottavat yhteyksiä vastaan. `TcpError` ja `TcpResult` kokoavat virheet.
 
 ### `HioMpConn` ja `HioMpListener`
 

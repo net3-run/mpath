@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `reserve_head` / `advance` / `unadvance`: додавання і зняття заголовка на місці на ланці без переміщення вантажу.
 - `prepare_for_rx` / `prepare_len`: узгодження довжини та записувального інтервалу перед прийомом.
 
-`LocalSlabPool::new(prealloc)` — попередня алерація арени, `take` — отримання сторінки за замовчуванням, `take_for(cap)` — отримання найменшої сторінки, що вміщує `cap`, `put` — негадне повернення, `trim_idle_rss` — повернення фізичних сторінок системі в стані простою.
+`LocalSlabPool::new(prealloc)` передзадовляє arena, `take` повертає сторінку за замовчуванням, `take_for(cap)` повертає найменшу сторінку, що вміщує `cap`, `SlabPage` негайно повертається в пул при `Drop`, `trim_idle_rss` у стані простою повертає фізичні сторінки системі.
 
 ### UDP- та TCP-носії
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - Під час конструювання виявляє GSO та `UDP_GRO` у Linux; `with_mtu` перевизначає оповіщений MTU шляху.
 - `set_ttl` встановлює TTL для IPv4 або кількість хопів для IPv6, `set_ecn` перемикає позначку вихідного ECN.
 
-`TcpLink` — надійний потік із кадуванням `[u16_be довжина | вантаж]`, декларує `LinkCaps::RELIABLE_STREAM`. `connect` встановлює з'єднання, `connect_reuse` та `sim_open_reuse` підтримують одночасне відкриття TCP, `TcpListener::bind` і `accept` приймають з'єднання. `TcpError` та `TcpResult` агрегують помилки.
+`TcpLink` забезпечує надійний потік із розбивкою на кадри за схемою `[u16_be довжина | навантаження]`, декларує `LinkCaps::RELIABLE_STREAM` і підтримує нульове копіювання при передачі/отримання кадрів завдяки 2-байтовому зарезервованому заголовку та `hio::buf::ByteBufMut` (також надає `recv_frame_bytes_mut` для безпосереднього виділення керованого кадра `BytesMut`). `connect` встановлює з'єднання, `connect_reuse` та `sim_open_reuse` підтримують одночасне відкриття TCP, `TcpListener::bind` та `accept` приймають з'єднання. `TcpError` та `TcpResult` агрегують помилки.
 
 ### `HioMpConn` та `HioMpListener`
 

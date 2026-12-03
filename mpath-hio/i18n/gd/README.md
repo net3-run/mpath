@@ -73,7 +73,7 @@ Faic an còd slàn aig [examples/basic.rs](https://atomgit.com/net3/mpath/tree/m
 - `reserve_head` / `advance` / `unadvance`: ceann a chur ris no a thoirt air falbh aig an àite air a' cheangal, gun a bhith a' gluaisadh a' bhath-dhàta.
 - `prepare_for_rx` / `prepare_len`: faigh an fhad is an raon a sgrìobhas gu math air an toiseach.
 
-`LocalSlabPool::new(prealloc)` a' ro-shaorachadh arena; `take` a' gabhail leudha àbhaisteach; `take_for(cap)` a' gabhail an leudha as lugha a ghabhas `cap`; `put` a' tilleadh sa bhad; `trim_idle_rss` a' cur leudhan corporra air ais don t-siostam nuair a tha e neo-ghnìomhach.
+Roa-locaigidh `LocalSlabPool::new(prealloc)` an t-àrad, gheibh `
 
 ### Gaoirean UDP is TCP
 
@@ -84,7 +84,7 @@ Faic an còd slàn aig [examples/basic.rs](https://atomgit.com/net3/mpath/tree/m
 - Aig cruthachadh, tha e a' sgrùdadh GSO is `UDP_GRO` Linux; `with_mtu` a' cur an àite MTU na slighe air a thòir am beachd.
 - `set_ttl` a' socradh TTL IPv4 no leum-àireamh IPv6; `set_ecn` a' switchadh comharrachan ECN a-mach.
 
-Tha `TcpLink` a' toirt seachad sruth earbsach le frèamhan `[u16_be fhad | bhath-dhàta]`, a' dearbhadh `LinkCaps::RELIABLE_STREAM`. Tha `connect` a' togail a' cheangail; `connect_reuse` is `sim_open_reuse` a' cur taic ris an aon-àm-TCP; `TcpListener::bind` is `accept` a' gabhail ceanglaichean. Tha `TcpError` is `TcpResult` a' cruinneachadh mearainn.
+`TcpLink` a' toirt sruth earbsach le frèamachd `[u16_be fad | caisean]`, a' cur air dòigh `LinkCaps::RELIABLE_STREAM` agus a' toirt taic do chruthachadh frèaman cur is faighinn gun chòipeadh tro cheann glèidhte 2 bhitear is `hio::buf::ByteBufMut` (a' toirt `recv_frame_bytes_mut` cuideachd gus frèam `BytesMut` ri smachd a ghearradh gu dìreach). `connect` a' stèidheachadh ceangail, `connect_reuse` is `sim_open_reuse` a' toirt taic do fhosgladh aon-àmach TCP, `TcpListener::bind` is `accept` a' gabhail ceanglaichean. `TcpError` is `TcpResult` a' cruinneachadh mearachdan.
 
 ### `HioMpConn` is `HioMpListener`
 
