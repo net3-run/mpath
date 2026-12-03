@@ -1,0 +1,50 @@
+{
+  "host": {
+    "os": "linux",
+    "arch": "x86_64",
+    "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+  },
+  "parity": {
+    "obfs_hex": "8149652f7cd0a744",
+    "term_hex": "40b048265b95bb14"
+  },
+  "obfs": [
+    {
+      "size": 64,
+      "obfs_ns": 20.4,
+      "obfs_mib_s": 2991.95,
+      "aead_ns": 103.09,
+      "aead_mib_s": 592.06
+    },
+    {
+      "size": 512,
+      "obfs_ns": 42.52,
+      "obfs_mib_s": 11484.15,
+      "aead_ns": 613.18,
+      "aead_mib_s": 796.3
+    },
+    {
+      "size": 1400,
+      "obfs_ns": 61.34,
+      "obfs_mib_s": 21765.19,
+      "aead_ns": 1649.16,
+      "aead_mib_s": 809.59
+    }
+  ],
+  "term": {
+    "sample_bytes": 296000,
+    "vt_parse_us": 603.31,
+    "vt_parse_mib_s": 467.9,
+    "diff_us": 23.96,
+    "render_ansi_us": 24.77,
+    "predict_ns": 3.81
+  },
+  "mux": {
+    "mux_pkts": 2048,
+    "mux_kpps": 87.69,
+    "mux_us_per_pkt": 11.4,
+    "rtt_p50_us": 8.34,
+    "rtt_p95_us": 9.32,
+    "roam_switch_us": 79.5
+  }
+}

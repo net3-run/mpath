@@ -1,0 +1,36 @@
+[package]
+name = "mpath-sim"
+publish = false
+homepage.workspace = true
+readme = "README.md"
+description = "Deterministic discrete-event network, ISP policer, 9-state NAT simulator, multiplexed relay carrier, and WAN case suite for mpath."
+keywords = ["simulation", "network", "nat", "relay", "discrete-event"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+bytes = "1.12.2"
+fastrand = "2"
+ihash.workspace = true
+mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
+mpath-core = { version = "0.1.0", path = "../mpath-core" }
+mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
+mpath-link = { version = "0.1.0", path = "../mpath-link" }
+mpath-nat = { version = "0.1.0", path = "../mpath-nat" }
+mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
+thiserror = "2"
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log_init = "0.1"
+mpath-cc = { version = "0.1.0", path = "../mpath-cc" }
+
+[lints]
+workspace = true

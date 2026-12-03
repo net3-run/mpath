@@ -1,0 +1,39 @@
+[package]
+name = "mpath-boot"
+description = "Dual-stack 4-lane NAT traversal, STUN reflection, TCP simultaneous open, and obfuscated bootstrap helpers for mpath."
+keywords = ["nat", "punch", "stun", "multipath", "bootstrap"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+
+[dependencies]
+aes-gcm = "0.11.1"
+fastrand = "2.5.0"
+log = "0.4.35"
+mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
+mpath-core = { version = "0.1.0", path = "../mpath-core" }
+mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
+mpath-link = { version = "0.1.0", path = "../mpath-link" }
+mpath-nat = { version = "0.1.0", path = "../mpath-nat" }
+mpath-obfs = { version = "0.1.0", path = "../mpath-obfs" }
+mpath-pubip = { version = "0.1.0", path = "../mpath-pubip", default-features = false }
+mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
+mpath-hio = { version = "0.1.0", path = "../mpath-hio" }
+hio = { workspace = true, features = ["sync", "tcp", "udp"] }
+thiserror = "2.0.21"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+aok = "0.1.18"
+bytes = "1.12.2"
+ctor = "1.0.14"
+log_init = "0.1.40"

@@ -1,0 +1,120 @@
+$CoVROufoCCsIHTEo4oRb5w
+ZQijMM0rA6SnIWf_YqwV9A # 无运行时数据报链路
+nHVUl4BedV-jqGb9hJXgTw 为传输层定义与套接字实现解耦的链路模型：`LinkAddr` / `LinkMeta` 描述地址、MTU 与能力，`AsyncLink` / `OwnedBuf` 描述归还所有权式的异步收发。
+9wAcYBNm2I6MHMn84oz3-g 多路径引擎按 `LinkAddr` 选择链路，按 `LinkCaps` 决定批处理、GSO、ECN 与 MTU 探测，不需要了解底层是 UDP、TCP、中继还是内存回环。
+1l583vZvDKEgWYqRSjKZzg 线格式由 [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) 实现；异步驱动可对接 [hio](https://atomgit.com/net3/hio)。
+BXoO_HU2cZBOVow1rNM8zA # 使用与接口
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+9LuEw5le0L6M4i193HTZ0g //! 演示构造并往返编解码 `LinkAddr` 与 `LinkMeta`。
+LMK87Yr4Ykiko7bYiC93RA use std::net::SocketAddr;
+oz9TEz3090AW-GyWBwzOTQ use mpath_codec::{Decode, Encode, Reader, Writer};
+X90gJBDHe0XU6PB2k6f_SA use mpath_link::{LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta};
+Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
+IFJyowTZKQTMnyp33mox8w let sa: SocketAddr = "127.0.0.1:60000".parse()?;
+qoq1Ng_kq9AThqhA71bMWA let addr = LinkAddr::from_socket_addr(sa);
+ZCDcsAsP_MJK6PR9i4X1cw // 编码后从同一缓冲区解码，地址应完全还原
+cfKcrjutSWoVoVf5ri82OA let mut buf = [0u8; 64];
+HS5c4ph2MSX_cKgKV9rb_w let len = {
+soazX5-AEBNr2PyT4Jr3jQ let mut w = Writer::new(&mut buf);
+smTzgn-EoGEX2POMVjbbJw addr.encode(&mut w)?;
+MC7q_2_6zk47pC7qnh0aig w.position()
+3L5AChreE95w3hsj1feIrQ let mut r = Reader::new(&buf[..len]);
+weHfg1rmumv8broRNImUoQ let back = LinkAddr::decode(&mut r)?;
+5Qr8RHMJkmLbcf495nvPLQ assert_eq!(back.to_socket_addr()?, sa);
+DB9O8eVZM63sSWO8Rkw1Uw // 绑定链路时一次填写静态元信息
+_wDhMx7RsxxLb3zX43A-2g let meta = LinkMeta {
+gIpQwL4hkls9eAaVZjPg_g id: LinkId(1),
+bDTfTf-5-HDjMEEN4BenOw kind: LinkKind::UdpV4,
+0DHzT3BYWLQcG40MRq9NzA caps: LinkCaps::BATCH_SEND | LinkCaps::BATCH_RECV,
+CFhb1n9Epso9oVWNfS4ChQ mtu: 1472,
+38dgwDGiGsNEG_48oem6yg gso_max_seg: 1,
+KhbfPoRwCWA5kRQsX9ykdQ local: addr,
+dkuMvacHfTfwWrCCB_M81g assert!(meta.kind.is_udp());
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+ZRZ_XXy1vMG7Y6SzmVCfDw # `LinkAddr` 与 `LinkMeta`
+Uuza3hNU-DW_KNFB2x3UwA `LinkAddr` 用统一布局表示各种链路地址：`kind`、`port_hint`、16 字节 `ip`（IPv4 存为 `::ffff:a.b.c.d`）与 `scope_id`，定长编码为 `ADDR_WIRE_LEN` 字节。
+mnfdMgivZcVVfgmxTwFPoQ `unspec(kind)` 生成占位地址；`from_socket_addr` / `from_tcp_addr` 从 `SocketAddr` 构造；`to_socket_addr` 只对 UDP/TCP 地址返回结果；`is_v4_mapped` 判断 IPv4 映射前缀。
+RAQYybzk6jVyslKPigxMwA `is_public_ipv4` / `is_public_ipv6` / `is_public_ip` 判断地址是否全球可路由，排除私有网段、CGNAT、Fake-IP、回环、链路本地与文档地址；`mpath-pubip` 与 `mpath-doh` 复用这套判断。
+RhZuhiofbUxy9y1h8MdefQ `LinkMeta` 是绑定后不再变化的描述：链路编号 `id`、类型 `kind`、能力 `caps`、单包上限 `mtu`、GSO 最大分段数 `gso_max_seg` 与本地地址 `local`。
+gZnq6e6X1a9ZkzQ2jHjldw # `LinkKind` 与 `LinkCaps`
+WOrYWTaQ-USDq_lyps9g9Q `LinkKind` 覆盖 `UdpV4` / `UdpV6` / `UdpDual`、`TcpV4` / `TcpV6` / `TcpDual`、`Relay`、`Overlay`、`InMemory` 与 `Custom`；`is_udp` / `is_tcp` / `is_socket` 用于分支。
+bZh3pQlJfMG3bAytKaYX_w `LinkCaps` 是 `u16` 能力位：
+bKqBbOBoJ_ul_s8MfxMt7g `BATCH_SEND` / `BATCH_RECV`：批量收发。
+Bk-Y7i6EACSkoLUv_aqGyQ `GSO` / `GRO`：发送分段卸载与接收聚合。
+DeU28m5duUDOPpp-8VtsqQ `ECN`：可读写 ECN 标记。
+qyGUF4dBgsPsH4mK6w93Cw `IPV6`：IPv6 链路。
+UumlOcoJQRr7ZsS4V7MrDw `LOCAL_ONLY`：仅本机可用。
+L8teG5pIMU-dUwMjHGcy3Q `RELIABLE_STREAM`：可靠有序流载体，跳过包级重传与拥塞控制。
+LF_gbrbV2lVGj2a6Ef8M6A `MULTIPLEX_RELAY`：中继复用帧格式。
+046IfJFZ2Jmffr-xZY38xQ `MAY_FRAGMENT`：无法保证不分片，跳过向上 MTU 探测。
+Y6Qjsj5snQ7UQMVB2UzROw # `RxMeta`
+TPVEY0OAohAy9RfgDkfKkw 接收完成元信息：`len` 有效字节数、`src` 对端地址、`gso_seg` 聚合分段数、`ecn` ECN 位、`head` 明文起始偏移与 `buf_idx` 槽位索引。`plain` 构造无卸载信息的默认值。
+n4bQVIZXv66fDTWclnHXoA # `AsyncLink` 与 `OwnedBuf`
+tZ9T3iQkL5mwtyAluC5cIg `OwnedBuf` 是池化缓冲的所有权抽象：`as_slice` / `as_mut_slice`、`clear`、`copy_from`、`try_copy_from`（容量不足返回 `false`）、`truncate`、`capacity`，以及可选的 `headroom` / `reserve_head` / `advance` / `unadvance` / `prepend`。`Vec<u8>` 已实现该特征。
+-v434d46akc3fd4KC7bmpA `AsyncLink<B: OwnedBuf>` 不绑定运行时，返回的 future 不带 `Send` 约束：
+E1Mm8FnYl96Rt7l7Mw51qg `meta`：返回 `&LinkMeta`。
+1N91G5Okbki-AGGP8giGFA `send_to(dst, buf)` / `recv_from(buf)`：收发后归还缓冲，返回 `(结果, buf)`。
+dy4BZDCUOC02PnCKnYLgmA `recv_meta_from(buf)`：附带 `RxMeta`；`recv_meta_bytes` 直接收进 `BytesMut`，不支持的后端返回 `Unsupported`。
+a9fSBHmfr6IBVMLIjTnxCQ `try_send_to` / `try_recv_from` / `try_send_gso_vectored` / `try_send_mmsg` / `try_recv_mmsg`：非阻塞快路径，`None` 表示 `WouldBlock` 或不支持。
+5l3oK38sO2tVquUPvtq6iA `tx_headroom` / `seal_tx_buf` / `send_prepared_to`：预留头部、原地封装与发送已备好的缓冲。
+@README.md/en/CoVROufoCCsIHTEo4oRb5w
+ZQijMM0rA6SnIWf_YqwV9A # Runtime-free Datagram Links
+nHVUl4BedV-jqGb9hJXgTw Define a link model for the transport layer, decoupled from socket implementations: `LinkAddr` / `LinkMeta` describe addresses, MTU, and capabilities; `AsyncLink` / `OwnedBuf` describe ownership-return-style async I/O.
+9wAcYBNm2I6MHMn84oz3-g The multipath engine selects links by `LinkAddr` and determines batching, GSO, ECN, and MTU probing via `LinkCaps`, without needing to know whether the underlying transport is UDP, TCP, relay, or in-memory loopback.
+1l583vZvDKEgWYqRSjKZzg The wire format is implemented by [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec); async drivers can plug into [hio](https://atomgit.com/net3/hio).
+BXoO_HU2cZBOVow1rNM8zA # Usage and Interfaces
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+9LuEw5le0L6M4i193HTZ0g //! Demo: construct and round-trip encode/decode `LinkAddr` and `LinkMeta`.
+LMK87Yr4Ykiko7bYiC93RA use std::net::SocketAddr;
+oz9TEz3090AW-GyWBwzOTQ use mpath_codec::{Decode, Encode, Reader, Writer};
+X90gJBDHe0XU6PB2k6f_SA use mpath_link::{LinkAddr, LinkCaps, LinkId, LinkKind, LinkMeta};
+Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
+IFJyowTZKQTMnyp33mox8w let sa: SocketAddr = "127.0.0.1:60000".parse()?;
+qoq1Ng_kq9AThqhA71bMWA let addr = LinkAddr::from_socket_addr(sa);
+ZCDcsAsP_MJK6PR9i4X1cw // After encoding, decode from the same buffer; the address should be fully restored.
+cfKcrjutSWoVoVf5ri82OA let mut buf = [0u8; 64];
+HS5c4ph2MSX_cKgKV9rb_w let len = {
+soazX5-AEBNr2PyT4Jr3jQ let mut w = Writer::new(&mut buf);
+smTzgn-EoGEX2POMVjbbJw addr.encode(&mut w)?;
+MC7q_2_6zk47pC7qnh0aig w.position()
+3L5AChreE95w3hsj1feIrQ let mut r = Reader::new(&buf[..len]);
+weHfg1rmumv8broRNImUoQ let back = LinkAddr::decode(&mut r)?;
+5Qr8RHMJkmLbcf495nvPLQ assert_eq!(back.to_socket_addr()?, sa);
+DB9O8eVZM63sSWO8Rkw1Uw // Fill in static metadata once at link bind time.
+_wDhMx7RsxxLb3zX43A-2g let meta = LinkMeta {
+gIpQwL4hkls9eAaVZjPg_g id: LinkId(1),
+bDTfTf-5-HDjMEEN4BenOw kind: LinkKind::UdpV4,
+0DHzT3BYWLQcG40MRq9NzA caps: LinkCaps::BATCH_SEND | LinkCaps::BATCH_RECV,
+CFhb1n9Epso9oVWNfS4ChQ mtu: 1472,
+38dgwDGiGsNEG_48oem6yg gso_max_seg: 1,
+KhbfPoRwCWA5kRQsX9ykdQ local: addr,
+dkuMvacHfTfwWrCCB_M81g assert!(meta.kind.is_udp());
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+ZRZ_XXy1vMG7Y6SzmVCfDw # `LinkAddr` and `LinkMeta`
+Uuza3hNU-DW_KNFB2x3UwA `LinkAddr` uses a unified layout for various link addresses: `kind`, `port_hint`, a 16-byte `ip` (IPv4 stored as `::ffff:a.b.c.d`), and `scope_id`; the fixed-length encoding is `ADDR_WIRE_LEN` bytes.
+mnfdMgivZcVVfgmxTwFPoQ `unspec(kind)` produces a placeholder address; `from_socket_addr` / `from_tcp_addr` construct from `SocketAddr`; `to_socket_addr` returns a result only for UDP/TCP addresses; `is_v4_mapped` checks for the IPv4-mapped prefix.
+RAQYybzk6jVyslKPigxMwA `is_public_ipv4` / `is_public_ipv6` / `is_public_ip` determine whether an address is globally routable, excluding private ranges, CGNAT, Fake-IP, loopback, link-local, and documentation addresses; `mpath-pubip` and `mpath-doh` reuse this check.
+RhZuhiofbUxy9y1h8MdefQ `LinkMeta` is a description that does not change after binding: link ID `id`, type `kind`, capabilities `caps`, per-packet limit `mtu`, GSO max segments `gso_max_seg`, and local address `local`.
+gZnq6e6X1a9ZkzQ2jHjldw # `LinkKind` and `LinkCaps`
+WOrYWTaQ-USDq_lyps9g9Q `LinkKind` covers `UdpV4` / `UdpV6` / `UdpDual`, `TcpV4` / `TcpV6` / `TcpDual`, `Relay`, `Overlay`, `InMemory`, and `Custom`; `is_udp` / `is_tcp` / `is_socket` are used for branching.
+bZh3pQlJfMG3bAytKaYX_w `LinkCaps` is a `u16` capability bitmask:
+bKqBbOBoJ_ul_s8MfxMt7g `BATCH_SEND` / `BATCH_RECV`: batched send/receive.
+Bk-Y7i6EACSkoLUv_aqGyQ `GSO` / `GRO`: send segmentation offload and receive aggregation.
+DeU28m5duUDOPpp-8VtsqQ `ECN`: ECN marks are read/writable.
+qyGUF4dBgsPsH4mK6w93Cw `IPV6`: IPv6 link.
+UumlOcoJQRr7ZsS4V7MrDw `LOCAL_ONLY`: available on the local host only.
+L8teG5pIMU-dUwMjHGcy3Q `RELIABLE_STREAM`: reliable ordered stream carrier; skips per-packet retransmission and congestion control.
+LF_gbrbV2lVGj2a6Ef8M6A `MULTIPLEX_RELAY`: multiplexed relay frame format.
+046IfJFZ2Jmffr-xZY38xQ `MAY_FRAGMENT`: fragmentation cannot be ruled out; skips upward MTU probing.
+Y6Qjsj5snQ7UQMVB2UzROw # `RxMeta`
+TPVEY0OAohAy9RfgDkfKkw Receive-completion metadata: `len` (valid byte count), `src` (peer address), `gso_seg` (aggregated segment count), `ecn` (ECN bits), `head` (plaintext start offset), and `buf_idx` (slot index). `plain` constructs a default with no offload information.
+n4bQVIZXv66fDTWclnHXoA # `AsyncLink` and `OwnedBuf`
+tZ9T3iQkL5mwtyAluC5cIg `OwnedBuf` is an ownership abstraction over pooled buffers: `as_slice` / `as_mut_slice`, `clear`, `copy_from`, `try_copy_from` (returns `false` if capacity is insufficient), `truncate`, `capacity`, plus optional `headroom` / `reserve_head` / `advance` / `unadvance` / `prepend`. `Vec<u8>` implements this trait.
+-v434d46akc3fd4KC7bmpA `AsyncLink<B: OwnedBuf>` is not bound to a runtime; returned futures carry no `Send` constraint:
+E1Mm8FnYl96Rt7l7Mw51qg `meta`: returns `&LinkMeta`.
+1N91G5Okbki-AGGP8giGFA `send_to(dst, buf)` / `recv_from(buf)`: returns the buffer after I/O, yielding `(result, buf)`.
+dy4BZDCUOC02PnCKnYLgmA `recv_meta_from(buf)`: includes `RxMeta`; `recv_meta_bytes` receives directly into `BytesMut`; backends that do not support this return `Unsupported`.
+a9fSBHmfr6IBVMLIjTnxCQ `try_send_to` / `try_recv_from` / `try_send_gso_vectored` / `try_send_mmsg` / `try_recv_mmsg`: non-blocking fast paths; `None` indicates `WouldBlock` or unsupported.
+5l3oK38sO2tVquUPvtq6iA `tx_headroom` / `seal_tx_buf` / `send_prepared_to`: reserve header space, in-place encapsulation, and send a pre-prepared buffer.

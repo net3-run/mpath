@@ -1,0 +1,210 @@
+$nQHQqIYNFYtaIqmoyho_OA
+0al_bnoAVn3hUrJ454rt8w # 确定性网络与 NAT 模拟器
+8S9l08GuBCMsE33_PHVQww `mpath-sim` 让多路径协议在纯内存中运行：虚拟时钟推进离散事件，9 状态 NAT 网关决定映射与过滤，链路按配置施加时延、丢包、限速，同一份代码可在毫秒内跑完分钟级的 WAN 场景且结果可复现。
+ibEznxRMNRYIPmYLxLCjuQ 它不绑定真实网卡，也不依赖异步运行时，通过 `SimWorld` 暴露节点、socket、链路与打洞宿主，供单元测试与回归用例直接驱动。
+BXoO_HU2cZBOVow1rNM8zA # 使用与接口
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+fAQTT7-kIGiD1eqGuK93fw //! 演示在确定性虚拟网络中完成握手并传输一条流。
+GkaHdBhjgYhCXiCn8p6_rA use std::{error::Error, io, net::Ipv4Addr, slice::from_ref, time::Duration};
+SmqpFy6w_9armQLTSlMIZQ use bytes::Bytes;
+t5ZsijOmZDlJzZwwre1pwQ use mpath_core::{MpConfig, MpSession, Role, StreamClass};
+3oMh5bpFLSvK-x6VBREAqg use mpath_link::{LinkCaps, LinkKind};
+CI5F6728Zz1dt346bstbyg use mpath_nat::NatType;
+Rcf7lZadz8XyHsjJdWl7YA use mpath_sim::{LinkProfile, SimWorld, drive_sessions};
+lDo5Pxod6_q7Sp1uDCwoyw fn main() -> Result<(), Box<dyn Error>> {
+nqVp6Ut-OJVR0EWrSTdBEw // 固定种子让丢包、抖动与时序完全可复现
+ku6XZAsNEKnRWdgQAAYgQQ let world = SimWorld::new(0x2026_1201);
+LANa5EWe5dV1fW8M9h50vQ let profile = LinkProfile {
+pUKdZC0HY1UR1MZdmRsj2w prop_delay: Duration::from_millis(40),
+2c5X_515eguwEmwK6olUng ..Default::default()
+wE3LtidscTDDJcXeqQ_oRg let cli_node = world.add_node(NatType::FullCone, Ipv4Addr::new(198, 51, 100, 1), profile);
+6y3jefYCCXSlN6PPsai3WA let srv_node = world.add_node(
+s0da_iRA2L0g2BccCi6fjw NatType::OpenInternet,
+4nHN7Fq6N31qNap9JWejuQ Ipv4Addr::new(198, 51, 100, 2),
+zXFJXtzqCnwvNt1LQotFGg profile,
+267yiAhfFVbZ3lM00psifQ // 绑定虚拟 socket，并取得服务端的公网地址
+ZuRHyUFXjYINLFCL-UVsNw let cli_link = world.bind_socket(cli_node, false, 40000)?;
+WhXWCmj5TEwCkWyHbrGvlQ let srv_link = world.bind_socket(srv_node, false, 41000)?;
+X_KayDJj4c1-bOFaKwCefQ let srv_addr = world.node_pub_addr(srv_node, LinkKind::UdpV4, 41000);
+4bMHVRgKBQ-hTuCfQ-zQqQ let now = world.now();
+QSuwc3qFakrMJvc3fyidkQ let mut cli = MpSession::new(Role::Client, MpConfig::default(), vec![40000], now)?;
+cYbHrormvsZ82HzPme18GA let mut srv = MpSession::new(Role::Server, MpConfig::default(), vec![41000], now)?;
+h7QmHJsYs7VqUYvVszMNjw cli.add_path_with_caps(0, srv_addr, LinkCaps::NONE, now)?;
+4bJyydVrgR5RAjo1OBRG8A // 每次推进 2 ms 虚拟时间，直到双方握手完成
+y7qgubko601z-ecmXPIXCQ let step = Duration::from_millis(2);
+sSqoTGgOVLJm2IC4yCFEDQ while !cli.is_active() || !srv.is_active() {
+VxXyVqWHfaQKfPBDdHjl4w drive_sessions(
+UgUwtFwogg8K4tEMUNbpqw &world,
+RvTZ7TqQz-0WPd4_pfAdwg &mut cli,
+2LO9yS78SRCY8eLaHpIn6A &mut srv,
+rEheTIk38hxHal2qOO2qPw from_ref(&cli_link),
+gDjpACgJyccf8aBhclVL0w from_ref(&srv_link),
+N-pEdGLli8PjEnAEhUA8gw step,
+tfYYS-xDpqO0F9hotTkDDA if world.elapsed() > Duration::from_secs(10) {
+Dd893jHTbzM1C7r1qMAr_g return Err(io::Error::other("handshake timeout").into());
+clwguPkQlA8-c7xo7ChrnQ // 发送一条流并在对端读取，最后带 FIN 结束
+uhORAa2cZzlaS0oW2zVa0A let stream = cli.open_stream(StreamClass::Highspeed, true);
+F7B8ggX0XI3T8gX8wQfcbA cli.queue_send(stream, Bytes::from_static(b"hello mpath-sim"))?;
+CwXwfjmLYOrrX-9fPn40yg cli.finish_stream(stream)?;
+2Ahl057Y3b2N88LpzVv3-g let mut got = Vec::new();
+EhUk-bOnV4AWI35JRd-I1Q while got.is_empty() {
+VxXyVqWHfaQKfPBDdHjl4w drive_sessions(
+UgUwtFwogg8K4tEMUNbpqw &world,
+RvTZ7TqQz-0WPd4_pfAdwg &mut cli,
+2LO9yS78SRCY8eLaHpIn6A &mut srv,
+rEheTIk38hxHal2qOO2qPw from_ref(&cli_link),
+gDjpACgJyccf8aBhclVL0w from_ref(&srv_link),
+N-pEdGLli8PjEnAEhUA8gw step,
+2lTo-eoWmS3Ygc61te9pRA while let Some(chunk) = srv.poll_chunk() {
+YMTovp-IWi4Bwmx7Fl7X9A got.extend_from_slice(&chunk.data);
+tfYYS-xDpqO0F9hotTkDDA if world.elapsed() > Duration::from_secs(10) {
+DCGCuwGYK1H7rZWXyFDgtw return Err(io::Error::other("transfer timeout").into());
+Tq6H50PGkN3AIIq0iXeeJQ println!("虚拟时间 {:?} 收到 {} 字节", world.elapsed(), got.len());
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+T_iO4bQl6fA3KeXY03fpVw 完整代码见 [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-sim/examples/basic.rs)。
+mPyScDg1DpCsCyc5ZDoaMA # `SimWorld`
+5rQIWu8X66QFqH-Wbee7Tg `SimWorld::new(seed)` 创建可克隆的世界句柄，相同种子与操作序列产生相同结果。
+7uYFjqRfjdQ11prtfpESZg `add_node` / `add_node_with_nat`：加入节点及 NAT 行为，返回节点 ID。
+zg7iyA_AMJpz6zUBb-Il3w `bind_socket` / `bind_socket_with_mtu`：在节点上绑定虚拟 UDP 或 TCP socket。
+7zZ7P7L73Vo-aUaqybZSqA `node_pub_addr`：取节点经 NAT 映射后的公网地址。
+NCuJUDkyDgrjFyjU16CiRg `set_node_profile` / `set_socket_profile`：替换链路参数。
+ovAeyIt0uZQT1kRxcP-2rw `set_blackout` / `set_socket_blackout`：模拟链路中断。
+p2kdofQ3WPJOgijS-YIQxA `rebind_nat`：让节点更换公网 IP，覆盖漫游场景。
+sFTHBX748QiUYUzTinr9ww `node_stat`：读取累计收发、丢包与 ECN 计数。
+NheXfuOHOeQtZOfJquTNsA `now` / `elapsed` / `advance_by` / `step`：推进虚拟时间。
+yMMyyQi--kimlQK9mKgd-Q `enable_pcap` / `take_pcap`、`enable_trace` / `take_trace`：抓包与逐包头部轨迹。
+Rr3SnX70Qakbepr80eC_RA # `LinkProfile`
+kVB-p73MrZ_SvYeblPSBCg 描述一条单向链路的物理与运营商特征，默认值即一条 20 ms 干净链路：
+2pLGfRiisubM2YZGru0hBA `prop_delay`、`jitter`：传播时延与均匀抖动。
+FJ9YC7_1HKRyUSmDkeVXKA `bw_bps`、`queue_byte_cap`：DropTail 瓶颈带宽与队列上限。
+4nWcIXsc62AlW6LPbgmbUw `policer_bps`、`policer_burst_byte`、`policer_peak_bps`、`policer_peak_burst_byte`、`policer_ecn`：单速率或双速率令牌桶，可丢包或打 ECN。
+1O2ud57tmWSzk8k30b3vqg `loss_ppm`、`ge_enter_ppm`、`ge_stay_ppm`：独立丢包与 Gilbert-Elliott 突发丢包。
+LvLHVSk2sHjPYrY5x7_v7w `reorder_ppm`、`reorder_delay`、`heavy_tail_ppm`、`heavy_tail_delay`：乱序与重尾时延尖峰。
+fmBMZzQZip28KfAjewLM1Q `ack_compress_span`：合并小 ACK。
+0Hfh6JBN5xGWG1-s2RGIDw `blackout`、`block_udp`、`mtu`：断链、仅阻断 UDP、路径 MTU 黑洞。
+GEgS3_m_yvKooJOKEQVY8A `codel_target`、`codel_interval`、`codel_ecn`：CoDel 主动队列管理。
+pxb7OMHolIWgKz8H1hjhXQ `tcp_rto`：可靠 TCP 载体丢段后的重传等待。
+4i7Mufej4M5xlPL_04a9yQ `SimLinkStat` 汇总每方向收发字节/包数，以及随机、队列、令牌桶、NAT、MTU、CoDel、黑洞等丢包原因与 ECN 标记、TCP 重传计数。
+9mfCX_6EakCM5JFVEQ_6BQ # `SimNat`
+GP6VIxZ09HJhE_poSd65FA `SimNat` 是按 `NatType` 路由的真实状态网关：为锥形 NAT 维护端点无关映射，为对称 NAT 按目的元组分配端口，并分别实现端点无关、地址相关、端口相关的入站过滤。`with_port_range` 可收窄或放宽映射端口空间，用于制造硬对称场景。
+u_8nWtiWlGug79XNNAIVUQ # 驱动会话
+g2UJdQk28Be6fp8_HAA9sw `drive_sessions(world, cli, srv, cli_link_li, srv_link_li, step)`：推进一对会话的收发与定时器。
+87l9aHy7_dRAzgc3_H_WVw `drive_flow_li(world, flow_li, step)`：同时推进多组 `SimFlow`，共享同一瓶颈节点。
+dMl7ufSlYzSKmNaRgPiZqw `run_pair(world, future_a, future_b, max_sim_dur)`：在虚拟时间上并发轮询两个 future，适合打洞等异步流程。
+kvbiSb53AlCpfcwpx7l5LQ # 打洞与中继
+ssM6fsj4tQFPEazRJneLiQ `world.host(node_id)` 返回 `SimPunchHost`，实现 `mpath_punch::PunchHost`，让真实打洞策略在模拟节点上运行。`SimControlPair::new(world, ep_a, ep_b, one_way)` 生成一对带传播时延的控制通道，同时实现 `ControlChannel` 与 `PunchSignal`。
+1IGFiBgsbknw481R-xaNqw `RelayLink::new(inner, relay_addr, peer_addr, channel)` 在任意链路上加 4 字节 `ChannelData` 头，按通道复用中继流量；`RelayQueue::push_drop_oldest` 与 `PushOutcome` 提供有界队列与丢弃策略，`ChannelDataHdr` 负责头部编解码。
+04dgMFWdDF22tlN7LmGFRw # 抓包与轨迹
+39nhtvQXjwBmcfqBLdaPAA `PcapWriter` 可写出 libpcap 格式，便于用 Wireshark 检查；`SimPacketTrace` 记录每个已发送报文的节点、包类型、序号与长度，用于断言开销与 FEC 比例。
+VvpSA-gn-G8diuglKGlTqg # 相关 crate
+aOVD-aeEMxTHqRj43fSvJA [mpath-core](https://atomgit.com/net3/mpath/tree/main/mpath-core)：被测的 sans-I/O 会话。
+kGzINtByXE6b3M6fwO05NQ [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link)：链路与缓冲抽象。
+iA3RvX9imNSin5d8G8nWmQ [mpath-nat](https://atomgit.com/net3/mpath/tree/main/mpath-nat)：NAT 类型定义。
+A8zMsG0Hsy2nBoqxwm7kyQ [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch)：在模拟宿主上运行打洞策略。
+z46vC88oe3Pc9CyJqD0pag [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio)：同一会话在真实运行时上的实现。
+@README.md/en/nQHQqIYNFYtaIqmoyho_OA
+0al_bnoAVn3hUrJ454rt8w # Deterministic Network and NAT Simulator
+8S9l08GuBCMsE33_PHVQww `mpath-sim` runs multipath protocols entirely in memory: a virtual clock advances discrete events, a 9-state NAT gateway governs mapping and filtering, and links apply configured latency, loss, and rate limiting. The same code executes minute-scale WAN scenarios in milliseconds with fully reproducible results.
+ibEznxRMNRYIPmYLxLCjuQ It binds to no real NIC and depends on no async runtime; instead it exposes nodes, sockets, links, and hole-punching hosts through `SimWorld` for unit tests and regression cases to drive directly.
+BXoO_HU2cZBOVow1rNM8zA # Usage and API
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+fAQTT7-kIGiD1eqGuK93fw //! Demonstrates completing a handshake and transferring a stream over a deterministic virtual network.
+GkaHdBhjgYhCXiCn8p6_rA use std::{error::Error, io, net::Ipv4Addr, slice::from_ref, time::Duration};
+SmqpFy6w_9armQLTSlMIZQ use bytes::Bytes;
+t5ZsijOmZDlJzZwwre1pwQ use mpath_core::{MpConfig, MpSession, Role, StreamClass};
+3oMh5bpFLSvK-x6VBREAqg use mpath_link::{LinkCaps, LinkKind};
+CI5F6728Zz1dt346bstbyg use mpath_nat::NatType;
+Rcf7lZadz8XyHsjJdWl7YA use mpath_sim::{LinkProfile, SimWorld, drive_sessions};
+lDo5Pxod6_q7Sp1uDCwoyw fn main() -> Result<(), Box<dyn Error>> {
+nqVp6Ut-OJVR0EWrSTdBEw // A fixed seed makes loss, jitter, and timing fully reproducible.
+ku6XZAsNEKnRWdgQAAYgQQ let world = SimWorld::new(0x2026_1201);
+LANa5EWe5dV1fW8M9h50vQ let profile = LinkProfile {
+pUKdZC0HY1UR1MZdmRsj2w prop_delay: Duration::from_millis(40),
+2c5X_515eguwEmwK6olUng ..Default::default()
+wE3LtidscTDDJcXeqQ_oRg let cli_node = world.add_node(NatType::FullCone, Ipv4Addr::new(198, 51, 100, 1), profile);
+6y3jefYCCXSlN6PPsai3WA let srv_node = world.add_node(
+s0da_iRA2L0g2BccCi6fjw NatType::OpenInternet,
+4nHN7Fq6N31qNap9JWejuQ Ipv4Addr::new(198, 51, 100, 2),
+zXFJXtzqCnwvNt1LQotFGg profile,
+267yiAhfFVbZ3lM00psifQ // Bind a virtual socket and obtain the server's public address.
+ZuRHyUFXjYINLFCL-UVsNw let cli_link = world.bind_socket(cli_node, false, 40000)?;
+WhXWCmj5TEwCkWyHbrGvlQ let srv_link = world.bind_socket(srv_node, false, 41000)?;
+X_KayDJj4c1-bOFaKwCefQ let srv_addr = world.node_pub_addr(srv_node, LinkKind::UdpV4, 41000);
+4bMHVRgKBQ-hTuCfQ-zQqQ let now = world.now();
+QSuwc3qFakrMJvc3fyidkQ let mut cli = MpSession::new(Role::Client, MpConfig::default(), vec![40000], now)?;
+cYbHrormvsZ82HzPme18GA let mut srv = MpSession::new(Role::Server, MpConfig::default(), vec![41000], now)?;
+h7QmHJsYs7VqUYvVszMNjw cli.add_path_with_caps(0, srv_addr, LinkCaps::NONE, now)?;
+4bJyydVrgR5RAjo1OBRG8A // Advance virtual time by 2 ms per step until both sides complete the handshake.
+y7qgubko601z-ecmXPIXCQ let step = Duration::from_millis(2);
+sSqoTGgOVLJm2IC4yCFEDQ while !cli.is_active() || !srv.is_active() {
+VxXyVqWHfaQKfPBDdHjl4w drive_sessions(
+UgUwtFwogg8K4tEMUNbpqw &world,
+RvTZ7TqQz-0WPd4_pfAdwg &mut cli,
+2LO9yS78SRCY8eLaHpIn6A &mut srv,
+rEheTIk38hxHal2qOO2qPw from_ref(&cli_link),
+gDjpACgJyccf8aBhclVL0w from_ref(&srv_link),
+N-pEdGLli8PjEnAEhUA8gw step,
+tfYYS-xDpqO0F9hotTkDDA if world.elapsed() > Duration::from_secs(10) {
+Dd893jHTbzM1C7r1qMAr_g return Err(io::Error::other("handshake timeout").into());
+clwguPkQlA8-c7xo7ChrnQ // Send a stream, read it on the peer side, and close with a FIN.
+uhORAa2cZzlaS0oW2zVa0A let stream = cli.open_stream(StreamClass::Highspeed, true);
+F7B8ggX0XI3T8gX8wQfcbA cli.queue_send(stream, Bytes::from_static(b"hello mpath-sim"))?;
+CwXwfjmLYOrrX-9fPn40yg cli.finish_stream(stream)?;
+2Ahl057Y3b2N88LpzVv3-g let mut got = Vec::new();
+EhUk-bOnV4AWI35JRd-I1Q while got.is_empty() {
+VxXyVqWHfaQKfPBDdHjl4w drive_sessions(
+UgUwtFwogg8K4tEMUNbpqw &world,
+RvTZ7TqQz-0WPd4_pfAdwg &mut cli,
+2LO9yS78SRCY8eLaHpIn6A &mut srv,
+rEheTIk38hxHal2qOO2qPw from_ref(&cli_link),
+gDjpACgJyccf8aBhclVL0w from_ref(&srv_link),
+N-pEdGLli8PjEnAEhUA8gw step,
+2lTo-eoWmS3Ygc61te9pRA while let Some(chunk) = srv.poll_chunk() {
+YMTovp-IWi4Bwmx7Fl7X9A got.extend_from_slice(&chunk.data);
+tfYYS-xDpqO0F9hotTkDDA if world.elapsed() > Duration::from_secs(10) {
+DCGCuwGYK1H7rZWXyFDgtw return Err(io::Error::other("transfer timeout").into());
+Tq6H50PGkN3AIIq0iXeeJQ println!("virtual time {:?}, received {} bytes", world.elapsed(), got.len());
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+T_iO4bQl6fA3KeXY03fpVw See [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-sim/examples/basic.rs) for the full code.
+mPyScDg1DpCsCyc5ZDoaMA # `SimWorld`
+5rQIWu8X66QFqH-Wbee7Tg `SimWorld::new(seed)` creates a clonable world handle; the same seed and operation sequence yield identical results.
+7uYFjqRfjdQ11prtfpESZg `add_node` / `add_node_with_nat`: add a node with NAT behavior; returns the node ID.
+zg7iyA_AMJpz6zUBb-Il3w `bind_socket` / `bind_socket_with_mtu`: bind a virtual UDP or TCP socket on a node.
+7zZ7P7L73Vo-aUaqybZSqA `node_pub_addr`: retrieve the node's public address after NAT mapping.
+NCuJUDkyDgrjFyjU16CiRg `set_node_profile` / `set_socket_profile`: replace link parameters.
+ovAeyIt0uZQT1kRxcP-2rw `set_blackout` / `set_socket_blackout`: simulate a link outage.
+p2kdofQ3WPJOgijS-YIQxA `rebind_nat`: reassign a node's public IP to cover roaming scenarios.
+sFTHBX748QiUYUzTinr9ww `node_stat`: read cumulative TX/RX, loss, and ECN counters.
+NheXfuOHOeQtZOfJquTNsA `now` / `elapsed` / `advance_by` / `step`: advance virtual time.
+yMMyyQi--kimlQK9mKgd-Q `enable_pcap` / `take_pcap`, `enable_trace` / `take_trace`: capture packets and per-packet header traces.
+Rr3SnX70Qakbepr80eC_RA # `LinkProfile`
+kVB-p73MrZ_SvYeblPSBCg Describes the physical and carrier characteristics of a unidirectional link; the defaults represent a clean 20 ms link:
+2pLGfRiisubM2YZGru0hBA `prop_delay`, `jitter`: propagation delay and uniform jitter.
+FJ9YC7_1HKRyUSmDkeVXKA `bw_bps`, `queue_byte_cap`: DropTail bottleneck bandwidth and queue capacity.
+4nWcIXsc62AlW6LPbgmbUw `policer_bps`, `policer_burst_byte`, `policer_peak_bps`, `policer_peak_burst_byte`, `policer_ecn`: single- or dual-rate token bucket that may drop or mark ECN.
+1O2ud57tmWSzk8k30b3vqg `loss_ppm`, `ge_enter_ppm`, `ge_stay_ppm`: independent loss and Gilbert-Elliott burst loss.
+LvLHVSk2sHjPYrY5x7_v7w `reorder_ppm`, `reorder_delay`, `heavy_tail_ppm`, `heavy_tail_delay`: reordering and heavy-tail latency spikes.
+fmBMZzQZip28KfAjewLM1Q `ack_compress_span`: coalesce small ACKs.
+0Hfh6JBN5xGWG1-s2RGIDw `blackout`, `block_udp`, `mtu`: link outage, UDP-only block, and path MTU black hole.
+GEgS3_m_yvKooJOKEQVY8A `codel_target`, `codel_interval`, `codel_ecn`: CoDel active queue management.
+pxb7OMHolIWgKz8H1hjhXQ `tcp_rto`: retransmission timeout for a reliable TCP carrier after segment loss.
+4i7Mufej4M5xlPL_04a9yQ `SimLinkStat` aggregates per-direction TX/RX bytes and packets, loss causes (random, queue, token bucket, NAT, MTU, CoDel, black hole), ECN markings, and TCP retransmission counts.
+9mfCX_6EakCM5JFVEQ_6BQ # `SimNat`
+GP6VIxZ09HJhE_poSd65FA `SimNat` is a stateful gateway dispatched by `NatType`: it maintains endpoint-independent mappings for cone NAT, assigns ports per destination tuple for symmetric NAT, and implements endpoint-independent, address-restricted, and port-restricted inbound filtering respectively. `with_port_range` narrows or widens the mapped port space to produce hard-symmetric scenarios.
+u_8nWtiWlGug79XNNAIVUQ # Driving Sessions
+g2UJdQk28Be6fp8_HAA9sw `drive_sessions(world, cli, srv, cli_link_li, srv_link_li, step)`: advance I/O and timers for a session pair.
+87l9aHy7_dRAzgc3_H_WVw `drive_flow_li(world, flow_li, step)`: advance multiple `SimFlow` groups concurrently, sharing a single bottleneck node.
+dMl7ufSlYzSKmNaRgPiZqw `run_pair(world, future_a, future_b, max_sim_dur)`: concurrently poll two futures on virtual time, suitable for async flows such as hole-punching.
+kvbiSb53AlCpfcwpx7l5LQ # Hole Punching and Relaying
+ssM6fsj4tQFPEazRJneLiQ `world.host(node_id)` returns a `SimPunchHost` implementing `mpath_punch::PunchHost`, so real hole-punching strategies can run on simulated nodes. `SimControlPair::new(world, ep_a, ep_b, one_way)` creates a pair of control channels with propagation delay, implementing both `ControlChannel` and `PunchSignal`.
+1IGFiBgsbknw481R-xaNqw `RelayLink::new(inner, relay_addr, peer_addr, channel)` prepends a 4-byte `ChannelData` header to any link, multiplexing relay traffic per channel; `RelayQueue::push_drop_oldest` and `PushOutcome` provide a bounded queue with a drop policy, and `ChannelDataHdr` handles header codec.
+04dgMFWdDF22tlN7LmGFRw # Packet Capture and Traces
+39nhtvQXjwBmcfqBLdaPAA `PcapWriter` emits libpcap format for inspection in Wireshark; `SimPacketTrace` records the node, packet type, sequence number, and length of every sent packet, useful for asserting overhead and FEC ratios.
+VvpSA-gn-G8diuglKGlTqg # Related Crates
+aOVD-aeEMxTHqRj43fSvJA [mpath-core](https://atomgit.com/net3/mpath/tree/main/mpath-core): the sans-I/O session under test.
+kGzINtByXE6b3M6fwO05NQ [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link): link and buffer abstractions.
+iA3RvX9imNSin5d8G8nWmQ [mpath-nat](https://atomgit.com/net3/mpath/tree/main/mpath-nat): NAT type definitions.
+A8zMsG0Hsy2nBoqxwm7kyQ [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch): hole-punching strategies running on simulated hosts.
+z46vC88oe3Pc9CyJqD0pag [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio): the same session implemented on a real runtime.

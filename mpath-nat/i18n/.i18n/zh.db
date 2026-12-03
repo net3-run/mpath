@@ -1,0 +1,146 @@
+$j2JLdantkq1yf7r64RD3Dw
+dK7cck7eHf5lEM1xLUBLVQ # NAT 行为分类与 STUN 编解码
+2uHykirxy1m2J_QECo-rBQ `mpath-nat` 是无 I/O 的 NAT 判定库：把 STUN 探测得到的映射地址整理成 9 种 NAT 行为，并根据端口偏移判断对称 NAT 是否可预测、能否直接打洞。
+0r0XFqH4Q6gjxKDE0k-4Lg 同一 crate 还提供 RFC 5389 STUN 绑定报文编解码、NAT-PMP 与 PCP 端口映射报文解析，以及给并发探测复用的 EWMA 与对冲延迟计算。
+BXoO_HU2cZBOVow1rNM8zA # 使用与接口
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+5zMS2iPWaz7b_uoMY6v1GA //! 演示 STUN 绑定报文的编解码与 NAT 行为分类。
+OFPokykxumAMJgPqeFvYLQ use std::{error::Error, net::SocketAddr};
+w1sV0KBjgJQzz1LW1-m3zQ use mpath_nat::{NatClassifier, NatProbeInput, NatType, StunReq, StunResp};
+lDo5Pxod6_q7Sp1uDCwoyw fn main() -> Result<(), Box<dyn Error>> {
+6KZdtxwygsYX_YOUBqLkGw let tx_id = [7u8; 12];
+Km1lz3O5fLX6DGvZok5xHg let req = StunReq {
+PyKaBm2akkuTSnyttvrffw tx_id,
+CHzK2jV-aXMJ3ApJ-zD2iw change_ip: true,
+T1dFUvUyaLytpjShthAhyg change_port: false,
+2UF9mg44uUSOIxNggipFsQ add_fingerprint: true,
+tiJHa3W4QpSRYP7U12F2BQ // 编码请求并回读，验证 FINGERPRINT 与字段一致
+SU1pvDiSqTzgY2MdcaNgYw let mut raw = [0u8; 128];
+J04Z-cIypKICaYsZjAJHvw let len = req.encode_to(&mut raw)?;
+CGXVb4my-89kjUiPzxvxSw let back = StunReq::decode_from(&raw[..len])?;
+gDHdvJj6bccuPLwS9ORuxQ assert_eq!(back, req);
+BR_0S9vepQ24dZ7Rv1NeVQ // 构造携带映射地址的响应并解码
+3Jzy30tD44fkYYlCO0bKvw let mapped: SocketAddr = "203.0.113.10:41000".parse()?;
+CsFX2x3UanYX5TeiwACG-w let resp = StunResp {
+PyKaBm2akkuTSnyttvrffw tx_id,
+0Es07HUgt2Pi7CzkKLqvxA mapped: Some(mapped),
+CrxxBReV_pWUMqjMO6u8JA other: None,
+2UF9mg44uUSOIxNggipFsQ add_fingerprint: true,
+hGtHwvNF52tYqcdZHtspRA let rlen = resp.encode_to(&mut raw)?;
+d7Cugz4OcbIJgYNxJOL5oA let got = StunResp::decode_from(&raw[..rlen])?;
+rC2hbeXL3j0G2X3-R7Ms4w assert_eq!(got.mapped, Some(mapped));
+rbNhO3gHcmwontwic0I_0Q // 用观测结果判定 NAT 行为：映射不变且未收到换 IP/端口的响应
+H_34bXgZ8-FQojn7TFM3Dw let report = NatClassifier::classify(&NatProbeInput {
+27RvFfqd9AsoaK7MsXfuUw local_addr: Some("192.168.1.2:5000".parse()?),
+iyEpk0HTBZboW9NcFvvqEQ mapped_primary: Some(mapped),
+yuLNDt6EpmhQs9BE9PbrUw mapped_other: Some(mapped),
+2c5X_515eguwEmwK6olUng ..Default::default()
+yWDKftX0S3M7FWEsFkLVRQ println!("{:?} stride={}", report.nat, report.stride);
+rXzqRnmt9Kl6G3BkW1504A assert_eq!(report.nat, NatType::PortRestricted);
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+jfMEaJVqDv94nLThdK0X3A 完整代码见 [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-nat/examples/basic.rs)。
+n9aVMBT_ci9vmGWqN-2IdA # `NatType`
+iRpITOx_VL0-j-a2gQ4ZpQ 9 个取值的枚举，对齐 RFC 5780 与可预测步长的对称 NAT：
+A6yhVSkCMlhLCdVviEn7hQ `OpenInternet`：本机公网地址与映射地址一致。
+2ke7_k6XJicELpklUV26jQ `NoPat`：公网 IP，但端口被 1:1 改写。
+juH0DGlqTvkUGoF_bphyJw `FullCone`、`Restricted`、`PortRestricted`：端点无关映射的锥形 NAT，区别在入站过滤条件。
+EIAeBOkn79tk9cSOrQIdPw `Symmetric`：映射端口随目的地址变化，偏移不可预测。
+bbvbhN2QZ9DLqu-443eDiw `SymUdpFirewall`：只放行已有出站记录的目的，映射本身不随目的变化。
+9sfhSBEHb2ZTdceM3S2jyw `SymmetricEasyInc`、`SymmetricEasyDec`：端口按固定正/负步长递增，可预测并用于端口喷洒。
+VqozrCnkxcu8rmKRBy09jw 判定辅助：`is_open`、`is_cone`、`is_easy_sym`、`is_symmetric`。序列化用 `as_u8` / `from_u8`，实现 `Encode` / `Decode`。
+tQlzm3Ewku9UO7ykR6u_0Q # `NatClassifier`
+P5jTwGCym7qSt3FFrr-l4A `NatProbeInput` 接收一次探测的全部原始观测：
+peYGn0lIi8KrAWkMXIWBhw `local_addr`：本地绑定地址。
+EKR8sU-fHjfViZuOu0Allw `mapped_primary`：主 STUN 端点报告的外部地址。
+uypYQBouOZtCXDh4cWqkKA `mapped_other`：同一本地 socket 请求第二个 STUN 端点得到的映射。
+DOlWIdvTcC85mW6baFeN2A `mapped_stun_li`：按查询顺序记录的多个独立 STUN 映射。
+kDcaEc_TW-cLpUyIdkqpWQ `recv_change_ip_port`、`recv_change_port`：RFC 5780 换 IP/换端口回包是否到达。
+ip4hlpr_XVfi1GvU7aif6w `port_sample_li`：多次顺序绑定得到的映射端口，用于推断步长。
+LGjd_Gz0zM70HOlRjRdhIg `NatClassifier::classify(&input)` 返回 `NatReport { nat, mapped, stride }`。`stride` 为推断出的端口步长，无法推断时为 0。
+NzOpHPicShsmMWAQuITFrQ # STUN 报文
+zWDmTjMaTb5OjH_S7Dt5hA `StunReq` 表示 Binding Request，字段为 12 字节 `tx_id`、`change_ip`、`change_port` 与 `add_fingerprint`。`encode_to(&mut buf)` 写入报文并返回长度，`decode_from(pkt)` 校验 magic cookie 与 FINGERPRINT。`StunResp` 携带 `mapped` 与 `other` 两个可选端点，编解码接口相同。
+rm8rmad03_5uErAd3vy9fQ # 端口映射
+yqzcesAt56hcfhRS0nmAHw `MapRequest` + `MapProtocol`：`encode_natpmp` 生成 NAT-PMP 请求，`encode_pcp` 生成 PCP 请求。
+qkPB8mN-Wnzd6QjTfbJn1g `decode_natpmp_map` / `decode_pcp_map`：解析响应，得到 `MapLease` 或 `PcpMapResponse`。
+UNl2JX_39-arY7pjir4DLw `renew_after_sec`：按租期给出续约时间。
+aUWuGQ7AHtzDg5KaC-KrNQ # 延迟估计
+yPK-9VMuNDh1Shabx22LfA `EwmaRtt` 用 `record_ok(rtt_us)` 折叠成功样本（alpha 为 1/4），`record_fail(now_ns)` 指数退避进入冷却，`in_cooldown` 查询是否仍在冷却。
+0DcQXkSeR59LsG-M68x5sA `adaptive_hedge_delay(rtt_li, fallback, min_ms, max_ms)` 取 RTT 的 p75 乘 1.5，夹在给定区间内，用作并发请求的对冲延迟；无样本时返回 `fallback`。
+VvpSA-gn-G8diuglKGlTqg # 相关 crate
+IyHSYSp3zjlcDzl9kFPeVA [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec)：二进制读写与 `Encode` / `Decode`。
+w2QbDdlc5lpmED98cxMBEA [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch)：使用分类结果选择打洞策略。
+n8DeluWoJ9m_QE8euNY64w [mpath-sim](https://atomgit.com/net3/mpath/tree/main/mpath-sim)：模拟 9 状态 NAT 网关。
+@README.md/en/j2JLdantkq1yf7r64RD3Dw
+dK7cck7eHf5lEM1xLUBLVQ # NAT Behavior Classification and STUN Codec
+2uHykirxy1m2J_QECo-rBQ `mpath-nat` is an I/O-free NAT classification library: it organizes mapped addresses discovered via STUN probes into 9 NAT behavior types and determines, based on port offset, whether a symmetric NAT is predictable and whether direct hole-punching is possible.
+0r0XFqH4Q6gjxKDE0k-4Lg The same crate also provides RFC 5389 STUN binding message codec, NAT-PMP and PCP port mapping message parsing, and EWMA and hedged latency calculations for reuse in concurrent probing.
+BXoO_HU2cZBOVow1rNM8zA # Usage and API
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+5zMS2iPWaz7b_uoMY6v1GA //! Demonstrates STUN binding message codec and NAT behavior classification.
+OFPokykxumAMJgPqeFvYLQ use std::{error::Error, net::SocketAddr};
+w1sV0KBjgJQzz1LW1-m3zQ use mpath_nat::{NatClassifier, NatProbeInput, NatType, StunReq, StunResp};
+lDo5Pxod6_q7Sp1uDCwoyw fn main() -> Result<(), Box<dyn Error>> {
+6KZdtxwygsYX_YOUBqLkGw let tx_id = [7u8; 12];
+Km1lz3O5fLX6DGvZok5xHg let req = StunReq {
+PyKaBm2akkuTSnyttvrffw tx_id,
+CHzK2jV-aXMJ3ApJ-zD2iw change_ip: true,
+T1dFUvUyaLytpjShthAhyg change_port: false,
+2UF9mg44uUSOIxNggipFsQ add_fingerprint: true,
+tiJHa3W4QpSRYP7U12F2BQ // Encode a request, read it back, and verify FINGERPRINT and field consistency
+SU1pvDiSqTzgY2MdcaNgYw let mut raw = [0u8; 128];
+J04Z-cIypKICaYsZjAJHvw let len = req.encode_to(&mut raw)?;
+CGXVb4my-89kjUiPzxvxSw let back = StunReq::decode_from(&raw[..len])?;
+gDHdvJj6bccuPLwS9ORuxQ assert_eq!(back, req);
+BR_0S9vepQ24dZ7Rv1NeVQ // Construct a response carrying mapped addresses and decode it
+3Jzy30tD44fkYYlCO0bKvw let mapped: SocketAddr = "203.0.113.10:41000".parse()?;
+CsFX2x3UanYX5TeiwACG-w let resp = StunResp {
+PyKaBm2akkuTSnyttvrffw tx_id,
+0Es07HUgt2Pi7CzkKLqvxA mapped: Some(mapped),
+CrxxBReV_pWUMqjMO6u8JA other: None,
+2UF9mg44uUSOIxNggipFsQ add_fingerprint: true,
+hGtHwvNF52tYqcdZHtspRA let rlen = resp.encode_to(&mut raw)?;
+d7Cugz4OcbIJgYNxJOL5oA let got = StunResp::decode_from(&raw[..rlen])?;
+rC2hbeXL3j0G2X3-R7Ms4w assert_eq!(got.mapped, Some(mapped));
+rbNhO3gHcmwontwic0I_0Q // Determine NAT behavior from observations: mapping unchanged and no change-IP/change-port responses received
+H_34bXgZ8-FQojn7TFM3Dw let report = NatClassifier::classify(&NatProbeInput {
+27RvFfqd9AsoaK7MsXfuUw local_addr: Some("192.168.1.2:5000".parse()?),
+iyEpk0HTBZboW9NcFvvqEQ mapped_primary: Some(mapped),
+yuLNDt6EpmhQs9BE9PbrUw mapped_other: Some(mapped),
+2c5X_515eguwEmwK6olUng ..Default::default()
+yWDKftX0S3M7FWEsFkLVRQ println!("{:?} stride={}", report.nat, report.stride);
+rXzqRnmt9Kl6G3BkW1504A assert_eq!(report.nat, NatType::PortRestricted);
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+jfMEaJVqDv94nLThdK0X3A Full code: [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-nat/examples/basic.rs).
+n9aVMBT_ci9vmGWqN-2IdA # `NatType`
+iRpITOx_VL0-j-a2gQ4ZpQ A 9-value enum aligned with RFC 5780 and symmetric NATs with predictable stride:
+A6yhVSkCMlhLCdVviEn7hQ `OpenInternet`: the local public address matches the mapped address.
+2ke7_k6XJicELpklUV26jQ `NoPat`: public IP, but the port is rewritten 1:1.
+juH0DGlqTvkUGoF_bphyJw `FullCone`, `Restricted`, `PortRestricted`: endpoint-independent mapped cone NATs, differing only in inbound filtering rules.
+EIAeBOkn79tk9cSOrQIdPw `Symmetric`: the mapped port changes with the destination address; the offset is unpredictable.
+bbvbhN2QZ9DLqu-443eDiw `SymUdpFirewall`: only allows destinations with existing outbound records; the mapping itself does not change with the destination.
+9sfhSBEHb2ZTdceM3S2jyw `SymmetricEasyInc`, `SymmetricEasyDec`: the port increments by a fixed positive/negative stride; predictable and usable for port spraying.
+VqozrCnkxcu8rmKRBy09jw Helper predicates: `is_open`, `is_cone`, `is_easy_sym`, `is_symmetric`. Serialization via `as_u8` / `from_u8`; implements `Encode` / `Decode`.
+tQlzm3Ewku9UO7ykR6u_0Q # `NatClassifier`
+P5jTwGCym7qSt3FFrr-l4A `NatProbeInput` accepts all raw observations from a single probe:
+peYGn0lIi8KrAWkMXIWBhw `local_addr`: the local binding address.
+EKR8sU-fHjfViZuOu0Allw `mapped_primary`: the external address reported by the primary STUN endpoint.
+uypYQBouOZtCXDh4cWqkKA `mapped_other`: the mapping obtained from a second STUN endpoint using the same local socket.
+DOlWIdvTcC85mW6baFeN2A `mapped_stun_li`: multiple independent STUN mappings recorded in query order.
+kDcaEc_TW-cLpUyIdkqpWQ `recv_change_ip_port`, `recv_change_port`: whether RFC 5780 change-IP / change-port replies arrived.
+ip4hlpr_XVfi1GvU7aif6w `port_sample_li`: mapped ports from multiple sequential bindings, used to infer the stride.
+LGjd_Gz0zM70HOlRjRdhIg `NatClassifier::classify(&input)` returns `NatReport { nat, mapped, stride }`. `stride` is the inferred port stride; 0 when it cannot be inferred.
+NzOpHPicShsmMWAQuITFrQ # STUN Messages
+zWDmTjMaTb5OjH_S7Dt5hA `StunReq` represents a Binding Request with fields: a 12-byte `tx_id`, `change_ip`, `change_port`, and `add_fingerprint`. `encode_to(&mut buf)` writes the message and returns its length; `decode_from(pkt)` validates the magic cookie and FINGERPRINT. `StunResp` carries two optional endpoints, `mapped` and `other`, with the same codec interface.
+rm8rmad03_5uErAd3vy9fQ # Port Mapping
+yqzcesAt56hcfhRS0nmAHw `MapRequest` + `MapProtocol`: `encode_natpmp` produces a NAT-PMP request; `encode_pcp` produces a PCP request.
+qkPB8mN-Wnzd6QjTfbJn1g `decode_natpmp_map` / `decode_pcp_map`: parse responses into `MapLease` or `PcpMapResponse`.
+UNl2JX_39-arY7pjir4DLw `renew_after_sec`: computes the renewal time based on the lease period.
+aUWuGQ7AHtzDg5KaC-KrNQ # Latency Estimation
+yPK-9VMuNDh1Shabx22LfA `EwmaRtt` folds successful samples via `record_ok(rtt_us)` (alpha = 1/4), enters an exponential-backoff cooldown on `record_fail(now_ns)`, and `in_cooldown` checks whether the cooldown is still active.
+0DcQXkSeR59LsG-M68x5sA `adaptive_hedge_delay(rtt_li, fallback, min_ms, max_ms)` takes the p75 of the RTTs multiplied by 1.5, clamped to the given range, as the hedged delay for concurrent requests; returns `fallback` when no samples are available.
+VvpSA-gn-G8diuglKGlTqg # Related Crates
+IyHSYSp3zjlcDzl9kFPeVA [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec): binary I/O and `Encode` / `Decode`.
+w2QbDdlc5lpmED98cxMBEA [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch): selects hole-punching strategies based on classification results.
+n8DeluWoJ9m_QE8euNY64w [mpath-sim](https://atomgit.com/net3/mpath/tree/main/mpath-sim): simulates a 9-state NAT gateway.

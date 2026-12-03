@@ -1,0 +1,34 @@
+[package]
+name = "mpath-cc"
+homepage.workspace = true
+readme = "README.md"
+description = "Lock-free path-local congestion control algorithms (BBRv3/Vivace, LEDBAT++, CUBIC, Fixed) and shared core state."
+keywords = ["congestion", "pacing", "multipath", "networking", "transport"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
+
+[dev-dependencies]
+aok = "0.1"
+criterion = "0.8.2"
+ctor = "1"
+log_init = "0.1"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "cc_hotpath"
+harness = false

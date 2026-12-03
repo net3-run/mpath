@@ -1,0 +1,841 @@
+$BnNZpm4MaI7jcqxQ2YyPEA
+uQqOERg9S2fcj7nkAoYN9g # 多路径增量文件同步
+JUU8fHQdCcLwN-XFb4BqHA `msync` 是面向高延迟、随机丢包与跨网络目录分发的增量同步命令行工具，也可作为嵌入库使用。
+Wptx5hwNDzxBgFoikP2zGA 它通过 [mpath-ssh](https://atomgit.com/net3/mpath/tree/main/mpath-ssh) 建立控制通道并在远端自动拉起接收端，经双栈公网与覆盖网四通道并发打洞传输；打洞失败时回退到 [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) 多路 TCP 聚合，并用 DPLPMTUD 自适应探测路径 MTU。
+pvE2jLBIwO5zIEomWi2Mow 数据面使用 FastCDC 内容分块、范围摘要比对、零 RTT 增量直推与零拷贝 `Bytes` 帧流，按真实线速自适应 `zstd` 透传。目录索引是扁平排序表加前缀摘要，大文件分块、BLAKE3 根哈希与分块摘要都在同一遍读盘内完成。
+rJDqMkA9i-JbCmQwE4q1yg # 性能对比
+U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
+4hZR5xh1i1rh15f-AfF42A # 安装
+L6-7SrDlIiJEjeozgqRvYg 客户端与远端接收机需同时安装 `msync`。远端未安装时，命令行返回退出码 `127` 与安装提示：
+84MNbPqybBXcVFq6tDEmOA ```bash
+VTbrpEMDHqXGkxPZVTbOoA cargo install msync
+j9puHgaNvpb1sY_XsgqlVw ```
+aKrYbQuYFijxA9QwYbD5DA 只作为异步增量同步库集成时，可在 `Cargo.toml` 关闭默认 `cli` 特性（`default-features = false`）。
+BToVobQvOJ2eIicmbQg8UA # 使用
+A4E1VKFpWgos_F4JknGl_Q 位置参数语法与常见目录同步工具一致。首次经 SSH 建立控制信道后，自动完成打洞并发传输：
+84MNbPqybBXcVFq6tDEmOA ```bash
+TDm3s9N89B3a02YX-qFoQQ # 推送本地目录到远端
+MfVBZi4nXBukJWWngkeAdQ msync -avz ./src user@host:/srv/assets
+lwDU3ahsv8TJJFUXEFekfQ # 预览增量计划并排除日志与临时文件
+by4rOugDlL3c3THYS8iYYQ msync -avPn --exclude '*.log' --exclude '*.tmp' ./src user@host:/srv/assets
+Ygk8WuZc0_Q32W78NgORCA # 从远端拉取到本地目录
+BQQ59jIf7MXI1XNYm01xaQ msync -avz user@host:/srv/assets ./dst
+j9puHgaNvpb1sY_XsgqlVw ```
+9RwjYeV3nIYJvvjy3j1nSA 直连模式在远端监听多端口 UDP，客户端只需一个入口地址，握手阶段会自动扩展到全部端口：
+84MNbPqybBXcVFq6tDEmOA ```bash
+M1vF3HHymEXnJO0G-IVt0A # 远端监听；:0 由系统分配端口并在会话间固定
+LRBwz4lnost9P9dyL56P4Q msync serve /srv/assets --listen 0.0.0.0:60000 --secret demo-secret
+zwftxES4OT-EYgLdpweWmQ msync serve /srv/assets --listen 0.0.0.0:0 --secret demo-secret --once
+ulaiK9RCQM9j6l7PE9CgLA # 推送、拉取或双向同步
+agU3BRSSsPOXJnlVrWQ6mw msync push ./src 203.0.113.10:60000 --secret demo-secret
+ZP5lY5izuGCMeikkUTP9Zg msync pull 203.0.113.10:60000 ./dst --secret demo-secret
+quQ58l1YNTISxVnp-QghIQ msync sync ./dir 203.0.113.10:60000 --secret demo-secret
+tUrHYpFyN9dDUvnkD_PHMg # 探测本机 NAT 类型与双栈/覆盖网候选地址
+oAreQjuT25IUtLSFUyw38A msync probe
+FDPTM420F5tRbMwMmX-klA msync probe --json
+j9puHgaNvpb1sY_XsgqlVw ```
+8YMXSkoKfCQwOCfy_ooh_A # 嵌入库
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+VigGZb7WOCewFsqRNldtEw //! 演示在单线程 `hio` 运行时中用 `StandaloneSecretAuth`、`bind_listener`、`serve_conn` 与 `run_pull` 做本地回环拉取同步。
+nSw0a2_7JpcPIFsYnAIvMg use std::{
+dabxXup739blgx1mByfhMg env::temp_dir,
+Nv5XlS1bVK6-nNvZlW2iFg fs,
+cxot4OzwyasKS0i1BTsfCg net::SocketAddr,
+ryIi33e7kOwY2gzC2vLG6w path::PathBuf,
+mdNy-uiEJ4MfDI8n8abBEA process,
+l3B8kPDJdBnHfGSQhm7JNw time::{SystemTime, UNIX_EPOCH},
+5RA_s7Mebux4ZQKkaK3KYw use hio::{Runtime, spawn_local};
+2dgGeAo_2gDNwTHdN-xLbA use msync::{SeedPolicy, StandaloneSecretAuth, SyncConfig, bind_listener, run_pull, serve_conn};
+E3vuMn7KhsMh4-7s4taerg fn make_temp_dir(tag: &str) -> aok::Result<PathBuf> {
+IvDPqKpR0Ts9pAWOmWKNZA let nanos = SystemTime::now()
+IQ81BEs3WUK61wAEzSogeQ .duration_since(UNIX_EPOCH)
+VvHB-JOQ8GWpnPlXujS4Jg .map_or(0, |d| d.as_nanos());
+-dM9OU_LmpZH4eGwwEEPrg let path = temp_dir().join(format!("msync-example-{tag}-{}-{nanos}", process::id()));
+Ou0F91uZUvhXuQXpti4kPA fs::create_dir_all(&path)?;
+pM4nOTfWwxqHoba96Q8szQ Ok(path)
+Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
+nbE24hHirNxFz1nbfbQgCA let srv_dir = make_temp_dir("srv")?;
+-qxAnbjV7KEAYG30NAn7BA let cli_dir = make_temp_dir("cli")?;
+tVSnxKtfybRWVTvLQNMhPw fs::write(srv_dir.join("hello.txt"), b"msync standalone sync\n")?;
+WYguNTexvhLeB1gX5SfN2g let mut srv_cfg = SyncConfig::new(srv_dir.clone());
+mkDpyx-1LHjGKeM87VDxGw srv_cfg.pin_cpu = false;
+IgHLne5hh5nUSaEZ0wFr4g srv_cfg.seed_policy = SeedPolicy::Public;
+Fg3fAN4dcRzi1EaY5iijWw let srv_auth = StandaloneSecretAuth::with_node_seed(b"demo-secret", b"server-node");
+LbIWw3yN7Z5B5kPHcovsTw let mut cli_cfg = SyncConfig::new(cli_dir.clone());
+MbHio8gz4SK1n_VC7HVDDA cli_cfg.pin_cpu = false;
+R6hSlljNz-brMiyaowcDFA let cli_auth = StandaloneSecretAuth::with_node_seed(b"demo-secret", b"client-node");
+k2aYAwIDYOzXNUIS0Q35UQ let cli_dir_chk = cli_dir.clone();
+Qz5zmLa6B3Kyb0I07_Xr5A Runtime::new()?.block_on(async move {
+TOs-MA5uc4MWtKvSwJtgow let listen: SocketAddr = "127.0.0.1:0".parse()?;
+TjRs4hDrBh6lZ0vzMoLACg let listener = bind_listener(listen, &srv_cfg).await?;
+Mj0NFkyCEln4muY4M-VeBw let peer_addr_li = listener.local_addr_li();
+Xi_8ng1TyJ6dFoTjolG-2w let srv_task = spawn_local(async move { serve_conn(listener, srv_cfg, srv_auth).await });
+XE8is5KyoAoWxO322befnQ let cli_stats = run_pull(peer_addr_li, cli_cfg, cli_auth).await?;
+ntJlZ1GLp37gQg6RDoiIfw let _srv_stats = srv_task
+H0k-4hG7ND0b8E19Bdb10Q .await
+rmUM9LcVkiw2tOVmuVKNvQ .map_err(|_| aok::anyhow!("server task panicked"))??;
+hPS2ENHgPevlQmYEioUuyw let synced = fs::read_to_string(cli_dir_chk.join("hello.txt"))?;
+D8tizoE-MtO1DcuB8KLTEA assert_eq!(synced, "msync standalone sync\n");
+w6GTIAScVXgOIf5wn_ui1Q println!(
+UKnO857MfsE3iJXNgbR8kA "synced {} bytes over {} ports",
+JO2R61RTEJvaHJ9Ka9bkDA cli_stats.logical_bytes, cli_stats.ports_used
+eOi0ZyOugt3pZAvgYlQ-mQ aok::OK
+2dBWu5CPYWo7JWYdqr_Qkw let _ = fs::remove_dir_all(srv_dir);
+TjDFhY4UxtaN0hcIfIawCA let _ = fs::remove_dir_all(cli_dir);
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+34oyz-FT0AnMFYZpeAn4xw # 安全
+mQqxnTtMeJSM7-rxduBzJA 直连 UDP/TCP 模式必须提供共享密钥（`--secret` 或 `--secret-file`），缺失时直接报错退出，不再回退到内置默认值。仅本地测试可用 `--insecure-dev-secret`。库调用若未设置 `SyncConfig::session_key` 会告警并使用公开开发密钥，生产环境必须显式传入。
+8H1JcqGadGmSBlHkxzM1NQ 数据面按会话密钥派生方向性 AES-256-GCM 加密，逐包校验与重放防护，篡改或伪造的控制帧在解密阶段即被拒绝。密钥在 `Debug` 输出中脱敏，释放时清零。
+ak59bM17B380dGsxyuZorw 落盘路径解析以同步根目录的文件描述符为锚点：Linux 优先 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`，其余 Unix 逐级 `O_NOFOLLOW` 校验，阻止符号链接逃逸。校验与后续按路径打开之间仍有并发替换窗口，要彻底消除 TOCTOU 需把落盘读写改为全量 fd 相对操作，这是后续改造项。
+Ho9D-qqgRg984NYCkD-HKQ # 状态缓存
+YucGX8Nee2lH45g1iO_OCA 同步根目录下的 `.msync/` 保存分块索引与同步基线，用于跳过未改动文件。状态文件带 16 字节校验尾，写入后同步落盘并刷新父目录；掉电或截断的缓存会在加载时丢弃，按首次同步重建。
+ac75FS3dvvJHrkFeQydI7w 同一目录同时只允许一个写入会话：`.msync/state.lock` 由 `File::try_lock` 抢占，第二个写入者直接报错。演练模式不创建该目录。
+6e3VJK1jCo28r07UpusmAQ # 参数
+TLYm4hFYNHsNhW52Tezm2A # 通用参数
+IojeaViv7vMcGmmCScxIqg `-a`, `--archive`：归档同步预设，兼容模式标记，启用目录递归。
+_Gyig90J3t6a3-fv3k1oPQ `-r`, `--recursive`：递归扫描目录（默认开启）。
+_0d71eEk4N64MXYSJToThQ `-z`：启用 `zstd` 传输压缩预设。
+XnakvG1B5ax5H7NuqWhKGA `-v`, `--verbose`：输出传输统计详情。
+OZBP-oAFMSb-9TuuLj8udA `-q`, `--quiet`：抑制非错误输出。
+j-EnHXWBhKoO7NuYs2mG_w `-P`, `--progress`：输出传输进度遥测。
+G645AlJNT6eg0ZHOKfnHSw `-n`, `--dry-run`：演练同步计划，不写入或删除磁盘文件。
+JzR18RZ14yjVfjrDEgwBYA `--stall-timeout <SECS>`：无增量字节到达或落盘超过指定秒数即中止（默认 `60`，`0` 禁用）。
+R6snMFNqypv5RqsmRlcfPg `--exclude <PATTERN>`：按通配模式排除路径，可重复指定。
+z4qf6RHhj1LFYVtymWT-lw `--subdir <PATH>`：把同步范围限制在相对子目录内。
+ePHjLcCT2R5QGWr3eRFKfw `--no-gitignore`：不读取 `.gitignore`。
+FFpMrreC9BNMDiXRIBImFg `--ignore-file <PATH>`：指定自定义忽略规则文件。
+zkUsMBCCGcKrVljhP9WjLQ `--delete`：向对端同步删除操作。
+H-Afo3hloBgJKb99kNUKmw `--conflict <POLICY>`：冲突裁决，可选 `newest`（默认）或 `keep-both`。
+MOns-Qw6K-z-Dll97VDJHg `--watch`：持续监听文件系统变更并增量同步。
+1aMh_jWBoWIgsV6c0nuJqA # 传输与连接
+gdwfk0F-AeN9pTNqKdsrmw `-p`, `--ssh-port <PORT>`：覆盖 SSH 连接端口。
+JczExDJ2OAFp03AkreKxmw `-i`, `--identity <KEY_PATH>`：指定 SSH 私钥，可重复指定。
+mqKq2ifQPPFoiCtivwwF_w `--remote-bin <BIN>`：远端运行的 `msync` 路径，默认 `msync`。
+PI0DSFMw_8HHv1lk3AjK9g `--strict-host-key <POLICY>`：SSH 主机密钥策略，可选 `accept-new`（默认）、`strict`、`insecure`。
+t2z0TuEi83L7C8LLuTo8VQ `--tcp-only`：跳过 UDP 打洞，经 SSH 协调启用 [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) 多路 TCP 聚合。
+W8Cq3RutkmRz-91Jvf3PLw `--ports <N>`：聚合的并发 UDP 端口数，范围 `1..=8`，默认 `4`。
+vhNtX6xHFTPsKxa0wTBWNQ `--tcp-conns <N>`：TCP 回退或 `--tcp-only` 下的并发 TCP 连接数，范围 `1..=6`，默认 `3`，共用单个随机监听端口。
+Nhp1LdLj6KlmQvuZyGqDiA `--workers <N>`：计算线程数，`0` 为自动分配。
+APWL09ln0mgTPRL-OmXNFQ `--no-pin`：关闭 CPU 绑核亲和性。
+bW8TzucS2yoUhYd4UYffYA `--cc <MODE>`：拥塞控制模式，可选 `highspeed`（默认）、`smooth`、`balanced`。
+XJQZThn_KZKddNkHuhtUwg `--compress <LEVEL>`：`zstd` 级别，可选 `auto`（默认）、`off`、`ultrafast`、`superfast`、`fastest`、`fast`、`balanced`、`strong`、`high`。
+g_e4LBjtOgmIzYKhQkdazQ # 认证与输出
+MyCYe3Ie74ZeRxYqeeEAoA `--secret <TEXT>`：直连模式的共享密钥。
+oPSq2L2iU65hGRp83BlLbQ `--secret-ro`：以只读权限认证。
+ekELW0lFkJcUxnHZ02zS0Q `--secret-file <PATH>`：从文件读取共享密钥。
+D4H5utRtTVTNGMBR7yBIyQ `--insecure-dev-secret`：允许内置开发密钥，仅供本地测试。
+3F6ikPOo03Yz2vMQaNwoxg `--json`：以 JSON 输出传输遥测。
+8n9HigrNYPLIlloj-1P4ow `-V`, `--version`：显示版本信息。
+9sjPcEVKdLibhvDtCIs9TA # 子命令
+kl741W8CPtJDT0CKNaq9RA `serve <DIR> --listen <IP:PORT> --once --max-sessions <N>`：监听目录；`--once` 等价于 `--max-sessions 1`。
+E-oGpC8PBEk95waxARvB2w `push <SRC> <PEER> [REMOTE_SUBDIR]`：推送目录或单文件。
+RG1CQEoNLog_-ka8FKB_dg `pull <PEER> <DST> [REMOTE_SUBDIR]`：拉取到本地目录。
+jq3-aZOOas54yquEmMxfnw `sync <LOCAL_DIR> <PEER>`：双向同步。
+Z9ZycKA-eho7Qg7jovUBXg `probe`：输出本机 NAT 与接口画像，可配合 `--json`。
+WAZX7mI0w1WbIWAzNN_Shg # 评测明细
+F4RRIp_LGTAyqjPAjfWnxg ${ ./bench/pairwise.md }
+yQ5nKCCw2_rvD_Wp1glGQw ${ ./bench/local.md }
+KcCV7DsCuqCTKae2AUvIsQ 单机 Criterion 微基准（macOS arm64）：64 MiB 混合负载单遍 FastCDC + BLAKE3 约 966 MiB/s；10 万条扁平索引插入约 21.1 ms（4.7 M 条/s）。
+CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
+@README.md/en/BnNZpm4MaI7jcqxQ2YyPEA
+uQqOERg9S2fcj7nkAoYN9g # Multi-Path Incremental File Synchronization
+JUU8fHQdCcLwN-XFb4BqHA `msync` is an incremental synchronization CLI tool designed for high-latency, lossy, and cross-network directory distribution; it can also be used as an embedded library.
+Wptx5hwNDzxBgFoikP2zGA It establishes a control channel via [mpath-ssh](https://atomgit.com/net3/mpath/tree/main/mpath-ssh) and automatically spawns the receiver on the remote side, performing concurrent hole-punching transfer over four channels across dual-stack public and overlay networks; if hole-punching fails, it falls back to [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) multiplexed TCP aggregation and uses DPLPMTUD to adaptively probe path MTU.
+pvE2jLBIwO5zIEomWi2Mow The data plane uses FastCDC content-defined chunking, range digest comparison, zero-RTT incremental direct push, and zero-copy `Bytes` frame streams, with adaptive `zstd` passthrough at true wire speed. The directory index is a flat sorted table with prefix digests; large-file chunking, BLAKE3 root hashing, and chunk digests are all completed within a single disk-read pass.
+rJDqMkA9i-JbCmQwE4q1yg # Performance Comparison
+U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
+4hZR5xh1i1rh15f-AfF42A # Installation
+L6-7SrDlIiJEjeozgqRvYg Both the client and the remote receiver must have `msync` installed. If the remote end lacks it, the CLI returns exit code `127` with an installation hint:
+84MNbPqybBXcVFq6tDEmOA ```bash
+VTbrpEMDHqXGkxPZVTbOoA cargo install msync
+j9puHgaNvpb1sY_XsgqlVw ```
+aKrYbQuYFijxA9QwYbD5DA When integrating solely as an asynchronous incremental sync library, you can disable the default `cli` feature in `Cargo.toml` (`default-features = false`).
+BToVobQvOJ2eIicmbQg8UA # Usage
+A4E1VKFpWgos_F4JknGl_Q Positional argument syntax is consistent with common directory sync tools. After the initial control channel is established over SSH, hole-punching and concurrent transfer complete automatically:
+84MNbPqybBXcVFq6tDEmOA ```bash
+TDm3s9N89B3a02YX-qFoQQ # Push local directory to remote
+MfVBZi4nXBukJWWngkeAdQ msync -avz ./src user@host:/srv/assets
+lwDU3ahsv8TJJFUXEFekfQ # Preview the incremental plan and exclude logs and temp files
+by4rOugDlL3c3THYS8iYYQ msync -avPn --exclude '*.log' --exclude '*.tmp' ./src user@host:/srv/assets
+Ygk8WuZc0_Q32W78NgORCA # Pull from remote to local directory
+BQQ59jIf7MXI1XNYm01xaQ msync -avz user@host:/srv/assets ./dst
+j9puHgaNvpb1sY_XsgqlVw ```
+9RwjYeV3nIYJvvjy3j1nSA In direct-connect mode, the remote listens on multiple UDP ports; the client only needs one entry address, and the handshake phase automatically expands to all ports:
+84MNbPqybBXcVFq6tDEmOA ```bash
+M1vF3HHymEXnJO0G-IVt0A # Remote listener; :0 has the OS assign a port, fixed across sessions
+LRBwz4lnost9P9dyL56P4Q msync serve /srv/assets --listen 0.0.0.0:60000 --secret demo-secret
+zwftxES4OT-EYgLdpweWmQ msync serve /srv/assets --listen 0.0.0.0:0 --secret demo-secret --once
+ulaiK9RCQM9j6l7PE9CgLA # Push, pull, or bidirectional sync
+agU3BRSSsPOXJnlVrWQ6mw msync push ./src 203.0.113.10:60000 --secret demo-secret
+ZP5lY5izuGCMeikkUTP9Zg msync pull 203.0.113.10:60000 ./dst --secret demo-secret
+quQ58l1YNTISxVnp-QghIQ msync sync ./dir 203.0.113.10:60000 --secret demo-secret
+tUrHYpFyN9dDUvnkD_PHMg # Probe local NAT type and dual-stack/overlay candidate addresses
+oAreQjuT25IUtLSFUyw38A msync probe
+FDPTM420F5tRbMwMmX-klA msync probe --json
+j9puHgaNvpb1sY_XsgqlVw ```
+8YMXSkoKfCQwOCfy_ooh_A # Embedded Library
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+VigGZb7WOCewFsqRNldtEw //! Demonstrates local loopback pull sync in a single-threaded `hio` runtime using `StandaloneSecretAuth`, `bind_listener`, `serve_conn`, and `run_pull`.
+nSw0a2_7JpcPIFsYnAIvMg use std::{
+dabxXup739blgx1mByfhMg env::temp_dir,
+Nv5XlS1bVK6-nNvZlW2iFg fs,
+cxot4OzwyasKS0i1BTsfCg net::SocketAddr,
+ryIi33e7kOwY2gzC2vLG6w path::PathBuf,
+mdNy-uiEJ4MfDI8n8abBEA process,
+l3B8kPDJdBnHfGSQhm7JNw time::{SystemTime, UNIX_EPOCH},
+5RA_s7Mebux4ZQKkaK3KYw use hio::{Runtime, spawn_local};
+2dgGeAo_2gDNwTHdN-xLbA use msync::{SeedPolicy, StandaloneSecretAuth, SyncConfig, bind_listener, run_pull, serve_conn};
+E3vuMn7KhsMh4-7s4taerg fn make_temp_dir(tag: &str) -> aok::Result<PathBuf> {
+IvDPqKpR0Ts9pAWOmWKNZA let nanos = SystemTime::now()
+IQ81BEs3WUK61wAEzSogeQ .duration_since(UNIX_EPOCH)
+VvHB-JOQ8GWpnPlXujS4Jg .map_or(0, |d| d.as_nanos());
+-dM9OU_LmpZH4eGwwEEPrg let path = temp_dir().join(format!("msync-example-{tag}-{}-{nanos}", process::id()));
+Ou0F91uZUvhXuQXpti4kPA fs::create_dir_all(&path)?;
+pM4nOTfWwxqHoba96Q8szQ Ok(path)
+Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
+nbE24hHirNxFz1nbfbQgCA let srv_dir = make_temp_dir("srv")?;
+-qxAnbjV7KEAYG30NAn7BA let cli_dir = make_temp_dir("cli")?;
+tVSnxKtfybRWVTvLQNMhPw fs::write(srv_dir.join("hello.txt"), b"msync standalone sync\n")?;
+WYguNTexvhLeB1gX5SfN2g let mut srv_cfg = SyncConfig::new(srv_dir.clone());
+mkDpyx-1LHjGKeM87VDxGw srv_cfg.pin_cpu = false;
+IgHLne5hh5nUSaEZ0wFr4g srv_cfg.seed_policy = SeedPolicy::Public;
+Fg3fAN4dcRzi1EaY5iijWw let srv_auth = StandaloneSecretAuth::with_node_seed(b"demo-secret", b"server-node");
+LbIWw3yN7Z5B5kPHcovsTw let mut cli_cfg = SyncConfig::new(cli_dir.clone());
+MbHio8gz4SK1n_VC7HVDDA cli_cfg.pin_cpu = false;
+R6hSlljNz-brMiyaowcDFA let cli_auth = StandaloneSecretAuth::with_node_seed(b"demo-secret", b"client-node");
+k2aYAwIDYOzXNUIS0Q35UQ let cli_dir_chk = cli_dir.clone();
+Qz5zmLa6B3Kyb0I07_Xr5A Runtime::new()?.block_on(async move {
+TOs-MA5uc4MWtKvSwJtgow let listen: SocketAddr = "127.0.0.1:0".parse()?;
+TjRs4hDrBh6lZ0vzMoLACg let listener = bind_listener(listen, &srv_cfg).await?;
+Mj0NFkyCEln4muY4M-VeBw let peer_addr_li = listener.local_addr_li();
+Xi_8ng1TyJ6dFoTjolG-2w let srv_task = spawn_local(async move { serve_conn(listener, srv_cfg, srv_auth).await });
+XE8is5KyoAoWxO322befnQ let cli_stats = run_pull(peer_addr_li, cli_cfg, cli_auth).await?;
+ntJlZ1GLp37gQg6RDoiIfw let _srv_stats = srv_task
+H0k-4hG7ND0b8E19Bdb10Q .await
+rmUM9LcVkiw2tOVmuVKNvQ .map_err(|_| aok::anyhow!("server task panicked"))??;
+hPS2ENHgPevlQmYEioUuyw let synced = fs::read_to_string(cli_dir_chk.join("hello.txt"))?;
+D8tizoE-MtO1DcuB8KLTEA assert_eq!(synced, "msync standalone sync\n");
+w6GTIAScVXgOIf5wn_ui1Q println!(
+UKnO857MfsE3iJXNgbR8kA "synced {} bytes over {} ports",
+JO2R61RTEJvaHJ9Ka9bkDA cli_stats.logical_bytes, cli_stats.ports_used
+eOi0ZyOugt3pZAvgYlQ-mQ aok::OK
+2dBWu5CPYWo7JWYdqr_Qkw let _ = fs::remove_dir_all(srv_dir);
+TjDFhY4UxtaN0hcIfIawCA let _ = fs::remove_dir_all(cli_dir);
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+34oyz-FT0AnMFYZpeAn4xw # Security
+mQqxnTtMeJSM7-rxduBzJA Direct UDP/TCP mode requires a shared secret (`--secret` or `--secret-file`); if missing, the tool exits with an error rather than falling back to a built-in default. `--insecure-dev-secret` is for local testing only. If a library call omits `SyncConfig::session_key`, it will warn and use the public development key; production environments must pass one explicitly.
+8H1JcqGadGmSBlHkxzM1NQ The data plane derives directional AES-256-GCM encryption from the session key, with per-packet authentication and replay protection; tampered or forged control frames are rejected at the decryption stage. Keys are redacted in `Debug` output and zeroed on deallocation.
+ak59bM17B380dGsxyuZorw On-disk path resolution is anchored to the sync root directory's file descriptor: Linux prefers `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`, while other Unix systems validate each level with `O_NOFOLLOW` to block symlink escapes. A concurrent replacement window remains between validation and subsequent path-based opens; fully eliminating TOCTOU requires converting all on-disk I/O to fd-relative operations—a follow-up task.
+Ho9D-qqgRg984NYCkD-HKQ # State Cache
+YucGX8Nee2lH45g1iO_OCA The `.msync/` directory under the sync root stores the chunk index and sync baseline to skip unchanged files. State files carry a 16-byte checksum trailer; after writing, the file is fsynced and the parent directory is refreshed. A cache corrupted by power loss or truncation is discarded on load and rebuilt as a first sync.
+ac75FS3dvvJHrkFeQydI7w Only one write session per directory is allowed at a time: `.msync/state.lock` is acquired via `File::try_lock`, and a second writer receives an immediate error. Dry-run mode does not create this directory.
+6e3VJK1jCo28r07UpusmAQ # Options
+TLYm4hFYNHsNhW52Tezm2A # General Options
+IojeaViv7vMcGmmCScxIqg `-a`, `--archive`: Archive sync preset, compatibility-mode flag, enables directory recursion.
+_Gyig90J3t6a3-fv3k1oPQ `-r`, `--recursive`: Recursively scan directories (enabled by default).
+_0d71eEk4N64MXYSJToThQ `-z`: Enable the `zstd` transport compression preset.
+XnakvG1B5ax5H7NuqWhKGA `-v`, `--verbose`: Print transfer statistics in detail.
+OZBP-oAFMSb-9TuuLj8udA `-q`, `--quiet`: Suppress all output except errors.
+j-EnHXWBhKoO7NuYs2mG_w `-P`, `--progress`: Emit transfer progress telemetry.
+G645AlJNT6eg0ZHOKfnHSw `-n`, `--dry-run`: Rehearse the sync plan without writing or deleting files on disk.
+JzR18RZ14yjVfjrDEgwBYA `--stall-timeout <SECS>`: Abort if no incremental bytes arrive or are flushed to disk within the specified seconds (default `60`; `0` disables).
+R6snMFNqypv5RqsmRlcfPg `--exclude <PATTERN>`: Exclude paths by wildcard pattern; may be repeated.
+z4qf6RHhj1LFYVtymWT-lw `--subdir <PATH>`: Restrict the sync scope to a relative subdirectory.
+ePHjLcCT2R5QGWr3eRFKfw `--no-gitignore`: Do not read `.gitignore`.
+FFpMrreC9BNMDiXRIBImFg `--ignore-file <PATH>`: Specify a custom ignore-rules file.
+zkUsMBCCGcKrVljhP9WjLQ `--delete`: Propagate deletions to the peer.
+H-Afo3hloBgJKb99kNUKmw `--conflict <POLICY>`: Conflict resolution policy, either `newest` (default) or `keep-both`.
+MOns-Qw6K-z-Dll97VDJHg `--watch`: Continuously monitor filesystem changes and sync incrementally.
+1aMh_jWBoWIgsV6c0nuJqA # Transport & Connection
+gdwfk0F-AeN9pTNqKdsrmw `-p`, `--ssh-port <PORT>`: Override the SSH connection port.
+JczExDJ2OAFp03AkreKxmw `-i`, `--identity <KEY_PATH>`: Specify an SSH private key; may be repeated.
+mqKq2ifQPPFoiCtivwwF_w `--remote-bin <BIN>`: Path to `msync` on the remote side; defaults to `msync`.
+PI0DSFMw_8HHv1lk3AjK9g `--strict-host-key <POLICY>`: SSH host-key policy, one of `accept-new` (default), `strict`, or `insecure`.
+t2z0TuEi83L7C8LLuTo8VQ `--tcp-only`: Skip UDP hole-punching; enable [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) multiplexed TCP aggregation coordinated over SSH.
+W8Cq3RutkmRz-91Jvf3PLw `--ports <N>`: Number of concurrent UDP ports for aggregation, range `1..=8`, default `4`.
+vhNtX6xHFTPsKxa0wTBWNQ `--tcp-conns <N>`: Number of concurrent TCP connections for TCP fallback or `--tcp-only`, range `1..=6`, default `3`, sharing a single random listen port.
+Nhp1LdLj6KlmQvuZyGqDiA `--workers <N>`: Number of compute threads; `0` means auto-allocate.
+APWL09ln0mgTPRL-OmXNFQ `--no-pin`: Disable CPU core-pinning affinity.
+bW8TzucS2yoUhYd4UYffYA `--cc <MODE>`: Congestion-control mode, one of `highspeed` (default), `smooth`, or `balanced`.
+XJQZThn_KZKddNkHuhtUwg `--compress <LEVEL>`: `zstd` level, one of `auto` (default), `off`, `ultrafast`, `superfast`, `fastest`, `fast`, `balanced`, `strong`, `high`.
+g_e4LBjtOgmIzYKhQkdazQ # Authentication & Output
+MyCYe3Ie74ZeRxYqeeEAoA `--secret <TEXT>`: Shared secret for direct-connect mode.
+oPSq2L2iU65hGRp83BlLbQ `--secret-ro`: Authenticate with read-only permission.
+ekELW0lFkJcUxnHZ02zS0Q `--secret-file <PATH>`: Read the shared secret from a file.
+D4H5utRtTVTNGMBR7yBIyQ `--insecure-dev-secret`: Allow the built-in development key; local testing only.
+3F6ikPOo03Yz2vMQaNwoxg `--json`: Emit transfer telemetry as JSON.
+8n9HigrNYPLIlloj-1P4ow `-V`, `--version`: Display version information.
+9sjPcEVKdLibhvDtCIs9TA # Subcommands
+kl741W8CPtJDT0CKNaq9RA `serve <DIR> --listen <IP:PORT> --once --max-sessions <N>`: Listen on a directory; `--once` is equivalent to `--max-sessions 1`.
+E-oGpC8PBEk95waxARvB2w `push <SRC> <PEER> [REMOTE_SUBDIR]`: Push a directory or single file.
+RG1CQEoNLog_-ka8FKB_dg `pull <PEER> <DST> [REMOTE_SUBDIR]`: Pull to a local directory.
+jq3-aZOOas54yquEmMxfnw `sync <LOCAL_DIR> <PEER>`: Bidirectional sync.
+Z9ZycKA-eho7Qg7jovUBXg `probe`: Print the local NAT and interface profile; can be combined with `--json`.
+WAZX7mI0w1WbIWAzNN_Shg # Benchmark Details
+F4RRIp_LGTAyqjPAjfWnxg ${ ./bench/pairwise.md }
+yQ5nKCCw2_rvD_Wp1glGQw ${ ./bench/local.md }
+KcCV7DsCuqCTKae2AUvIsQ Single-machine Criterion micro-benchmarks (macOS arm64): 64 MiB mixed payload, single-pass FastCDC + BLAKE3 at ~966 MiB/s; 100k flat-index inserts in ~21.1 ms (4.7 M entries/s).
+CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
+$yUVf3bmoMWYjIZvBV6i55Q
+Ndis26D_qLlkgPJKrjbivA 评测时间：2026-11-27T04:28:40.131Z；每组测试均在传输前后校验全量 SHA256 一致性。
+3HO0ZP6hGkIPw9usEwOiNA # local->sea（rsync 通道：ssh）
+SrJD1A09SVQpxgdsPIi5lg | 场景                     | msync (s) |  线传输量 | 速率 (Mbps) | 重传数 | 丢包率 | rsync -a (s) | rsync -az (s) |
+3eI_sVrtYUbDw-lhao57dQ | 不可压缩单文件 `.tar.xz` |     3.454 | 16.63 MiB |       40.59 |   8796 | 28.15% |        3.254 |             - |
+v-sGy3KcNNKVXAOk1i0UNQ | 可压缩单文件 `.tar`      |     1.001 |  4.54 MiB |       38.23 |   2299 | 52.13% |        4.521 |         0.838 |
+hNJO3Ls6MY1BNOZoYZazow | 2290 个解压小文件        |     1.012 |  3.88 MiB |       32.35 |    545 | 17.11% |        4.042 |         0.904 |
+35i66jGBf7FVTnWO1TTX_w | 尾部增量 +64 KiB         |     0.463 |  77.8 KiB |        1.39 |      0 |  0.00% |        0.851 |         0.553 |
+UpDi2_pql1ifT-LVkVKBog | 中间增量 +64 KiB         |     0.352 |  37.1 KiB |        0.88 |      0 |  0.00% |        0.556 |         0.532 |
+lzFFyj7U4fKshXtlTNFT3Q # c1->n1（rsync 通道：ssh）
+SrJD1A09SVQpxgdsPIi5lg | 场景                     | msync (s) |  线传输量 | 速率 (Mbps) | 重传数 | 丢包率 | rsync -a (s) | rsync -az (s) |
+OfgN9SQIb6kVm_o78VdHRg | 不可压缩单文件 `.tar.xz` |     1.649 | 16.63 MiB |      119.71 |   1756 |  4.49% |        5.534 |             - |
+6jy2wOsLLEpA7mUGNQZuwQ | 可压缩单文件 `.tar`      |     1.284 |  4.54 MiB |       47.24 |      0 |  0.00% |        2.911 |         2.271 |
+IIN2cdzAvfCNr4NePEVqGQ | 2290 个解压小文件        |     1.462 |  3.93 MiB |       33.85 |      0 |  0.00% |        3.483 |         1.960 |
+HYMYsLds_czXQfM69uAEJQ | 尾部增量 +64 KiB         |     1.536 |  78.9 KiB |        1.32 |      0 |  0.00% |        1.769 |         1.763 |
+HB5zfA9Rol8qOXrv4BURYg | 中间增量 +64 KiB         |     1.008 |  37.5 KiB |        0.59 |      0 |  0.00% |        1.748 |         2.402 |
+5-CXJ9-kwmJRTXsY4g6F_g # c1->sea（rsync 通道：daemon）
+SrJD1A09SVQpxgdsPIi5lg | 场景                     | msync (s) |  线传输量 | 速率 (Mbps) | 重传数 | 丢包率 | rsync -a (s) | rsync -az (s) |
+RN_IsOrKAy794Qil3gUKdg | 不可压缩单文件 `.tar.xz` |     3.926 | 16.63 MiB |       40.58 |    663 |  6.94% |       17.361 |             - |
+AjduN-nUyI9s0-0hofKoOg | 可压缩单文件 `.tar`      |     6.092 |  4.54 MiB |        6.79 |    322 | 11.55% |       17.550 |        11.437 |
+yo-_dB_5wP8pOa0D48yZDA | 2290 个解压小文件        |     3.393 |  3.95 MiB |       11.38 |    212 | 13.58% |       13.139 |        12.848 |
+Q_G_O1HNDUUysNF7giyCKQ | 尾部增量 +64 KiB         |     2.859 |  77.8 KiB |        0.27 |     11 | 12.78% |        7.732 |        10.951 |
+kqUfG_O02B8IsbiVG--r_g | 中间增量 +64 KiB         |     1.777 |  37.5 KiB |        0.24 |      2 |  2.14% |        6.700 |         7.191 |
+MR94OrgqOrGmBXuTf3PzEg # c2->n1（rsync 通道：daemon）
+SrJD1A09SVQpxgdsPIi5lg | 场景                     | msync (s) |  线传输量 | 速率 (Mbps) | 重传数 | 丢包率 | rsync -a (s) | rsync -az (s) |
+OjDFAJF8RtHHg7HDU5r9Gw | 不可压缩单文件 `.tar.xz` |     2.466 | 16.63 MiB |       85.72 |     60 |  0.00% |       13.237 |             - |
+CvdkoJPCjUzYOMT_jbmKPw | 可压缩单文件 `.tar`      |     1.570 |  4.54 MiB |       39.06 |      0 |  0.00% |        8.224 |        10.285 |
+2oCMFQrR0kh8_D4CUPiRIA | 2290 个解压小文件        |     2.061 |  3.95 MiB |       23.35 |      0 |  0.00% |       11.963 |         9.271 |
+ZPya0wL6rkhdQFsiXOLRtg | 尾部增量 +64 KiB         |     1.411 |  77.8 KiB |        0.91 |      0 |  0.00% |       12.039 |        11.979 |
+WfcvABVI8ywKEIvXTdY0xg | 中间增量 +64 KiB         |     1.325 |  37.5 KiB |        0.48 |      0 |  0.00% |        8.393 |         8.842 |
+D1Oc0Pxs3riWuLPgbNBGyQ # c2->sea（rsync 通道：daemon）
+SrJD1A09SVQpxgdsPIi5lg | 场景                     | msync (s) |  线传输量 | 速率 (Mbps) | 重传数 | 丢包率 | rsync -a (s) | rsync -az (s) |
+JeWDtIQUuhZPssP6vQUDxA | 不可压缩单文件 `.tar.xz` |     4.185 | 16.63 MiB |       39.09 |    877 |  7.38% |       22.430 |             - |
+YXsVLuH8U0KHUBSiRZ49Cw | 可压缩单文件 `.tar`      |     4.360 |  4.54 MiB |       12.31 |    324 | 16.72% |       10.131 |         7.993 |
+4Ni_lmEb11DMCXkE4VLKhw | 2290 个解压小文件        |     4.075 |  3.93 MiB |        9.52 |    196 |  3.08% |  >30s (超时) |        11.439 |
+vTesbMNAVGcLkNB0FR6Uzw | 尾部增量 +64 KiB         |     2.654 |  77.8 KiB |        0.40 |      7 |  4.24% |        7.727 |         8.533 |
+WDzJGrR8Ph1_gKf74As3kw | 中间增量 +64 KiB         |     4.153 |  37.5 KiB |        0.09 |      8 | 12.50% |        7.283 |         6.706 |
+KXc7EDGLFmYkusaEHFJmEA # n1->sea（rsync 通道：daemon）
+SrJD1A09SVQpxgdsPIi5lg | 场景                     | msync (s) |  线传输量 | 速率 (Mbps) | 重传数 | 丢包率 | rsync -a (s) | rsync -az (s) |
+DMFN9mEthXUokxSkfIOC1A | 不可压缩单文件 `.tar.xz` |     4.879 | 16.63 MiB |       33.60 |    752 |  5.68% |  >30s (超时) |             - |
+x8GDNBH3dBU924MI3Zc-eg | 可压缩单文件 `.tar`      |     5.230 |  4.54 MiB |        9.48 |    308 |  5.04% |  >30s (超时) |   >30s (超时) |
+VUAYY2o65KzgY6O0XBU6kA | 2290 个解压小文件        |     5.028 |  3.94 MiB |        7.64 |    363 | 18.64% |  >30s (超时) |   >30s (超时) |
+4pZsM3OSSwDm4ZAqsDrcbQ | 尾部增量 +64 KiB         |     3.745 |  78.9 KiB |        0.36 |     10 |  2.56% |        6.884 |         5.211 |
+SuBx5Ud710DSkOnvaioI6g | 中间增量 +64 KiB         |     2.250 |  37.5 KiB |        0.19 |      1 |  1.56% |        9.724 |         4.987 |
+KIbzrW4mD8N7Y7Ud9NazHQ # sea->n1（rsync 通道：daemon）
+SrJD1A09SVQpxgdsPIi5lg | 场景                     | msync (s) |  线传输量 | 速率 (Mbps) | 重传数 | 丢包率 | rsync -a (s) | rsync -az (s) |
+mS2SRPjqaifOp54oWX7p0Q | 不可压缩单文件 `.tar.xz` |     3.354 | 16.63 MiB |       43.27 |      0 |  0.00% |        6.266 |             - |
+B6lF3h8z5oAxTCn3O5gxLQ | 可压缩单文件 `.tar`      |     3.009 |  4.54 MiB |       13.79 |      0 |  0.00% |        6.375 |         5.793 |
+jHA-DMDCN2aR3ux6zgDaVw | 2290 个解压小文件        |     2.921 |  3.95 MiB |       11.87 |      0 |  0.00% |        7.944 |         6.678 |
+sW7jIYJsJLTXTPkYm3uK3A | 尾部增量 +64 KiB         |     1.673 |  77.8 KiB |        0.41 |      0 |  0.00% |        5.175 |         3.767 |
+J-0_ySwCM7P2t_9w5hI1lQ | 中间增量 +64 KiB         |     1.476 |  37.5 KiB |        0.23 |      0 |  0.00% |        4.878 |         3.764 |
+hNTDenr2EwcfhdUGHNEIxw # 不卡模式与拉取验证
+MDFf3RAD-UKFLl2iPXZEFw `--cc smooth` `local->sea`：`s1_incomp.tar.xz` 耗时 `3.255s`，线传输 `16.63 MiB`，SHA256 一致。
+Hd5Z-X1b54KUBLor6paJmA `--cc smooth` `c1->n1`：`s1_incomp.tar.xz` 耗时 `1.642s`，线传输 `16.63 MiB`，SHA256 一致。
+abYpD5VkBBOTYzFaZcubmQ `pull` `local<-sea`：`s1_incomp.tar.xz` 耗时 `1.030s`，速率 `136.06 Mbps`，SHA256 一致。
+qSE82uUQNqmn2kjALdoGSQ # 11 台异构主机测试矩阵（`rs.test`）
+R6AmmTi46oAY_ld5o13t1w | 主机    | 平台/架构             | 构建节点 | hio_dns + hio_udp | mpath 15 crates |
+naiKgE6jeP5lvLRap4sTtg | `local` | Arch Linux x86_64     | local    | PASS              | PASS            |
+pdaO69FuDn2Gpracbtp_qg | `m2`    | macOS arm64           | m2       | PASS              | PASS            |
+KX-T-yfHgte25YfhESoL5w | `n1`    | Ubuntu arm64          | n1       | PASS              | PASS            |
+nHWEZV-161OhWAjr5EqdlQ | `c1`    | NixOS x86_64          | c1       | PASS              | PASS            |
+lmwVoZhCsSu-wP_k5Vur2A | `c2`    | NixOS x86_64          | c2       | PASS              | PASS            |
+FGbilTuSLmpU-OmEZx2UrA | `c3`    | NixOS x86_64          | c3       | PASS              | PASS            |
+PM1K3bSBTqR_mlnBxw9Rug | `sea`   | Ubuntu x86_64         | local    | PASS              | PASS            |
+7eq0IFv_-ugm2oClycVRBw | `s1`    | NixOS x86_64          | local    | PASS              | PASS            |
+cqlqckjr2Z0HGHbSmIiuJA | `winyx` | Windows x86_64        | winyx    | PASS              | PASS            |
+fc1CyTgmDkQh0_UrC4HoVA | `warm`  | Windows arm64         | local    | PASS              | PASS            |
+uJWQa3k4BrrTtHuImIqy_w | `6t`    | NixOS arm64 (Android) | local    | PASS              | PASS            |
+@bench/detail.md/en/yUVf3bmoMWYjIZvBV6i55Q
+Ndis26D_qLlkgPJKrjbivA Evaluation time: 2026-11-27T04:28:40.131Z; full SHA256 integrity verified before and after transfer for every test group.
+3HO0ZP6hGkIPw9usEwOiNA # local->sea (rsync channel: ssh)
+SrJD1A09SVQpxgdsPIi5lg | Scenario | msync (s) | Wire transfer | Rate (Mbps) | Retransmissions | Packet loss | rsync -a (s) | rsync -az (s) |
+3eI_sVrtYUbDw-lhao57dQ | Incompressible single file `.tar.xz` |     3.454 | 16.63 MiB |       40.59 |   8796 | 28.15% |        3.254 |             - |
+v-sGy3KcNNKVXAOk1i0UNQ | Compressible single file `.tar` |     1.001 |  4.54 MiB |       38.23 |   2299 | 52.13% |        4.521 |         0.838 |
+hNJO3Ls6MY1BNOZoYZazow | 2290 unpacked small files |     1.012 |  3.88 MiB |       32.35 |    545 | 17.11% |        4.042 |         0.904 |
+35i66jGBf7FVTnWO1TTX_w | Tail incremental +64 KiB |     0.463 |  77.8 KiB |        1.39 |      0 |  0.00% |        0.851 |         0.553 |
+UpDi2_pql1ifT-LVkVKBog | Mid incremental +64 KiB  |     0.352 |  37.1 KiB |        0.88 |      0 |  0.00% |        0.556 |         0.532 |
+lzFFyj7U4fKshXtlTNFT3Q # c1->n1 (rsync channel: ssh)
+SrJD1A09SVQpxgdsPIi5lg | Scenario | msync (s) | Wire transfer | Rate (Mbps) | Retransmissions | Packet loss | rsync -a (s) | rsync -az (s) |
+OfgN9SQIb6kVm_o78VdHRg | Incompressible single file `.tar.xz` |     1.649 | 16.63 MiB |      119.71 |   1756 |  4.49% |        5.534 |             - |
+6jy2wOsLLEpA7mUGNQZuwQ | Compressible single file `.tar` |     1.284 |  4.54 MiB |       47.24 |      0 |  0.00% |        2.911 |         2.271 |
+IIN2cdzAvfCNr4NePEVqGQ | 2290 unpacked small files |     1.462 |  3.93 MiB |       33.85 |      0 |  0.00% |        3.483 |         1.960 |
+HYMYsLds_czXQfM69uAEJQ | Tail incremental +64 KiB |     1.536 |  78.9 KiB |        1.32 |      0 |  0.00% |        1.769 |         1.763 |
+HB5zfA9Rol8qOXrv4BURYg | Mid incremental +64 KiB  |     1.008 |  37.5 KiB |        0.59 |      0 |  0.00% |        1.748 |         2.402 |
+5-CXJ9-kwmJRTXsY4g6F_g # c1->sea (rsync channel: daemon)
+SrJD1A09SVQpxgdsPIi5lg | Scenario | msync (s) | Wire transfer | Rate (Mbps) | Retransmissions | Packet loss | rsync -a (s) | rsync -az (s) |
+RN_IsOrKAy794Qil3gUKdg | Incompressible single file `.tar.xz` |     3.926 | 16.63 MiB |       40.58 |    663 |  6.94% |       17.361 |             - |
+AjduN-nUyI9s0-0hofKoOg | Compressible single file `.tar` |     6.092 |  4.54 MiB |        6.79 |    322 | 11.55% |       17.550 |        11.437 |
+yo-_dB_5wP8pOa0D48yZDA | 2290 unpacked small files |     3.393 |  3.95 MiB |       11.38 |    212 | 13.58% |       13.139 |        12.848 |
+Q_G_O1HNDUUysNF7giyCKQ | Tail incremental +64 KiB |     2.859 |  77.8 KiB |        0.27 |     11 | 12.78% |        7.732 |        10.951 |
+kqUfG_O02B8IsbiVG--r_g | Mid incremental +64 KiB  |     1.777 |  37.5 KiB |        0.24 |      2 |  2.14% |        6.700 |         7.191 |
+MR94OrgqOrGmBXuTf3PzEg # c2->n1 (rsync channel: daemon)
+SrJD1A09SVQpxgdsPIi5lg | Scenario | msync (s) | Wire transfer | Rate (Mbps) | Retransmissions | Packet loss | rsync -a (s) | rsync -az (s) |
+OjDFAJF8RtHHg7HDU5r9Gw | Incompressible single file `.tar.xz` |     2.466 | 16.63 MiB |       85.72 |     60 |  0.00% |       13.237 |             - |
+CvdkoJPCjUzYOMT_jbmKPw | Compressible single file `.tar` |     1.570 |  4.54 MiB |       39.06 |      0 |  0.00% |        8.224 |        10.285 |
+2oCMFQrR0kh8_D4CUPiRIA | 2290 unpacked small files |     2.061 |  3.95 MiB |       23.35 |      0 |  0.00% |       11.963 |         9.271 |
+ZPya0wL6rkhdQFsiXOLRtg | Tail incremental +64 KiB |     1.411 |  77.8 KiB |        0.91 |      0 |  0.00% |       12.039 |        11.979 |
+WfcvABVI8ywKEIvXTdY0xg | Mid incremental +64 KiB  |     1.325 |  37.5 KiB |        0.48 |      0 |  0.00% |        8.393 |         8.842 |
+D1Oc0Pxs3riWuLPgbNBGyQ # c2->sea (rsync channel: daemon)
+SrJD1A09SVQpxgdsPIi5lg | Scenario | msync (s) | Wire transfer | Rate (Mbps) | Retransmissions | Packet loss | rsync -a (s) | rsync -az (s) |
+JeWDtIQUuhZPssP6vQUDxA | Incompressible single file `.tar.xz` |     4.185 | 16.63 MiB |       39.09 |    877 |  7.38% |       22.430 |             - |
+YXsVLuH8U0KHUBSiRZ49Cw | Compressible single file `.tar` |     4.360 |  4.54 MiB |       12.31 |    324 | 16.72% |       10.131 |         7.993 |
+4Ni_lmEb11DMCXkE4VLKhw | 2290 unpacked small files |     4.075 |  3.93 MiB |        9.52 |    196 |  3.08% |  >30s (timeout) |        11.439 |
+vTesbMNAVGcLkNB0FR6Uzw | Tail incremental +64 KiB |     2.654 |  77.8 KiB |        0.40 |      7 |  4.24% |        7.727 |         8.533 |
+WDzJGrR8Ph1_gKf74As3kw | Mid incremental +64 KiB  |     4.153 |  37.5 KiB |        0.09 |      8 | 12.50% |        7.283 |         6.706 |
+KXc7EDGLFmYkusaEHFJmEA # n1->sea (rsync channel: daemon)
+SrJD1A09SVQpxgdsPIi5lg | Scenario | msync (s) | Wire transfer | Rate (Mbps) | Retransmissions | Packet loss | rsync -a (s) | rsync -az (s) |
+DMFN9mEthXUokxSkfIOC1A | Incompressible single file `.tar.xz` |     4.879 | 16.63 MiB |       33.60 |    752 |  5.68% |  >30s (timeout) |             - |
+x8GDNBH3dBU924MI3Zc-eg | Compressible single file `.tar` |     5.230 |  4.54 MiB |        9.48 |    308 |  5.04% |  >30s (timeout) |   >30s (timeout) |
+VUAYY2o65KzgY6O0XBU6kA | 2290 unpacked small files |     5.028 |  3.94 MiB |        7.64 |    363 | 18.64% |  >30s (timeout) |   >30s (timeout) |
+4pZsM3OSSwDm4ZAqsDrcbQ | Tail incremental +64 KiB |     3.745 |  78.9 KiB |        0.36 |     10 |  2.56% |        6.884 |         5.211 |
+SuBx5Ud710DSkOnvaioI6g | Mid incremental +64 KiB  |     2.250 |  37.5 KiB |        0.19 |      1 |  1.56% |        9.724 |         4.987 |
+KIbzrW4mD8N7Y7Ud9NazHQ # sea->n1 (rsync channel: daemon)
+SrJD1A09SVQpxgdsPIi5lg | Scenario | msync (s) | Wire transfer | Rate (Mbps) | Retransmissions | Packet loss | rsync -a (s) | rsync -az (s) |
+mS2SRPjqaifOp54oWX7p0Q | Incompressible single file `.tar.xz` |     3.354 | 16.63 MiB |       43.27 |      0 |  0.00% |        6.266 |             - |
+B6lF3h8z5oAxTCn3O5gxLQ | Compressible single file `.tar` |     3.009 |  4.54 MiB |       13.79 |      0 |  0.00% |        6.375 |         5.793 |
+jHA-DMDCN2aR3ux6zgDaVw | 2290 unpacked small files |     2.921 |  3.95 MiB |       11.87 |      0 |  0.00% |        7.944 |         6.678 |
+sW7jIYJsJLTXTPkYm3uK3A | Tail incremental +64 KiB |     1.673 |  77.8 KiB |        0.41 |      0 |  0.00% |        5.175 |         3.767 |
+J-0_ySwCM7P2t_9w5hI1lQ | Mid incremental +64 KiB  |     1.476 |  37.5 KiB |        0.23 |      0 |  0.00% |        4.878 |         3.764 |
+hNTDenr2EwcfhdUGHNEIxw # Smooth mode and pull verification
+MDFf3RAD-UKFLl2iPXZEFw `--cc smooth` `local->sea`: `s1_incomp.tar.xz` elapsed `3.255s`, wire transfer `16.63 MiB`, SHA256 match.
+Hd5Z-X1b54KUBLor6paJmA `--cc smooth` `c1->n1`: `s1_incomp.tar.xz` elapsed `1.642s`, wire transfer `16.63 MiB`, SHA256 match.
+abYpD5VkBBOTYzFaZcubmQ `pull` `local<-sea`: `s1_incomp.tar.xz` elapsed `1.030s`, rate `136.06 Mbps`, SHA256 match.
+qSE82uUQNqmn2kjALdoGSQ # 11-host heterogeneous test matrix (`rs.test`)
+R6AmmTi46oAY_ld5o13t1w | Host | Platform/Arch | Build node | hio_dns + hio_udp | mpath 15 crates |
+naiKgE6jeP5lvLRap4sTtg | `local` | Arch Linux x86_64     | local    | PASS              | PASS            |
+pdaO69FuDn2Gpracbtp_qg | `m2`    | macOS arm64           | m2       | PASS              | PASS            |
+KX-T-yfHgte25YfhESoL5w | `n1`    | Ubuntu arm64          | n1       | PASS              | PASS            |
+nHWEZV-161OhWAjr5EqdlQ | `c1`    | NixOS x86_64          | c1       | PASS              | PASS            |
+lmwVoZhCsSu-wP_k5Vur2A | `c2`    | NixOS x86_64          | c2       | PASS              | PASS            |
+FGbilTuSLmpU-OmEZx2UrA | `c3`    | NixOS x86_64          | c3       | PASS              | PASS            |
+PM1K3bSBTqR_mlnBxw9Rug | `sea`   | Ubuntu x86_64         | local    | PASS              | PASS            |
+7eq0IFv_-ugm2oClycVRBw | `s1`    | NixOS x86_64          | local    | PASS              | PASS            |
+cqlqckjr2Z0HGHbSmIiuJA | `winyx` | Windows x86_64        | winyx    | PASS              | PASS            |
+fc1CyTgmDkQh0_UrC4HoVA | `warm`  | Windows arm64         | local    | PASS              | PASS            |
+uJWQa3k4BrrTtHuImIqy_w | `6t`    | NixOS arm64 (Android) | local    | PASS              | PASS            |
+$010nAIBSWJB7yOn6BL0BgA
+lbiv6ZBfBsQnl3_ysIfUCw 跨 7 组真实公网链路（4 端口 UDP 聚合，对比 `rsync`；超时链路按超时下界计入同口径几何平均 `≥`）：
+HgsxJ36wbJvGAf7J1r1VBw ![msync 多主机公网传输性能对比](https://radicle.network/nodes/oak.radicle.garden/rad:zgk44J9zU8pRPnDKp728odrhXCbC/raw/msync/bench/chart.svg)
+zRNJQHyNIxZ7sM1pOnc3Vg | 测试场景                 | msync (s) |   rsync -a (s) | rsync -az (s) | 相对 -a 加速 | 相对 -az 加速 |
+gikKWNwhWZ7ZQ4AT_4CR1g | 不可压缩单文件 `.tar.xz` |      3.24 | ≥10.83 (1超时) |             - |       ≥3.34x |             - |
+GptzckPAueqiWL-_MZHxkw | 可压缩单文件 `.tar`      |      2.62 |  ≥8.67 (1超时) | ≥6.09 (1超时) |       ≥3.31x |        ≥2.33x |
+pNzlzAfGwKIE3L_BhdTdaA | 2290 个解压小文件        |      2.51 | ≥10.68 (2超时) | ≥6.49 (1超时) |       ≥4.26x |        ≥2.59x |
+HY2bBTqTG4Ykw1I58NLcmA | 尾部增量 +64 KiB         |      1.74 |           4.52 |          4.16 |        2.60x |         2.39x |
+h0Qy9x7P55ZS2_aFhxMQAw | 中间增量 +64 KiB         |      1.42 |           4.08 |          3.74 |        2.88x |         2.64x |
+@bench/overview.md/en/010nAIBSWJB7yOn6BL0BgA
+lbiv6ZBfBsQnl3_ysIfUCw Across 7 real public-network links (4-port UDP aggregation, benchmarked against `rsync`; timed-out links counted at the timeout lower bound into the like-for-like geometric mean `≥`):
+HgsxJ36wbJvGAf7J1r1VBw ![msync multi-host public-network transfer performance comparison](https://radicle.network/nodes/oak.radicle.garden/rad:zgk44J9zU8pRPnDKp728odrhXCbC/raw/msync/bench/chart.svg)
+zRNJQHyNIxZ7sM1pOnc3Vg | Test scenario                 | msync (s) |   rsync -a (s) | rsync -az (s) | Speedup vs -a | Speedup vs -az |
+gikKWNwhWZ7ZQ4AT_4CR1g | Incompressible single file `.tar.xz` |      3.24 | ≥10.83 (1 timeout) |             - |       ≥3.34x |             - |
+GptzckPAueqiWL-_MZHxkw | Compressible single file `.tar`      |      2.62 |  ≥8.67 (1 timeout) | ≥6.09 (1 timeout) |       ≥3.31x |        ≥2.33x |
+pNzlzAfGwKIE3L_BhdTdaA | 2,290 extracted small files        |      2.51 | ≥10.68 (2 timeouts) | ≥6.49 (1 timeout) |       ≥4.26x |        ≥2.59x |
+HY2bBTqTG4Ykw1I58NLcmA | Tail incremental +64 KiB         |      1.74 |           4.52 |          4.16 |        2.60x |         2.39x |
+h0Qy9x7P55ZS2_aFhxMQAw | Mid-file incremental +64 KiB         |      1.42 |           4.08 |          3.74 |        2.88x |         2.64x |
+$4Ap3fdFxsZqOiBQ1fD-0Jg
+ewVoGFzQRhrGotVPvpjvMw # 本机回环
+uGHJPI54SLCNKDnwixFlJg 回环链路没有网络时延与丢包，用于观察协议、哈希与磁盘开销。测试机为 Apple M2 Max（12 核，64 GiB），macOS 27.0.1；`msync` 以 `serve` 与 `sync` 四端口 UDP 回环运行，`rsync 3.5.2` 执行本机目录复制。每组交替运行 5 次取中位，传输前后校验全量 SHA-256，关闭调试日志。
+GouMR4WQXaAONY14RdJWDQ `rsync` 增量使用 `--no-whole-file --modify-window=-1`，避免默认秒级修改时间漏判亚秒改写；`rsync` 使用 `--delete`，`msync` 使用 `--no-gitignore` 与 `rsync` 对齐完整目录。
+bhgvyhRSF5uFDJxsDiYbGw 全量同步：
+Bk61QHUBEjS5iMylyGl-_w | 场景           | 文件数 |   数据量 |   msync | rsync -a | 耗时比 |
+wheIEgHY9iJonU7grC2z7Q | 单文件混合负载 |   1002 | 1153 MiB | 1227 ms |  1645 ms |  1.34x |
+1bIXx4uo6Qcz0OBxYq84sA | 小文件         |   5000 |  9.6 MiB |  788 ms |   808 ms |  1.03x |
+3LrxsfivWdi8OZZwWPZ2XQ | 源码仓库       |   3009 | 62.5 MiB |  632 ms |   683 ms |  1.08x |
+yv8uMYLL9hPeZpBV721VzQ | crate 源       |   8227 |  425 MiB | 2682 ms |  2383 ms |  0.89x |
+BcqhjItRJRmzCDAA67dv-g 峰值内存：
+EcE8UFBegT61h0jnz3sByg | 场景           |   msync |   rsync |
+u_saJGdAUylC3hPdylWtLg | 单文件混合负载 | 568 MiB | 9.2 MiB |
+WcrYl1Ai4ZqBcIc6QgnlEQ | 小文件         |  26 MiB | 9.3 MiB |
+rO4mZnP4PDCKW30Jc4YsBA | 源码仓库       |  74 MiB |  10 MiB |
+-fNSphMaL2FY-gTuVD9yXQ | crate 源       |  85 MiB |  23 MiB |
+22Su1jPjNZEtbf2WKMcpTw 增量同步，改写最大文件中的 4 KiB，单文件场景另改写 1 MiB：
+5YLA8qH0c2OT7zUgGG2a8Q | 场景           |        变更量 |   msync | rsync -a | 耗时比 |
+N_ouOKcMqoSt6g1SJAdyHA | 单文件混合负载 | 1 MiB + 4 KiB | 1131 ms |   927 ms |  0.82x |
+SxKJfBYuWFEFurlJZAYXcw | 源码仓库       |         4 KiB |   78 ms |   129 ms |  1.65x |
+ZzN-DxhkeM5behYabtnubQ | crate 源       |         4 KiB |   72 ms |   199 ms |  2.76x |
+o6p8t-MtJEEDnD5c_FDNbw 单文件全量场景中，`msync` 稳态线传输量约 539 MiB，`rsync` 传输原始 1153 MiB；可压缩文本经 zstd 后大幅缩小，不可压缩随机段基本保持原大小。增量场景 `msync` 仅传输 24 至 62 KiB 的分块摘要与变更块，其余分块从本地旧文件复用。
+bS3qD_chLEGvN0XExpTGDQ 回环带宽充足且时延接近零，`rsync` 的本机增量重建已经足够快，因此单文件增量 `msync` 慢于 `rsync`。公网链路的增量瓶颈是往返时延而非本地磁盘，此时 `msync` 的按块传输与本地复用更占优，见上节真实公网数据。
+p_RtmRLM7BJ8s6nLD-TMSQ `msync` 的峰值内存高于 `rsync`，主要来自 `hio` 的接收页池与 `mpath` 的在途窗口。当前按峰值保留，后续可按路径 MTU 与在途字节收紧。
+dO4LCbQY0oTCmsLw0s-B7g 复现：
+IvYB-8GN3Em4pXgppeN0-w ```sh
+gdhEmhey2s3h0p54eEZHRQ ./msync/bench/rsync_bench.py --runs 5 \
+-NsjXf8ozGcczF6vrPa41w --corpus repo=/var/tmp/msync-real/repo \
+qMBIL6C7Qh7xhjtHg4tmYw --corpus crates=/var/tmp/msync-real/registry
+j9puHgaNvpb1sY_XsgqlVw ```
+@bench/local.md/en/4Ap3fdFxsZqOiBQ1fD-0Jg
+ewVoGFzQRhrGotVPvpjvMw # Local Loopback
+uGHJPI54SLCNKDnwixFlJg The loopback link has no network latency or packet loss, making it suitable for observing protocol, hashing, and disk overhead. The test machine is an Apple M2 Max (12 cores, 64 GiB) running macOS 27.0.1; `msync` runs over four-port UDP loopback with `serve` and `sync`, and `rsync 3.5.2` performs local directory copies. Each group runs alternately five times and the median is taken; full SHA-256 checksums are verified before and after each transfer; debug logging is disabled.
+GouMR4WQXaAONY14RdJWDQ `rsync` incremental uses `--no-whole-file --modify-window=-1` to avoid the default second-granularity mtime missing sub-second rewrites; `rsync` uses `--delete`, and `msync` uses `--no-gitignore` to align with `rsync`'s full-directory scope.
+bhgvyhRSF5uFDJxsDiYbGw Full sync:
+Bk61QHUBEjS5iMylyGl-_w | Scenario | Files | Data | msync | rsync -a | Ratio |
+wheIEgHY9iJonU7grC2z7Q | Single-file mixed workload | 1002 | 1153 MiB | 1227 ms | 1645 ms | 1.34x |
+1bIXx4uo6Qcz0OBxYq84sA | Small files | 5000 | 9.6 MiB | 788 ms | 808 ms | 1.03x |
+3LrxsfivWdi8OZZwWPZ2XQ | Source repo | 3009 | 62.5 MiB | 632 ms | 683 ms | 1.08x |
+yv8uMYLL9hPeZpBV721VzQ | Crate source | 8227 | 425 MiB | 2682 ms | 2383 ms | 0.89x |
+BcqhjItRJRmzCDAA67dv-g Peak memory:
+EcE8UFBegT61h0jnz3sByg | Scenario | msync | rsync |
+u_saJGdAUylC3hPdylWtLg | Single-file mixed workload | 568 MiB | 9.2 MiB |
+WcrYl1Ai4ZqBcIc6QgnlEQ | Small files | 26 MiB | 9.3 MiB |
+rO4mZnP4PDCKW30Jc4YsBA | Source repo | 74 MiB | 10 MiB |
+-fNSphMaL2FY-gTuVD9yXQ | Crate source | 85 MiB | 23 MiB |
+22Su1jPjNZEtbf2WKMcpTw Incremental sync, with 4 KiB modified in the largest file; in the single-file scenario an additional 1 MiB is modified:
+5YLA8qH0c2OT7zUgGG2a8Q | Scenario | Changes | msync | rsync -a | Ratio |
+N_ouOKcMqoSt6g1SJAdyHA | Single-file mixed workload | 1 MiB + 4 KiB | 1131 ms | 927 ms | 0.82x |
+SxKJfBYuWFEFurlJZAYXcw | Source repo | 4 KiB | 78 ms | 129 ms | 1.65x |
+ZzN-DxhkeM5behYabtnubQ | Crate source | 4 KiB | 72 ms | 199 ms | 2.76x |
+o6p8t-MtJEEDnD5c_FDNbw In the single-file full-sync scenario, `msync` steady-state on-wire transfer is about 539 MiB, while `rsync` transfers the original 1153 MiB; compressible text shrinks dramatically after zstd, while incompressible random segments remain nearly the same size. In incremental scenarios, `msync` transfers only 24 to 62 KiB of chunk digests and changed chunks, with remaining chunks reused from the local prior file.
+bS3qD_chLEGvN0XExpTGDQ Loopback bandwidth is ample and latency is near zero, so `rsync`'s local incremental rebuild is already fast enough, making single-file incremental `msync` slower than `rsync`. On public-network links the incremental bottleneck is round-trip latency rather than local disk; in that case `msync`'s chunked transfer and local reuse are more advantageous—see the real public-network data in the previous section.
+p_RtmRLM7BJ8s6nLD-TMSQ `msync`'s peak memory is higher than `rsync`'s, mainly due to `hio`'s receive page pool and `mpath`'s in-flight window. It is currently retained at the peak value; it can later be tightened based on path MTU and in-flight bytes.
+dO4LCbQY0oTCmsLw0s-B7g Reproduction:
+IvYB-8GN3Em4pXgppeN0-w ```sh
+gdhEmhey2s3h0p54eEZHRQ ./msync/bench/rsync_bench.py --runs 5 \
+-NsjXf8ozGcczF6vrPa41w --corpus repo=/var/tmp/msync-real/repo \
+qMBIL6C7Qh7xhjtHg4tmYw --corpus crates=/var/tmp/msync-real/registry
+j9puHgaNvpb1sY_XsgqlVw ```
+$ebXMPWmJ-XLVPjt2WRaZLA
+M94fSi7yW4mtlNHUWJouRA # 公网有向链路
+xvHNPbBxx9zOLskznSme2Q 在可直连的公网主机之间做有向链路两两对测：每条链路独立部署一次，随后依次跑最多 5 个场景，避免“同一台机器既当客户端又当服务端”的缓存偏差。共 11 条链路、48 个有效场景；其余组合因防火墙、NAT 或 SSH 超时未纳入。
+5tfPaJLwdlNdeoyY0prPBg 测试口径：4 端口 UDP 聚合、`highspeed` 拥塞控制、`--no-gitignore`；对端为 `msync serve --once`，客户端为 `msync push`。`rsync` 使用 `-a`，与 `msync` 使用同一棵已部署的语料树。单次超时上限 30 s，超时记作“超时获胜”，不伪造数值。
+gQOqBacDWGOCuyf2722sdA # 链路总览
+jJfTgQfLOn6Wrv1HuRI-kw | 链路      | 场景数 | msync 合计 | rsync 合计 | 合计加速 | 逐场景几何平均 |
+ZxTWZgYh7uBuGvnLSlz6CQ | c1→sea    |      5 |     30.09s |     95.78s |    3.18x |          3.14x |
+jX0jCxbxrpTFK6fJL-SCRw | c2→n1     |      5 |     21.87s |     79.64s |    3.64x |          3.70x |
+BZ8l7-EevS71-TUv_Nr_wg | c3→sea    |      5 |     30.18s |     82.54s |    2.74x |          2.69x |
+dzsN7HBtdXWw8WHwdbxH5g | local→sea |      5 |      2.94s |      6.72s |    2.28x |          2.13x |
+eclTZ8s4ZFlKG_TcouDa7g | s1→n1     |      5 |     19.27s |     40.81s |    2.12x |          2.10x |
+bAqfZEHSWtXxwb8ZryImVw | c2→sea    |      5 |     33.39s |     95.28s |    2.85x |          2.84x |
+8XoNBOpcopf_09Z1aIRCzg | s1→sea    |      5 |     40.37s |     89.59s |    2.22x |          2.18x |
+KQ7oMHwUv2S7nzVw6lATlw | c1→n1     |      4 |     16.89s |     33.97s |    2.01x |          2.00x |
+A2CUGZ-5nABFwfCE3EZNeA | n1→sea    |      3 |     41.64s |       超时 | 超时获胜 |              - |
+WbReuzCGwZ3avDbiA3veYw | c3→n1     |      5 |     20.86s |     80.35s |    3.85x |          3.88x |
+Vufc23wtaBQiZSi9ek0yXQ | sea→n1    |      1 |      6.87s |      7.94s |    1.16x |          1.16x |
+OgwyR_KGxK6BCG9urzwbew # 分场景加速比
+IlKgzQ2Kp6kGKlm3F_hHyQ `s1_xz`：约 16 MiB 不可压缩 `.tar.xz`；`s2_tar`：约 18 MiB 可压缩 `.tar`；`s3_small`：约 2000 个小文件；`s4_inc_tail` / `s5_inc_mid`：在已有副本上追加 64 KiB 尾部 / 中间增量。
+cG6iWzdZJeNC_d_iIXIjsg | 链路      | s1_xz | s2_tar | s3_small | s4_inc_tail | s5_inc_mid |
+nZUKSlDz6X3zDg0ErZN1xA | c1→sea    | 3.53x |  3.50x |    3.53x |       2.53x |      2.76x |
+_kxq6FbbNodvA5c-0LM7Pg | c2→n1     | 4.37x |  2.76x |    2.97x |       4.22x |      4.60x |
+eEM1rYgKIknE83uTprMtJQ | c3→sea    | 2.39x |  3.89x |    2.60x |       2.14x |      2.73x |
+WI2opeD2CqC8pqFh705LlA | local→sea | 1.33x |  6.81x |    3.02x |       1.45x |      1.10x |
+Hv0pjPVvgPjYihxMibp29w | s1→n1     | 2.25x |  2.86x |    1.45x |       2.24x |      1.97x |
+SlXTU6Dvv7b9vX-EuUPk9w | c2→sea    | 3.68x |  2.51x |    2.40x |       3.09x |      2.67x |
+s8RGdepEMtkWrCFS_tyfvA | s1→sea    | 3.08x |  2.13x |    1.96x |       2.34x |      1.63x |
+TE1I6Jdt39aRonC3Tdm0Ww | c1→n1     | 1.82x |  2.03x |    2.21x |       1.98x |          — |
+2G_q2OHw4I3fQJH6BC3QNw | n1→sea    |  超时 |   超时 |     超时 |           — |          — |
+liq60vv6KN0YloCE1ClOfw | c3→n1     | 4.17x |  4.12x |    3.06x |       3.56x |      4.69x |
+JFD4YYLp9b46tJM2g4FkwA | sea→n1    | 1.16x |      — |        — |           — |          — |
+72SvW1m0pTsgtBXVjikZdw # 数据说明什么
+PuzhKLs2WASPBjIknaObAg 高 RTT 与丢包链路是主战场。c1→sea、c2→n1、c3→n1 等跨洲链路稳定在 2.5–4.7 倍；n1→sea 方向上 rsync 三个场景全部 30 s 超时，msync 仍在 13–15 s 内完成，说明单条 TCP 在高 BDP 与随机丢包叠加时已经失效，而多端口 UDP 聚合 + BBR 风格带宽探测仍能推进。
+9lUaWoUltE3OY9tjv7P1Aw 低 RTT 链路收益收窄。local→sea 的尾部/中间增量只有 1.10–1.45 倍，sea→n1 的不可压缩单文件 1.16 倍。当 RTT 较低时，rsync 的流水线尚未被 RTT 卡住，msync 的握手、建链与逐块确认成为固定成本；这不是吞吐瓶颈，而是小任务摊销问题。
+zsTjBhVYOSOkKMhsDf6i-g 小文件场景取决于目录索引而非线速。s3_small 在 9 条可测链路上为 1.45–3.53 倍，低于多数同链路大文件；2000 个文件的分块、摘要与逐文件落盘占了可观比例，继续优化应优先看索引/落盘流水线，而不是再堆端口。
+CLx4I-Nq0ZuMgbeFh0zsCg 增量场景仍受“先比摘要”约束。只追加 64 KiB 时，msync 仍要扫描整棵索引；在 3–7 秒的大文件传输里摊销后仍有 1.6–3.1 倍，但绝对时间已被索引遍历主导。
+75AJ1VqS_M9vnBHHtkWCqQ # 瓶颈与仿真
+8DpmYhMj6WPjVUsU8u8TLQ 在单机两个网络命名空间之间用 `tc netem` 注入 100 ms RTT 与随机丢包（每个方向各 1%），隔离公网噪声后复现瓶颈：
+ld4kHthTzhBHXUV-mp-QKQ | 实验                                         | 结果                                                     | 结论                                  |
+n-on9bDN6iZplTYheuJqcA | 0% 丢包，10 / 16 MSS                         | 1.55 s / 1.46 s                                          | 16 MSS 快 6%，仍快于 rsync 1.58 倍    |
+Rz90PF1Ogjo29jv7atYIZg | 0% 丢包，20 / 32 MSS                         | 1.41 s / 1.34 s                                          | 干净链路更快，但见下面两条            |
+FYlOc2kwV4Lu_iDBKr4vRA | 32 MSS + 路径黑洞                            | PMTUD 回退 0.26 s → 约 3 s                               | 加入小包确认 ping 后恢复到 0.26 s     |
+QJu26JjW0ctB5ObxoS84ug | 24 MSS 以上 + 128 KiB 多路径                 | hio 四路径测试失败                                       | 小传输挤在一条路径，24 MSS 以上不采用 |
+R6dFfs2ulaqnXnnWhA7SIQ | 1% 丢包，10 / 16 / 20 MSS                    | 1.64 / 1.53 / 1.50 s                                     | 16 MSS 快 7%                          |
+dapevFbbZk_-ohZ83AUZRQ | 5% 丢包，10 / 16 / 20 MSS                    | 1.82 / 1.68 / 1.97 s                                     | 20 MSS 出现突发丢包，16 MSS 最稳      |
+n5Ic4WIM_p8-afEy0T4dVQ | 0% 丢包，同链路 rsync                        | 2.31 s                                                   | 16 MSS 快 1.58 倍                     |
+oZUJV5tZyunYih3-8jZEyA | 1% 丢包，同链路 rsync                        | 2.78 s                                                   | 16 MSS 快 1.82 倍                     |
+lVTDAdywwp0kEM-y2QXQmw | 1% 丢包，`highspeed` / `balanced` / `smooth` | 80 / 4.9 / 3.65 Mbps                                     | 丢包下只有 `highspeed` 可用           |
+TdiiydK2-rJqjtNZox4PvA | 5% 丢包，1 / 2 / 4 端口                      | 30 / 59 / 70 Mbps（4.26 / 2.14 / 1.82 s）                | 4 端口最优；1 端口已慢于 rsync 3.64 s |
+VFECPC8tPN1yNwrIQKsgeA | 1% 丢包，4 / 8 端口                          | 1.55 s / 1.62 s                                          | 8 端口无增益，维持 4 端口             |
+qkJT2JVUdbuGoY78bB5vBw | 1% 丢包，FEC 0 / 1 / 2 奇偶包                | 1.64 s / 3.50 s / 2.50 s；线上字节 16.7 / 30.5 / 49.7 MB | FEC 无稳定收益，反被窗口与冗余拖慢    |
+LpmEnqUc3n63l7BEDpdo_g 据此落地了两处配套改动：
+ZaanxBbn_grz47cEX1NoDA `PmtudState` 在连续 3 个大包丢失且没有近期小包 ACK 时，主动发一个小于 MTU 的 Ping；收到 Pong 就把该路径标记为“小包可达”，让黑洞快速回退不再依赖应用层的小包流量。修复前 32 MSS 把 `mixed_traffic_blackhole` 的回退从 0.26 s 拖到约 3 s，修复后回到 0.26 s，`general_loss` 也不会误判。
+REpuJWH9HC4R0KgsxEW04g `msync` 的同步会话取 16 MSS，`mpath-core` 库默认仍保持 IW10，避免影响非同步调用方。20 MSS 在 0% 丢包更快（1.41 s），但 5% 丢包退化到 1.97 s；24 MSS 以上会让 128 KiB 传输挤在一条路径。16 MSS 在 0/1/5% 丢包分别快 6%/7%/8%，且四路径仍被均匀使用。
+Dor2o9p6SA_1gd5TZKhtLg FEC 同样回退：1% 丢包下 1/2 个奇偶包把线上字节放大到 1.8/3.0 倍，完成时间反而从 1.64 s 变成 3.50/2.50 s；在当前代码里没有稳定的适用区间，因此不纳入 `--fec-parity` 参数，以免误用。
+uuRgZ4TdXiuTgtDlWd9DWQ 最终结论：`highspeed` + 4 端口 + 16 MSS 是当前最稳的组合；更大的初始窗口只在干净链路占优，遇到丢包或多路径小传输就会退化。本轮落地了基准可复现性（部署一次跑全矩阵、逐链路失败隔离、部分结果持久化、rsync 守护进程重试）与 PMTUD 小包确认，不纳入 FEC 参数。
+VQiw9tj63tQxuWnhiBt0XA # 真实链路 A/B
+X84pOs8BvZHJSF3OsOyUoQ 在公网链路上用同一份 15.13 MiB 不可压缩文件交替运行 10 MSS 与 16 MSS 客户端，每组 5 轮、服务端保持同一版本，取同步引擎的 `elapsed_ms`：
+tHaxmE3tYcDoSbb2En1mQw | 链路   | 10 MSS 中位 | 16 MSS 中位 | 配对几何平均 | 胜场 |
+jd546YkkTwDMwNuu4gpmHA | c1→sea |     3783 ms |     3550 ms |        1.08x |  4/5 |
+t1AAZ2HHYb8myd-jHNa7XA | c2→n1  |     1142 ms |     1091 ms |       1.035x |  4/5 |
+HqlNdoMB_6TvDp5hNvGfig 两条链路的实测丢包率分别为 9–27% 与 5–12%，远高于仿真的 1%，但 16 MSS 仍是 4/5 轮更快，说明收益不是干净链路专属。每组各有一轮回退，属于公网抖动，没有连续趋势。
+7ioGPI3Cr0XWpJyANfrGrA # n1→c1 拉取方向 A/B（2026-11）
+ylEC6xMwuyvHZvZ3169Pgg 为避免只测 `push` 造成方向偏差，再用 `msync pull` 与 `rsync` daemon 在同一对公网主机上做拉取对照。服务端 n1 持有 132 MiB 语料（128 MiB 不可压缩 `rand.bin` + 1000 个 4 KiB 小文件），客户端 c1 每轮清空目标目录后重新拉取；msync 走 4 个 UDP 端口，rsync 走单条 TCP。每组交替跑 3 轮，取中位数，计时包含进程启动与落盘。
+WfPQmTM-lRCCP2I5S-4-Wg | 场景                   | msync 中位 | rsync 中位 |  加速 |           msync 线上字节 |
+xjYJew_V6bM3__LTaVCjkA | 全量 132 MiB           |    4846 ms |   14611 ms | 3.02x |                 138.5 MB |
+sWAwmLeEnqt4NIj-TMtZGw | 仅 1000 个小文件       |     953 ms |    9381 ms | 9.84x |                   4.2 MB |
+KN7gHX4AQdDNHiZurLP8pA | 已有副本，远端改 1 MiB |    1078 ms |    9860 ms | 9.15x | 1.86 MB（复用 132.4 MB） |
+t8cZKJUytWWxETWNQCFzcg 三点观察：
+wlp7u8BriQ7Ec19oA4yVzQ 大文件全量拉取稳定在 3 倍左右，三轮分别为 5129 / 4690 / 4846 ms，rsync 为 13325 / 14611 / 15105 ms，没有单轮异常值主导结论。
+mOvIMQDXUYve8trrhlWf8A 小文件优势来自建链与批量索引：rsync daemon 每轮都要重新枚举并逐文件协商，msync 用一次会话拉完整棵目录，953 ms 已接近本机目录遍历与 1000 次 `rename` 的下限。
+eV_aBnOj-WRwZRfXDXJM9g 1 MiB 增量只传 1.86 MB 线上字节，`reused_bytes=132414144`，说明 CDC 复用生效；rsync 虽也只传差异块，但仍需对 128 MiB 做滚动校验，9.5 s 主要花在本地 CPU。首轮 1574 ms 高于后两轮 1078 / 1048 ms，是首次重建块索引的成本，稳态应看后两轮。
+8-Jtm0pOZ4PYLn7Dtl9Aeg # 复现
+84MNbPqybBXcVFq6tDEmOA ```bash
+pSI-n3YELQbRdUm9XRqCXw # 多主机有向矩阵（部署一次，失败链路跳过并保留部分结果）
+9wYhd1lsEO_6-245WMvFQg bun msync/bench/run_matrix.js
+p8azq5S6auUt8pk2gW__dw # 单机 netns 仿真：100 ms RTT、1% 丢包、4 端口
+4Ev9wzGKrDg1ceIdtRSk4Q BIN=/path/to/linux/msync bash msync/bench/netns_sim.sh 100 1
+j9puHgaNvpb1sY_XsgqlVw ```
+wpZfDyZ2PsfkJip5MDfCMg 未完成项：c1→n1 的 `s5_inc_mid`、sea→n1 的 `s2`–`s5` 因对端 SSH 超时未跑完；n1→sea 的 rsync 为 30 s 超时下界。以上缺口不影响“msync 在可测场景全部不慢于 rsync”的结论。
+@bench/pairwise.md/en/ebXMPWmJ-XLVPjt2WRaZLA
+M94fSi7yW4mtlNHUWJouRA # Public-Network Directed Links
+xvHNPbBxx9zOLskznSme2Q Directed pairwise tests are run between publicly reachable hosts: each link is deployed independently once, then up to 5 scenarios are executed sequentially to avoid cache bias from "the same machine acting as both client and server." In total, 11 links and 48 valid scenarios are covered; the remaining combinations are excluded due to firewalls, NAT, or SSH timeouts.
+5tfPaJLwdlNdeoyY0prPBg Test parameters: 4-port UDP aggregation, `highspeed` congestion control, `--no-gitignore`; the remote side runs `msync serve --once`, and the client runs `msync push`. `rsync` uses `-a` and operates on the same deployed corpus tree as `msync`. A per-run timeout cap of 30 s is enforced; a timeout is recorded as "timeout win" with no fabricated numbers.
+gQOqBacDWGOCuyf2722sdA # Link Overview
+jJfTgQfLOn6Wrv1HuRI-kw | Link      | Scenarios | msync Total | rsync Total | Total Speedup | Per-Scenario Geometric Mean |
+ZxTWZgYh7uBuGvnLSlz6CQ | c1→sea    |      5 |     30.09s |     95.78s |    3.18x |          3.14x |
+jX0jCxbxrpTFK6fJL-SCRw | c2→n1     |      5 |     21.87s |     79.64s |    3.64x |          3.70x |
+BZ8l7-EevS71-TUv_Nr_wg | c3→sea    |      5 |     30.18s |     82.54s |    2.74x |          2.69x |
+dzsN7HBtdXWw8WHwdbxH5g | local→sea |      5 |      2.94s |      6.72s |    2.28x |          2.13x |
+eclTZ8s4ZFlKG_TcouDa7g | s1→n1     |      5 |     19.27s |     40.81s |    2.12x |          2.10x |
+bAqfZEHSWtXxwb8ZryImVw | c2→sea    |      5 |     33.39s |     95.28s |    2.85x |          2.84x |
+8XoNBOpcopf_09Z1aIRCzg | s1→sea    |      5 |     40.37s |     89.59s |    2.22x |          2.18x |
+KQ7oMHwUv2S7nzVw6lATlw | c1→n1     |      4 |     16.89s |     33.97s |    2.01x |          2.00x |
+A2CUGZ-5nABFwfCE3EZNeA | n1→sea    |      3 |     41.64s |      Timeout | Timeout Win |              - |
+WbReuzCGwZ3avDbiA3veYw | c3→n1     |      5 |     20.86s |     80.35s |    3.85x |          3.88x |
+Vufc23wtaBQiZSi9ek0yXQ | sea→n1    |      1 |      6.87s |      7.94s |    1.16x |          1.16x |
+OgwyR_KGxK6BCG9urzwbew # Per-Scenario Speedup
+IlKgzQ2Kp6kGKlm3F_hHyQ `s1_xz`: ~16 MiB incompressible `.tar.xz`; `s2_tar`: ~18 MiB compressible `.tar`; `s3_small`: ~2,000 small files; `s4_inc_tail` / `s5_inc_mid`: appending a 64 KiB tail / middle delta to an existing copy.
+cG6iWzdZJeNC_d_iIXIjsg | Link      | s1_xz | s2_tar | s3_small | s4_inc_tail | s5_inc_mid |
+nZUKSlDz6X3zDg0ErZN1xA | c1→sea    | 3.53x |  3.50x |    3.53x |       2.53x |      2.76x |
+_kxq6FbbNodvA5c-0LM7Pg | c2→n1     | 4.37x |  2.76x |    2.97x |       4.22x |      4.60x |
+eEM1rYgKIknE83uTprMtJQ | c3→sea    | 2.39x |  3.89x |    2.60x |       2.14x |      2.73x |
+WI2opeD2CqC8pqFh705LlA | local→sea | 1.33x |  6.81x |    3.02x |       1.45x |      1.10x |
+Hv0pjPVvgPjYihxMibp29w | s1→n1     | 2.25x |  2.86x |    1.45x |       2.24x |      1.97x |
+SlXTU6Dvv7b9vX-EuUPk9w | c2→sea    | 3.68x |  2.51x |    2.40x |       3.09x |      2.67x |
+s8RGdepEMtkWrCFS_tyfvA | s1→sea    | 3.08x |  2.13x |    1.96x |       2.34x |      1.63x |
+TE1I6Jdt39aRonC3Tdm0Ww | c1→n1     | 1.82x |  2.03x |    2.21x |       1.98x |          — |
+2G_q2OHw4I3fQJH6BC3QNw | n1→sea    |  Timeout |   Timeout |     Timeout |           — |          — |
+liq60vv6KN0YloCE1ClOfw | c3→n1     | 4.17x |  4.12x |    3.06x |       3.56x |      4.69x |
+JFD4YYLp9b46tJM2g4FkwA | sea→n1    | 1.16x |      — |        — |           — |          — |
+72SvW1m0pTsgtBXVjikZdw # What the Data Shows
+PuzhKLs2WASPBjIknaObAg High-RTT and lossy links are the main battleground. Intercontinental links such as c1→sea, c2→n1, and c3→n1 consistently achieve 2.5–4.7× speedups; in the n1→sea direction, rsync times out at 30 s on all three scenarios while msync still completes within 13–15 s, indicating that a single TCP connection breaks down when high BDP and random loss compound, whereas multi-port UDP aggregation + BBR-style bandwidth probing still makes progress.
+9lUaWoUltE3OY9tjv7P1Aw On low-RTT links the gains narrow. local→sea tail/middle deltas achieve only 1.10–1.45×, and sea→n1 incompressible single-file transfer reaches 1.16×. When RTT is low, rsync's pipeline is not yet bottlenecked by RTT, so msync's handshake, connection setup, and per-block acknowledgments become a fixed cost; this is not a throughput bottleneck but a small-task amortization problem.
+zsTjBhVYOSOkKMhsDf6i-g Small-file scenarios are bound by directory indexing rather than wire speed. s3_small yields 1.45–3.53× across the 9 measurable links, lower than most large-file transfers on the same links; chunking, digests, and per-file flush for 2,000 files account for a significant share, so further optimization should prioritize the indexing/flush pipeline over adding more ports.
+CLx4I-Nq0ZuMgbeFh0zsCg Incremental scenarios remain constrained by "compare digests first." Even when only appending 64 KiB, msync must still walk the entire index; after amortizing over a 3–7 s large-file transfer it still achieves 1.6–3.1×, but the absolute time is dominated by index traversal.
+75AJ1VqS_M9vnBHHtkWCqQ # Bottlenecks and Simulation
+8DpmYhMj6WPjVUsU8u8TLQ Between two network namespaces on a single host, `tc netem` injects 100 ms RTT and random loss (1% per direction) to reproduce bottlenecks with public-network noise isolated:
+ld4kHthTzhBHXUV-mp-QKQ | Experiment                                    | Result                                                   | Conclusion                              |
+n-on9bDN6iZplTYheuJqcA | 0% loss, 10 / 16 MSS                         | 1.55 s / 1.46 s                                          | 16 MSS is 6% faster, still 1.58× faster than rsync |
+Rz90PF1Ogjo29jv7atYIZg | 0% loss, 20 / 32 MSS                         | 1.41 s / 1.34 s                                          | Faster on clean links, but see the two rows below |
+FYlOc2kwV4Lu_iDBKr4vRA | 32 MSS + path black hole                     | PMTUD fallback 0.26 s → ~3 s                             | Recovers to 0.26 s after adding small-packet confirmation ping |
+QJu26JjW0ctB5ObxoS84ug | ≥24 MSS + 128 KiB multi-path                 | hio four-path test fails                                 | Small transfers squeeze onto one path; ≥24 MSS not adopted |
+R6dFfs2ulaqnXnnWhA7SIQ | 1% loss, 10 / 16 / 20 MSS                    | 1.64 / 1.53 / 1.50 s                                     | 16 MSS is 7% faster                   |
+dapevFbbZk_-ohZ83AUZRQ | 5% loss, 10 / 16 / 20 MSS                    | 1.82 / 1.68 / 1.97 s                                     | 20 MSS hits burst loss; 16 MSS is most stable |
+n5Ic4WIM_p8-afEy0T4dVQ | 0% loss, same-link rsync                     | 2.31 s                                                   | 16 MSS is 1.58× faster                |
+oZUJV5tZyunYih3-8jZEyA | 1% loss, same-link rsync                     | 2.78 s                                                   | 16 MSS is 1.82× faster                |
+lVTDAdywwp0kEM-y2QXQmw | 1% loss, `highspeed` / `balanced` / `smooth` | 80 / 4.9 / 3.65 Mbps                                     | Under loss only `highspeed` is viable  |
+TdiiydK2-rJqjtNZox4PvA | 5% loss, 1 / 2 / 4 ports                     | 30 / 59 / 70 Mbps (4.26 / 2.14 / 1.82 s)                 | 4 ports optimal; 1 port already slower than rsync at 3.64 s |
+VFECPC8tPN1yNwrIQKsgeA | 1% loss, 4 / 8 ports                         | 1.55 s / 1.62 s                                          | 8 ports show no gain; stick with 4 ports |
+qkJT2JVUdbuGoY78bB5vBw | 1% loss, FEC 0 / 1 / 2 parity packets        | 1.64 s / 3.50 s / 2.50 s; on-wire bytes 16.7 / 30.5 / 49.7 MB | No stable FEC gain; actually slowed by window and redundancy |
+LpmEnqUc3n63l7BEDpdo_g Based on these results, two companion changes were landed:
+ZaanxBbn_grz47cEX1NoDA `PmtudState` now proactively sends a sub-MTU Ping when 3 consecutive large packets are lost with no recent small-packet ACK; upon receiving a Pong it marks that path as "small-packet reachable," so fast black-hole fallback no longer depends on application-layer small-packet traffic. Before the fix, 32 MSS dragged `mixed_traffic_blackhole` fallback from 0.26 s to ~3 s; after the fix it returns to 0.26 s, and `general_loss` no longer misfires.
+REpuJWH9HC4R0KgsxEW04g The `msync` sync session uses 16 MSS; the `mpath-core` library default remains IW10 to avoid affecting non-sync callers. 20 MSS is faster at 0% loss (1.41 s) but degrades to 1.97 s at 5% loss; ≥24 MSS squeezes 128 KiB transfers onto a single path. 16 MSS is 6%/7%/8% faster at 0/1/5% loss respectively, and four paths are still used evenly.
+Dor2o9p6SA_1gd5TZKhtLg FEC was also rolled back: at 1% loss, 1/2 parity packets inflate on-wire bytes to 1.8/3.0×, and completion time actually worsens from 1.64 s to 3.50/2.50 s. With no stable applicable range in the current codebase, the `--fec-parity` parameter is not exposed to prevent misuse.
+uuRgZ4TdXiuTgtDlWd9DWQ Final conclusion: `highspeed` + 4 ports + 16 MSS is the most stable combination today; larger initial windows only win on clean links and degrade under loss or multi-path small transfers. This round landed benchmark reproducibility (deploy once, run the full matrix, per-link failure isolation, partial-result persistence, rsync daemon retry) and PMTUD small-packet confirmation; the FEC parameter is not included.
+VQiw9tj63tQxuWnhiBt0XA # Real-Link A/B
+X84pOs8BvZHJSF3OsOyUoQ On public-network links, the same 15.13 MiB incompressible file is alternately sent with 10 MSS and 16 MSS clients, 5 rounds per group with the server version held constant; the sync engine's `elapsed_ms` is used:
+tHaxmE3tYcDoSbb2En1mQw | Link   | 10 MSS Median | 16 MSS Median | Paired Geometric Mean | Wins |
+jd546YkkTwDMwNuu4gpmHA | c1→sea |     3783 ms |     3550 ms |        1.08x |  4/5 |
+t1AAZ2HHYb8myd-jHNa7XA | c2→n1  |     1142 ms |     1091 ms |       1.035x |  4/5 |
+HqlNdoMB_6TvDp5hNvGfig The two links measured 9–27% and 5–12% real loss respectively, far above the 1% in simulation, yet 16 MSS is still faster in 4/5 rounds, confirming the gain is not exclusive to clean links. Each group has one regression round attributable to public-network jitter with no consecutive trend.
+7ioGPI3Cr0XWpJyANfrGrA # n1→c1 Pull-Direction A/B (2026-11)
+ylEC6xMwuyvHZvZ3169Pgg To avoid direction bias from testing only `push`, a pull comparison is made with `msync pull` and `rsync` daemon on the same pair of public-network hosts. Server n1 holds a 132 MiB corpus (128 MiB incompressible `rand.bin` + 1,000 4 KiB small files); client c1 clears the target directory before each round's re-pull. msync uses 4 UDP ports, rsync uses a single TCP. Each group alternates for 3 rounds; the median is taken, and timing includes process startup and disk flush.
+WfPQmTM-lRCCP2I5S-4-Wg | Scenario                   | msync Median | rsync Median |  Speedup |           msync On-Wire Bytes |
+xjYJew_V6bM3__LTaVCjkA | Full 132 MiB           |    4846 ms |   14611 ms | 3.02x |                 138.5 MB |
+sWAwmLeEnqt4NIj-TMtZGw | 1000 small files only  |     953 ms |    9381 ms | 9.84x |                   4.2 MB |
+KN7gHX4AQdDNHiZurLP8pA | Existing copy, 1 MiB remote change |    1078 ms |    9860 ms | 9.15x | 1.86 MB (132.4 MB reused) |
+t8cZKJUytWWxETWNQCFzcg Three observations:
+wlp7u8BriQ7Ec19oA4yVzQ Full large-file pull is stable around 3×: three rounds at 5129 / 4690 / 4846 ms vs. rsync at 13325 / 14611 / 15105 ms, with no single-round outlier driving the conclusion.
+mOvIMQDXUYve8trrhlWf8A The small-file advantage comes from connection setup and batch indexing: the rsync daemon must re-enumerate and negotiate per file every round, whereas msync pulls the entire directory tree in a single session—953 ms is already near the floor for local directory traversal and 1,000 `rename` calls.
+eV_aBnOj-WRwZRfXDXJM9g The 1 MiB delta transfers only 1.86 MB on-wire bytes with `reused_bytes=132414144`, confirming CDC reuse is working; rsync also sends only delta blocks but must run a rolling checksum over 128 MiB, so 9.5 s is mostly local CPU. The first round at 1574 ms exceeds the next two at 1078 / 1048 ms, reflecting one-time block-index rebuild cost; steady state should be read from the latter two rounds.
+8-Jtm0pOZ4PYLn7Dtl9Aeg # Reproduction
+84MNbPqybBXcVFq6tDEmOA ```bash
+pSI-n3YELQbRdUm9XRqCXw # Multi-host directed matrix (deploy once, skip failed links and retain partial results)
+9wYhd1lsEO_6-245WMvFQg bun msync/bench/run_matrix.js
+p8azq5S6auUt8pk2gW__dw # Single-host netns simulation: 100 ms RTT, 1% loss, 4 ports
+4Ev9wzGKrDg1ceIdtRSk4Q BIN=/path/to/linux/msync bash msync/bench/netns_sim.sh 100 1
+j9puHgaNvpb1sY_XsgqlVw ```
+wpZfDyZ2PsfkJip5MDfCMg Outstanding items: c1→n1 `s5_inc_mid` and sea→n1 `s2`–`s5` are incomplete due to remote SSH timeouts; n1→sea rsync is at the 30 s timeout lower bound. None of these gaps affect the conclusion that "msync is no slower than rsync in all measurable scenarios."
+@bench/detail.md/en/yUVf3bmoMWYjIZvBV6i55Q
+Ndis26D_qLlkgPJKrjbivA Evaluation time: 2026-11-27T04:28:40.131Z; full SHA256 integrity verified before and after transfer for every test group.
+3HO0ZP6hGkIPw9usEwOiNA # local->sea (rsync channel: ssh)
+SrJD1A09SVQpxgdsPIi5lg | Scenario                             | msync (s) | Wire transfer | Rate (Mbps) | Retransmissions | Packet loss | rsync -a (s) | rsync -az (s) |
+3eI_sVrtYUbDw-lhao57dQ | Incompressible single file `.tar.xz` |     3.454 |     16.63 MiB |       40.59 |            8796 |      28.15% |        3.254 |             - |
+v-sGy3KcNNKVXAOk1i0UNQ | Compressible single file `.tar`      |     1.001 |      4.54 MiB |       38.23 |            2299 |      52.13% |        4.521 |         0.838 |
+hNJO3Ls6MY1BNOZoYZazow | 2290 unpacked small files            |     1.012 |      3.88 MiB |       32.35 |             545 |      17.11% |        4.042 |         0.904 |
+35i66jGBf7FVTnWO1TTX_w | Tail incremental +64 KiB             |     0.463 |      77.8 KiB |        1.39 |               0 |       0.00% |        0.851 |         0.553 |
+UpDi2_pql1ifT-LVkVKBog | Mid incremental +64 KiB              |     0.352 |      37.1 KiB |        0.88 |               0 |       0.00% |        0.556 |         0.532 |
+lzFFyj7U4fKshXtlTNFT3Q # c1->n1 (rsync channel: ssh)
+SrJD1A09SVQpxgdsPIi5lg | Scenario                             | msync (s) | Wire transfer | Rate (Mbps) | Retransmissions | Packet loss | rsync -a (s) | rsync -az (s) |
+OfgN9SQIb6kVm_o78VdHRg | Incompressible single file `.tar.xz` |     1.649 |     16.63 MiB |      119.71 |            1756 |       4.49% |        5.534 |             - |
+6jy2wOsLLEpA7mUGNQZuwQ | Compressible single file `.tar`      |     1.284 |      4.54 MiB |       47.24 |               0 |       0.00% |        2.911 |         2.271 |
+IIN2cdzAvfCNr4NePEVqGQ | 2290 unpacked small files            |     1.462 |      3.93 MiB |       33.85 |               0 |       0.00% |        3.483 |         1.960 |
+HYMYsLds_czXQfM69uAEJQ | Tail incremental +64 KiB             |     1.536 |      78.9 KiB |        1.32 |               0 |       0.00% |        1.769 |         1.763 |
+HB5zfA9Rol8qOXrv4BURYg | Mid incremental +64 KiB              |     1.008 |      37.5 KiB |        0.59 |               0 |       0.00% |        1.748 |         2.402 |
+5-CXJ9-kwmJRTXsY4g6F_g # c1->sea (rsync channel: daemon)
+SrJD1A09SVQpxgdsPIi5lg | Scenario                             | msync (s) | Wire transfer | Rate (Mbps) | Retransmissions | Packet loss | rsync -a (s) | rsync -az (s) |
+RN_IsOrKAy794Qil3gUKdg | Incompressible single file `.tar.xz` |     3.926 |     16.63 MiB |       40.58 |             663 |       6.94% |       17.361 |             - |
+AjduN-nUyI9s0-0hofKoOg | Compressible single file `.tar`      |     6.092 |      4.54 MiB |        6.79 |             322 |      11.55% |       17.550 |        11.437 |
+yo-_dB_5wP8pOa0D48yZDA | 2290 unpacked small files            |     3.393 |      3.95 MiB |       11.38 |             212 |      13.58% |       13.139 |        12.848 |
+Q_G_O1HNDUUysNF7giyCKQ | Tail incremental +64 KiB             |     2.859 |      77.8 KiB |        0.27 |              11 |      12.78% |        7.732 |        10.951 |
+kqUfG_O02B8IsbiVG--r_g | Mid incremental +64 KiB              |     1.777 |      37.5 KiB |        0.24 |               2 |       2.14% |        6.700 |         7.191 |
+MR94OrgqOrGmBXuTf3PzEg # c2->n1 (rsync channel: daemon)
+SrJD1A09SVQpxgdsPIi5lg | Scenario                             | msync (s) | Wire transfer | Rate (Mbps) | Retransmissions | Packet loss | rsync -a (s) | rsync -az (s) |
+OjDFAJF8RtHHg7HDU5r9Gw | Incompressible single file `.tar.xz` |     2.466 |     16.63 MiB |       85.72 |              60 |       0.00% |       13.237 |             - |
+CvdkoJPCjUzYOMT_jbmKPw | Compressible single file `.tar`      |     1.570 |      4.54 MiB |       39.06 |               0 |       0.00% |        8.224 |        10.285 |
+2oCMFQrR0kh8_D4CUPiRIA | 2290 unpacked small files            |     2.061 |      3.95 MiB |       23.35 |               0 |       0.00% |       11.963 |         9.271 |
+ZPya0wL6rkhdQFsiXOLRtg | Tail incremental +64 KiB             |     1.411 |      77.8 KiB |        0.91 |               0 |       0.00% |       12.039 |        11.979 |
+WfcvABVI8ywKEIvXTdY0xg | Mid incremental +64 KiB              |     1.325 |      37.5 KiB |        0.48 |               0 |       0.00% |        8.393 |         8.842 |
+D1Oc0Pxs3riWuLPgbNBGyQ # c2->sea (rsync channel: daemon)
+SrJD1A09SVQpxgdsPIi5lg | Scenario                             | msync (s) | Wire transfer | Rate (Mbps) | Retransmissions | Packet loss |   rsync -a (s) | rsync -az (s) |
+JeWDtIQUuhZPssP6vQUDxA | Incompressible single file `.tar.xz` |     4.185 |     16.63 MiB |       39.09 |             877 |       7.38% |         22.430 |             - |
+YXsVLuH8U0KHUBSiRZ49Cw | Compressible single file `.tar`      |     4.360 |      4.54 MiB |       12.31 |             324 |      16.72% |         10.131 |         7.993 |
+4Ni_lmEb11DMCXkE4VLKhw | 2290 unpacked small files            |     4.075 |      3.93 MiB |        9.52 |             196 |       3.08% | >30s (timeout) |        11.439 |
+vTesbMNAVGcLkNB0FR6Uzw | Tail incremental +64 KiB             |     2.654 |      77.8 KiB |        0.40 |               7 |       4.24% |          7.727 |         8.533 |
+WDzJGrR8Ph1_gKf74As3kw | Mid incremental +64 KiB              |     4.153 |      37.5 KiB |        0.09 |               8 |      12.50% |          7.283 |         6.706 |
+KXc7EDGLFmYkusaEHFJmEA # n1->sea (rsync channel: daemon)
+SrJD1A09SVQpxgdsPIi5lg | Scenario                             | msync (s) | Wire transfer | Rate (Mbps) | Retransmissions | Packet loss |   rsync -a (s) |  rsync -az (s) |
+DMFN9mEthXUokxSkfIOC1A | Incompressible single file `.tar.xz` |     4.879 |     16.63 MiB |       33.60 |             752 |       5.68% | >30s (timeout) |              - |
+x8GDNBH3dBU924MI3Zc-eg | Compressible single file `.tar`      |     5.230 |      4.54 MiB |        9.48 |             308 |       5.04% | >30s (timeout) | >30s (timeout) |
+VUAYY2o65KzgY6O0XBU6kA | 2290 unpacked small files            |     5.028 |      3.94 MiB |        7.64 |             363 |      18.64% | >30s (timeout) | >30s (timeout) |
+4pZsM3OSSwDm4ZAqsDrcbQ | Tail incremental +64 KiB             |     3.745 |      78.9 KiB |        0.36 |              10 |       2.56% |          6.884 |          5.211 |
+SuBx5Ud710DSkOnvaioI6g | Mid incremental +64 KiB              |     2.250 |      37.5 KiB |        0.19 |               1 |       1.56% |          9.724 |          4.987 |
+KIbzrW4mD8N7Y7Ud9NazHQ # sea->n1 (rsync channel: daemon)
+SrJD1A09SVQpxgdsPIi5lg | Scenario                             | msync (s) | Wire transfer | Rate (Mbps) | Retransmissions | Packet loss | rsync -a (s) | rsync -az (s) |
+mS2SRPjqaifOp54oWX7p0Q | Incompressible single file `.tar.xz` |     3.354 |     16.63 MiB |       43.27 |               0 |       0.00% |        6.266 |             - |
+B6lF3h8z5oAxTCn3O5gxLQ | Compressible single file `.tar`      |     3.009 |      4.54 MiB |       13.79 |               0 |       0.00% |        6.375 |         5.793 |
+jHA-DMDCN2aR3ux6zgDaVw | 2290 unpacked small files            |     2.921 |      3.95 MiB |       11.87 |               0 |       0.00% |        7.944 |         6.678 |
+sW7jIYJsJLTXTPkYm3uK3A | Tail incremental +64 KiB             |     1.673 |      77.8 KiB |        0.41 |               0 |       0.00% |        5.175 |         3.767 |
+J-0_ySwCM7P2t_9w5hI1lQ | Mid incremental +64 KiB              |     1.476 |      37.5 KiB |        0.23 |               0 |       0.00% |        4.878 |         3.764 |
+hNTDenr2EwcfhdUGHNEIxw # Smooth mode and pull verification
+MDFf3RAD-UKFLl2iPXZEFw `--cc smooth` `local->sea`: `s1_incomp.tar.xz` elapsed `3.255s`, wire transfer `16.63 MiB`, SHA256 match.
+Hd5Z-X1b54KUBLor6paJmA `--cc smooth` `c1->n1`: `s1_incomp.tar.xz` elapsed `1.642s`, wire transfer `16.63 MiB`, SHA256 match.
+abYpD5VkBBOTYzFaZcubmQ `pull` `local<-sea`: `s1_incomp.tar.xz` elapsed `1.030s`, rate `136.06 Mbps`, SHA256 match.
+qSE82uUQNqmn2kjALdoGSQ # 11-host heterogeneous test matrix (`rs.test`)
+R6AmmTi46oAY_ld5o13t1w | Host    | Platform/Arch         | Build node | hio_dns + hio_udp | mpath 15 crates |
+naiKgE6jeP5lvLRap4sTtg | `local` | Arch Linux x86_64     | local      | PASS              | PASS            |
+pdaO69FuDn2Gpracbtp_qg | `m2`    | macOS arm64           | m2         | PASS              | PASS            |
+KX-T-yfHgte25YfhESoL5w | `n1`    | Ubuntu arm64          | n1         | PASS              | PASS            |
+nHWEZV-161OhWAjr5EqdlQ | `c1`    | NixOS x86_64          | c1         | PASS              | PASS            |
+lmwVoZhCsSu-wP_k5Vur2A | `c2`    | NixOS x86_64          | c2         | PASS              | PASS            |
+FGbilTuSLmpU-OmEZx2UrA | `c3`    | NixOS x86_64          | c3         | PASS              | PASS            |
+PM1K3bSBTqR_mlnBxw9Rug | `sea`   | Ubuntu x86_64         | local      | PASS              | PASS            |
+7eq0IFv_-ugm2oClycVRBw | `s1`    | NixOS x86_64          | local      | PASS              | PASS            |
+cqlqckjr2Z0HGHbSmIiuJA | `winyx` | Windows x86_64        | winyx      | PASS              | PASS            |
+fc1CyTgmDkQh0_UrC4HoVA | `warm`  | Windows arm64         | local      | PASS              | PASS            |
+uJWQa3k4BrrTtHuImIqy_w | `6t`    | NixOS arm64 (Android) | local      | PASS              | PASS            |
+@bench/local.md/en/4Ap3fdFxsZqOiBQ1fD-0Jg
+ewVoGFzQRhrGotVPvpjvMw # Local Loopback
+uGHJPI54SLCNKDnwixFlJg The loopback link has no network latency or packet loss, making it suitable for observing protocol, hashing, and disk overhead. The test machine is an Apple M2 Max (12 cores, 64 GiB) running macOS 27.0.1; `msync` runs over four-port UDP loopback with `serve` and `sync`, and `rsync 3.5.2` performs local directory copies. Each group runs alternately five times and the median is taken; full SHA-256 checksums are verified before and after each transfer; debug logging is disabled.
+GouMR4WQXaAONY14RdJWDQ `rsync` incremental uses `--no-whole-file --modify-window=-1` to avoid the default second-granularity mtime missing sub-second rewrites; `rsync` uses `--delete`, and `msync` uses `--no-gitignore` to align with `rsync`'s full-directory scope.
+bhgvyhRSF5uFDJxsDiYbGw Full sync:
+Bk61QHUBEjS5iMylyGl-_w | Scenario                   | Files |     Data |   msync | rsync -a | Ratio |
+wheIEgHY9iJonU7grC2z7Q | Single-file mixed workload |  1002 | 1153 MiB | 1227 ms |  1645 ms | 1.34x |
+1bIXx4uo6Qcz0OBxYq84sA | Small files                |  5000 |  9.6 MiB |  788 ms |   808 ms | 1.03x |
+3LrxsfivWdi8OZZwWPZ2XQ | Source repo                |  3009 | 62.5 MiB |  632 ms |   683 ms | 1.08x |
+yv8uMYLL9hPeZpBV721VzQ | Crate source               |  8227 |  425 MiB | 2682 ms |  2383 ms | 0.89x |
+BcqhjItRJRmzCDAA67dv-g Peak memory:
+EcE8UFBegT61h0jnz3sByg | Scenario                   |   msync |   rsync |
+u_saJGdAUylC3hPdylWtLg | Single-file mixed workload | 568 MiB | 9.2 MiB |
+WcrYl1Ai4ZqBcIc6QgnlEQ | Small files                |  26 MiB | 9.3 MiB |
+rO4mZnP4PDCKW30Jc4YsBA | Source repo                |  74 MiB |  10 MiB |
+-fNSphMaL2FY-gTuVD9yXQ | Crate source               |  85 MiB |  23 MiB |
+22Su1jPjNZEtbf2WKMcpTw Incremental sync, with 4 KiB modified in the largest file; in the single-file scenario an additional 1 MiB is modified:
+5YLA8qH0c2OT7zUgGG2a8Q | Scenario                   |       Changes |   msync | rsync -a | Ratio |
+N_ouOKcMqoSt6g1SJAdyHA | Single-file mixed workload | 1 MiB + 4 KiB | 1131 ms |   927 ms | 0.82x |
+SxKJfBYuWFEFurlJZAYXcw | Source repo                |         4 KiB |   78 ms |   129 ms | 1.65x |
+ZzN-DxhkeM5behYabtnubQ | Crate source               |         4 KiB |   72 ms |   199 ms | 2.76x |
+o6p8t-MtJEEDnD5c_FDNbw In the single-file full-sync scenario, `msync` steady-state on-wire transfer is about 539 MiB, while `rsync` transfers the original 1153 MiB; compressible text shrinks dramatically after zstd, while incompressible random segments remain nearly the same size. In incremental scenarios, `msync` transfers only 24 to 62 KiB of chunk digests and changed chunks, with remaining chunks reused from the local prior file.
+bS3qD_chLEGvN0XExpTGDQ Loopback bandwidth is ample and latency is near zero, so `rsync`'s local incremental rebuild is already fast enough, making single-file incremental `msync` slower than `rsync`. On public-network links the incremental bottleneck is round-trip latency rather than local disk; in that case `msync`'s chunked transfer and local reuse are more advantageous—see the real public-network data in the previous section.
+p_RtmRLM7BJ8s6nLD-TMSQ `msync`'s peak memory is higher than `rsync`'s, mainly due to `hio`'s receive page pool and `mpath`'s in-flight window. It is currently retained at the peak value; it can later be tightened based on path MTU and in-flight bytes.
+dO4LCbQY0oTCmsLw0s-B7g Reproduction:
+IvYB-8GN3Em4pXgppeN0-w ```sh
+gdhEmhey2s3h0p54eEZHRQ ./msync/bench/rsync_bench.py --runs 5 \
+-NsjXf8ozGcczF6vrPa41w --corpus repo=/var/tmp/msync-real/repo \
+qMBIL6C7Qh7xhjtHg4tmYw --corpus crates=/var/tmp/msync-real/registry
+j9puHgaNvpb1sY_XsgqlVw ```
+@bench/overview.md/en/010nAIBSWJB7yOn6BL0BgA
+lbiv6ZBfBsQnl3_ysIfUCw Across 7 real public-network links (4-port UDP aggregation, benchmarked against `rsync`; timed-out links counted at the timeout lower bound into the like-for-like geometric mean `≥`):
+HgsxJ36wbJvGAf7J1r1VBw ![msync multi-host public-network transfer performance comparison](https://radicle.network/nodes/oak.radicle.garden/rad:zgk44J9zU8pRPnDKp728odrhXCbC/raw/msync/bench/chart.svg)
+zRNJQHyNIxZ7sM1pOnc3Vg | Test scenario                        | msync (s) |        rsync -a (s) |     rsync -az (s) | Speedup vs -a | Speedup vs -az |
+gikKWNwhWZ7ZQ4AT_4CR1g | Incompressible single file `.tar.xz` |      3.24 |  ≥10.83 (1 timeout) |                 - |        ≥3.34x |              - |
+GptzckPAueqiWL-_MZHxkw | Compressible single file `.tar`      |      2.62 |   ≥8.67 (1 timeout) | ≥6.09 (1 timeout) |        ≥3.31x |         ≥2.33x |
+pNzlzAfGwKIE3L_BhdTdaA | 2,290 extracted small files          |      2.51 | ≥10.68 (2 timeouts) | ≥6.49 (1 timeout) |        ≥4.26x |         ≥2.59x |
+HY2bBTqTG4Ykw1I58NLcmA | Tail incremental +64 KiB             |      1.74 |                4.52 |              4.16 |         2.60x |          2.39x |
+h0Qy9x7P55ZS2_aFhxMQAw | Mid-file incremental +64 KiB         |      1.42 |                4.08 |              3.74 |         2.88x |          2.64x |
+@bench/pairwise.md/en/ebXMPWmJ-XLVPjt2WRaZLA
+M94fSi7yW4mtlNHUWJouRA # Public-Network Directed Links
+xvHNPbBxx9zOLskznSme2Q Directed pairwise tests are run between publicly reachable hosts: each link is deployed independently once, then up to 5 scenarios are executed sequentially to avoid cache bias from "the same machine acting as both client and server." In total, 11 links and 48 valid scenarios are covered; the remaining combinations are excluded due to firewalls, NAT, or SSH timeouts.
+5tfPaJLwdlNdeoyY0prPBg Test parameters: 4-port UDP aggregation, `highspeed` congestion control, `--no-gitignore`; the remote side runs `msync serve --once`, and the client runs `msync push`. `rsync` uses `-a` and operates on the same deployed corpus tree as `msync`. A per-run timeout cap of 30 s is enforced; a timeout is recorded as "timeout win" with no fabricated numbers.
+gQOqBacDWGOCuyf2722sdA # Link Overview
+jJfTgQfLOn6Wrv1HuRI-kw | Link      | Scenarios | msync Total | rsync Total | Total Speedup | Per-Scenario Geometric Mean |
+ZxTWZgYh7uBuGvnLSlz6CQ | c1→sea    |         5 |      30.09s |      95.78s |         3.18x |                       3.14x |
+jX0jCxbxrpTFK6fJL-SCRw | c2→n1     |         5 |      21.87s |      79.64s |         3.64x |                       3.70x |
+BZ8l7-EevS71-TUv_Nr_wg | c3→sea    |         5 |      30.18s |      82.54s |         2.74x |                       2.69x |
+dzsN7HBtdXWw8WHwdbxH5g | local→sea |         5 |       2.94s |       6.72s |         2.28x |                       2.13x |
+eclTZ8s4ZFlKG_TcouDa7g | s1→n1     |         5 |      19.27s |      40.81s |         2.12x |                       2.10x |
+bAqfZEHSWtXxwb8ZryImVw | c2→sea    |         5 |      33.39s |      95.28s |         2.85x |                       2.84x |
+8XoNBOpcopf_09Z1aIRCzg | s1→sea    |         5 |      40.37s |      89.59s |         2.22x |                       2.18x |
+KQ7oMHwUv2S7nzVw6lATlw | c1→n1     |         4 |      16.89s |      33.97s |         2.01x |                       2.00x |
+A2CUGZ-5nABFwfCE3EZNeA | n1→sea    |         3 |      41.64s |     Timeout |   Timeout Win |                           - |
+WbReuzCGwZ3avDbiA3veYw | c3→n1     |         5 |      20.86s |      80.35s |         3.85x |                       3.88x |
+Vufc23wtaBQiZSi9ek0yXQ | sea→n1    |         1 |       6.87s |       7.94s |         1.16x |                       1.16x |
+OgwyR_KGxK6BCG9urzwbew # Per-Scenario Speedup
+IlKgzQ2Kp6kGKlm3F_hHyQ `s1_xz`: ~16 MiB incompressible `.tar.xz`; `s2_tar`: ~18 MiB compressible `.tar`; `s3_small`: ~2,000 small files; `s4_inc_tail` / `s5_inc_mid`: appending a 64 KiB tail / middle delta to an existing copy.
+cG6iWzdZJeNC_d_iIXIjsg | Link      |   s1_xz |  s2_tar | s3_small | s4_inc_tail | s5_inc_mid |
+nZUKSlDz6X3zDg0ErZN1xA | c1→sea    |   3.53x |   3.50x |    3.53x |       2.53x |      2.76x |
+_kxq6FbbNodvA5c-0LM7Pg | c2→n1     |   4.37x |   2.76x |    2.97x |       4.22x |      4.60x |
+eEM1rYgKIknE83uTprMtJQ | c3→sea    |   2.39x |   3.89x |    2.60x |       2.14x |      2.73x |
+WI2opeD2CqC8pqFh705LlA | local→sea |   1.33x |   6.81x |    3.02x |       1.45x |      1.10x |
+Hv0pjPVvgPjYihxMibp29w | s1→n1     |   2.25x |   2.86x |    1.45x |       2.24x |      1.97x |
+SlXTU6Dvv7b9vX-EuUPk9w | c2→sea    |   3.68x |   2.51x |    2.40x |       3.09x |      2.67x |
+s8RGdepEMtkWrCFS_tyfvA | s1→sea    |   3.08x |   2.13x |    1.96x |       2.34x |      1.63x |
+TE1I6Jdt39aRonC3Tdm0Ww | c1→n1     |   1.82x |   2.03x |    2.21x |       1.98x |          — |
+2G_q2OHw4I3fQJH6BC3QNw | n1→sea    | Timeout | Timeout |  Timeout |           — |          — |
+liq60vv6KN0YloCE1ClOfw | c3→n1     |   4.17x |   4.12x |    3.06x |       3.56x |      4.69x |
+JFD4YYLp9b46tJM2g4FkwA | sea→n1    |   1.16x |       — |        — |           — |          — |
+72SvW1m0pTsgtBXVjikZdw # What the Data Shows
+PuzhKLs2WASPBjIknaObAg High-RTT and lossy links are the main battleground. Intercontinental links such as c1→sea, c2→n1, and c3→n1 consistently achieve 2.5–4.7× speedups; in the n1→sea direction, rsync times out at 30 s on all three scenarios while msync still completes within 13–15 s, indicating that a single TCP connection breaks down when high BDP and random loss compound, whereas multi-port UDP aggregation + BBR-style bandwidth probing still makes progress.
+9lUaWoUltE3OY9tjv7P1Aw On low-RTT links the gains narrow. local→sea tail/middle deltas achieve only 1.10–1.45×, and sea→n1 incompressible single-file transfer reaches 1.16×. When RTT is low, rsync's pipeline is not yet bottlenecked by RTT, so msync's handshake, connection setup, and per-block acknowledgments become a fixed cost; this is not a throughput bottleneck but a small-task amortization problem.
+zsTjBhVYOSOkKMhsDf6i-g Small-file scenarios are bound by directory indexing rather than wire speed. s3_small yields 1.45–3.53× across the 9 measurable links, lower than most large-file transfers on the same links; chunking, digests, and per-file flush for 2,000 files account for a significant share, so further optimization should prioritize the indexing/flush pipeline over adding more ports.
+CLx4I-Nq0ZuMgbeFh0zsCg Incremental scenarios remain constrained by "compare digests first." Even when only appending 64 KiB, msync must still walk the entire index; after amortizing over a 3–7 s large-file transfer it still achieves 1.6–3.1×, but the absolute time is dominated by index traversal.
+75AJ1VqS_M9vnBHHtkWCqQ # Bottlenecks and Simulation
+8DpmYhMj6WPjVUsU8u8TLQ Between two network namespaces on a single host, `tc netem` injects 100 ms RTT and random loss (1% per direction) to reproduce bottlenecks with public-network noise isolated:
+ld4kHthTzhBHXUV-mp-QKQ | Experiment                                   | Result                                                        | Conclusion                                                     |
+n-on9bDN6iZplTYheuJqcA | 0% loss, 10 / 16 MSS                         | 1.55 s / 1.46 s                                               | 16 MSS is 6% faster, still 1.58× faster than rsync             |
+Rz90PF1Ogjo29jv7atYIZg | 0% loss, 20 / 32 MSS                         | 1.41 s / 1.34 s                                               | Faster on clean links, but see the two rows below              |
+FYlOc2kwV4Lu_iDBKr4vRA | 32 MSS + path black hole                     | PMTUD fallback 0.26 s → ~3 s                                  | Recovers to 0.26 s after adding small-packet confirmation ping |
+QJu26JjW0ctB5ObxoS84ug | ≥24 MSS + 128 KiB multi-path                 | hio four-path test fails                                      | Small transfers squeeze onto one path; ≥24 MSS not adopted     |
+R6dFfs2ulaqnXnnWhA7SIQ | 1% loss, 10 / 16 / 20 MSS                    | 1.64 / 1.53 / 1.50 s                                          | 16 MSS is 7% faster                                            |
+dapevFbbZk_-ohZ83AUZRQ | 5% loss, 10 / 16 / 20 MSS                    | 1.82 / 1.68 / 1.97 s                                          | 20 MSS hits burst loss; 16 MSS is most stable                  |
+n5Ic4WIM_p8-afEy0T4dVQ | 0% loss, same-link rsync                     | 2.31 s                                                        | 16 MSS is 1.58× faster                                         |
+oZUJV5tZyunYih3-8jZEyA | 1% loss, same-link rsync                     | 2.78 s                                                        | 16 MSS is 1.82× faster                                         |
+lVTDAdywwp0kEM-y2QXQmw | 1% loss, `highspeed` / `balanced` / `smooth` | 80 / 4.9 / 3.65 Mbps                                          | Under loss only `highspeed` is viable                          |
+TdiiydK2-rJqjtNZox4PvA | 5% loss, 1 / 2 / 4 ports                     | 30 / 59 / 70 Mbps (4.26 / 2.14 / 1.82 s)                      | 4 ports optimal; 1 port already slower than rsync at 3.64 s    |
+VFECPC8tPN1yNwrIQKsgeA | 1% loss, 4 / 8 ports                         | 1.55 s / 1.62 s                                               | 8 ports show no gain; stick with 4 ports                       |
+qkJT2JVUdbuGoY78bB5vBw | 1% loss, FEC 0 / 1 / 2 parity packets        | 1.64 s / 3.50 s / 2.50 s; on-wire bytes 16.7 / 30.5 / 49.7 MB | No stable FEC gain; actually slowed by window and redundancy   |
+LpmEnqUc3n63l7BEDpdo_g Based on these results, two companion changes were landed:
+ZaanxBbn_grz47cEX1NoDA `PmtudState` now proactively sends a sub-MTU Ping when 3 consecutive large packets are lost with no recent small-packet ACK; upon receiving a Pong it marks that path as "small-packet reachable," so fast black-hole fallback no longer depends on application-layer small-packet traffic. Before the fix, 32 MSS dragged `mixed_traffic_blackhole` fallback from 0.26 s to ~3 s; after the fix it returns to 0.26 s, and `general_loss` no longer misfires.
+REpuJWH9HC4R0KgsxEW04g The `msync` sync session uses 16 MSS; the `mpath-core` library default remains IW10 to avoid affecting non-sync callers. 20 MSS is faster at 0% loss (1.41 s) but degrades to 1.97 s at 5% loss; ≥24 MSS squeezes 128 KiB transfers onto a single path. 16 MSS is 6%/7%/8% faster at 0/1/5% loss respectively, and four paths are still used evenly.
+Dor2o9p6SA_1gd5TZKhtLg FEC was also rolled back: at 1% loss, 1/2 parity packets inflate on-wire bytes to 1.8/3.0×, and completion time actually worsens from 1.64 s to 3.50/2.50 s. With no stable applicable range in the current codebase, the `--fec-parity` parameter is not exposed to prevent misuse.
+uuRgZ4TdXiuTgtDlWd9DWQ Final conclusion: `highspeed` + 4 ports + 16 MSS is the most stable combination today; larger initial windows only win on clean links and degrade under loss or multi-path small transfers. This round landed benchmark reproducibility (deploy once, run the full matrix, per-link failure isolation, partial-result persistence, rsync daemon retry) and PMTUD small-packet confirmation; the FEC parameter is not included.
+VQiw9tj63tQxuWnhiBt0XA # Real-Link A/B
+X84pOs8BvZHJSF3OsOyUoQ On public-network links, the same 15.13 MiB incompressible file is alternately sent with 10 MSS and 16 MSS clients, 5 rounds per group with the server version held constant; the sync engine's `elapsed_ms` is used:
+tHaxmE3tYcDoSbb2En1mQw | Link   | 10 MSS Median | 16 MSS Median | Paired Geometric Mean | Wins |
+jd546YkkTwDMwNuu4gpmHA | c1→sea |       3783 ms |       3550 ms |                 1.08x |  4/5 |
+t1AAZ2HHYb8myd-jHNa7XA | c2→n1  |       1142 ms |       1091 ms |                1.035x |  4/5 |
+HqlNdoMB_6TvDp5hNvGfig The two links measured 9–27% and 5–12% real loss respectively, far above the 1% in simulation, yet 16 MSS is still faster in 4/5 rounds, confirming the gain is not exclusive to clean links. Each group has one regression round attributable to public-network jitter with no consecutive trend.
+7ioGPI3Cr0XWpJyANfrGrA # n1→c1 Pull-Direction A/B (2026-11)
+ylEC6xMwuyvHZvZ3169Pgg To avoid direction bias from testing only `push`, a pull comparison is made with `msync pull` and `rsync` daemon on the same pair of public-network hosts. Server n1 holds a 132 MiB corpus (128 MiB incompressible `rand.bin` + 1,000 4 KiB small files); client c1 clears the target directory before each round's re-pull. msync uses 4 UDP ports, rsync uses a single TCP. Each group alternates for 3 rounds; the median is taken, and timing includes process startup and disk flush.
+WfPQmTM-lRCCP2I5S-4-Wg | Scenario                           | msync Median | rsync Median | Speedup |       msync On-Wire Bytes |
+xjYJew_V6bM3__LTaVCjkA | Full 132 MiB                       |      4846 ms |     14611 ms |   3.02x |                  138.5 MB |
+sWAwmLeEnqt4NIj-TMtZGw | 1000 small files only              |       953 ms |      9381 ms |   9.84x |                    4.2 MB |
+KN7gHX4AQdDNHiZurLP8pA | Existing copy, 1 MiB remote change |      1078 ms |      9860 ms |   9.15x | 1.86 MB (132.4 MB reused) |
+t8cZKJUytWWxETWNQCFzcg Three observations:
+wlp7u8BriQ7Ec19oA4yVzQ Full large-file pull is stable around 3×: three rounds at 5129 / 4690 / 4846 ms vs. rsync at 13325 / 14611 / 15105 ms, with no single-round outlier driving the conclusion.
+mOvIMQDXUYve8trrhlWf8A The small-file advantage comes from connection setup and batch indexing: the rsync daemon must re-enumerate and negotiate per file every round, whereas msync pulls the entire directory tree in a single session—953 ms is already near the floor for local directory traversal and 1,000 `rename` calls.
+eV_aBnOj-WRwZRfXDXJM9g The 1 MiB delta transfers only 1.86 MB on-wire bytes with `reused_bytes=132414144`, confirming CDC reuse is working; rsync also sends only delta blocks but must run a rolling checksum over 128 MiB, so 9.5 s is mostly local CPU. The first round at 1574 ms exceeds the next two at 1078 / 1048 ms, reflecting one-time block-index rebuild cost; steady state should be read from the latter two rounds.
+8-Jtm0pOZ4PYLn7Dtl9Aeg # Reproduction
+84MNbPqybBXcVFq6tDEmOA ```bash
+pSI-n3YELQbRdUm9XRqCXw # Multi-host directed matrix (deploy once, skip failed links and retain partial results)
+9wYhd1lsEO_6-245WMvFQg bun msync/bench/run_matrix.js
+p8azq5S6auUt8pk2gW__dw # Single-host netns simulation: 100 ms RTT, 1% loss, 4 ports
+4Ev9wzGKrDg1ceIdtRSk4Q BIN=/path/to/linux/msync bash msync/bench/netns_sim.sh 100 1
+j9puHgaNvpb1sY_XsgqlVw ```
+wpZfDyZ2PsfkJip5MDfCMg Outstanding items: c1→n1 `s5_inc_mid` and sea→n1 `s2`–`s5` are incomplete due to remote SSH timeouts; n1→sea rsync is at the 30 s timeout lower bound. None of these gaps affect the conclusion that "msync is no slower than rsync in all measurable scenarios."

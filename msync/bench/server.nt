@@ -1,0 +1,110 @@
+# Multi-host WAN benchmark topology for msync (NestedText)
+
+work_root: /tmp/msync-bench
+udp_port: 60000
+udp_ports: 4
+rsync_port: 60050
+cc_default: highspeed
+timeout_ms: 180000
+rsync_timeout_ms: 30000
+svg_alt: msync 多主机公网传输性能对比
+readme_rel: msync/i18n/zh/README.md
+overview_rel: msync/i18n/zh/bench/overview.md
+detail_rel: msync/i18n/zh/bench/detail.md
+
+host:
+  local:
+    ssh:
+    ip: 127.0.0.1
+    arch: x86_64-unknown-linux-gnu
+    target:
+    bin: target/release/msync
+    # Local /tmp is quota-exhausted; keep bench data on the large /var/tmp.
+    work_root: /var/tmp/msync-bench
+    inbound_udp: 0
+    inbound_rsync: 0
+    outbound_block:
+      - n1
+    ssh_direct:
+      - sea
+      - c3
+      - s1
+
+  c1:
+    ssh: c1
+    ip: 66.94.126.189
+    arch: x86_64-unknown-linux-musl
+    target: x86_64-unknown-linux-musl
+    bin: target/x86_64-unknown-linux-musl/release/msync
+    inbound_udp: 0
+    inbound_rsync: 0
+    ssh_direct:
+      - n1
+
+  c2:
+    ssh: c2
+    ip: 154.53.62.227
+    arch: x86_64-unknown-linux-musl
+    target: x86_64-unknown-linux-musl
+    bin: target/x86_64-unknown-linux-musl/release/msync
+    inbound_udp: 0
+    inbound_rsync: 0
+
+  c3:
+    ssh: c3
+    ip: 154.53.62.27
+    arch: x86_64-unknown-linux-musl
+    target: x86_64-unknown-linux-musl
+    bin: target/x86_64-unknown-linux-musl/release/msync
+    inbound_udp: 1
+    inbound_rsync: 0
+    rsync_host: c3
+
+  s1:
+    ssh: s1
+    ip: 38.49.214.141
+    arch: x86_64-unknown-linux-musl
+    target: x86_64-unknown-linux-musl
+    bin: target/x86_64-unknown-linux-musl/release/msync
+    inbound_udp: 1
+    inbound_rsync: 0
+    rsync_host: s1
+
+  n1:
+    ssh: n1
+    ip: 152.53.83.242
+    arch: aarch64-unknown-linux-musl
+    target: aarch64-unknown-linux-musl
+    bin: target/aarch64-unknown-linux-musl/release/msync
+    inbound_udp: 1
+    inbound_rsync: 1
+    rsync_host: root@152.53.83.242
+
+  sea:
+    ssh: sea
+    ip: 39.99.138.87
+    arch: x86_64-unknown-linux-musl
+    target: x86_64-unknown-linux-musl
+    bin: target/x86_64-unknown-linux-musl/release/msync
+    inbound_udp: 1
+    inbound_rsync: 1
+    rsync_host: sea
+
+  6t:
+    ssh: 6t
+    ip: 100.102.111.50
+    arch: aarch64-unknown-linux-musl
+    target: aarch64-unknown-linux-musl
+    bin: target/aarch64-unknown-linux-musl/release/msync
+    inbound_udp: 0
+    inbound_rsync: 0
+
+  m2:
+    ssh: m2
+    ip: 100.65.0.2
+    arch: aarch64-apple-darwin
+    target: aarch64-apple-darwin
+    build_mode: remote
+    bin: target/aarch64-apple-darwin/release/msync
+    inbound_udp: 0
+    inbound_rsync: 0

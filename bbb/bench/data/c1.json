@@ -1,0 +1,50 @@
+{
+  "host": {
+    "os": "linux",
+    "arch": "x86_64",
+    "cpu": "AMD EPYC Processor (with IBPB)"
+  },
+  "parity": {
+    "obfs_hex": "8149652f7cd0a744",
+    "term_hex": "40b048265b95bb14"
+  },
+  "obfs": [
+    {
+      "size": 64,
+      "obfs_ns": 43.06,
+      "obfs_mib_s": 1417.51,
+      "aead_ns": 178.72,
+      "aead_mib_s": 341.52
+    },
+    {
+      "size": 512,
+      "obfs_ns": 118.15,
+      "obfs_mib_s": 4132.75,
+      "aead_ns": 991.75,
+      "aead_mib_s": 492.34
+    },
+    {
+      "size": 1400,
+      "obfs_ns": 241.63,
+      "obfs_mib_s": 5525.62,
+      "aead_ns": 2602.53,
+      "aead_mib_s": 513.02
+    }
+  ],
+  "term": {
+    "sample_bytes": 296000,
+    "vt_parse_us": 2031.07,
+    "vt_parse_mib_s": 138.98,
+    "diff_us": 64.27,
+    "render_ansi_us": 53.41,
+    "predict_ns": 11.56
+  },
+  "mux": {
+    "mux_pkts": 2048,
+    "mux_kpps": 43.19,
+    "mux_us_per_pkt": 23.15,
+    "rtt_p50_us": 23.32,
+    "rtt_p95_us": 48.25,
+    "roam_switch_us": 244.5
+  }
+}

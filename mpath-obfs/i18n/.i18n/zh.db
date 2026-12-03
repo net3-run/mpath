@@ -1,0 +1,200 @@
+$VXnkgecuG1h_MsQsacNRWg
+xRhWCkOp1iCPij__RIUXWg # 基于 `ihash` 的数据包混淆与解复用
+gge2xHjM_omriOlK48MLhA `mpath-obfs` 为多路径传输提供轻量级流混淆、标签完整性校验以及共享端口 `O(1)` 会话路由，配合 [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link) 可直接包装任意零拷贝异步链路。
+ypl-iCjhb6TgsBI8mUar7A 协议提供两种固定包头：`ihash` 流混淆模式为 20 字节（`wire_sid(8) | nonce(8) | tag(4)`），AEAD 模式（`Aes128Gcm` / `Aes256Gcm` / `Aegis128L`）为 32 字节（额外携带 16 字节认证标签），均支持共享固定端口下的 `O(1)` 会话解复用。
+rJDqMkA9i-JbCmQwE4q1yg # 性能对比
+U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
+BXoO_HU2cZBOVow1rNM8zA # 使用与接口
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+GP23c_Ju3Jj14SNJCTDoxQ //! 演示 `ObfsKey` 原地封包、`O(1)` 会话识别与原地解包。
+DyVJ_ZDulCWtbSKcjH6rtQ use mpath_obfs::{OBFS_HDR_LEN, ObfsKey};
+Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
+zONUVRhMDfJEZ5QXO8gzGg let key = ObfsKey::from_uuid([0x42; 16]);
+gws0ihnZGcoQEp4Kw0_lzQ let payload = b"hello mpath-obfs";
+Jc4aD3Eo3l3i5EizMd7ugg let mut pkt = vec![0u8; OBFS_HDR_LEN + payload.len()];
+tCXoItcuJASot9P1n6T5zw pkt[OBFS_HDR_LEN..].copy_from_slice(payload);
+Rxwhgu5OyPTKX97uo3vCIQ // 原地混淆明文并在前 20 字节写入混淆头与校验标签
+FoNjbUWQSMafNeKLZaRLtA let total = key.seal_in_place(true, 1, &mut pkt, payload.len())?;
+T5yHEaKyw_xhQ9ke_YT31g assert_eq!(total, pkt.len());
+oAEuB9cLZi6E-C-xvX89uw // 共享端口复用器无需持有完整会话状态即可 O(1) 提取会话标识
+N2oqWNpOYQdO8CNnml7wRQ let peeked_sid = ObfsKey::peek_session_id(&pkt);
+MsCn4CqzP9gK1EO5G6G5oA assert_eq!(peeked_sid, Some(key.session_id()));
+AfyjSr_twnZ9JSODgGjkGQ // 校验标签并原地还原明文切片
+srl-bPlz-lerg9XUO4BL3A let plain = key.open_in_place(&mut pkt)?;
+9QfuQbrOVyeEI7h3wzzJSw assert_eq!(plain, payload);
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+yOyfsA8Je2pRHJ7isiHgFA 完整代码见 [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-obfs/examples/basic.rs)。
+ZhM5bs410D9eXc8iTd2loA # `ObfsKey` 与帧格式
+-ITvat75Tnq8edLH3hb8Ug `ObfsKey::from_uuid(uuid)`：从 16 字节会话 UUID 派生会话路由 ID、标签种子与随机数盐。
+vPAIsgeXjvOkw1jCifcu6Q `ObfsKey::peek_session_id(pkt)`：不解密负载即从 20 字节包头恢复 `session_id()`。
+N-20af-3-u5BCm9_2lPl6w `seal_in_place` / `seal_into`：`ihash` 模式下生成方向区分 nonce、异或密钥流与 32 位标签；`ObfsMode` 开启 AEAD 时另提供 `seal_aead_in_place`、`seal_aead256_in_place` 与 `seal_aegis_in_place`。
+5Fuhy8tknI6zEtyglzj4nw `open_in_place` / `open_shift`：校验会话 ID 与 32 位标签并原地脱混淆。
+K1cjiGoDjn7QFxtbgPpT9w `open_in_place_table`：在上述校验上增加方向位与多发送者重放表，适合服务端为同一会话的漫游路径复用一张表。
+t5aUY6q_CHovmmMOe6oStQ # `ObfsLink` 链路包装器
+sy3pxYMGUsuegtGS1LbLDw 实现 [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link) 的 `AsyncLink<B>` 特征：
+wUEtNp-AHqQUSoTG9mCidw 收发过程在调用方归还的 `OwnedBuf` 内完成原地处理与校验，不额外分配堆缓冲。
+TkmLccz_SydBf7c-xK2Ciw `recv_meta_bytes` 直接在 `BytesMut` 上原地解包，GRO 分段共享同一块接收内存；`try_recv_mmsg` 原地验证后通过 `RxMeta::head` 与 `buf_idx` 零搬移交付。
+sGA27AyQ9npjfOet37VPoQ 通过 `new_aead`、`new_aead256`、`new_aead256_shared` 与 `new_aegis` 可启用 AES-128-GCM、共享轮密钥的方向性 AES-256-GCM 或 AEGIS-128L，并对应提供 `open_aead_in_place`、`open_aead256_in_place` 与 `open_aegis_in_place`。
+OjDB58CTCka7DOw5Dd8mWw 所有构造器默认启用方向校验与 2048 位滑动重放窗口；重放表从 8 个 sender 起按需增长，覆盖服务端的多路径与打洞探测扇出。仅在上层已做同等校验时才用 `without_replay_guard` 关闭。
+O7gszyMi5Sp9cTdIGHrCuw 所有构造器都会通过 `getrandom` 为每条链路分配独立的 23 位发送者 ID，使同一会话的兄弟路径不复用 nonce；`with_tx_ctr` 仅覆写低 40 位包序号，耗尽时返回 `mpath_link::Error::NonceExhausted`。
+fy_at3dZVK7or24Hbs_KtQ 透传底层链路的 `send_many` 与 Linux GSO 批量发送能力。
+WAZX7mI0w1WbIWAzNN_Shg # 评测明细
+CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
+@README.md/en/VXnkgecuG1h_MsQsacNRWg
+xRhWCkOp1iCPij__RIUXWg # Packet Obfuscation and Demultiplexing Based on `ihash`
+gge2xHjM_omriOlK48MLhA `mpath-obfs` provides lightweight stream obfuscation, tag integrity verification, and shared-port `O(1)` session routing for multipath transport, and can wrap any zero-copy async link out of the box when paired with [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link).
+ypl-iCjhb6TgsBI8mUar7A The protocol offers two fixed header formats: the `ihash` stream-obfuscation mode is 20 bytes (`wire_sid(8) | nonce(8) | tag(4)`), and the AEAD modes (`Aes128Gcm` / `Aes256Gcm` / `Aegis128L`) are 32 bytes (carrying an additional 16-byte authentication tag). Both support `O(1)` session demultiplexing over a shared fixed port.
+rJDqMkA9i-JbCmQwE4q1yg # Performance Comparison
+U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
+BXoO_HU2cZBOVow1rNM8zA # Usage and Interface
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+GP23c_Ju3Jj14SNJCTDoxQ //! Demonstrates `ObfsKey` in-place sealing, `O(1)` session identification, and in-place unsealing.
+DyVJ_ZDulCWtbSKcjH6rtQ use mpath_obfs::{OBFS_HDR_LEN, ObfsKey};
+Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
+zONUVRhMDfJEZ5QXO8gzGg let key = ObfsKey::from_uuid([0x42; 16]);
+gws0ihnZGcoQEp4Kw0_lzQ let payload = b"hello mpath-obfs";
+Jc4aD3Eo3l3i5EizMd7ugg let mut pkt = vec![0u8; OBFS_HDR_LEN + payload.len()];
+tCXoItcuJASot9P1n6T5zw pkt[OBFS_HDR_LEN..].copy_from_slice(payload);
+Rxwhgu5OyPTKX97uo3vCIQ // In-place obfuscation of plaintext, writing the obfuscation header and checksum tag into the first 20 bytes
+FoNjbUWQSMafNeKLZaRLtA let total = key.seal_in_place(true, 1, &mut pkt, payload.len())?;
+T5yHEaKyw_xhQ9ke_YT31g assert_eq!(total, pkt.len());
+oAEuB9cLZi6E-C-xvX89uw // The shared-port demultiplexer extracts the session identifier in O(1) without holding full session state
+N2oqWNpOYQdO8CNnml7wRQ let peeked_sid = ObfsKey::peek_session_id(&pkt);
+MsCn4CqzP9gK1EO5G6G5oA assert_eq!(peeked_sid, Some(key.session_id()));
+AfyjSr_twnZ9JSODgGjkGQ // Verifies the tag and restores the plaintext slice in place
+srl-bPlz-lerg9XUO4BL3A let plain = key.open_in_place(&mut pkt)?;
+9QfuQbrOVyeEI7h3wzzJSw assert_eq!(plain, payload);
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+yOyfsA8Je2pRHJ7isiHgFA See [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-obfs/examples/basic.rs) for the full code.
+ZhM5bs410D9eXc8iTd2loA # `ObfsKey` and Frame Format
+-ITvat75Tnq8edLH3hb8Ug `ObfsKey::from_uuid(uuid)`: derives the session routing ID, tag seed, and nonce salt from a 16-byte session UUID.
+vPAIsgeXjvOkw1jCifcu6Q `ObfsKey::peek_session_id(pkt)`: recovers `session_id()` from the 20-byte header without decrypting the payload.
+N-20af-3-u5BCm9_2lPl6w `seal_in_place` / `seal_into`: in `ihash` mode, generates a direction-distinguishing nonce, XOR keystream, and 32-bit tag; when `ObfsMode` enables AEAD, additional `seal_aead_in_place`, `seal_aead256_in_place`, and `seal_aegis_in_place` are provided.
+5Fuhy8tknI6zEtyglzj4nw `open_in_place` / `open_shift`: validates the session ID and 32-bit tag, then deobfuscates in place.
+K1cjiGoDjn7QFxtbgPpT9w `open_in_place_table`: adds direction-bit checking and a multi-sender replay table on top of the above validations, suitable for server-side roaming paths that share a single table per session.
+t5aUY6q_CHovmmMOe6oStQ # `ObfsLink` Link Wrapper
+sy3pxYMGUsuegtGS1LbLDw Implements the `AsyncLink<B>` trait of [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link):
+wUEtNp-AHqQUSoTG9mCidw Send and receive operations perform in-place processing and validation within the caller-reclaimed `OwnedBuf`, with no extra heap-buffer allocation.
+TkmLccz_SydBf7c-xK2Ciw `recv_meta_bytes` unpacks directly in place on `BytesMut`; GRO segments share the same receive buffer. `try_recv_mmsg` validates in place, then delivers zero-copy via `RxMeta::head` and `buf_idx`.
+sGA27AyQ9npjfOet37VPoQ `new_aead`, `new_aead256`, `new_aead256_shared`, and `new_aegis` enable AES-128-GCM, direction-aware AES-256-GCM with a shared round key, or AEGIS-128L respectively, with corresponding `open_aead_in_place`, `open_aead256_in_place`, and `open_aegis_in_place`.
+OjDB58CTCka7DOw5Dd8mWw All constructors enable direction validation and a 2048-bit sliding replay window by default; the replay table grows on demand starting from 8 senders, covering server-side multipath and hole-punching probe fan-out. Disable it via `without_replay_guard` only when an equivalent check is already performed at a higher layer.
+O7gszyMi5Sp9cTdIGHrCuw All constructors assign each link an independent 23-bit sender ID via `getrandom`, ensuring sibling paths of the same session never reuse a nonce; `with_tx_ctr` overwrites only the low 40-bit packet counter and returns `mpath_link::Error::NonceExhausted` when exhausted.
+fy_at3dZVK7or24Hbs_KtQ Passes through the underlying link's `send_many` and Linux GSO batch-send capabilities.
+WAZX7mI0w1WbIWAzNN_Shg # Evaluation Details
+CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
+$2UeK_0qNs3bqh-3n9dUF4Q
+o9YovdS7GVgm7ZxTalnq7Q 评测时间：2026-12-01；Apple M2 Max（12 核，64 GiB），macOS arm64，`rustc 1.102.0-nightly`。
+nN9JeFBLGaWZ6UQMjugzMg # 64 字节
+dY322WYFCqTUk5gZMXXIDg 表内延迟单位 `ns`，吞吐单位 `MiB/s`。
+uXH4UqnkpWs84PDRN-dTTQ | 算法              |  延迟 |   吞吐 |
+1sb0f9cDKU6xikQR836zzg | ihash obfs        |  17.5 | 3487.5 |
+M-Dt3PwOFtbOMaE03fLj4Q | AES-128-GCM       |  59.3 | 1028.7 |
+zD2aERH8JgGBTBi0Nuss0g | obfs + AEAD-128   |  65.3 |  934.1 |
+OhsKSJAXLlIKVh0DqUoJ4w | obfs + AEGIS-128L | 116.2 |  525.3 |
+ej9yF1em9NaubCfyXqx4ag # 512 字节
+dY322WYFCqTUk5gZMXXIDg 表内延迟单位 `ns`，吞吐单位 `MiB/s`。
+uXH4UqnkpWs84PDRN-dTTQ | 算法              |  延迟 |   吞吐 |
+eEH_-Ev5F9Rq6hZp4xPFZA | ihash obfs        |  50.7 | 9627.7 |
+cnXuipDglV9HJsWGErYWZg | AES-128-GCM       | 229.9 | 2124.0 |
+ac_TGcsKYz82E2y0ZIuKWg | obfs + AEAD-128   | 244.4 | 1997.9 |
+-MMZCL57uVOfr2cCRuQ8-w | obfs + AEGIS-128L | 171.1 | 2853.8 |
+Qv-EK2fKXWM_BBwnnkmzCg # 1400 字节
+dY322WYFCqTUk5gZMXXIDg 表内延迟单位 `ns`，吞吐单位 `MiB/s`。
+WxlJuDzaKF8z3TdyHaZoRw | 算法              |  延迟 |    吞吐 |
+mjQCYvtDkgnn62L_K7gQzA | ihash obfs        | 113.8 | 11735.4 |
+qFrHAhZJVzgImdsIBTp-6Q | AES-128-GCM       | 630.6 |  2117.4 |
+quYt2F3uTCr--hnPXHAHSw | obfs + AEAD-128   | 654.0 |  2041.6 |
+j3ok0Qpgt3vWiNvCzKWGpg | obfs + AEGIS-128L | 297.5 |  4488.5 |
+meUyLaREC-9tZoOvwskPOA # 评测方法
+KrJIxVqzDfOQpvRQ7zzUMw 每次迭代在同一块缓冲上原地 seal 再 open，校验明文长度。`ihash obfs` 只做混淆与完整性校验；`AES-128-GCM` 使用 `aes-gcm` 独立实现；`obfs + AEAD-128` 与 `obfs + AEGIS-128L` 组合混淆头与对应 AEAD。AEGIS 的重放表在样本间复用，计数器每轮递增。
+8-Jtm0pOZ4PYLn7Dtl9Aeg # 复现
+IvYB-8GN3Em4pXgppeN0-w ```sh
+SgYdZbpmP3dZXDg1BtbR0w cargo bench -p mpath-obfs --bench obfs_hotpath
+j9puHgaNvpb1sY_XsgqlVw ```
+@bench/detail.md/en/2UeK_0qNs3bqh-3n9dUF4Q
+o9YovdS7GVgm7ZxTalnq7Q Benchmark date: 2026-12-01; Apple M2 Max (12 cores, 64 GiB), macOS arm64, `rustc 1.102.0-nightly`.
+nN9JeFBLGaWZ6UQMjugzMg # 64 bytes
+dY322WYFCqTUk5gZMXXIDg Latency in `ns`, throughput in `MiB/s`.
+uXH4UqnkpWs84PDRN-dTTQ | Algorithm         |  Latency |  Throughput |
+1sb0f9cDKU6xikQR836zzg | ihash obfs        |  17.5 | 3487.5 |
+M-Dt3PwOFtbOMaE03fLj4Q | AES-128-GCM       |  59.3 | 1028.7 |
+zD2aERH8JgGBTBi0Nuss0g | obfs + AEAD-128   |  65.3 |  934.1 |
+OhsKSJAXLlIKVh0DqUoJ4w | obfs + AEGIS-128L | 116.2 |  525.3 |
+ej9yF1em9NaubCfyXqx4ag # 512 bytes
+dY322WYFCqTUk5gZMXXIDg Latency in `ns`, throughput in `MiB/s`.
+uXH4UqnkpWs84PDRN-dTTQ | Algorithm         |  Latency |  Throughput |
+eEH_-Ev5F9Rq6hZp4xPFZA | ihash obfs        |  50.7 | 9627.7 |
+cnXuipDglV9HJsWGErYWZg | AES-128-GCM       | 229.9 | 2124.0 |
+ac_TGcsKYz82E2y0ZIuKWg | obfs + AEAD-128   | 244.4 | 1997.9 |
+-MMZCL57uVOfr2cCRuQ8-w | obfs + AEGIS-128L | 171.1 | 2853.8 |
+Qv-EK2fKXWM_BBwnnkmzCg # 1400 bytes
+dY322WYFCqTUk5gZMXXIDg Latency in `ns`, throughput in `MiB/s`.
+WxlJuDzaKF8z3TdyHaZoRw | Algorithm         |  Latency |   Throughput |
+mjQCYvtDkgnn62L_K7gQzA | ihash obfs        | 113.8 | 11735.4 |
+qFrHAhZJVzgImdsIBTp-6Q | AES-128-GCM       | 630.6 |  2117.4 |
+quYt2F3uTCr--hnPXHAHSw | obfs + AEAD-128   | 654.0 |  2041.6 |
+j3ok0Qpgt3vWiNvCzKWGpg | obfs + AEGIS-128L | 297.5 |  4488.5 |
+meUyLaREC-9tZoOvwskPOA # Benchmark Method
+KrJIxVqzDfOQpvRQ7zzUMw Each iteration performs an in-place seal followed by open on the same buffer, verifying plaintext length. `ihash obfs` performs only obfuscation and integrity checks; `AES-128-GCM` uses the independent `aes-gcm` implementation; `obfs + AEAD-128` and `obfs + AEGIS-128L` combine the obfuscation header with the corresponding AEAD. The AEGIS replay table is reused across samples, with the counter incrementing each round.
+8-Jtm0pOZ4PYLn7Dtl9Aeg # Reproduction
+IvYB-8GN3Em4pXgppeN0-w ```sh
+SgYdZbpmP3dZXDg1BtbR0w cargo bench -p mpath-obfs --bench obfs_hotpath
+j9puHgaNvpb1sY_XsgqlVw ```
+$Av5BKSMPkntY4SomzE7u1w
+xwLWeOFHJaACY9L0nGy9EQ 单机 Criterion 微基准（Apple M2 Max（12 核，64 GiB），macOS arm64，`rustc 1.102.0-nightly`）。同一缓冲上的 seal+open 往返：
+55A_TjZz4xZ7Nz0vY9W2Mg ![mpath-obfs 各算法随报文长度的吞吐](https://x-0.kdns.fr/toIMjfC8eQyrdEw9IETTUrpUdtRg9T7GvhvwsTf7MTU)
+5EPS6WddLWgsR2A2ucK49w 表内单位 `MiB/s`，越大越好：
+vA7YLXRTXYpToDmaLLgdhw | 算法              |   64 B |  512 B |  1400 B |
+TVccAm7HUuSM_qAZDuJygg | ihash obfs        | 3487.5 | 9627.7 | 11735.4 |
+3j7IQWgKTG_a7vuV1SqbdA | AES-128-GCM       | 1028.7 | 2124.0 |  2117.4 |
+L2se8SFOC1uDTvdvpE5Ebg | obfs + AEAD-128   |  934.1 | 1997.9 |  2041.6 |
+splm5ZzqkkfH9moGSZFzew | obfs + AEGIS-128L |  525.3 | 2853.8 |  4488.5 |
+@bench/overview.md/en/Av5BKSMPkntY4SomzE7u1w
+xwLWeOFHJaACY9L0nGy9EQ Single-machine Criterion microbenchmark (Apple M2 Max (12 cores, 64 GiB), macOS arm64, `rustc 1.102.0-nightly`). Seal+open round trip on the same buffer:
+55A_TjZz4xZ7Nz0vY9W2Mg ![Throughput of each mpath-obfs algorithm by packet length](https://x-0.kdns.fr/toIMjfC8eQyrdEw9IETTUrpUdtRg9T7GvhvwsTf7MTU)
+5EPS6WddLWgsR2A2ucK49w The table uses `MiB/s`; higher is better:
+vA7YLXRTXYpToDmaLLgdhw | Algorithm              |   64 B |  512 B |  1400 B |
+TVccAm7HUuSM_qAZDuJygg | ihash obfs        | 3487.5 | 9627.7 | 11735.4 |
+3j7IQWgKTG_a7vuV1SqbdA | AES-128-GCM       | 1028.7 | 2124.0 |  2117.4 |
+L2se8SFOC1uDTvdvpE5Ebg | obfs + AEAD-128   |  934.1 | 1997.9 |  2041.6 |
+splm5ZzqkkfH9moGSZFzew | obfs + AEGIS-128L |  525.3 | 2853.8 |  4488.5 |
+@bench/detail.md/en/2UeK_0qNs3bqh-3n9dUF4Q
+o9YovdS7GVgm7ZxTalnq7Q Benchmark date: 2026-12-01; Apple M2 Max (12 cores, 64 GiB), macOS arm64, `rustc 1.102.0-nightly`.
+nN9JeFBLGaWZ6UQMjugzMg # 64 bytes
+dY322WYFCqTUk5gZMXXIDg Latency in `ns`, throughput in `MiB/s`.
+uXH4UqnkpWs84PDRN-dTTQ | Algorithm         | Latency | Throughput |
+1sb0f9cDKU6xikQR836zzg | ihash obfs        |    17.5 |     3487.5 |
+M-Dt3PwOFtbOMaE03fLj4Q | AES-128-GCM       |    59.3 |     1028.7 |
+zD2aERH8JgGBTBi0Nuss0g | obfs + AEAD-128   |    65.3 |      934.1 |
+OhsKSJAXLlIKVh0DqUoJ4w | obfs + AEGIS-128L |   116.2 |      525.3 |
+ej9yF1em9NaubCfyXqx4ag # 512 bytes
+dY322WYFCqTUk5gZMXXIDg Latency in `ns`, throughput in `MiB/s`.
+uXH4UqnkpWs84PDRN-dTTQ | Algorithm         | Latency | Throughput |
+eEH_-Ev5F9Rq6hZp4xPFZA | ihash obfs        |    50.7 |     9627.7 |
+cnXuipDglV9HJsWGErYWZg | AES-128-GCM       |   229.9 |     2124.0 |
+ac_TGcsKYz82E2y0ZIuKWg | obfs + AEAD-128   |   244.4 |     1997.9 |
+-MMZCL57uVOfr2cCRuQ8-w | obfs + AEGIS-128L |   171.1 |     2853.8 |
+Qv-EK2fKXWM_BBwnnkmzCg # 1400 bytes
+dY322WYFCqTUk5gZMXXIDg Latency in `ns`, throughput in `MiB/s`.
+WxlJuDzaKF8z3TdyHaZoRw | Algorithm         | Latency | Throughput |
+mjQCYvtDkgnn62L_K7gQzA | ihash obfs        |   113.8 |    11735.4 |
+qFrHAhZJVzgImdsIBTp-6Q | AES-128-GCM       |   630.6 |     2117.4 |
+quYt2F3uTCr--hnPXHAHSw | obfs + AEAD-128   |   654.0 |     2041.6 |
+j3ok0Qpgt3vWiNvCzKWGpg | obfs + AEGIS-128L |   297.5 |     4488.5 |
+meUyLaREC-9tZoOvwskPOA # Benchmark Method
+KrJIxVqzDfOQpvRQ7zzUMw Each iteration performs an in-place seal followed by open on the same buffer, verifying plaintext length. `ihash obfs` performs only obfuscation and integrity checks; `AES-128-GCM` uses the independent `aes-gcm` implementation; `obfs + AEAD-128` and `obfs + AEGIS-128L` combine the obfuscation header with the corresponding AEAD. The AEGIS replay table is reused across samples, with the counter incrementing each round.
+8-Jtm0pOZ4PYLn7Dtl9Aeg # Reproduction
+IvYB-8GN3Em4pXgppeN0-w ```sh
+SgYdZbpmP3dZXDg1BtbR0w cargo bench -p mpath-obfs --bench obfs_hotpath
+j9puHgaNvpb1sY_XsgqlVw ```
+@bench/overview.md/en/Av5BKSMPkntY4SomzE7u1w
+xwLWeOFHJaACY9L0nGy9EQ Single-machine Criterion microbenchmark (Apple M2 Max (12 cores, 64 GiB), macOS arm64, `rustc 1.102.0-nightly`). Seal+open round trip on the same buffer:
+55A_TjZz4xZ7Nz0vY9W2Mg ![Throughput of each mpath-obfs algorithm by packet length](https://x-0.kdns.fr/toIMjfC8eQyrdEw9IETTUrpUdtRg9T7GvhvwsTf7MTU)
+5EPS6WddLWgsR2A2ucK49w The table uses `MiB/s`; higher is better:
+vA7YLXRTXYpToDmaLLgdhw | Algorithm         |   64 B |  512 B |  1400 B |
+TVccAm7HUuSM_qAZDuJygg | ihash obfs        | 3487.5 | 9627.7 | 11735.4 |
+3j7IQWgKTG_a7vuV1SqbdA | AES-128-GCM       | 1028.7 | 2124.0 |  2117.4 |
+L2se8SFOC1uDTvdvpE5Ebg | obfs + AEAD-128   |  934.1 | 1997.9 |  2041.6 |
+splm5ZzqkkfH9moGSZFzew | obfs + AEGIS-128L |  525.3 | 2853.8 |  4488.5 |

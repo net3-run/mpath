@@ -1,0 +1,50 @@
+{
+  "host": {
+    "os": "linux",
+    "arch": "x86_64",
+    "cpu": "Intel(R) Xeon(R) Platinum 8269CY CPU @ 2.50GHz"
+  },
+  "parity": {
+    "obfs_hex": "8149652f7cd0a744",
+    "term_hex": "40b048265b95bb14"
+  },
+  "obfs": [
+    {
+      "size": 64,
+      "obfs_ns": 55.01,
+      "obfs_mib_s": 1109.52,
+      "aead_ns": 225.45,
+      "aead_mib_s": 270.73
+    },
+    {
+      "size": 512,
+      "obfs_ns": 148.76,
+      "obfs_mib_s": 3282.4,
+      "aead_ns": 1238.72,
+      "aead_mib_s": 394.18
+    },
+    {
+      "size": 1400,
+      "obfs_ns": 343.87,
+      "obfs_mib_s": 3882.66,
+      "aead_ns": 3320.91,
+      "aead_mib_s": 402.04
+    }
+  ],
+  "term": {
+    "sample_bytes": 296000,
+    "vt_parse_us": 2436.29,
+    "vt_parse_mib_s": 115.87,
+    "diff_us": 242.15,
+    "render_ansi_us": 79.9,
+    "predict_ns": 14.07
+  },
+  "mux": {
+    "mux_pkts": 2048,
+    "mux_kpps": 19.1,
+    "mux_us_per_pkt": 52.36,
+    "rtt_p50_us": 35.14,
+    "rtt_p95_us": 1309.26,
+    "roam_switch_us": 208.83
+  }
+}

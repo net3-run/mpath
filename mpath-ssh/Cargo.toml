@@ -1,0 +1,91 @@
+[package]
+name = "mpath-ssh"
+description = "Pure-Rust hio async SSHv2 client and control-plane channel for mpath."
+keywords = ["ssh", "hio", "async", "control-plane", "networking"]
+categories = ["network-programming"]
+readme = "README.md"
+
+[package.homepage]
+workspace = true
+
+[package.version]
+workspace = true
+
+[package.edition]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+test-util = []
+
+[dependencies]
+getrandom = "0.4.3"
+hmac = "0.13.0"
+sha1 = "0.11"
+sha2 = "0.11.3"
+signature = "3"
+subtle = "2"
+thiserror = "2"
+zeroize = "1"
+
+[dependencies.aes-gcm]
+version = "0.11.1"
+features = ["zeroize"]
+
+[dependencies.chacha20]
+version = "0.10.2"
+features = ["zeroize"]
+
+[dependencies.mpath-codec]
+version = "0.1.0"
+path = "../mpath-codec"
+
+[dependencies.mpath-ctl]
+version = "0.1.0"
+path = "../mpath-ctl"
+
+[dependencies.poly1305]
+version = "0.9.1"
+features = ["zeroize"]
+
+[dependencies.hio]
+workspace = true
+features = ["tcp", "uds", "dns", "chan", "sync", "watch"]
+
+[dependencies.ssh-encoding]
+version = "0.3.0"
+features = ["alloc", "base64", "pem", "digest"]
+
+[dependencies.ssh-key]
+version = "0.7.0-rc.12"
+features = ["std", "ed25519", "rsa", "p256", "encryption", "getrandom"]
+
+[dependencies.x25519-dalek]
+version = "3.0.0"
+features = ["static_secrets"]
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log_init = "0.1"
+
+[dev-dependencies.mpath-ssh]
+path = "."
+features = ["test-util"]
+version = "0.1.0"
+
+[lints]
+workspace = true
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"

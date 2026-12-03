@@ -1,0 +1,44 @@
+[package]
+name = "mpath-pubip"
+description = "Dual-stack public IPv4/IPv6 discovery via raced STUN, DoH, BitTorrent IPv6 Mainline DHT cold-start, and OS network event monitoring."
+keywords = ["public-ip", "stun", "dht", "nat-traversal", "hio"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+
+[features]
+default = []
+# RFC 8484 DoH resolution: pulls the TLS stack and WebPKI roots.
+doh = ["dep:mpath-doh", "hio/req", "hio/dns", "hio/tls"]
+# BitTorrent Mainline DHT bencode codecs and (with `doh`) live probing.
+dht = ["dep:sha1"]
+# China mirror cold-start for IPv6 DHT discovery.
+mirror = ["doh", "dht"]
+# Native OS network change monitors (`AF_NETLINK` / `PF_ROUTE`).
+netmon = ["hio/watch"]
+full = ["doh", "dht", "mirror", "netmon"]
+
+[dependencies]
+fastrand = "2.5.0"
+ihash.workspace = true
+libc = "0.2.191"
+log = "0.4.35"
+mpath-doh = { version = "0.1.0", path = "../mpath-doh", optional = true }
+mpath-link = { version = "0.1.0", path = "../mpath-link" }
+mpath-nat = { version = "0.1.0", path = "../mpath-nat" }
+hio = { workspace = true, features = ["udp", "tcp", "sync", "chan"] }
+sha1 = { version = "0.11.0", optional = true }
+thiserror = "2.0.21"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+aok = "0.1.18"
+ctor = "1.0.14"
+log_init = "0.1.40"
+hio = { workspace = true, features = ["macro"] }

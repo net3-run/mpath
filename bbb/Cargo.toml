@@ -1,0 +1,82 @@
+[package]
+name = "bbb"
+description = "Cross-platform multipath weak-network SSH-bootstrapped terminal and command runner over mpath and hio."
+keywords = ["terminal", "mosh", "ssh", "multipath", "hio"]
+categories = ["command-line-utilities", "network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+
+[dependencies]
+bytes = "1.12.2"
+clap_args = { version = "0.1.9", features = ["macro"] }
+log = "0.4.35"
+log_init = "0.1.40"
+mpath-boot = { version = "0.1.0", path = "../mpath-boot" }
+mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
+mpath-core = { version = "0.1.0", path = "../mpath-core" }
+mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
+mpath-link = { version = "0.1.0", path = "../mpath-link" }
+mpath-obfs = { version = "0.1.0", path = "../mpath-obfs" }
+mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
+mpath-hio = { version = "0.1.0", path = "../mpath-hio" }
+mpath-ssh = { version = "0.1.0", path = "../mpath-ssh" }
+hio = { workspace = true, features = [
+  "chan",
+  "fs",
+  "sync",
+  "tcp",
+  "udp",
+  "tty",
+  "uds",
+  "signal",
+  "watch",
+  "proc"
+] }
+rusty_alloc-api = "2.6.0"
+thiserror = "2.0.21"
+bbb-term = { version = "0.1.0", path = "../bbb-term" }
+getrandom = "0.4.3"
+jiff = "1.1.0"
+memchr = "2.8.3"
+sonic-rs = "0.5.12"
+
+[lints]
+workspace = true
+
+[[test]]
+name = "cli_helper"
+harness = false
+
+[[test]]
+name = "e2e"
+path = "tests/e2e/main.rs"
+
+[[bench]]
+name = "bbb_bench"
+path = "bench/main.rs"
+harness = false
+
+[dev-dependencies]
+aes-gcm = "0.11.1"
+aok = "0.1.18"
+ctor = "1.0.14"
+mpath-ssh = { version = "0.1.0", path = "../mpath-ssh", features = [
+  "test-util"
+] }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_Pipes",
+  "Win32_System_Threading"
+] }

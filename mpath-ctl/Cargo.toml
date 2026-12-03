@@ -1,0 +1,30 @@
+[package]
+name = "mpath-ctl"
+homepage.workspace = true
+readme = "README.md"
+description = "Decoupled control-plane bootstrap and signaling channel traits for mpath."
+keywords = ["control-plane", "signaling", "multipath", "networking", "async"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
+thiserror = "2"
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log_init = "0.1"
+
+[lints]
+workspace = true

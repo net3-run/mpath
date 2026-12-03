@@ -1,0 +1,50 @@
+{
+  "host": {
+    "os": "linux",
+    "arch": "aarch64",
+    "cpu": "linux-aarch64"
+  },
+  "parity": {
+    "obfs_hex": "8149652f7cd0a744",
+    "term_hex": "40b048265b95bb14"
+  },
+  "obfs": [
+    {
+      "size": 64,
+      "obfs_ns": 59.39,
+      "obfs_mib_s": 1027.74,
+      "aead_ns": 2748.71,
+      "aead_mib_s": 22.2
+    },
+    {
+      "size": 512,
+      "obfs_ns": 148.84,
+      "obfs_mib_s": 3280.61,
+      "aead_ns": 14521.09,
+      "aead_mib_s": 33.63
+    },
+    {
+      "size": 1400,
+      "obfs_ns": 360.44,
+      "obfs_mib_s": 3704.2,
+      "aead_ns": 40135.1,
+      "aead_mib_s": 33.27
+    }
+  ],
+  "term": {
+    "sample_bytes": 296000,
+    "vt_parse_us": 1690.82,
+    "vt_parse_mib_s": 166.95,
+    "diff_us": 64.26,
+    "render_ansi_us": 68.22,
+    "predict_ns": 11.72
+  },
+  "mux": {
+    "mux_pkts": 2048,
+    "mux_kpps": 29.6,
+    "mux_us_per_pkt": 33.79,
+    "rtt_p50_us": 29.56,
+    "rtt_p95_us": 51.68,
+    "roam_switch_us": 238.52
+  }
+}

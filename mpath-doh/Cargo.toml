@@ -1,0 +1,36 @@
+[package]
+name = "mpath-doh"
+description = "hio-based multi-source RFC 8484 DoH resolver with bootstrap IP pinning, hedged racing, and DNS poisoning filtering."
+keywords = ["doh", "dns", "hio", "hedged-racing", "multipath"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+
+[dependencies]
+ihash.workspace = true
+log = "0.4.35"
+mpath-link = { version = "0.1.0", path = "../mpath-link" }
+mpath-nat = { version = "0.1.0", path = "../mpath-nat" }
+hio = { workspace = true, features = [
+  "req",
+  "dns",
+  "tls",
+  "udp",
+  "tcp",
+  "sync"
+] }
+thiserror = "2.0.21"
+webpki-root-certs = "1.0.12"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+aok = "0.1.18"
+ctor = "1.0.14"
+log_init = "0.1.40"
+hio = { workspace = true, features = ["mock", "macro"] }

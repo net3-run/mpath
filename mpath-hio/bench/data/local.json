@@ -1,0 +1,15 @@
+{
+  "arch": "aarch64",
+  "os": "macos",
+  "parity": "0x325c8c49406cb3d4",
+  "stream_li": [
+    { "name": "mpath", "mib_s": 278.4 },
+    { "name": "tcp", "mib_s": 3846.4 },
+    { "name": "quinn", "mib_s": 165.6 }
+  ],
+  "rtt_li": [
+    { "name": "mpath", "p50_us": 29.0, "p95_us": 41.0 },
+    { "name": "tcp", "p50_us": 20.0, "p95_us": 29.0 },
+    { "name": "quinn", "p50_us": 40.0, "p95_us": 54.0 }
+  ]
+}

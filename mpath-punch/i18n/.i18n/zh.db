@@ -1,0 +1,124 @@
+$oV-NzF997857UgwgHSLZBA
+jkQI1VgstOHfLl-fg-sUPA # 运行时无关的 NAT 打洞协调
+UJkPQLrbMuGi5R7g80WV3A `mpath-punch` 负责在 NAT 之后把两条路径打通：交换双方 NAT 类型与候选地址，选择直连、锥形、对称或中继策略，并在探测成功后交出可直接交给会话的链路；UDP 不可用时还可改用 TCP 同时打开。
+5GjdPI2taeWxaB6HLWCEug crate 本身不碰 socket 与时钟，全部 I/O 通过 `PunchHost`，全部信令通过 `PunchSignal` 注入，因此同一套策略可运行在真实 `hio` 运行时的 [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) 上，也可运行在确定性模拟器 [mpath-sim](https://atomgit.com/net3/mpath/tree/main/mpath-sim) 中。
+BXoO_HU2cZBOVow1rNM8zA # 使用与接口
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+9Iru1kTqoEY1jHY2rD6UBg //! 演示按双方 NAT 类型选择打洞策略，并校验打洞探测报文。
+KuLg04Zv-RwwN4ZlGr1ahA use std::error::Error;
+CI5F6728Zz1dt346bstbyg use mpath_nat::NatType;
+PIITeWpTZWDVlE7GXKNtrQ use mpath_punch::{PUNCH_PKT_LEN, PunchMethod, PunchPacket, select_punch_method};
+lDo5Pxod6_q7Sp1uDCwoyw fn main() -> Result<(), Box<dyn Error>> {
+heDdTMudMJjn_7U4vMVhvQ // 锥形 NAT 对可预测对称 NAT 使用对称侧端口预测
+d-XK9hqy3dWRZ4Mmo09xvQ let method = select_punch_method(NatType::FullCone, NatType::SymmetricEasyInc);
+KeFeqgPF9oPSdUTKXo-rsg assert_eq!(method, PunchMethod::SymToCone);
+nCZ8o4q4YiG7r9X9GtzDkw // 探测包固定 32 字节，带 magic 与 CRC32 校验
+RjiSJxFB0f-FGDAo8PMKhw let ping = PunchPacket::ping(0xAABB, 7, 1);
+nawlfavaRhCWep0TdiFT1w let mut raw = [0u8; PUNCH_PKT_LEN];
+hyW0iilHik2_KsRNJ1k-Yg let len = ping.encode_to(&mut raw)?;
+Tz3DBP63YPA5xmmvrtmLdw let back = PunchPacket::decode_verify(&raw[..len])?;
+D7crDQ1DWTcwtChV8y92lw assert_eq!(back.session_token, 0xAABB);
+Y9eL80ddSvfvsgQVAVFnMQ // 对端以自身 nonce 回复 Pong
+nkcoADx4H9IbWI9Q91pUbg let pong = back.pong(9);
+HL4CSK7hDhQAUjtUR2CKlA assert_eq!(pong.sender_nonce, 9);
+uFfIhDrIM6TWJ1MZ4swBMQ println!("{:?} -> {:?}", back.kind, pong.kind);
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+ZdMFtlobP2TIc4cdsRscGw 完整代码见 [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-punch/examples/basic.rs)。
+7T2fCnOE-sU9tFLUeDKS7A # 策略选择
+OO0QjpJ-kxlI_zpgdnXNKA `select_punch_method(local, remote)` 把双方 `NatType` 折叠为 `UdpNatClass`（`Open`、`Cone`、`EasySym`、`HardSym`、`Unknown`），再查决策表得到 `PunchMethod`：
+VO2TLBa8PqlgcE6fE_8R2w `Direct`：双方都在公网，直接连。
+7w4EipYMQj-bHTJqSX-y4w `Cone`：任一侧为开放或双方均为锥形。
+AmxBMrRVcckDvG1VEL6Qtw `SymToCone`：锥形与对称组合。
+Nh2dGV3bNVX5Y0tshmM_TQ `BothEasySym`：双方都是可预测步长的对称 NAT。
+P0TwEgpEIp8wM5D8JQ146w `TcpSimOpen`：由调用方在 UDP 路径不可用时另行选用 `TcpPuncher`，决策表不会返回它。
+DY7ZifAKJYQNX628KIpxMA `RelayOnly`：任一侧未知或硬对称，只能走中继。
+6o79nP8pm_eYUUClSavS-Q # `PunchProfile` 与候选地址
+688yTQ3bWJyM4VsH4f2laA `PunchProfile` 携带 `nat`、预测步长 `stride`、用于冲突裁决的 `nonce`，以及最多 `MAX_CANDIDATE_CNT` 个 `Candidate`。`Candidate` 由 `LinkAddr`、优先级与是否为反射地址组成。实现 `Encode` / `Decode`，可直接放进控制消息载荷。
+hsMUVdoHC2e2wWFEAam4Qg # `PunchPacket`
+2HsjBE676qGA3VnuqhKL7Q 固定 32 字节探测包，magic 与版本后依次是 `kind`（`Ping` / `Pong`）、`flag`、`session_token`、`sender_nonce`、`seq`，末尾 4 字节为 CRC32。
+GlvxsTWW44OxHjraEmh1Bg `ping(session_token, sender_nonce, seq)` 生成探测。
+_ZWlOfuuUddEBgILcdPw6Q `pong(local_nonce)` 生成应答。
+bOZJjT-86ViuHFG8jxaY9Q `encode_to(buf)` 写入并返回长度。
+Z2LC7vaP5NPWPQe3fj-Ssw `decode_verify(pkt)` 校验长度、magic、版本与 CRC32。
+El8rGJv7NZZA_-Sni1jWbA # `PunchCoordinator`
+_sF63tbVBkHdHHthqczDpQ 协调一次打洞的完整流程：
+qtYJSI3xPfN7LwgvYa3MhQ `negotiate(signal, local, req_id)` 交换 `PunchProfile`，按 `nonce` 大小得到 `GlareRole`，并返回远端 profile、选中的方法与角色。
+S33EM3dshrckDSpMYQ4Wmg `run_strategy(peer_key, role, ctx, strategy)` 在退避、黑名单与对称打洞互斥锁的保护下执行策略，返回 `Vec<PunchedPath>`。
+6T1dmmUlWwpS2LvUwvaDHw `resolve_glare` 是确定性的同时发起裁决。`PunchBackoff` 按失败次数指数退避，`PunchBlacklist` 在连续失败后暂时封禁对端，`SymPunchLock` 保证同一时刻只跑一个重型对称打洞。
+nqWE3RvH8E-7qFk5oCRBPw # 内置策略
+pBLYXRn15Q4UDuECIqwulA `ConePuncher`：交换候选地址后双向发探测，适用于锥形 NAT。
+Q6vl9wFWfg3qBqgNKs_57w `SymPuncher`：`sym_to_cone()` 用于锥形对对称，`both_easy_sym()` 用于双方可预测对称；内部用 `PortSpray` 在预测端口附近喷洒。
+pqOP8YGDXBxL3USic-VP-Q `TcpPuncher`：复用同一本地端口做 TCP 同时打开并验证连接。
+55UlkCAsRUNcvGSBfMXSJg 它们都实现 `PunchStrategy`，提供 `method`、`signal_range`、`initiate` 与 `respond`，由 `PunchCoordinator` 调用。
+D8sdONc6Y2RzXHWf4fgrcg # `PunchHost` 与 `PunchSignal`
+lmYvIx2pc2MWjr4GtjH6jw `PunchHost` 抽象 I/O 与时钟：分配/回收缓冲、绑定 UDP、绑定端口池、TCP 同时打开、睡眠、当前时间、反射地址与 TTL 设置。真实实现见 `mpath-hio` 的 `HioPunchHost` 与 `ObfsPunchHost`，模拟实现见 `SimPunchHost`。
+90VdgSRNUW4uoL4M0z4wRQ `PunchSignal` 只要求发送与接收 `ControlMsg`。`CtlPunchSignal` 可把任意 `mpath_ctl::ControlChannel` 适配成信令通道；`select2` 与 `Either` 用于在两个单线程 future 之间竞速，不依赖 `tokio` 或 `Send`。
+VvpSA-gn-G8diuglKGlTqg # 相关 crate
+7KkvgP5CpFiD8dCgXFu-kw [mpath-nat](https://atomgit.com/net3/mpath/tree/main/mpath-nat)：NAT 类型与步长。
+T-6F6rm6vq_lPOZs-5x_PA [mpath-ctl](https://atomgit.com/net3/mpath/tree/main/mpath-ctl)：控制消息与信令通道。
+ipLGgFAanW0sRdISXoFsWA [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link)：链路与地址抽象。
+GquXH3gI47ai6XCeh_kEAQ [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio)：真实 socket 宿主。
+KW9QVFEar0NWKYyCrdhHDQ [mpath-sim](https://atomgit.com/net3/mpath/tree/main/mpath-sim)：确定性宿主与 NAT 模拟。
+@README.md/en/oV-NzF997857UgwgHSLZBA
+jkQI1VgstOHfLl-fg-sUPA # Runtime-Agnostic NAT Hole-Punching Coordination
+UJkPQLrbMuGi5R7g80WV3A `mpath-punch` is responsible for establishing two paths through NAT: it exchanges both parties' NAT types and candidate addresses, selects a direct, cone, symmetric, or relay strategy, and hands off a link directly usable by the session upon successful probing; when UDP is unavailable, it can fall back to TCP simultaneous open.
+5GjdPI2taeWxaB6HLWCEug The crate itself does not touch sockets or clocks; all I/O is injected through `PunchHost` and all signaling through `PunchSignal`, so the same set of strategies can run on the real `hio` runtime in [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) or in the deterministic simulator [mpath-sim](https://atomgit.com/net3/mpath/tree/main/mpath-sim).
+BXoO_HU2cZBOVow1rNM8zA # Usage and Interface
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+9Iru1kTqoEY1jHY2rD6UBg //! Demonstrates selecting a hole-punching strategy based on both parties' NAT types and verifying probe packets.
+KuLg04Zv-RwwN4ZlGr1ahA use std::error::Error;
+CI5F6728Zz1dt346bstbyg use mpath_nat::NatType;
+PIITeWpTZWDVlE7GXKNtrQ use mpath_punch::{PUNCH_PKT_LEN, PunchMethod, PunchPacket, select_punch_method};
+lDo5Pxod6_q7Sp1uDCwoyw fn main() -> Result<(), Box<dyn Error>> {
+heDdTMudMJjn_7U4vMVhvQ // Cone NAT targets a predictable symmetric NAT using symmetric-side port prediction
+d-XK9hqy3dWRZ4Mmo09xvQ let method = select_punch_method(NatType::FullCone, NatType::SymmetricEasyInc);
+KeFeqgPF9oPSdUTKXo-rsg assert_eq!(method, PunchMethod::SymToCone);
+nCZ8o4q4YiG7r9X9GtzDkw // Probe packets are fixed at 32 bytes, carrying a magic number and a CRC32 checksum
+RjiSJxFB0f-FGDAo8PMKhw let ping = PunchPacket::ping(0xAABB, 7, 1);
+nawlfavaRhCWep0TdiFT1w let mut raw = [0u8; PUNCH_PKT_LEN];
+hyW0iilHik2_KsRNJ1k-Yg let len = ping.encode_to(&mut raw)?;
+Tz3DBP63YPA5xmmvrtmLdw let back = PunchPacket::decode_verify(&raw[..len])?;
+D7crDQ1DWTcwtChV8y92lw assert_eq!(back.session_token, 0xAABB);
+Y9eL80ddSvfvsgQVAVFnMQ // The peer replies with a Pong using its own nonce
+nkcoADx4H9IbWI9Q91pUbg let pong = back.pong(9);
+HL4CSK7hDhQAUjtUR2CKlA assert_eq!(pong.sender_nonce, 9);
+uFfIhDrIM6TWJ1MZ4swBMQ println!("{:?} -> {:?}", back.kind, pong.kind);
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+ZdMFtlobP2TIc4cdsRscGw The full code is available at [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-punch/examples/basic.rs).
+7T2fCnOE-sU9tFLUeDKS7A # Strategy Selection
+OO0QjpJ-kxlI_zpgdnXNKA `select_punch_method(local, remote)` folds both parties' `NatType` into `UdpNatClass` (`Open`, `Cone`, `EasySym`, `HardSym`, `Unknown`), then looks up the decision table to obtain a `PunchMethod`:
+VO2TLBa8PqlgcE6fE_8R2w `Direct`: Both sides are on public networks; connect directly.
+7w4EipYMQj-bHTJqSX-y4w `Cone`: Either side is open, or both sides are cone.
+AmxBMrRVcckDvG1VEL6Qtw `SymToCone`: A cone-to-symmetric combination.
+Nh2dGV3bNVX5Y0tshmM_TQ `BothEasySym`: Both sides are predictable-stride symmetric NATs.
+P0TwEgpEIp8wM5D8JQ146w `TcpSimOpen`: The caller selects `TcpPuncher` separately when the UDP path is unavailable; the decision table does not return this.
+DY7ZifAKJYQNX628KIpxMA `RelayOnly`: Either side is unknown or hard-symmetric; relay is the only option.
+6o79nP8pm_eYUUClSavS-Q # `PunchProfile` and Candidate Addresses
+688yTQ3bWJyM4VsH4f2laA `PunchProfile` carries `nat`, the predicted stride `stride`, a `nonce` for glare resolution, and up to `MAX_CANDIDATE_CNT` `Candidate` entries. A `Candidate` consists of a `LinkAddr`, a priority, and a flag indicating whether it is a reflexive address. It implements `Encode` / `Decode` and can be embedded directly into control-message payloads.
+hsMUVdoHC2e2wWFEAam4Qg # `PunchPacket`
+2HsjBE676qGA3VnuqhKL7Q The fixed 32-byte probe packet is laid out as follows: after the magic and version come `kind` (`Ping` / `Pong`), `flag`, `session_token`, `sender_nonce`, `seq`, and the trailing 4 bytes are CRC32.
+GlvxsTWW44OxHjraEmh1Bg `ping(session_token, sender_nonce, seq)` generates a probe.
+_ZWlOfuuUddEBgILcdPw6Q `pong(local_nonce)` generates a reply.
+bOZJjT-86ViuHFG8jxaY9Q `encode_to(buf)` writes into the buffer and returns the length.
+Z2LC7vaP5NPWPQe3fj-Ssw `decode_verify(pkt)` validates length, magic, version, and CRC32.
+El8rGJv7NZZA_-Sni1jWbA # `PunchCoordinator`
+_sF63tbVBkHdHHthqczDpQ The complete flow for coordinating a single hole-punching attempt:
+qtYJSI3xPfN7LwgvYa3MhQ `negotiate(signal, local, req_id)` exchanges `PunchProfile` entries, determines the `GlareRole` by comparing `nonce` values, and returns the remote profile, the selected method, and the role.
+S33EM3dshrckDSpMYQ4Wmg `run_strategy(peer_key, role, ctx, strategy)` executes the strategy under backoff, blacklist, and symmetric-punching mutex protection, returning `Vec<PunchedPath>`.
+6T1dmmUlWwpS2LvUwvaDHw `resolve_glare` performs deterministic glare resolution for simultaneous initiation. `PunchBackoff` applies exponential backoff based on failure count; `PunchBlacklist` temporarily bans a peer after consecutive failures; `SymPunchLock` ensures only one heavy symmetric-punching attempt runs at a time.
+nqWE3RvH8E-7qFk5oCRBPw # Built-in Strategies
+pBLYXRn15Q4UDuECIqwulA `ConePuncher`: After exchanging candidate addresses, fires probes in both directions; suitable for cone NATs.
+Q6vl9wFWfg3qBqgNKs_57w `SymPuncher`: `sym_to_cone()` handles cone-vs-symmetric; `both_easy_sym()` handles two predictable symmetric NATs; internally uses `PortSpray` to spray around predicted ports.
+pqOP8YGDXBxL3USic-VP-Q `TcpPuncher`: Reuses the same local port for a TCP simultaneous open and verifies the connection.
+55UlkCAsRUNcvGSBfMXSJg All of them implement `PunchStrategy`, providing `method`, `signal_range`, `initiate`, and `respond`, which are invoked by `PunchCoordinator`.
+D8sdONc6Y2RzXHWf4fgrcg # `PunchHost` and `PunchSignal`
+lmYvIx2pc2MWjr4GtjH6jw `PunchHost` abstracts I/O and the clock: buffer allocation and reclamation, UDP binding, port-pool binding, TCP simultaneous open, sleeping, current time, reflexive addresses, and TTL settings. Real implementations are found in `HioPunchHost` and `ObfsPunchHost` in `mpath-hio`; the simulated implementation is `SimPunchHost`.
+90VdgSRNUW4uoL4M0z4wRQ `PunchSignal` only requires sending and receiving `ControlMsg`. `CtlPunchSignal` can adapt any `mpath_ctl::ControlChannel` into a signaling channel; `select2` and `Either` are used to race between two single-threaded futures without depending on `tokio` or `Send`.
+VvpSA-gn-G8diuglKGlTqg # Related Crates
+7KkvgP5CpFiD8dCgXFu-kw [mpath-nat](https://atomgit.com/net3/mpath/tree/main/mpath-nat): NAT types and strides.
+T-6F6rm6vq_lPOZs-5x_PA [mpath-ctl](https://atomgit.com/net3/mpath/tree/main/mpath-ctl): Control messages and signaling channels.
+ipLGgFAanW0sRdISXoFsWA [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link): Link and address abstractions.
+GquXH3gI47ai6XCeh_kEAQ [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio): Real socket host.
+KW9QVFEar0NWKYyCrdhHDQ [mpath-sim](https://atomgit.com/net3/mpath/tree/main/mpath-sim): Deterministic host and NAT simulation.

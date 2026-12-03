@@ -1,0 +1,110 @@
+$XMvWe795QF2jh6oia8ltuw
+k9s_Ll7AA8l8UB5gkyoOZw # 远程控制面传输
+oC6g5Eg_AKy0QiLTvbF1Ow `mpath-ssh` 在 `hio` 异步运行时上直接实现 SSHv2 协议栈，不依赖外部 `ssh` 子进程或 `tokio`。它可以在远端拉起服务端，并通过标准输入输出传递 [mpath-ctl](https://atomgit.com/net3/mpath/tree/main/mpath-ctl) 控制信令。
+sbZ_FP99r31u8X48h9ObHw 支持 `curve25519-sha256` 密钥交换，`chacha20-poly1305@openssh.com`、`aes256-gcm@openssh.com` 与 `aes128-gcm@openssh.com` 认证加密，OpenSSH 配置与 `known_hosts` 主机校验，以及 `ssh-agent`、密钥文件和密码认证。
+BXoO_HU2cZBOVow1rNM8zA # 使用与接口
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+CKKB6uabvGPOZgzH17eTXA //! 演示解析远端目标、读取 OpenSSH 配置规则、转义远端命令并初始化 `SshTarget`。
+G5_8LiC6bKKZoAuBlsd95A use mpath_ssh::{
+DQs8XJ5RWnQ_FdcBZUMkZQ HostKeyPolicy, RemoteSpec, SshAuthConfig, SshTarget, parse_remote_spec, parse_ssh_config,
+Z1FO1PNK1yK_2UcZTgx3Sw shell_quote,
+Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
+bN_UXU_uW5lnjlgXquRt4A let spec = parse_remote_spec("deploy@edge.example.com:/data/assets");
+z6rWS0qroxumb7Da7XuNcw let RemoteSpec::Remote {
+tmVo8VVInEeGKEqqJYUSSw user,
+uJ6M4amzS2JmUFqU78kvQg host,
+kTLmu9LUOfMSJOgKmkWYeA port,
+v2n0Z6FEGA3MidTpF1nFTQ path,
+biFRAchyOTN__eKosGgsPA } = spec
+gtgmC6GYi1UtmJOx1RBDpQ else {
+tOH1YhYOvhTTNFr9Li2VSQ return Err(aok::anyhow!("expected remote SSH spec"));
+uW3aZQMIdhlY-a4L_CYC6A let config_txt = "\
+nIa2MBV8XIiEsR1MV0w3sA Host edge.example.com
+MpWV8PmvdLx5asRvOq5UMg HostName 203.0.113.10
+nF9zbCXHrCgnuUMmuLYGDw User ops
+xGko_HwfFPqY16vOnqG_yQ Port 2222
+HrkbHFiCSRGpZCfL3dAKAg StrictHostKeyChecking accept-new
+8yM5yZwC0TfPtLuDNTstBg let rule_li = parse_ssh_config(config_txt);
+LvALFb9MC1CrludiWyaGSA let target = SshTarget::resolve_with_rules(
+KgRs80bYoTUjyeO2_oxe_g &host,
+CY-_JiKbKleWmFm9icPbBw user.as_deref(),
+kTLmu9LUOfMSJOgKmkWYeA port,
+IQ_mj4IChqqd1PYU2DsqUw None,
+dgrNH0I9b0KaheVhUtEyFA Some(HostKeyPolicy::AcceptNew),
+7HaGtFQjkAlRRit9FfFyBw &rule_li,
+49APiBq8sZd2au1aF0lzNQ assert_eq!(target.user, "deploy");
+5UqcjDs5deNyFESyDMcG3w assert_eq!(target.hostname, "203.0.113.10");
+2B8hbVraqUdeRraDLPsvuQ assert_eq!(target.port, 2222);
+3gAB5txOYzrkLwEgIwBujw let _auth = SshAuthConfig::default();
+XKt-OSNXjKauQWuRtljKHg let remote_cmd = format!(
+ZmC7f6jVcv-sVezefVOZqg "{} --server --dir {}",
+7LNK522HOWsihSHUhMihtw shell_quote("msync"),
+FX8H5u10uQ0ZGu1HXJdrfQ shell_quote(&path)
+x85AU0BKC-uq5164MDIvOQ println!("target={} remote_cmd={}", target.hostname, remote_cmd);
+eOi0ZyOugt3pZAvgYlQ-mQ aok::OK
+j9puHgaNvpb1sY_XsgqlVw ```
+0lQcIVTneNmrdzpBUKgZ8A # 远端目标解析
+eyvyozveCYMLjOgqc8oHnw `parse_remote_spec` 解析 `user@host:path`、`[ipv6]:path` 与 `ssh://` 形式。`SshTarget` 结合 `~/.ssh/config`（含 `ProxyJump` 与 `RequestTTY`）和命令行覆盖参数，生成最终连接目标。
+5nhT-TJqaXEFgZBDwT3Ctg # SSH 客户端与执行通道
+Vj9SKCixDX4lHr0FCLMrhg `SshClient` 基于 `hio` 异步 TCP 流完成传输握手，支持密钥文件、`ssh-agent` 或密码认证（`SshAuthConfig` 的 `Debug` 输出全量脱敏，会话销毁时清零 AEAD、`Poly1305` 与 `PadRng` 密钥材料）。
+EYCZgIqdLaB8aO3gE0YzPw `SshExecChannel` 在单条连接上打开远端执行通道，按字节窗口双向读写标准流；支持迭代式多跳 `ProxyJump`（深度上限 8）与按传输字节或时长触发的客户端主动 KEX 密钥轮换，strict-KEX 下序号重置并唤醒等待任务。启用 `test-util` 特性可导出可复用的 `MockSshServer` 测试替身。
+tU023W4yZUEbxdkXD1y0BA # 控制通道
+v3lSjwO5GYqXsN29F63g2g `SshControlChannel`：在已认证的 `SshExecChannel` 上建立 `ControlChannel`，读取 `MPCTL1\n` 前导帧，收发长度前缀的 [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) 控制消息；远端缺失可执行文件（退出码 127）时返回安装提示错误。
+nqisNKuIjKNp5J_lzauWrg `StdioControlChannel`：服务端实现，基于标准输入输出管道收发带 4 字节大端长度前缀的 [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) 控制消息。
+FIkTtCR8vHp1wyG6AoRxNA # 主机密钥策略
+jPU4PoA5_fc7oOBoN1P3sQ `HostKeyPolicy` 控制 `~/.ssh/known_hosts` 的验签行为：`Strict` 严格匹配，`AcceptNew` 首次信任并写入，`Insecure` 跳过验证。
+@README.md/en/XMvWe795QF2jh6oia8ltuw
+k9s_Ll7AA8l8UB5gkyoOZw # Remote Control-Plane Transport
+oC6g5Eg_AKy0QiLTvbF1Ow `mpath-ssh` implements the SSHv2 protocol stack directly on the `hio` async runtime, without relying on external `ssh` subprocesses or `tokio`. It can spawn a remote server and pass [mpath-ctl](https://atomgit.com/net3/mpath/tree/main/mpath-ctl) control signaling over standard input/output.
+sbZ_FP99r31u8X48h9ObHw Supports `curve25519-sha256` key exchange, `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, and `aes128-gcm@openssh.com` authenticated encryption, OpenSSH configuration and `known_hosts` host verification, as well as `ssh-agent`, key-file, and password authentication.
+BXoO_HU2cZBOVow1rNM8zA # Usage and Interface
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+CKKB6uabvGPOZgzH17eTXA //! Demonstrates parsing a remote target, reading OpenSSH configuration rules, escaping a remote command, and initializing `SshTarget`.
+G5_8LiC6bKKZoAuBlsd95A use mpath_ssh::{
+DQs8XJ5RWnQ_FdcBZUMkZQ HostKeyPolicy, RemoteSpec, SshAuthConfig, SshTarget, parse_remote_spec, parse_ssh_config,
+Z1FO1PNK1yK_2UcZTgx3Sw shell_quote,
+Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
+bN_UXU_uW5lnjlgXquRt4A let spec = parse_remote_spec("deploy@edge.example.com:/data/assets");
+z6rWS0qroxumb7Da7XuNcw let RemoteSpec::Remote {
+tmVo8VVInEeGKEqqJYUSSw user,
+uJ6M4amzS2JmUFqU78kvQg host,
+kTLmu9LUOfMSJOgKmkWYeA port,
+v2n0Z6FEGA3MidTpF1nFTQ path,
+biFRAchyOTN__eKosGgsPA } = spec
+gtgmC6GYi1UtmJOx1RBDpQ else {
+tOH1YhYOvhTTNFr9Li2VSQ return Err(aok::anyhow!("expected remote SSH spec"));
+uW3aZQMIdhlY-a4L_CYC6A let config_txt = "\
+nIa2MBV8XIiEsR1MV0w3sA Host edge.example.com
+MpWV8PmvdLx5asRvOq5UMg HostName 203.0.113.10
+nF9zbCXHrCgnuUMmuLYGDw User ops
+xGko_HwfFPqY16vOnqG_yQ Port 2222
+HrkbHFiCSRGpZCfL3dAKAg StrictHostKeyChecking accept-new
+8yM5yZwC0TfPtLuDNTstBg let rule_li = parse_ssh_config(config_txt);
+LvALFb9MC1CrludiWyaGSA let target = SshTarget::resolve_with_rules(
+KgRs80bYoTUjyeO2_oxe_g &host,
+CY-_JiKbKleWmFm9icPbBw user.as_deref(),
+kTLmu9LUOfMSJOgKmkWYeA port,
+IQ_mj4IChqqd1PYU2DsqUw None,
+dgrNH0I9b0KaheVhUtEyFA Some(HostKeyPolicy::AcceptNew),
+7HaGtFQjkAlRRit9FfFyBw &rule_li,
+49APiBq8sZd2au1aF0lzNQ assert_eq!(target.user, "deploy");
+5UqcjDs5deNyFESyDMcG3w assert_eq!(target.hostname, "203.0.113.10");
+2B8hbVraqUdeRraDLPsvuQ assert_eq!(target.port, 2222);
+3gAB5txOYzrkLwEgIwBujw let _auth = SshAuthConfig::default();
+XKt-OSNXjKauQWuRtljKHg let remote_cmd = format!(
+ZmC7f6jVcv-sVezefVOZqg "{} --server --dir {}",
+7LNK522HOWsihSHUhMihtw shell_quote("msync"),
+FX8H5u10uQ0ZGu1HXJdrfQ shell_quote(&path)
+x85AU0BKC-uq5164MDIvOQ println!("target={} remote_cmd={}", target.hostname, remote_cmd);
+eOi0ZyOugt3pZAvgYlQ-mQ aok::OK
+j9puHgaNvpb1sY_XsgqlVw ```
+0lQcIVTneNmrdzpBUKgZ8A # Remote Target Resolution
+eyvyozveCYMLjOgqc8oHnw `parse_remote_spec` parses `user@host:path`, `[ipv6]:path`, and `ssh://` forms. `SshTarget` combines `~/.ssh/config` (including `ProxyJump` and `RequestTTY`) with command-line override parameters to produce the final connection target.
+5nhT-TJqaXEFgZBDwT3Ctg # SSH Client and Execution Channel
+Vj9SKCixDX4lHr0FCLMrhg `SshClient` completes transport-level handshakes over `hio` async TCP streams and supports key-file, `ssh-agent`, or password authentication (`SshAuthConfig`'s `Debug` output is fully redacted; AEAD, `Poly1305`, and `PadRng` key material is zeroed on session teardown).
+EYCZgIqdLaB8aO3gE0YzPw `SshExecChannel` opens a remote execution channel over a single connection and performs bidirectional reads/writes on standard streams using a byte window; supports iterative multi-hop `ProxyJump` (depth limit 8) and client-initiated KEX key rotation triggered by transferred bytes or elapsed time, with sequence-number reset and waking of pending tasks under strict-KEX. Enabling the `test-util` feature exports a reusable `MockSshServer` test double.
+tU023W4yZUEbxdkXD1y0BA # Control Channel
+v3lSjwO5GYqXsN29F63g2g `SshControlChannel`: establishes a `ControlChannel` over an authenticated `SshExecChannel`, reads the `MPCTL1\n` preamble frame, and sends/receives length-prefixed [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) control messages; returns an installation-hint error when the remote executable is missing (exit code 127).
+nqisNKuIjKNp5J_lzauWrg `StdioControlChannel`: server-side implementation that sends/receives [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) control messages with a 4-byte big-endian length prefix over standard input/output pipes.
+FIkTtCR8vHp1wyG6AoRxNA # Host Key Policy
+jPU4PoA5_fc7oOBoN1P3sQ `HostKeyPolicy` controls the key-verification behavior against `~/.ssh/known_hosts`: `Strict` for exact match, `AcceptNew` to trust-on-first-use and write, and `Insecure` to skip verification.
