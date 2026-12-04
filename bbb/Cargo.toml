@@ -36,7 +36,7 @@ hio = { workspace = true, features = [
   "watch",
   "proc"
 ] }
-rusty_alloc-api = "2.6.0"
+rusty_alloc-api = "2.7.0"
 thiserror = "2.0.21"
 bbb-term = { version = "0.1.0", path = "../bbb-term" }
 getrandom = "0.4.3"

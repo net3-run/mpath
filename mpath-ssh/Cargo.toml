@@ -67,7 +67,7 @@ version = "0.3.0"
 features = ["alloc", "base64", "pem", "digest"]
 
 [dependencies.ssh-key]
-version = "0.7.0-rc.12"
+version = "0.7.0-rc.13"
 features = ["std", "ed25519", "rsa", "p256", "encryption", "getrandom"]
 
 [dependencies.x25519-dalek]
