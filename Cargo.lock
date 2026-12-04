@@ -2066,7 +2066,7 @@ dependencies = [
  "sha1",
  "sha2",
  "signature",
- "ssh-encoding 0.3.0",
+ "ssh-encoding",
  "ssh-key",
  "subtle",
  "thiserror",
@@ -3031,19 +3031,7 @@ dependencies = [
  "ctutils",
  "des",
  "poly1305",
- "ssh-encoding 0.4.0-rc.2",
- "zeroize",
-]
-
-[[package]]
-name = "ssh-encoding"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b54d0ed0498daf3f78d82e00e28c8eec9d75a067c4cfbcc7a0f7d0f4077749e"
-dependencies = [
- "base64ct",
- "digest",
- "pem-rfc7468",
+ "ssh-encoding",
  "zeroize",
 ]
 
@@ -3078,7 +3066,7 @@ dependencies = [
  "sha2",
  "signature",
  "ssh-cipher",
- "ssh-encoding 0.4.0-rc.2",
+ "ssh-encoding",
  "zeroize",
 ]
 

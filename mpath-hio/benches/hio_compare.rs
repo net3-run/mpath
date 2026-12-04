@@ -32,7 +32,6 @@ use quinn::{
     ClientConfig as RustlsClientConfig, DigitallySignedStruct, Error as RustlsError,
     SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::ring::default_provider,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
   },
 };
@@ -148,10 +147,9 @@ fn crypto_arc<T>(value: T) -> Arc<T> {
 }
 
 fn main() -> Result<(), BoxError> {
-  default_provider()
-    .install_default()
-    .map_err(|_| io::Error::other("rustls crypto provider already installed"))?;
-
+  // rustls resolves the process-level provider from its crate features. quinn is built
+  // with `rustls-ring` only, so the ring-backed provider is installed automatically and
+  // no explicit `install_default` call is needed here.
   let json_mode = env::args().any(|a| a == "--json");
 
   let (mpath_stream, mpath_p50, mpath_p95, mpath_parity) = bench_mpath()?;
