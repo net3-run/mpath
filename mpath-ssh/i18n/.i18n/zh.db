@@ -4453,3 +4453,113 @@ v3lSjwO5GYqXsN29F63g2g `SshControlChannel`: تنشئ `ControlChannel` على `Ss
 nqisNKuIjKNp5J_lzauWrg `StdioControlChannel`: تطبيق جانبي الخادم، يعتمد على أنابيب الإدخال والإخراج القياسيين لإرسال واستقبال رسائل تحكم من [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) تسبقها قيمة من 4 بايتات بنظام الترتيب الكبير.
 FIkTtCR8vHp1wyG6AoRxNA # سياسة مفاتيح المضيف
 jPU4PoA5_fc7oOBoN1P3sQ تتحكم `HostKeyPolicy` في سلوك التحقق من التوقيعات في `~/.ssh/known_hosts`: تلتزم `Strict` بالمطابقة الصارمة، وتثق `AcceptNew` بالمفتاح عند أول استخدام وتكتبه، بينما تتجاوز `Insecure` التحقق بالكامل.
+@README.md/lo/XMvWe795QF2jh6oia8ltuw
+k9s_Ll7AA8l8UB5gkyoOZw # ການສົ່ງຂໍ້ມູນໜ້າການຄວບຄຸມໄລຍະໄກ
+oC6g5Eg_AKy0QiLTvbF1Ow `mpath-ssh` ສ້າງສະຫະຫຼັກໂປຣໂຕຄອລ SSHv2 ໂດຍກົງເທິງແຜ່ນວຽກແອຊິງໂຄຣນ `hio`, ໂດຍບໍ່ຂຶ້ນກັບໂປຣເຊສຍ່ອຍ `ssh` ຈາກພາຍນອກ ຫຼື `tokio`. ມັນສາມາດເລີ່ມໃຊ້ງານໂຕແຊບເວີຢູ່ຂ້າງໄກ ແລະ ສົ່ງສັນຍານຄວບຄຸມ [mpath-ctl](https://atomgit.com/net3/mpath/tree/main/mpath-ctl) ຜ່ານອິນພຸດ-ເອົດພຸດມາດຕະຖານ.
+sbZ_FP99r31u8X48h9ObHw ຮອງຮັບການແລກປ່ຽນກຸນແຈ `curve25519-sha256`, ການເຂົ້າລະຫັດແບບຢືນຢັນ `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com` ກັບ `aes128-gcm@openssh.com`, ການຕັ້ງຄ່າ OpenSSH ແລະ ການກວດສອບໂຮສ `known_hosts`, ພ້ອມທັງການຢືນຢັນດ້ວຍ `ssh-agent`, ໄຟລ໌ກຸນແຈ ແລະ ລະຫັດຜ່ານ.
+BXoO_HU2cZBOVow1rNM8zA # ການໃຊ້ງານ ແລະ ອິນເຕີເຟສ
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+CKKB6uabvGPOZgzH17eTXA //! ສາທິດການແຍກວິເຄາະເປົ້າໝາຍທາງໄກ, ການອ່ານກົດລະບຽບການຕັ້ງຄ່າ OpenSSH, ການ escape ຄໍາສັ່ງທາງໄກ ແລະ ການເລີ່ມຕົ້ນ `SshTarget`.
+G5_8LiC6bKKZoAuBlsd95A use mpath_ssh::{
+DQs8XJ5RWnQ_FdcBZUMkZQ HostKeyPolicy, RemoteSpec, SshAuthConfig, SshTarget, parse_remote_spec, parse_ssh_config,
+Z1FO1PNK1yK_2UcZTgx3Sw shell_quote,
+Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
+bN_UXU_uW5lnjlgXquRt4A let spec = parse_remote_spec("deploy@edge.example.com:/data/assets");
+z6rWS0qroxumb7Da7XuNcw let RemoteSpec::Remote {
+tmVo8VVInEeGKEqqJYUSSw user,
+uJ6M4amzS2JmUFqU78kvQg host,
+kTLmu9LUOfMSJOgKmkWYeA port,
+v2n0Z6FEGA3MidTpF1nFTQ path,
+biFRAchyOTN__eKosGgsPA } = spec
+gtgmC6GYi1UtmJOx1RBDpQ else {
+tOH1YhYOvhTTNFr9Li2VSQ return Err(aok::anyhow!("expected remote SSH spec"));
+uW3aZQMIdhlY-a4L_CYC6A let config_txt = "\
+nIa2MBV8XIiEsR1MV0w3sA Host edge.example.com
+MpWV8PmvdLx5asRvOq5UMg HostName 203.0.113.10
+nF9zbCXHrCgnuUMmuLYGDw User ops
+xGko_HwfFPqY16vOnqG_yQ Port 2222
+HrkbHFiCSRGpZCfL3dAKAg StrictHostKeyChecking accept-new
+8yM5yZwC0TfPtLuDNTstBg let rule_li = parse_ssh_config(config_txt);
+LvALFb9MC1CrludiWyaGSA let target = SshTarget::resolve_with_rules(
+KgRs80bYoTUjyeO2_oxe_g &host,
+CY-_JiKbKleWmFm9icPbBw user.as_deref(),
+kTLmu9LUOfMSJOgKmkWYeA port,
+IQ_mj4IChqqd1PYU2DsqUw None,
+dgrNH0I9b0KaheVhUtEyFA Some(HostKeyPolicy::AcceptNew),
+7HaGtFQjkAlRRit9FfFyBw &rule_li,
+49APiBq8sZd2au1aF0lzNQ assert_eq!(target.user, "deploy");
+5UqcjDs5deNyFESyDMcG3w assert_eq!(target.hostname, "203.0.113.10");
+2B8hbVraqUdeRraDLPsvuQ assert_eq!(target.port, 2222);
+3gAB5txOYzrkLwEgIwBujw let _auth = SshAuthConfig::default();
+XKt-OSNXjKauQWuRtljKHg let remote_cmd = format!(
+ZmC7f6jVcv-sVezefVOZqg "{} --server --dir {}",
+7LNK522HOWsihSHUhMihtw shell_quote("msync"),
+FX8H5u10uQ0ZGu1HXJdrfQ shell_quote(&path)
+x85AU0BKC-uq5164MDIvOQ println!("target={} remote_cmd={}", target.hostname, remote_cmd);
+eOi0ZyOugt3pZAvgYlQ-mQ aok::OK
+j9puHgaNvpb1sY_XsgqlVw ```
+0lQcIVTneNmrdzpBUKgZ8A # ການແຍກວິເຄາະເປົ້າໝາຍທາງໄກ
+eyvyozveCYMLjOgqc8oHnw `parse_remote_spec` ແຍກວິເຄາະຮູບແບບ `user@host:path`, `[ipv6]:path` ແລະ `ssh://`. `SshTarget` ປະສົມປະສານ `~/.ssh/config` (ລວມທັງ `ProxyJump` ແລະ `RequestTTY`) ກັບພາລາມິເຕີການຂຽນທັບທາງ command line, ເພື່ອສ້າງເປົ້າໝາຍການເຊື່ອມຕໍ່ສຸດທ້າຍ.
+5nhT-TJqaXEFgZBDwT3Ctg # SSH ລູກຄ້າ ແລະ ຊ່ອງທາງການປະຕິບັດ
+Vj9SKCixDX4lHr0FCLMrhg `SshClient` ອີງໃສ່ກະແສ TCP ແບບ asynchronous ຂອງ `hio` ເພື່ອສໍາເລັດການຈັບມືການສົ່ງຂໍ້ມູນ, ຮອງຮັບການຢືນຢັນດ້ວຍໄຟລ໌ກຸນແຈ, `ssh-agent` ຫຼື ລະຫັດຜ່ານ (ຜົນລັບ `Debug` ຂອງ `SshAuthConfig` ຖືກປົກປິດທັງໝົດ, ເມື່ອທໍາລາຍ session ແລ້ວຈະເຄລຍວັດຖຸດິບກຸນແຈ AEAD, `Poly1305` ແລະ `PadRng`).
+EYCZgIqdLaB8aO3gE0YzPw `SshExecChannel` ເປີດຊ່ອງທາງການປະຕິບັດທາງໄກເທິງການເຊື່ອມຕໍ່ດຽວ, ອ່ານ/ຂຽນກະແສມາດຕະຖານສອງທິດຕາມໜ້າຕ່າງ byte; ຮອງຮັບການ `ProxyJump` ແບບຫຼາຍຂັ້ນຕອນແບບ iterate (ຂີດຈໍາກັດຄວາມເລິກ 8) ແລະ ການໝຸນກຸນແຈ KEX ໂດຍ client ເປັນຜູ້ເລີ່ມ ເຊິ່ງກະຕຸ້ນຕາມ byte ທີ່ສົ່ງ ຫຼື ໄລຍະເວລາ, ພາຍໃຕ້ strict-KEX ຈະຣີເຊັດໝາຍເລກລໍາດັບ ແລະ ປຸກວຽກທີ່ກໍາລັງລໍຖ້າ. ການເປີດໃຊ້ feature `test-util` ສາມາດ export `MockSshServer` ທີ່ເປັນ test double ແບບໃຊ້ຄືນໄດ້.
+tU023W4yZUEbxdkXD1y0BA # ຊ່ອງທາງຄວບຄຸມ
+v3lSjwO5GYqXsN29F63g2g `SshControlChannel`: ສ້າງ `ControlChannel` ເທິງ `SshExecChannel` ທີ່ຢືນຢັນແລ້ວ, ອ່ານເຟຣມນໍາໜ້າ `MPCTL1\n`, ສົ່ງ ແລະ ຮັບຂໍ້ຄວາມຄວບຄຸມ [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) ທີ່ມີ prefix ຄວາມຍາວ; ເມື່ອທາງໄກຂາດໄຟລ໌ executable (ລະຫັດອອກ 127) ຈະສົ່ງຄືນຂໍ້ຜິດພາດແຈ້ງໃຫ້ຕິດຕັ້ງ.
+nqisNKuIjKNp5J_lzauWrg `StdioControlChannel`: ການຈັດຕັ້ງຝັ່ງ server, ອີງໃສ່ທໍ່ standard input/output ເພື່ອສົ່ງ ແລະ ຮັບຂໍ້ຄວາມຄວບຄຸມ [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) ທີ່ມີ prefix ຄວາມຍາວ 4 byte ແບບ big-endian.
+FIkTtCR8vHp1wyG6AoRxNA # ນະໂຍບາຍກຸນແຈໂຮສ
+jPU4PoA5_fc7oOBoN1P3sQ `HostKeyPolicy` ຄວບຄຸມພຶດຕິກໍາການກວດສອບລາຍເຊັນຂອງ `~/.ssh/known_hosts`: `Strict` ຈັບຄູ່ແບບເຂັ້ມງວດ, `AcceptNew` ໄວ້ໃຈຄັ້ງທໍາອິດ ແລະ ຂຽນລົງ, `Insecure` ຂ້າມການກວດສອບ.
+@README.md/hy/XMvWe795QF2jh6oia8ltuw
+k9s_Ll7AA8l8UB5gkyoOZw # Հեռավոր կառավարման հարթության տրանսպորտ
+oC6g5Eg_AKy0QiLTvbF1Ow `mpath-ssh`-ը `hio` ասինխրոն ռանթայմի վրա ուղղակիորեն իրականացնում է SSHv2 արձանագրային կույտը՝ առանց արտաքին `ssh` ենթապրոցեսի կամ `tokio`-ի կախվածության։ Այն կարող է հեռավոր կողմում բարձրացնել սերվերը և ստանդարտ մուտք/ելքի միջոցով փոխանցել [mpath-ctl](https://atomgit.com/net3/mpath/tree/main/mpath-ctl) կառավարման ազդանշանները։
+sbZ_FP99r31u8X48h9ObHw Աջակցում է `curve25519-sha256` բանալիների փոխանակմանը, `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com` և `aes128-gcm@openssh.com` նույնականացված գաղտնագրմանը, OpenSSH կոնֆիգուրացիային և `known_hosts` հոսթի ստուգմանը, ինչպես նաև `ssh-agent`-ին, բանալու ֆայլերին և գաղտնաբառով նույնականացմանը։
+BXoO_HU2cZBOVow1rNM8zA # Օգտագործում և ինտերֆեյս
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+CKKB6uabvGPOZgzH17eTXA //! Ցուցադրում է հեռավոր թիրախի վերլուծում, OpenSSH կոնֆիգուրացիայի կանոնների ընթերցում, հեռավոր հրամանի էսկեյփում և `SshTarget`-ի սկզբնավորում։
+G5_8LiC6bKKZoAuBlsd95A use mpath_ssh::{
+DQs8XJ5RWnQ_FdcBZUMkZQ HostKeyPolicy, RemoteSpec, SshAuthConfig, SshTarget, parse_remote_spec, parse_ssh_config,
+Z1FO1PNK1yK_2UcZTgx3Sw shell_quote,
+Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
+bN_UXU_uW5lnjlgXquRt4A let spec = parse_remote_spec("deploy@edge.example.com:/data/assets");
+z6rWS0qroxumb7Da7XuNcw let RemoteSpec::Remote {
+tmVo8VVInEeGKEqqJYUSSw user,
+uJ6M4amzS2JmUFqU78kvQg host,
+kTLmu9LUOfMSJOgKmkWYeA port,
+v2n0Z6FEGA3MidTpF1nFTQ path,
+biFRAchyOTN__eKosGgsPA } = spec
+gtgmC6GYi1UtmJOx1RBDpQ else {
+tOH1YhYOvhTTNFr9Li2VSQ return Err(aok::anyhow!("expected remote SSH spec"));
+uW3aZQMIdhlY-a4L_CYC6A let config_txt = "\
+nIa2MBV8XIiEsR1MV0w3sA Host edge.example.com
+MpWV8PmvdLx5asRvOq5UMg HostName 203.0.113.10
+nF9zbCXHrCgnuUMmuLYGDw User ops
+xGko_HwfFPqY16vOnqG_yQ Port 2222
+HrkbHFiCSRGpZCfL3dAKAg StrictHostKeyChecking accept-new
+8yM5yZwC0TfPtLuDNTstBg let rule_li = parse_ssh_config(config_txt);
+LvALFb9MC1CrludiWyaGSA let target = SshTarget::resolve_with_rules(
+KgRs80bYoTUjyeO2_oxe_g &host,
+CY-_JiKbKleWmFm9icPbBw user.as_deref(),
+kTLmu9LUOfMSJOgKmkWYeA port,
+IQ_mj4IChqqd1PYU2DsqUw None,
+dgrNH0I9b0KaheVhUtEyFA Some(HostKeyPolicy::AcceptNew),
+7HaGtFQjkAlRRit9FfFyBw &rule_li,
+49APiBq8sZd2au1aF0lzNQ assert_eq!(target.user, "deploy");
+5UqcjDs5deNyFESyDMcG3w assert_eq!(target.hostname, "203.0.113.10");
+2B8hbVraqUdeRraDLPsvuQ assert_eq!(target.port, 2222);
+3gAB5txOYzrkLwEgIwBujw let _auth = SshAuthConfig::default();
+XKt-OSNXjKauQWuRtljKHg let remote_cmd = format!(
+ZmC7f6jVcv-sVezefVOZqg "{} --server --dir {}",
+7LNK522HOWsihSHUhMihtw shell_quote("msync"),
+FX8H5u10uQ0ZGu1HXJdrfQ shell_quote(&path)
+x85AU0BKC-uq5164MDIvOQ println!("target={} remote_cmd={}", target.hostname, remote_cmd);
+eOi0ZyOugt3pZAvgYlQ-mQ aok::OK
+j9puHgaNvpb1sY_XsgqlVw ```
+0lQcIVTneNmrdzpBUKgZ8A # Հեռավոր թիրախի վերլուծում
+eyvyozveCYMLjOgqc8oHnw `parse_remote_spec`-ը վերլուծում է `user@host:path`, `[ipv6]:path` և `ssh://` ձևերը։ `SshTarget`-ը համադրում է `~/.ssh/config`-ը (ներառյալ `ProxyJump` և `RequestTTY`) և հրամանի տողի վերասահմանող պարամետրերը՝ գեներացնելով վերջնական միացման թիրախը։
+5nhT-TJqaXEFgZBDwT3Ctg # SSH հաճախորդ և կատարման ալիք
+Vj9SKCixDX4lHr0FCLMrhg `SshClient`-ը `hio` ասինխրոն TCP հոսքերի հիման վրա ավարտում է տրանսպորտի ձեռքսեղմումը՝ աջակցելով բանալու ֆայլերով, `ssh-agent`-ով կամ գաղտնաբառով նույնականացմանը (`SshAuthConfig`-ի `Debug` ելքն ամբողջությամբ քողարկված է, իսկ սեսիայի ոչնչացման ժամանակ AEAD-ի, `Poly1305`-ի և `PadRng`-ի բանալային նյութը զրոյացվում է)։
+EYCZgIqdLaB8aO3gE0YzPw `SshExecChannel`-ը մեկ միացման վրա բացում է հեռավոր կատարման ալիք՝ բայթային պատուհանով երկկողմանի ընթերցելով և գրելով ստանդարտ հոսքերը. աջակցում է կրկնվող բազմահոպ `ProxyJump`-ի (առավելագույն խորությունը՝ 8) և փոխանցված բայթերով կամ տևողությամբ հրահրվող հաճախորդի ակտիվ KEX բանալիների ռոտացիայի։ strict-KEX-ի դեպքում հաջորդականության համարները վերակայվում են և արթնացվում են սպասող առաջադրանքները։ `test-util` հատկությունը միացնելիս հնարավոր է արտահանել վերաօգտագործվող `MockSshServer` թեստային փոխարինիչ։
+tU023W4yZUEbxdkXD1y0BA # Կառավարման ալիք
+v3lSjwO5GYqXsN29F63g2g `SshControlChannel`․ արդեն նույնականացված `SshExecChannel`-ի վրա ստեղծում է `ControlChannel`, կարդում է `MPCTL1\n` նախաբանային կադրը, փոխանակում է երկարությամբ նախածանցված [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) կառավարման հաղորդագրություններ. երբ հեռավոր կողմում բացակայում է կատարվող ֆայլը (ելքի կոդ՝ 127), վերադարձնում է տեղադրման հուշումով սխալ։
+nqisNKuIjKNp5J_lzauWrg `StdioControlChannel`․ սերվերի կողմի իրականացում, որը ստանդարտ մուտք/ելքի խողովակների հիման վրա փոխանակում է 4 բայթանոց big-endian երկարության նախածանցով [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) կառավարման հաղորդագրություններ։
+FIkTtCR8vHp1wyG6AoRxNA # Հոսթի բանալու քաղաքականություն
+jPU4PoA5_fc7oOBoN1P3sQ `HostKeyPolicy`-ն կառավարում է `~/.ssh/known_hosts`-ի ստորագրության ստուգման վարքը․ `Strict`-ը խիստ համապատասխանեցում է, `AcceptNew`-ը առաջին անգամ վստահում և գրում է, `Insecure`-ը բաց է թողնում ստուգումը։

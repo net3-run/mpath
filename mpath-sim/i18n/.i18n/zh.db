@@ -8293,3 +8293,423 @@ kGzINtByXE6b3M6fwO05NQ [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpa
 iA3RvX9imNSin5d8G8nWmQ [mpath-nat](https://atomgit.com/net3/mpath/tree/main/mpath-nat)：የNAT ዓይነት ትርጓሜ።
 A8zMsG0Hsy2nBoqxwm7kyQ [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch)：በሞክ ሆስት ላይ የፋኖሊ ስትራቴጂን ማስኬድ።
 z46vC88oe3Pc9CyJqD0pag [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio)：የተመሳሳይ ሳሌን በእውነተኛ ራን-ታይም ላይ ትግበራ።
+@README.md/fr/f7Zfo8KbLAv0ZlKnMuChJw
+0al_bnoAVn3hUrJ454rt8w # Réseau déterministe et simulateur NAT
+8S9l08GuBCMsE33_PHVQww `mpath-sim` permet d'exécuter des protocoles multipath entièrement en mémoire : une horloge virtuelle fait avancer des événements discrets, une passerelle NAT à 9 états détermine les mappages et les filtrages, et les liaisons appliquent selon leur configuration des retards, des pertes de paquets et des limitations de débit. Le même code peut simuler en quelques millisecondes des scénarios WAN de plusieurs minutes, avec des résultats reproductibles.
+ibEznxRMNRYIPmYLxLCjuQ Il ne se lie à aucune carte réseau réelle et ne dépend pas d'un environnement d'exécution asynchrone. Via `SimWorld`, il expose les nœuds, les sockets, les liaisons et l'hôte de percée, afin que les tests unitaires et les cas de régression puissent les piloter directement.
+BXoO_HU2cZBOVow1rNM8zA # Utilisation et interfaces
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+fAQTT7-kIGiD1eqGuK93fw //! Démonstration de l'achèvement d'un handshake et de la transmission d'un flux dans un réseau virtuel déterministe.
+GkaHdBhjgYhCXiCn8p6_rA use std::{error::Error, io, net::Ipv4Addr, slice::from_ref, time::Duration};
+SmqpFy6w_9armQLTSlMIZQ use bytes::Bytes;
+t5ZsijOmZDlJzZwwre1pwQ use mpath_core::{MpConfig, MpSession, Role, StreamClass};
+3oMh5bpFLSvK-x6VBREAqg use mpath_link::{LinkCaps, LinkKind};
+CI5F6728Zz1dt346bstbyg use mpath_nat::NatType;
+zoH4o6YiZkNVqm6sNsHkYQ use mpath_sim::{LinkProfile, SimWorld, drive_session_pair};
+lDo5Pxod6_q7Sp1uDCwoyw fn main() -> Result<(), Box<dyn Error>> {
+nqVp6Ut-OJVR0EWrSTdBEw // Une graine fixe rend les pertes de paquets, le gigue et la synchronisation entièrement reproductibles.
+ku6XZAsNEKnRWdgQAAYgQQ let world = SimWorld::new(0x2026_1201);
+LANa5EWe5dV1fW8M9h50vQ let profile = LinkProfile {
+pUKdZC0HY1UR1MZdmRsj2w prop_delay: Duration::from_millis(40),
+2c5X_515eguwEmwK6olUng ..Default::default()
+wE3LtidscTDDJcXeqQ_oRg let cli_node = world.add_node(NatType::FullCone, Ipv4Addr::new(198, 51, 100, 1), profile);
+6y3jefYCCXSlN6PPsai3WA let srv_node = world.add_node(
+s0da_iRA2L0g2BccCi6fjw NatType::OpenInternet,
+4nHN7Fq6N31qNap9JWejuQ Ipv4Addr::new(198, 51, 100, 2),
+zXFJXtzqCnwvNt1LQotFGg profile,
+267yiAhfFVbZ3lM00psifQ // Lie un socket virtuel et obtient l'adresse publique du serveur.
+ZuRHyUFXjYINLFCL-UVsNw let cli_link = world.bind_socket(cli_node, false, 40000)?;
+WhXWCmj5TEwCkWyHbrGvlQ let srv_link = world.bind_socket(srv_node, false, 41000)?;
+X_KayDJj4c1-bOFaKwCefQ let srv_addr = world.node_pub_addr(srv_node, LinkKind::UdpV4, 41000);
+4bMHVRgKBQ-hTuCfQ-zQqQ let now = world.now();
+QSuwc3qFakrMJvc3fyidkQ let mut cli = MpSession::new(Role::Client, MpConfig::default(), vec![40000], now)?;
+cYbHrormvsZ82HzPme18GA let mut srv = MpSession::new(Role::Server, MpConfig::default(), vec![41000], now)?;
+h7QmHJsYs7VqUYvVszMNjw cli.add_path_with_caps(0, srv_addr, LinkCaps::NONE, now)?;
+4bJyydVrgR5RAjo1OBRG8A // Avance le temps virtuel de 2 ms à chaque itération, jusqu'à ce que le handshake soit terminé des deux côtés.
+y7qgubko601z-ecmXPIXCQ let step = Duration::from_millis(2);
+sSqoTGgOVLJm2IC4yCFEDQ while !cli.is_active() || !srv.is_active() {
+lxSyc5o0kIR6SrnjI3_z5Q drive_session_pair(
+UgUwtFwogg8K4tEMUNbpqw &world,
+RvTZ7TqQz-0WPd4_pfAdwg &mut cli,
+2LO9yS78SRCY8eLaHpIn6A &mut srv,
+rEheTIk38hxHal2qOO2qPw from_ref(&cli_link),
+gDjpACgJyccf8aBhclVL0w from_ref(&srv_link),
+N-pEdGLli8PjEnAEhUA8gw step,
+tfYYS-xDpqO0F9hotTkDDA if world.elapsed() > Duration::from_secs(10) {
+Dd893jHTbzM1C7r1qMAr_g return Err(io::Error::other("handshake timeout").into());
+clwguPkQlA8-c7xo7ChrnQ // Envoie un flux, le lit à l'extrémité correspondante, puis termine avec un FIN.
+uhORAa2cZzlaS0oW2zVa0A let stream = cli.open_stream(StreamClass::Highspeed, true);
+F7B8ggX0XI3T8gX8wQfcbA cli.queue_send(stream, Bytes::from_static(b"hello mpath-sim"))?;
+CwXwfjmLYOrrX-9fPn40yg cli.finish_stream(stream)?;
+2Ahl057Y3b2N88LpzVv3-g let mut got = Vec::new();
+EhUk-bOnV4AWI35JRd-I1Q while got.is_empty() {
+lxSyc5o0kIR6SrnjI3_z5Q drive_session_pair(
+UgUwtFwogg8K4tEMUNbpqw &world,
+RvTZ7TqQz-0WPd4_pfAdwg &mut cli,
+2LO9yS78SRCY8eLaHpIn6A &mut srv,
+rEheTIk38hxHal2qOO2qPw from_ref(&cli_link),
+gDjpACgJyccf8aBhclVL0w from_ref(&srv_link),
+N-pEdGLli8PjEnAEhUA8gw step,
+2lTo-eoWmS3Ygc61te9pRA while let Some(chunk) = srv.poll_chunk() {
+YMTovp-IWi4Bwmx7Fl7X9A got.extend_from_slice(&chunk.data);
+tfYYS-xDpqO0F9hotTkDDA if world.elapsed() > Duration::from_secs(10) {
+DCGCuwGYK1H7rZWXyFDgtw return Err(io::Error::other("transfer timeout").into());
+Tq6H50PGkN3AIIq0iXeeJQ println!("À {:?} de temps virtuel, {} octets reçus", world.elapsed(), got.len());
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+T_iO4bQl6fA3KeXY03fpVw Le code complet est disponible dans [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-sim/examples/basic.rs).
+mPyScDg1DpCsCyc5ZDoaMA # `SimWorld`
+5rQIWu8X66QFqH-Wbee7Tg `SimWorld::new(seed)` crée un handle de monde clonable ; la même graine et la même séquence d'opérations produisent toujours les mêmes résultats.
+7uYFjqRfjdQ11prtfpESZg `add_node` / `add_node_with_nat` : ajoute un nœud et son comportement NAT, et renvoie l'ID du nœud.
+zg7iyA_AMJpz6zUBb-Il3w `bind_socket` / `bind_socket_with_mtu` : lie un socket UDP ou TCP virtuel sur un nœud.
+7zZ7P7L73Vo-aUaqybZSqA `node_pub_addr` : récupère l'adresse publique d'un nœud après mappage NAT.
+NCuJUDkyDgrjFyjU16CiRg `set_node_profile` / `set_socket_profile` : remplace les paramètres de liaison.
+ovAeyIt0uZQT1kRxcP-2rw `set_blackout` / `set_socket_blackout` : simule une interruption de liaison.
+p2kdofQ3WPJOgijS-YIQxA `rebind_nat` : permet au nœud de changer d'IP publique, couvrant les scénarios de roaming.
+sFTHBX748QiUYUzTinr9ww `node_stat` : lit les compteurs cumulés d'envoi/réception, de paquets perdus et de marquages ECN.
+NheXfuOHOeQtZOfJquTNsA `now` / `elapsed` / `advance_by` / `step` : avancent le temps virtuel.
+yMMyyQi--kimlQK9mKgd-Q `enable_pcap` / `take_pcap`, `enable_trace` / `take_trace` : capture de paquets et trace des en-têtes paquet par paquet.
+Rr3SnX70Qakbepr80eC_RA # `LinkProfile`
+kVB-p73MrZ_SvYeblPSBCg Décrit les caractéristiques physiques et opérateur d'un lien unidirectionnel ; les valeurs par défaut correspondent à un lien propre de 20 ms :
+2pLGfRiisubM2YZGru0hBA `prop_delay`, `jitter` : délai de propagation et gigue uniforme.
+FJ9YC7_1HKRyUSmDkeVXKA `bw_bps`, `queue_byte_cap` : bande passante de goul d'étranglement et limite de file DropTail.
+4nWcIXsc62AlW6LPbgmbUw `policer_bps`, `policer_burst_byte`, `policer_peak_bps`, `policer_peak_burst_byte`, `policer_ecn` : bac à jetons monodébit ou binaire, avec perte de paquets ou marquage ECN possible.
+1O2ud57tmWSzk8k30b3vqg `loss_ppm`, `ge_enter_ppm`, `ge_stay_ppm` : pertes indépendantes et pertes en rafale de Gilbert-Elliott.
+LvLHVSk2sHjPYrY5x7_v7w `reorder_ppm`, `reorder_delay`, `heavy_tail_ppm`, `heavy_tail_delay` : réordonnancement et pics de latence à queue lourde.
+fmBMZzQZip28KfAjewLM1Q `ack_compress_span` : fusionne les petits ACK.
+0Hfh6JBN5xGWG1-s2RGIDw `blackout`, `block_udp`, `mtu` : rupture de lien, blocage UDP uniquement, trou noir de MTU de chemin.
+GEgS3_m_yvKooJOKEQVY8A `codel_target`, `codel_interval`, `codel_ecn` : gestion active de file d'attente CoDel.
+pxb7OMHolIWgKz8H1hjhXQ `tcp_rto` : délai d'attente de retransmission après perte de segment sur un support TCP fiable.
+4i7Mufej4M5xlPL_04a9yQ `SimLinkStat` agrège les octets/paquets émis/reçus par direction, ainsi que les causes de perte (aléatoire, file, bac à jetons, NAT, MTU, CoDel, trou noir), les marquages ECN et le compteur de retransmissions TCP.
+9mfCX_6EakCM5JFVEQ_6BQ # `SimNat`
+GP6VIxZ09HJhE_poSd65FA `SimNat` est une passerelle réelle à état, routée par `NatType` : elle maintient des mappings indépendant de l'endpoint pour le NAT conique, alloue des ports par tuple de destination pour le NAT symétrique, et implémente respectivement le filtrage entrant indépendant de l'endpoint, lié à l'adresse et lié au port. `with_port_range` permet de restreindre ou d'élargir l'espace de ports de mapping, afin de créer des scénarios de symétrie stricte.
+u_8nWtiWlGug79XNNAIVUQ # Pilotage des sessions
+k4dVSdQofn7fC_vrK0SVxA `drive_session_pair(world, cli, srv, cli_link_li, srv_link_li, step)` : avance l'envoi/réception et les minuteries d'une paire de sessions.
+87l9aHy7_dRAzgc3_H_WVw `drive_flow_li(world, flow_li, step)` : avance simultanément plusieurs groupes de `SimFlow` partageant le même nœud de goul d'étranglement.
+dMl7ufSlYzSKmNaRgPiZqw `run_pair(world, future_a, future_b, max_sim_dur)` : interroge en parallèle deux futures dans le temps virtuel, adapté aux flux asynchrones tels que le punching.
+kvbiSb53AlCpfcwpx7l5LQ # Punching et relais
+ssM6fsj4tQFPEazRJneLiQ `world.host(node_id)` retourne un `SimPunchHost` implémentant `mpath_punch::PunchHost`, permettant d'exécuter de véritables stratégies de punching sur des nœuds simulés. `SimControlPair::new(world, ep_a, ep_b, one_way)` crée une paire de canaux de contrôle avec délai de propagation, implémentant à la fois `ControlChannel` et `PunchSignal`.
+1IGFiBgsbknw481R-xaNqw `RelayLink::new(inner, relay_addr, peer_addr, channel)` ajoute un en-tête `ChannelData` de 4 octets sur n'importe quel lien, permettant de réutiliser le trafic de relais par canal ; `RelayQueue::push_drop_oldest` et `PushOutcome` fournissent une file bornée et une politique d'éviction, tandis que `ChannelDataHdr` gère l'encodage/décodage de l'en-tête.
+04dgMFWdDF22tlN7LmGFRw # Capture et traçage
+39nhtvQXjwBmcfqBLdaPAA `PcapWriter` écrit au format libpcap, facilitant l'inspection avec Wireshark ; `SimPacketTrace` enregistre pour chaque paquet émis le nœud, le type de paquet, le numéro de séquence et la longueur, servant à vérifier les ratios d'overhead et de FEC.
+VvpSA-gn-G8diuglKGlTqg # Crates associés
+aOVD-aeEMxTHqRj43fSvJA [mpath-core](https://atomgit.com/net3/mpath/tree/main/mpath-core) : La session sans-I/O testée.
+kGzINtByXE6b3M6fwO05NQ [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link) : Abstraction des liens et des tampons.
+iA3RvX9imNSin5d8G8nWmQ [mpath-nat](https://atomgit.com/net3/mpath/tree/main/mpath-nat) : Définition des types NAT.
+A8zMsG0Hsy2nBoqxwm7kyQ [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch) : Exécution des stratégies de perçage NAT sur un hôte simulé.
+z46vC88oe3Pc9CyJqD0pag [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) : Implémentation de la même session sur un environnement d'exécution réel.
+@README.md/kn/f7Zfo8KbLAv0ZlKnMuChJw
+0al_bnoAVn3hUrJ454rt8w # ನಿರ್ವ್ಯತಿರಕ್ತ ಜಾಲಸಂಕುತಿ ಮತ್ತು NAT ಸಿಮುಲೇಟರ್
+8S9l08GuBCMsE33_PHVQww `mpath-sim` ಹಲವು-ಪಾತ ಪ್ರೋಟೋಕಲ್‌ಗಳನ್ನು ಶುದ್ಧ ಮೆಮೊರಿಯಲ್ಲಿ ಚಲಿಸುವಂತೆ ಮಾಡುತ್ತದೆ: ವರ್ಚುವಲ್ ಕ್ಲಾಕ್ ದ್ವಿದ್ವಾರ್ತೀಯ ಘಟನೆಗಳನ್ನು ಮುನ್ನಡೆಸುತ್ತದೆ, 9-ಸ್ಥಿತಿಯ NAT ಗೇಟ್‌ವೇ ಮ್ಯಾಪ್ಪಿಂಗ್ ಮತ್ತು ಫಿಲ್ಟರಿಂಗ್ ನಿರ್ಧರಿಸುತ್ತದೆ, ಲಿಂಕ್‌ಗಳು ವಿನ್ಯಾಸದ ಪ್ರಕಾರ ವಳತೆ, ಪ್ಯಾಕೆಟ್ ಒಲೆಶಿ, ಬೆಲ್‌ರೇಟ್ ಮಿತಿ ಅನ್ವಯಿಸುತ್ತವೆ, ಒಂದೇ ಕೋಡ್ ಮಿಲಿಸೆಕೆಂಡ್‌ಗಳಲ್ಲಿ ನಿಮಿಷ-ತೋರಾತಿ WAN ದೃಶ್ಯಗಳನ್ನು ಮುಗಿಸಬಹುದು ಮತ್ತು ಫಲಿತಾಂಶ ಪುನರ್ನಿರ್ಮಿಸಬಹುದು.
+ibEznxRMNRYIPmYLxLCjuQ ಇದು ನಿಜವಾದ ನೆಟ್‌ವರ್ಕ್ ಕಾರ್ಡ್‌ಗೆ ಬಂಧಿಸಲ್ಪಡುವುದಿಲ್ಲ ಅಥವಾ ಅಸಿಂಕ್ ರನ್‌ಟೈಮ್‌ಗೆ ಅವಲಂಬಿಸುವುದಿಲ್ಲ, `SimWorld` ಮೂಲಕ ನೋಡ್‌ಗಳು, ಸಾಕೆಟ್‌ಗಳು, ಲಿಂಕ್‌ಗಳು ಮತ್ತು ಪಂಚ್ ಹೋಸ್ಟ್‌ಗಳನ್ನು ಬಹಿರಂಗಪಡಿಸುತ್ತದೆ, ಯೂನಿಟ್ ಟೆಸ್ಟ್‌ಗಳು ಮತ್ತು ರೆಗ್ರೆಷನ್ ಕೇಸ್‌ಗಳಿಗೆ ನೇರ ಚಾಲನೆಗೆ ಒದಗಿಸುತ್ತದೆ.
+BXoO_HU2cZBOVow1rNM8zA # ಬಳಕೆ ಮತ್ತು ಇಂಟರ್ಫೇಸ್
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+fAQTT7-kIGiD1eqGuK93fw //! ನಿರ್ವ್ಯತಿರಕ್ತ ವರ್ಚುವಲ್ ಜಾಲಸಂಕುತಿಯಲ್ಲಿ ಹ್ಯಾಂಡ್‌ಶೇಕ್ ಪೂರ್ಣಗೊಳಿಸಿ ಒಂದು ಸ್ಟ್ರೀಮ್ ಸಾಗಿಸುವುದನ್ನು ತೋರಿಸುತ್ತದೆ.
+GkaHdBhjgYhCXiCn8p6_rA use std::{error::Error, io, net::Ipv4Addr, slice::from_ref, time::Duration};
+SmqpFy6w_9armQLTSlMIZQ use bytes::Bytes;
+t5ZsijOmZDlJzZwwre1pwQ use mpath_core::{MpConfig, MpSession, Role, StreamClass};
+3oMh5bpFLSvK-x6VBREAqg use mpath_link::{LinkCaps, LinkKind};
+CI5F6728Zz1dt346bstbyg use mpath_nat::NatType;
+zoH4o6YiZkNVqm6sNsHkYQ use mpath_sim::{LinkProfile, SimWorld, drive_session_pair};
+lDo5Pxod6_q7Sp1uDCwoyw fn main() -> Result<(), Box<dyn Error>> {
+nqVp6Ut-OJVR0EWrSTdBEw // ನಿರ್ದಿಷ್ಟ ಸೀಡ್ ಪ್ಯಾಕೆಟ್ ಒಲೆಶಿ, ಜಿಟರ್ ಮತ್ತು ಸಮಯ-ಪ್ರತಿಕ್ರಮೆಯನ್ನು ಸಂಪೂರ್ಣವಾಗಿ ಪುನರ್ನಿರ್ಮಿಸುವಂತೆ ಮಾಡುತ್ತದೆ
+ku6XZAsNEKnRWdgQAAYgQQ let world = SimWorld::new(0x2026_1201);
+LANa5EWe5dV1fW8M9h50vQ let profile = LinkProfile {
+pUKdZC0HY1UR1MZdmRsj2w prop_delay: Duration::from_millis(40),
+2c5X_515eguwEmwK6olUng ..Default::default()
+wE3LtidscTDDJcXeqQ_oRg let cli_node = world.add_node(NatType::FullCone, Ipv4Addr::new(198, 51, 100, 1), profile);
+6y3jefYCCXSlN6PPsai3WA let srv_node = world.add_node(
+s0da_iRA2L0g2BccCi6fjw NatType::OpenInternet,
+4nHN7Fq6N31qNap9JWejuQ Ipv4Addr::new(198, 51, 100, 2),
+zXFJXtzqCnwvNt1LQotFGg profile,
+267yiAhfFVbZ3lM00psifQ // ವರ್ಚುವಲ್ ಸಾಕೆಟ್ ಬೈಂಡ್ ಮಾಡಿ, ಸರ್ವರ್‌ನ ಪಬ್ಲಿಕ್ ನೆಟ್‌ವರ್ಕ್ ಅದ್ರೆಸ್ ಪಡೆಯಿರಿ
+ZuRHyUFXjYINLFCL-UVsNw let cli_link = world.bind_socket(cli_node, false, 40000)?;
+WhXWCmj5TEwCkWyHbrGvlQ let srv_link = world.bind_socket(srv_node, false, 41000)?;
+X_KayDJj4c1-bOFaKwCefQ let srv_addr = world.node_pub_addr(srv_node, LinkKind::UdpV4, 41000);
+4bMHVRgKBQ-hTuCfQ-zQqQ let now = world.now();
+QSuwc3qFakrMJvc3fyidkQ let mut cli = MpSession::new(Role::Client, MpConfig::default(), vec![40000], now)?;
+cYbHrormvsZ82HzPme18GA let mut srv = MpSession::new(Role::Server, MpConfig::default(), vec![41000], now)?;
+h7QmHJsYs7VqUYvVszMNjw cli.add_path_with_caps(0, srv_addr, LinkCaps::NONE, now)?;
+4bJyydVrgR5RAjo1OBRG8A // ಪ್ರತಿ ಬಾರಿ 2 ms ವರ್ಚುವಲ್ ಸಮಯ ಮುನ್ನಡೆಸಿ, ಎರಡೂ ಕಡೆಗಳೂ ಹ್ಯಾಂಡ್‌ಶೇಕ್ ಪೂರ್ಣಗೊಳ್ಳುವವರೆಗೆ
+y7qgubko601z-ecmXPIXCQ let step = Duration::from_millis(2);
+sSqoTGgOVLJm2IC4yCFEDQ while !cli.is_active() || !srv.is_active() {
+lxSyc5o0kIR6SrnjI3_z5Q drive_session_pair(
+UgUwtFwogg8K4tEMUNbpqw &world,
+RvTZ7TqQz-0WPd4_pfAdwg &mut cli,
+2LO9yS78SRCY8eLaHpIn6A &mut srv,
+rEheTIk38hxHal2qOO2qPw from_ref(&cli_link),
+gDjpACgJyccf8aBhclVL0w from_ref(&srv_link),
+N-pEdGLli8PjEnAEhUA8gw step,
+tfYYS-xDpqO0F9hotTkDDA if world.elapsed() > Duration::from_secs(10) {
+Dd893jHTbzM1C7r1qMAr_g return Err(io::Error::other("handshake timeout").into());
+clwguPkQlA8-c7xo7ChrnQ // ಒಂದು ಸ್ಟ್ರೀಮ್ ಕಳುಹಿಸಿ ವಿರುದ್ಧ ತುದಿಯಲ್ಲಿ ಓದಿ, ಕೊನೆಯಲ್ಲಿ FIN ಜೊತೆಗೆ ಮುಗಿಸಿ
+uhORAa2cZzlaS0oW2zVa0A let stream = cli.open_stream(StreamClass::Highspeed, true);
+F7B8ggX0XI3T8gX8wQfcbA cli.queue_send(stream, Bytes::from_static(b"hello mpath-sim"))?;
+CwXwfjmLYOrrX-9fPn40yg cli.finish_stream(stream)?;
+2Ahl057Y3b2N88LpzVv3-g let mut got = Vec::new();
+EhUk-bOnV4AWI35JRd-I1Q while got.is_empty() {
+lxSyc5o0kIR6SrnjI3_z5Q drive_session_pair(
+UgUwtFwogg8K4tEMUNbpqw &world,
+RvTZ7TqQz-0WPd4_pfAdwg &mut cli,
+2LO9yS78SRCY8eLaHpIn6A &mut srv,
+rEheTIk38hxHal2qOO2qPw from_ref(&cli_link),
+gDjpACgJyccf8aBhclVL0w from_ref(&srv_link),
+N-pEdGLli8PjEnAEhUA8gw step,
+2lTo-eoWmS3Ygc61te9pRA while let Some(chunk) = srv.poll_chunk() {
+YMTovp-IWi4Bwmx7Fl7X9A got.extend_from_slice(&chunk.data);
+tfYYS-xDpqO0F9hotTkDDA if world.elapsed() > Duration::from_secs(10) {
+DCGCuwGYK1H7rZWXyFDgtw return Err(io::Error::other("transfer timeout").into());
+Tq6H50PGkN3AIIq0iXeeJQ println!("ವರ್ಚುವಲ್ ಸಮಯ {:?} {} ಬೈಟ್ಸ್ ಪಡೆದುಕೊಂಡಿದೆ", world.elapsed(), got.len());
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+T_iO4bQl6fA3KeXY03fpVw ಸಂಪೂರ್ಣ ಕೋಡ್ [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-sim/examples/basic.rs) ನೋಡಿ.
+mPyScDg1DpCsCyc5ZDoaMA # `SimWorld`
+5rQIWu8X66QFqH-Wbee7Tg `SimWorld::new(seed)` ಕ್ಲೋನ್ ಮಾಡಬಹುದಾದ ವರ್ಲ್ಡ್ ಹ್ಯಾಂಡಲ್‌ನನ್ನು ರಚಿಸುತ್ತದೆ, ಒಂದೇ ಸೀಡ್ ಮತ್ತು ಕ್ರಿಯಾ ಸಮಯವು ಒಂದೇ ಫಲಿತಾಂಶವನ್ನು ನೀಡುತ್ತದೆ.
+7uYFjqRfjdQ11prtfpESZg `add_node` / `add_node_with_nat`: ನೋಡ್ ಮತ್ತು NAT ವರ್ತನೆಯನ್ನು ಸೇರಿಸಿ, ನೋಡ್ ID ಪರತಿಸುತ್ತದೆ.
+zg7iyA_AMJpz6zUBb-Il3w `bind_socket` / `bind_socket_with_mtu`: ನೋಡ್‌ನಲ್ಲಿ ವರ್ಚುವಲ್ UDP ಅಥವಾ TCP ಸಾಕೆಟ್ ಬೈಂಡ್ ಮಾಡಿ.
+7zZ7P7L73Vo-aUaqybZSqA `node_pub_addr`: NAT ಮ್ಯಾಪ್ಪಿಂಗ್‌ನ ನಂತರ ನೋಡ್‌ನ ಪಬ್ಲಿಕ್ ನೆಟ್‌ವರ್ಕ್ ಅದ್ರೆಸ್ ಪಡೆಯಿರಿ.
+NCuJUDkyDgrjFyjU16CiRg `set_node_profile` / `set_socket_profile`: ಲಿಂಕ್ ಪ್ಯಾರಾಮೀಟರ್‌ಗಳನ್ನು ಬದಲಿಸಿ.
+ovAeyIt0uZQT1kRxcP-2rw `set_blackout` / `set_socket_blackout`: ಲಿಂಕ್ ಬಿಗಿಲು ಆನ್ಸಿಮೇಷನ್ ಮಾಡಿ.
+p2kdofQ3WPJOgijS-YIQxA `rebind_nat`: ನೋಡ್‌ಗೆ ಪಬ್ಲಿಕ್ IP ಬದಲಿಸಲು, ರೋಮಿಂಗ್ ಸ್ಥಿತಿಯನ್ನು ಒಳಗೊಳ್ಳಿ.
+sFTHBX748QiUYUzTinr9ww `node_stat`: ಒಟ್ಟು ಸಾಗಣೆ/ಪ್ರಾಪ್ತಿ, ಪ್ಯಾಕೆಟ್ ಒಲೆಶಿ ಮತ್ತು ECN ಲೆಕ್ಕಗಳನ್ನು ಓದಿ.
+NheXfuOHOeQtZOfJquTNsA `now` / `elapsed` / `advance_by` / `step`: ವರ್ಚುವಲ್ ಸಮಯ ಮುನ್ನಡೆಸಿ.
+yMMyyQi--kimlQK9mKgd-Q `enable_pcap` / `take_pcap`, `enable_trace` / `take_trace`: ಪ್ಯಾಕೆಟ್ ಕ್ಯಾಪ್ಚರ್ ಮತ್ತು ಪ್ಯಾಕೆಟ್-ಒಂದರ-ದಾರಿ ಹೆಡರ್ ಟ್ರೇಸ್.
+Rr3SnX70Qakbepr80eC_RA # `LinkProfile`
+kVB-p73MrZ_SvYeblPSBCg ಒಂದು ಏಕ-ದಿಕ್ಕಿನ ಲಿಂಕಿನ ಭೌತಿಕ ಮತ್ತು ಕಾರ್ಯನೀವಿ ಲಕ್ಷಣಗಳನ್ನು ವಿವರಿಸುತ್ತದೆ, ಮಿತಿ ಮೌಲ್ಯವೆಂದರೆ 20 ms ನಿರ್ಮಲ ಲಿಂಕ್:
+2pLGfRiisubM2YZGru0hBA `prop_delay`, `jitter`: ಪ್ರಸರಣ ವಳತೆ ಮತ್ತು ಸಮಾನ ಜಿಟರ್.
+FJ9YC7_1HKRyUSmDkeVXKA `bw_bps`, `queue_byte_cap`: ಡ್ರಾಪ್‌ಟೇಲ್ ಬಾಟಲ್‌ನೆಕ್ ಬ್ಯಾಂಡ್‌ವಿಡ್ತ್ ಮತ್ತು ಕ್ಯೂ ಮಿತಿ.
+4nWcIXsc62AlW6LPbgmbUw `policer_bps`, `policer_burst_byte`, `policer_peak_bps`, `policer_peak_burst_byte`, `policer_ecn`: ಏಕ-ರೇಟ್ ಅಥವಾ ದ್ವಿ-ರೇಟ್ ಟೋಕನ್ ಬಕೆಟ್, ಪ್ಯಾಕೆಟ್ ಒಲೆಶಿ ಅಥವಾ ECN ಲೇಬಲ್‌ನು ಅನುಕೂಲಿಸುತ್ತದೆ.
+1O2ud57tmWSzk8k30b3vqg `loss_ppm`, `ge_enter_ppm`, `ge_stay_ppm`: ಸ್ವತಂತ್ರ ಪ್ಯಾಕೆಟ್ ಒಲೆಶಿ ಮತ್ತು Gilbert-Elliott ಬರ್ಸ್ಟ್ ಲೋಸ್.
+LvLHVSk2sHjPYrY5x7_v7w `reorder_ppm`, `reorder_delay`, `heavy_tail_ppm`, `heavy_tail_delay`: ಅಸ್ವಸ್ಥ ಕ್ರಮ ಮತ್ತು ಹೆಚ್ಚು-ಆವರಣ ವಳತೆ ಶಿಖರ.
+fmBMZzQZip28KfAjewLM1Q `ack_compress_span`: ಚಿಕ್ಕ ACK ಗಳನ್ನು ಸಂಯೋಜಿಸಿ.
+0Hfh6JBN5xGWG1-s2RGIDw `blackout`, `block_udp`, `mtu`: ಲಿಂಕ್ ಕತ್ತಲೆ, UDP ಮಾತ್ರ ತಡೆ, ಪಾಥ್ MTU ಕಪ್ಪು ರಳೆ.
+GEgS3_m_yvKooJOKEQVY8A `codel_target`, `codel_interval`, `codel_ecn`: CoDel ಸಕ್ರಿಯ ಕ್ಯೂ ನಿರ್ವಹಣೆ.
+pxb7OMHolIWgKz8H1hjhXQ `tcp_rto`: ಭರವಸೆ ಇರುವ TCP ವಾಹಕ ಪ್ಯಾಕೆಟ್ ಕಳೆದುಕೊಂಡ ನಂತರ ಮರುಕಳುಹಿಸುವ ಕಾಯುವಿಕೆ.
+4i7Mufej4M5xlPL_04a9yQ `SimLinkStat` ಪ್ರತಿ ದಿಕ್ಕಿನ ಸಾಗಣೆ/ಪ್ರಾಪ್ತಿ ಬೈಟ್ಸ್/ಪ್ಯಾಕೆಟ್ ಸಂಖ್ಯೆಗಳನ್ನು ಒಟ್ಟುಗೂಗಿಸುತ್ತದೆ, ಅಲ್ಲದೇ ಯಾದೃಚಿಕ, ಕ್ಯೂ, ಟೋಕನ್ ಬಕೆಟ್, NAT, MTU, CoDel, ಕಪ್ಪು ರಳೆ ಇತ್ಯಾದಿ ಪ್ಯಾಕೆಟ್ ಒಲೆಶಿ ಕಾರಣಗಳು ಮತ್ತು ECN ಲೇಬಲ್, TCP ಮರುಕಳುಹಿಸುವಿಕೆ ಲೆಕ್ಕಗಳನ್ನು ಒಳಗೊಳ್ಳುತ್ತದೆ.
+9mfCX_6EakCM5JFVEQ_6BQ # `SimNat`
+GP6VIxZ09HJhE_poSd65FA `SimNat` ಅದೇ `NatType` ಪ್ರಕಾರ ಸಾಲುಬಡಿಸಲಾಗುವ ಸತ್ಯ ಸ್ಥಿತಿಯ ಗೇಟ್‌ವೇ: ಕೋನ್‌ಹೆವಿ NAT ಗೆ ಎಂಡ್‌ಪಾಯಿಂಟ್-ಸ್ವತಂತ್ರ ಮ್ಯಾಪ್ಪಿಂಗ್‌ನನ್ನು ನಿರ್ವಹಿಸುತ್ತದೆ, ಸಮ್ಮಿತೀಯ NAT ಗೆ ಉದ್ದೇಶ ಸೆಟ್‌ಉಂಟು ಪ್ರಕಾರ ಪೋರ್ಟ್‌ಗಳನ್ನು ನಿರ್ಧಿಸುತ್ತದೆ, ಮತ್ತು ಪ್ರತ್ಯೇಕವಾಗಿ ಎಂಡ್‌ಪಾಯಿಂಟ್-ಸ್ವತಂತ್ರ, ಅದ್ರೆಸ್-ಸಂಬಂಧಿತ, ಪೋರ್ಟ್-ಸಂಬಂಧಿತ ಇನ್‌ಬೌಂಡ್ ಫಿಲ್ಟರಿಂಗ್ ಅನ್ನು ಅಳವಡಿಸುತ್ತದೆ. `with_port_range` ಮ್ಯಾಪ್ಪಿಂಗ್ ಪೋರ್ಟ್ ಸ್ಪೇಸ್‌ನ್ನು ಸೀಮಿತಗೊಳಿಸಲು ಅಥವಾ ವಿಸ್ತಾರಿಸಲು ಬಳಸಬಹುದು, ಕಠೀನ ಸಮ್ಮಿತೀಯ ದೃಶ್ಯಗಳನ್ನು ರಚಿಸಲು.
+u_8nWtiWlGug79XNNAIVUQ # ಸೆಷನ್ ಚಾಲನೆ
+k4dVSdQofn7fC_vrK0SVxA `drive_session_pair(world, cli, srv, cli_link_li, srv_link_li, step)`: ಒಂದು ಜೋಡಿ ಸೆಷನ್‌ನ ಸಾಗಣೆ/ಪ್ರಾಪ್ತಿ ಮತ್ತು ಟೈಮರ್‌ಗಳನ್ನು ಮುನ್ನಡೆಸುತ್ತದೆ.
+87l9aHy7_dRAzgc3_H_WVw `drive_flow_li(world, flow_li, step)`: ಒಂದೇ ಸಮಯದಲ್ಲಿ ಹಲವು `SimFlow` ಗುಂಪುಗಳನ್ನು ಮುನ್ನಡೆಸುತ್ತದೆ, ಒಂದೇ ಬಾಟಲ್‌ನೆಕ್ ನೋಡ್‌ನನ್ನು ಹಂಚಿಕೊಳ್ಳುತ್ತದೆ.
+dMl7ufSlYzSKmNaRgPiZqw `run_pair(world, future_a, future_b, max_sim_dur)`: ವರ್ಚುವಲ್ ಸಮಯದಲ್ಲಿ ಎರಡು future ಗಳನ್ನು ಸಮರ್ಧಾನ ಲೂಪ್ ಮಾಡುತ್ತದೆ, ಪಂಚಿಂಗ್ ಇತ್ಯಾದಿ ಅಸಿಂಕ್ ಪ್ರಕ್ರಯಗಳಿಗೆ ಹೊಂದುವಂತೆ.
+kvbiSb53AlCpfcwpx7l5LQ # ಪಂಚಿಂಗ್ ಮತ್ತು ರಿಲೇ
+ssM6fsj4tQFPEazRJneLiQ `world.host(node_id)` `SimPunchHost` ಅನ್ನು ಕೆರಳಿಸುತ್ತದೆ, `mpath_punch::PunchHost` ಅನ್ನು ಅಳವಡಿಸುತ್ತದೆ, ನಿಜವಾದ ಪಂಚಿಂಗ್ ಟ್ಯಾಕ್ಟಿಕ್ಸ್‌ನನ್ನು ಸಿಮುಲೇಟೆಡ್ ನೋಡ್‌ಗಳಲ್ಲಿ ಚಲಿಸುವಂತೆ ಮಾಡುತ್ತದೆ. `SimControlPair::new(world, ep_a, ep_b, one_way)` ಪ್ರಸರಣ ವಳತೆ ಇರುವ ಕಂಟ್ರೋಲ್ ಚಾನೆಲ್ ಜೋಡಿಯನ್ನು ಉತ್ಪಾದಿಸುತ್ತದೆ, ಒಂದೇ ಸಮಯದಲ್ಲಿ `ControlChannel` ಮತ್ತು `PunchSignal` ಎರಡನ್ನೂ ಅಳವಡಿಸುತ್ತದೆ.
+1IGFiBgsbknw481R-xaNqw `RelayLink::new(inner, relay_addr, peer_addr, channel)` ಯಾವುದೇ ಲಿಂಕಿನ ಮೇಲೆ 4 ಬೈಟ್ `ChannelData` ಹೆಡರ್‌ನನ್ನು ಸೇರಿಸುತ್ತದೆ, ಚಾನೆಲ್ ಪ್ರಕಾರ ರಿಲೇ ಟ್ರಾಫಿಕ್‌ನನ್ನು ಪುನರ್ಬಳಕೆ ಮಾಡುತ್ತದೆ; `RelayQueue::push_drop_oldest` ಮತ್ತು `PushOutcome` ಮಿತಿ ಕ್ಯೂ ಮತ್ತು ಒಲೆಶಿ ತರ್ಕವನ್ನು ಒದಗಿಸುತ್ತದೆ, `ChannelDataHdr` ಹೆಡರ್ ಎನ್‌ಕೋಡಿಂಗ್/ಡಿಕೋಡಿಂಗ್‌ಗೆ ಜವಾಬುಧಾರಿ.
+04dgMFWdDF22tlN7LmGFRw # ಪ್ಯಾಕೆಟ್ ಕ್ಯಾಪ್ಚರ್ ಮತ್ತು ಟ್ರೇಸ್
+39nhtvQXjwBmcfqBLdaPAA `PcapWriter` libpcap ಸ್ವರೂಪದಲ್ಲಿ ಬರೆಯಬಹುದು, Wireshark ಮೂಲಕ ಪರಿಶೀಲನೆಗೆ ಅನುಕೂಲ; `SimPacketTrace` ಪ್ರತಿ ಕಳುಹಿಸಲಾದ ಪ್ಯಾಕೆಟ್‌ನ ನೋಡ್, ಪ್ಯಾಕೆಟ್ ಪ್ರಕಾರ, ಸೀಕ್ವೆನ್ಸ್ ಸಂಖ್ಯೆ ಮತ್ತು ಉದ್ದವನ್ನು ದಾಖಲಿಸುತ್ತದೆ, ಒವರ್ಹೆಡ್ ಮತ್ತು FEC ಅನುಪಾತವನ್ನು ದೃಢೀಕರಿಸಲು ಬಳಸಬಹುದು.
+VvpSA-gn-G8diuglKGlTqg # ಸಂಬಂಧಿತ ಕ್ರೇಟ್‌ಗಳು
+aOVD-aeEMxTHqRj43fSvJA [mpath-core](https://atomgit.com/net3/mpath/tree/main/mpath-core)：ಪರೀಕ್ಷಿಸಲಾಗುವ sans-I/O ಸಂಭಾಷಣೆ.
+kGzINtByXE6b3M6fwO05NQ [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link)：ಲಿಂಕ್ ಮತ್ತು ಬಫರ್ ಅಮೂರ್ತೀಕರಣ.
+iA3RvX9imNSin5d8G8nWmQ [mpath-nat](https://atomgit.com/net3/mpath/tree/main/mpath-nat)：NAT ಪ್ರಕಾರಗಳ ವ್ಯಾಖ್ಯಾನ.
+A8zMsG0Hsy2nBoqxwm7kyQ [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch)：ಸಿಮ್ಯುಲೇಟೆಡ್ ಹೋಸ್ಟ್‌ನಲ್ಲಿ ಪಂಚ್‌ಹೋಲ್ ರಾಂತ್ಯವನ್ನು ನಡೆಸುವುದು.
+z46vC88oe3Pc9CyJqD0pag [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio)：ಅದೇ ಸಂಭಾಷಣೆಯ ನಿಜವಾದ ರನ್‌ಟೈಮ್‌ನಲ್ಲಿನ ಅನುಷ್ಠಾನ.
+@README.md/te/f7Zfo8KbLAv0ZlKnMuChJw
+0al_bnoAVn3hUrJ454rt8w # నిర్ణయిత నెట్వర్క్ & NAT సిమ్యులేటర్
+8S9l08GuBCMsE33_PHVQww `mpath-sim` మల్టీ-పాత్ ప్రోటోకోల్‌లను శుద్ధ మెమరీలో నడుపుతుంది: వర్చువల్ క్లాక్ డిస్క్రీట్ ఈవెంట్లను ముందుకు నెడుతుంది, 9-స్థితి NAT గేట్‌వేయ్ మ్యాపింగ్ & ఫిల్టరింగ్ నిర్ణయిస్తుంది, లింకులు కాన్ఫిగరేషన్ ప్రకారం డిలే, ప్యాకెట్ లాస్, బ్యాండ్‌వీడ్త్ నియంత్రణను వర్తింపజేస్తాయి, ఒకే కోడ్ మిలిసెకన్లలో నిమిష-స్థాయి WAN దృశ్యాలను పూర్తి చేయగలదు & ఫలితాలు పునావృతం చేయవచ్చు.
+ibEznxRMNRYIPmYLxLCjuQ ఇది నిజమైన NIC కు బైండ్ కాదు, అసింక్‌రనీస్ రంట్‌టైమ్ పై ఆధారపడదు; `SimWorld` ద్వారా నోడ్లు, socketలు, లింకులు, పంచ్-హోస్ట్‌లను బహిరంగం చేసి, యూనిట్ టెస్టులు & రీగ్రెషన్ కేసులకు నేరుగా డ్రైవ్ చేయడానికి అందుబాటులో ఉంచుతుంది.
+BXoO_HU2cZBOVow1rNM8zA # వినియోగం & ఇంటర్‌ఫేస్
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+fAQTT7-kIGiD1eqGuK93fw //! నిర్ణయిత వర్చువల్ నెట్వర్క్‌లో హ్యాండ్‌షేక్ పూర్తి చేసి ఒక ఫ్లోను బదిలీ చేయడం చూపిస్తుంది.
+GkaHdBhjgYhCXiCn8p6_rA use std::{error::Error, io, net::Ipv4Addr, slice::from_ref, time::Duration};
+SmqpFy6w_9armQLTSlMIZQ use bytes::Bytes;
+t5ZsijOmZDlJzZwwre1pwQ use mpath_core::{MpConfig, MpSession, Role, StreamClass};
+3oMh5bpFLSvK-x6VBREAqg use mpath_link::{LinkCaps, LinkKind};
+CI5F6728Zz1dt346bstbyg use mpath_nat::NatType;
+zoH4o6YiZkNVqm6sNsHkYQ use mpath_sim::{LinkProfile, SimWorld, drive_session_pair};
+lDo5Pxod6_q7Sp1uDCwoyw fn main() -> Result<(), Box<dyn Error>> {
+nqVp6Ut-OJVR0EWrSTdBEw // స్థిర సీడ్ ప్యాకెట్ లాస్, జిటర్ & టైమింగ్‌ను పూర్తిగా పునావృతం చేయబడేలా నిర్ధారిస్తుంది
+ku6XZAsNEKnRWdgQAAYgQQ let world = SimWorld::new(0x2026_1201);
+LANa5EWe5dV1fW8M9h50vQ let profile = LinkProfile {
+pUKdZC0HY1UR1MZdmRsj2w prop_delay: Duration::from_millis(40),
+2c5X_515eguwEmwK6olUng ..Default::default()
+wE3LtidscTDDJcXeqQ_oRg let cli_node = world.add_node(NatType::FullCone, Ipv4Addr::new(198, 51, 100, 1), profile);
+6y3jefYCCXSlN6PPsai3WA let srv_node = world.add_node(
+s0da_iRA2L0g2BccCi6fjw NatType::OpenInternet,
+4nHN7Fq6N31qNap9JWejuQ Ipv4Addr::new(198, 51, 100, 2),
+zXFJXtzqCnwvNt1LQotFGg profile,
+267yiAhfFVbZ3lM00psifQ // వర్చువల్ socket బైండ్ చేసి, సర్వర్ వైపు పబ్లిక్ నెట్వర్క్ చిరునామాను పొందు
+ZuRHyUFXjYINLFCL-UVsNw let cli_link = world.bind_socket(cli_node, false, 40000)?;
+WhXWCmj5TEwCkWyHbrGvlQ let srv_link = world.bind_socket(srv_node, false, 41000)?;
+X_KayDJj4c1-bOFaKwCefQ let srv_addr = world.node_pub_addr(srv_node, LinkKind::UdpV4, 41000);
+4bMHVRgKBQ-hTuCfQ-zQqQ let now = world.now();
+QSuwc3qFakrMJvc3fyidkQ let mut cli = MpSession::new(Role::Client, MpConfig::default(), vec![40000], now)?;
+cYbHrormvsZ82HzPme18GA let mut srv = MpSession::new(Role::Server, MpConfig::default(), vec![41000], now)?;
+h7QmHJsYs7VqUYvVszMNjw cli.add_path_with_caps(0, srv_addr, LinkCaps::NONE, now)?;
+4bJyydVrgR5RAjo1OBRG8A // ప్రతిసారీ 2 ms వర్చువల్ సమయం ముందుకు నెడి, ఇరుపక్షాల హ్యాండ్‌షేక్ పూర్తి కావడం వరకు
+y7qgubko601z-ecmXPIXCQ let step = Duration::from_millis(2);
+sSqoTGgOVLJm2IC4yCFEDQ while !cli.is_active() || !srv.is_active() {
+lxSyc5o0kIR6SrnjI3_z5Q drive_session_pair(
+UgUwtFwogg8K4tEMUNbpqw &world,
+RvTZ7TqQz-0WPd4_pfAdwg &mut cli,
+2LO9yS78SRCY8eLaHpIn6A &mut srv,
+rEheTIk38hxHal2qOO2qPw from_ref(&cli_link),
+gDjpACgJyccf8aBhclVL0w from_ref(&srv_link),
+N-pEdGLli8PjEnAEhUA8gw step,
+tfYYS-xDpqO0F9hotTkDDA if world.elapsed() > Duration::from_secs(10) {
+Dd893jHTbzM1C7r1qMAr_g return Err(io::Error::other("handshake timeout").into());
+clwguPkQlA8-c7xo7ChrnQ // ఒక ఫ్లోను పంపి, వ్యతిరేక పక్షం వద్ద అది చదివేసి, చివరికి FIN తో ముగించు
+uhORAa2cZzlaS0oW2zVa0A let stream = cli.open_stream(StreamClass::Highspeed, true);
+F7B8ggX0XI3T8gX8wQfcbA cli.queue_send(stream, Bytes::from_static(b"hello mpath-sim"))?;
+CwXwfjmLYOrrX-9fPn40yg cli.finish_stream(stream)?;
+2Ahl057Y3b2N88LpzVv3-g let mut got = Vec::new();
+EhUk-bOnV4AWI35JRd-I1Q while got.is_empty() {
+lxSyc5o0kIR6SrnjI3_z5Q drive_session_pair(
+UgUwtFwogg8K4tEMUNbpqw &world,
+RvTZ7TqQz-0WPd4_pfAdwg &mut cli,
+2LO9yS78SRCY8eLaHpIn6A &mut srv,
+rEheTIk38hxHal2qOO2qPw from_ref(&cli_link),
+gDjpACgJyccf8aBhclVL0w from_ref(&srv_link),
+N-pEdGLli8PjEnAEhUA8gw step,
+2lTo-eoWmS3Ygc61te9pRA while let Some(chunk) = srv.poll_chunk() {
+YMTovp-IWi4Bwmx7Fl7X9A got.extend_from_slice(&chunk.data);
+tfYYS-xDpqO0F9hotTkDDA if world.elapsed() > Duration::from_secs(10) {
+DCGCuwGYK1H7rZWXyFDgtw return Err(io::Error::other("transfer timeout").into());
+Tq6H50PGkN3AIIq0iXeeJQ println!("వర్చువల్ సమయం {:?} అందుకుంది {} బైటులు", world.elapsed(), got.len());
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+T_iO4bQl6fA3KeXY03fpVw పూర్తి కోడ్ [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-sim/examples/basic.rs) లో ఉంది.
+mPyScDg1DpCsCyc5ZDoaMA # `SimWorld`
+5rQIWu8X66QFqH-Wbee7Tg `SimWorld::new(seed)` క్లోన్ చేయగల వరల్డ్ హెండ్‌లు సృష్టిస్తుంది; ఒకే సీడ్ & ఆపరేషన్ క్రమం ఎల్లప్పుడూ ఒకే ఫలితాలను ఇస్తుంది.
+7uYFjqRfjdQ11prtfpESZg `add_node` / `add_node_with_nat`: నోడ్ & NAT ప్రవర్తనను జోడించి, నోడ్ ID తిరిగి ఇస్తుంది.
+zg7iyA_AMJpz6zUBb-Il3w `bind_socket` / `bind_socket_with_mtu`: నోడ్‌పై వర్చువల్ UDP లేదా TCP socket బైండ్ చేస్తుంది.
+7zZ7P7L73Vo-aUaqybZSqA `node_pub_addr`: NAT మ్యాపింగ్ తర్వాత ఆ నోడ్ యొక్క పబ్లిక్ నెట్వర్క్ చిరునామాను పొందుతుంది.
+NCuJUDkyDgrjFyjU16CiRg `set_node_profile` / `set_socket_profile`: లింకు పరామితులను మార్చుతుంది.
+ovAeyIt0uZQT1kRxcP-2rw `set_blackout` / `set_socket_blackout`: లింకు విచ్ఛిన్నాన్ని సిమ్యులేట్ చేస్తుంది.
+p2kdofQ3WPJOgijS-YIQxA `rebind_nat`: నోడ్ పబ్లిక్ IP మార్చుతూ రోమింగ్ సీన్‌లను కవర్ చేస్తుంది.
+sFTHBX748QiUYUzTinr9ww `node_stat`: మొత్తం పంపిన/అందిన, ప్యాకెట్ లాస్ & ECN గణనలను చదువుతుంది.
+NheXfuOHOeQtZOfJquTNsA `now` / `elapsed` / `advance_by` / `step`: వర్చువల్ సమయాన్ని ముందుకు నెడుతుంది.
+yMMyyQi--kimlQK9mKgd-Q `enable_pcap` / `take_pcap`, `enable_trace` / `take_trace`: ప్యాకెట్ క్యాప్చర్ & ప్యాకెట్-ప్రతి-ప్యాకెట్ హెడర్ ట్రేస్.
+Rr3SnX70Qakbepr80eC_RA # `LinkProfile`
+kVB-p73MrZ_SvYeblPSBCg ఒక ఒక-దిశ లింకు యొక్క భౌతిక & ఓపరేటర్ లక్షణాలను వివరిస్తుంది; డిఫాల్ట్ విలువలు 20 ms నిరవదించిన లింకును సూచిస్తాయి:
+2pLGfRiisubM2YZGru0hBA `prop_delay`, `jitter`: ప్రసరణ డిలే & సమాన జిటర్.
+FJ9YC7_1HKRyUSmDkeVXKA `bw_bps`, `queue_byte_cap`: DropTail బానల్‌నెక్ బ్యాండ్‌వీడ్త్ & క్యూ పరిమితి.
+4nWcIXsc62AlW6LPbgmbUw `policer_bps`, `policer_burst_byte`, `policer_peak_bps`, `policer_peak_burst_byte`, `policer_ecn`: ఏక-రేట్ లేదా ద్వై-రేట్ టోకెన్ బకెట్; ప్యాకెట్ లాస్ లేదా ECN మార్కింగ్ చేయగలదు.
+1O2ud57tmWSzk8k30b3vqg `loss_ppm`, `ge_enter_ppm`, `ge_stay_ppm`: స్వతంత్ర ప్యాకెట్ లాస్ & Gilbert-Elliott బర్స్ట్ లాస్.
+LvLHVSk2sHjPYrY5x7_v7w `reorder_ppm`, `reorder_delay`, `heavy_tail_ppm`, `heavy_tail_delay`: రీ-ఆర్డరింగ్ & హెవీ-టైల్ డిలే స్పీక్స్.
+fmBMZzQZip28KfAjewLM1Q `ack_compress_span`: చిన్న ACKలను ఒకటిగా కలిపి ఒకటే ACK అని మారుస్తుంది.
+0Hfh6JBN5xGWG1-s2RGIDw `blackout`, `block_udp`, `mtu`: లింకు విచ్ఛేదనం, UDP మాత్రమే బ్లాక్, పాత్ MTU బ్లాక్‌హోల్.
+GEgS3_m_yvKooJOKEQVY8A `codel_target`, `codel_interval`, `codel_ecn`: CoDel ఎక్టివ్ క్యూ మేనేజ్‌మెంట్.
+pxb7OMHolIWgKz8H1hjhXQ `tcp_rto`: వైదేమ్య-సాధన TCP క్యారియర్ సెగ్మెంట్ లాస్ తర్వాత రీ-ట్రాన్స్‌మిషన్ వేచిబడే సమయం.
+4i7Mufej4M5xlPL_04a9yQ `SimLinkStat` ప్రతి దిశలో పంపిన/అందిన బైటులు & ప్యాకెట్ల సంఖ్యను, అలాగే రేండ్మ్, క్యూ, టోకెన్ బకెట్, NAT, MTU, CoDel, బ్లాక్‌హోల్ వంటి ప్యాకెట్ లాస్ కారణాలను & ECN మార్కింగ్, TCP రీ-ట్రాన్స్‌మిషన్ గణనలను సంగ్రహించుతుంది.
+9mfCX_6EakCM5JFVEQ_6BQ # `SimNat`
+GP6VIxZ09HJhE_poSd65FA `SimNat` అనేది `NatType` ప్రకారం రౌటింగ్ చేయబడే నిజమైన స్థితి గేట్‌వేయ్: కోనికల్ NAT కు ఎండ్‌పాయింట్-ఆగ్నాస్టిక్ మ్యాపింగ్‌ను నిర్వహిస్తుంది, సిమెట్రిక్ NAT కు డెస్టినేషన్ టుపుల్‌ల ద్వారా పోర్ట్‌లను కేటాయిస్తుంది; ఎండ్‌పాయింట్-ఆగ్నాస్టిక్, అడ్రస్-డిపెండెంట్, పోర్ట్-డిపెండెంట్ ఇన్‌బౌండ్ ఫిల్టరింగ్‌లను వరుసగా అమలు చేస్తుంది. `with_port_range` ద్వారా మ్యాపింగ్ పోర్ట్ స్పేస్‌ను తగ్గించవచ్చు లేదా విస్తరించవచ్చు; ఘాటైన సిమెట్రీ సీన్‌లను సృష్టించడానికి ఉపయోగపడుతుంది.
+u_8nWtiWlGug79XNNAIVUQ # సెషన్ డ్రైవింగ్
+k4dVSdQofn7fC_vrK0SVxA `drive_session_pair(world, cli, srv, cli_link_li, srv_link_li, step)`: ఒక జంట సెషన్ల ట్రాన్స్‌మిషన్/రిసీప్షన్ & టైమర్‌లను ముందుకు నెడుతుంది.
+87l9aHy7_dRAzgc3_H_WVw `drive_flow_li(world, flow_li, step)`: ఒకే బానల్‌నెక్ నోడ్‌ను భాగస్వామ్యంగా అనేక `SimFlow` సమూహాలను అదే సమయంలో ముందుకు నెడుతుంది.
+dMl7ufSlYzSKmNaRgPiZqw `run_pair(world, future_a, future_b, max_sim_dur)`: వర్చువల్ సమయంలో రెండు futureలను సమాంతర పోలింగ్ చేస్తుంది; పంచ్-హోల్ వంటి అసింక్‌రనీస్ ప్రక్రియలకు అనువైనది.
+kvbiSb53AlCpfcwpx7l5LQ # పంచ్-హోల్ & రిలే
+ssM6fsj4tQFPEazRJneLiQ `world.host(node_id)` `SimPunchHost` తిరిగి ఇస్తుంది, `mpath_punch::PunchHost` అంతరం అమలు చేసి, నిజమైన పంచ్-హోల్ పాలసీలను సిమ్యులేటెడ్ నోడ్లపై నడుపుతుంది. `SimControlPair::new(world, ep_a, ep_b, one_way)` ప్రసరణ డిలేతో రెండు కంట్రోల్ ఛానెల్‌లను సృష్టిస్తుంది; `ControlChannel` & `PunchSignal` రెండూ అమలు చేస్తుంది.
+1IGFiBgsbknw481R-xaNqw `RelayLink::new(inner, relay_addr, peer_addr, channel)` ఏదైనా లింక్‌పై 4-బైటు `ChannelData` హెడర్‌ను జోడించి, ఛానెల్ ప్రకారం రిలే ట్రాఫిక్‌ను రీయూస్ చేస్తుంది; `RelayQueue::push_drop_oldest` & `PushOutcome` బౌండెడ్ క్యూ & డ్రాప్ పాలసీని అందిస్తాయి; `ChannelDataHdr` హెడర్ కోడింగ్/డికోడింగ్‌ను నిర్వహిస్తుంది.
+04dgMFWdDF22tlN7LmGFRw # ప్యాకెట్ క్యాప్చర్ & ట్రేస్
+39nhtvQXjwBmcfqBLdaPAA `PcapWriter` libpcap ఫార్మాట్‌లో రాయగలదు, Wireshark తో పరీక్షించడానికి సౌలభ్యం ఇస్తుంది; `SimPacketTrace` ప్రతి పంపిన ప్యాకెట్‌కు నోడ్, ప్యాకెట్ రకం, సీరియల్ నంబర్ & లెంగ్త్‌ను రికార్డ్ చేసి, ఓవర్‌హెడ్ & FEC నిష్పత్తిని వాల్దేయడానికి ఉపయోగపడుతుంది.
+VvpSA-gn-G8diuglKGlTqg # సంబంధిత క్రేట్లు
+aOVD-aeEMxTHqRj43fSvJA [mpath-core](https://atomgit.com/net3/mpath/tree/main/mpath-core)：పరీక్షించబడే sans-I/O సెషన్.
+kGzINtByXE6b3M6fwO05NQ [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link)：లింక్ మరియు బఫర్ అబ్‌స్ట్రాక్షన్.
+iA3RvX9imNSin5d8G8nWmQ [mpath-nat](https://atomgit.com/net3/mpath/tree/main/mpath-nat)：NAT రకం నిర్వచనాలు.
+A8zMsG0Hsy2nBoqxwm7kyQ [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch)：అనుకరణ హోస్ట్‌పై పంచ్‌హోల్ వ్యూహాలను నడపడం.
+z46vC88oe3Pc9CyJqD0pag [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio)：నిజమైన రన్‌టైమ్‌పై అదే సెషన్ అమలు.
+@README.md/ar/f7Zfo8KbLAv0ZlKnMuChJw
+0al_bnoAVn3hUrJ454rt8w # محاكي شبكات حتمية و NAT
+8S9l08GuBCMsE33_PHVQww `mpath-sim` يتيح بروتوكولات المسارات المتعددة بالعمل في الذاكرة الخالصة: ساعة افتراضية تدفع الأحداث المنفصلة، بوابة NAT من تسع حالات تقرر الإسقاط والتصفية، والروابط تُطبّق التأخير والفقد والحدّ المنصوص عليه حسب الإعدادات، والشفرة ذاتها قادرة على إكمال سيناريوهات WAN على مستوى الدقائق في غضون مليمترانية مع نتائج قابلة للتكرار.
+ibEznxRMNRYIPmYLxLCjuQ لا يربط ببطاقة شبكة فعلية ولا يعتمد على وقت تشغيل غير متزامن، ويعرض عبر `SimWorld` العقد ووحدة المقابس والروابط ومضيفات الاختراق، لتستطيع حالات الاختبار الوحدي وحالات الانحدار سائقها مباشرة.
+BXoO_HU2cZBOVow1rNM8zA # الاستخدام والواجهات
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+fAQTT7-kIGiD1eqGuK93fw //! يوضّح إتمام المصافحة ونقل تدفق واحد داخل شبكة افتراضية حتمية.
+GkaHdBhjgYhCXiCn8p6_rA use std::{error::Error, io, net::Ipv4Addr, slice::from_ref, time::Duration};
+SmqpFy6w_9armQLTSlMIZQ use bytes::Bytes;
+t5ZsijOmZDlJzZwwre1pwQ use mpath_core::{MpConfig, MpSession, Role, StreamClass};
+3oMh5bpFLSvK-x6VBREAqg use mpath_link::{LinkCaps, LinkKind};
+CI5F6728Zz1dt346bstbyg use mpath_nat::NatType;
+zoH4o6YiZkNVqm6sNsHkYQ use mpath_sim::{LinkProfile, SimWorld, drive_session_pair};
+lDo5Pxod6_q7Sp1uDCwoyw fn main() -> Result<(), Box<dyn Error>> {
+nqVp6Ut-OJVR0EWrSTdBEw // البذرة الثابتة تجعل الفقد والتذبذب والترتيب الزمني قابلين للتكرار تمامًا
+ku6XZAsNEKnRWdgQAAYgQQ let world = SimWorld::new(0x2026_1201);
+LANa5EWe5dV1fW8M9h50vQ let profile = LinkProfile {
+pUKdZC0HY1UR1MZdmRsj2w prop_delay: Duration::from_millis(40),
+2c5X_515eguwEmwK6olUng ..Default::default()
+wE3LtidscTDDJcXeqQ_oRg let cli_node = world.add_node(NatType::FullCone, Ipv4Addr::new(198, 51, 100, 1), profile);
+6y3jefYCCXSlN6PPsai3WA let srv_node = world.add_node(
+s0da_iRA2L0g2BccCi6fjw NatType::OpenInternet,
+4nHN7Fq6N31qNap9JWejuQ Ipv4Addr::new(198, 51, 100, 2),
+zXFJXtzqCnwvNt1LQotFGg profile,
+267yiAhfFVbZ3lM00psifQ // اربط وحدة مقبس افتراضية، واجلب عنوان الشبكة العام للجهة الخادمة
+ZuRHyUFXjYINLFCL-UVsNw let cli_link = world.bind_socket(cli_node, false, 40000)?;
+WhXWCmj5TEwCkWyHbrGvlQ let srv_link = world.bind_socket(srv_node, false, 41000)?;
+X_KayDJj4c1-bOFaKwCefQ let srv_addr = world.node_pub_addr(srv_node, LinkKind::UdpV4, 41000);
+4bMHVRgKBQ-hTuCfQ-zQqQ let now = world.now();
+QSuwc3qFakrMJvc3fyidkQ let mut cli = MpSession::new(Role::Client, MpConfig::default(), vec![40000], now)?;
+cYbHrormvsZ82HzPme18GA let mut srv = MpSession::new(Role::Server, MpConfig::default(), vec![41000], now)?;
+h7QmHJsYs7VqUYvVszMNjw cli.add_path_with_caps(0, srv_addr, LinkCaps::NONE, now)?;
+4bJyydVrgR5RAjo1OBRG8A // كل مرة تُقدَّم 2 ms من الوقت الافتراضي حتى اكتمال المصافحة بين الطرفين
+y7qgubko601z-ecmXPIXCQ let step = Duration::from_millis(2);
+sSqoTGgOVLJm2IC4yCFEDQ while !cli.is_active() || !srv.is_active() {
+lxSyc5o0kIR6SrnjI3_z5Q drive_session_pair(
+UgUwtFwogg8K4tEMUNbpqw &world,
+RvTZ7TqQz-0WPd4_pfAdwg &mut cli,
+2LO9yS78SRCY8eLaHpIn6A &mut srv,
+rEheTIk38hxHal2qOO2qPw from_ref(&cli_link),
+gDjpACgJyccf8aBhclVL0w from_ref(&srv_link),
+N-pEdGLli8PjEnAEhUA8gw step,
+tfYYS-xDpqO0F9hotTkDDA if world.elapsed() > Duration::from_secs(10) {
+Dd893jHTbzM1C7r1qMAr_g return Err(io::Error::other("handshake timeout").into());
+clwguPkQlA8-c7xo7ChrnQ // أرسل تدفقًا واقرأه في الطرف الآخر، ثم أنهِه مع FIN
+uhORAa2cZzlaS0oW2zVa0A let stream = cli.open_stream(StreamClass::Highspeed, true);
+F7B8ggX0XI3T8gX8wQfcbA cli.queue_send(stream, Bytes::from_static(b"hello mpath-sim"))?;
+CwXwfjmLYOrrX-9fPn40yg cli.finish_stream(stream)?;
+2Ahl057Y3b2N88LpzVv3-g let mut got = Vec::new();
+EhUk-bOnV4AWI35JRd-I1Q while got.is_empty() {
+lxSyc5o0kIR6SrnjI3_z5Q drive_session_pair(
+UgUwtFwogg8K4tEMUNbpqw &world,
+RvTZ7TqQz-0WPd4_pfAdwg &mut cli,
+2LO9yS78SRCY8eLaHpIn6A &mut srv,
+rEheTIk38hxHal2qOO2qPw from_ref(&cli_link),
+gDjpACgJyccf8aBhclVL0w from_ref(&srv_link),
+N-pEdGLli8PjEnAEhUA8gw step,
+2lTo-eoWmS3Ygc61te9pRA while let Some(chunk) = srv.poll_chunk() {
+YMTovp-IWi4Bwmx7Fl7X9A got.extend_from_slice(&chunk.data);
+tfYYS-xDpqO0F9hotTkDDA if world.elapsed() > Duration::from_secs(10) {
+DCGCuwGYK1H7rZWXyFDgtw return Err(io::Error::other("transfer timeout").into());
+Tq6H50PGkN3AIIq0iXeeJQ println!("الوقت الافتراضي {:?} استُلم {} بايت", world.elapsed(), got.len());
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+T_iO4bQl6fA3KeXY03fpVw الكود الكامل في [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-sim/examples/basic.rs).
+mPyScDg1DpCsCyc5ZDoaMA # `SimWorld`
+5rQIWu8X66QFqH-Wbee7Tg `SimWorld::new(seed)` ينشئ مقبض عالم قابل للنسخ، والبذرة وسلسلة العمليات المتطابقة تنتج نتائج متطابقة.
+7uYFjqRfjdQ11prtfpESZg `add_node` / `add_node_with_nat`: إضافة عقدة وسلوك NAT، تعيد معرّف العقدة.
+zg7iyA_AMJpz6zUBb-Il3w `bind_socket` / `bind_socket_with_mtu`: ربط وحدة مقبس افتراضية UDP أو TCP على العقدة.
+7zZ7P7L73Vo-aUaqybZSqA `node_pub_addr`: جلب عنوان الشبكة العام للعقدة بعد إسقاط NAT.
+NCuJUDkyDgrjFyjU16CiRg `set_node_profile` / `set_socket_profile`: استبدال معطيات الرابط.
+ovAeyIt0uZQT1kRxcP-2rw `set_blackout` / `set_socket_blackout`: محاكاة انقطاع الرابط.
+p2kdofQ3WPJOgijS-YIQxA `rebind_nat`: تغيير عنوان IP العام للعقدة، لتغطية سيناريوهات التجوال.
+sFTHBX748QiUYUzTinr9ww `node_stat`: قراءة عدّادات الإرسال والاستقبال التراكمية وفقد الحزم وECN.
+NheXfuOHOeQtZOfJquTNsA `now` / `elapsed` / `advance_by` / `step`: تقدّم الوقت الافتراضي.
+yMMyyQi--kimlQK9mKgd-Q `enable_pcap` / `take_pcap` و`enable_trace` / `take_trace`: التقاط الحزم وتتبع ترويسات كل حزمة.
+Rr3SnX70Qakbepr80eC_RA # `LinkProfile`
+kVB-p73MrZ_SvYeblPSBCg يصف خصائص رابط أحادي الاتجاه من حيث الفيزياء ومزود الخدمة؛ القيم الافتراضية تعبر عن رابط نظيف بمدة 20 ms:
+2pLGfRiisubM2YZGru0hBA `prop_delay` و`jitter`: زمن انتشار وتذبذب منتظم.
+FJ9YC7_1HKRyUSmDkeVXKA `bw_bps` و`queue_byte_cap`: عرض قناة عنق زجاجة DropTail والسقف الأقصى للطابور.
+4nWcIXsc62AlW6LPbgmbUw `policer_bps` و`policer_burst_byte` و`policer_peak_bps` و`policer_peak_burst_byte` و`policer_ecn`: دلو رموز أحادي أو ثنائي المعدل، مع إمكانية إسقاط الحزم أو وسم ECN.
+1O2ud57tmWSzk8k30b3vqg `loss_ppm` و`ge_enter_ppm` و`ge_stay_ppm`: فقد مستقل وفقد متقطع بنموذج Gilbert-Elliott.
+LvLHVSk2sHjPYrY5x7_v7w `reorder_ppm` و`reorder_delay` و`heavy_tail_ppm` و`heavy_tail_delay`: فوضى الترتيب وذروات تأخير ذي الذيل الثقيل.
+fmBMZzQZip28KfAjewLM1Q `ack_compress_span`: دمج حزم الإقرار الصغيرة.
+0Hfh6JBN5xGWG1-s2RGIDw `blackout` و`block_udp` و`mtu`: قطع الرابط، حجب UDP فقط، وبئر سوداء لـ MTU المسار.
+GEgS3_m_yvKooJOKEQVY8A `codel_target` و`codel_interval` و`codel_ecn`: إدارة طابور نشطة بنموذج CoDel.
+pxb7OMHolIWgKz8H1hjhXQ `tcp_rto`: انتظار إعادة الإرسال بعد فقدان مقطع في ناقل TCP الموثوق.
+4i7Mufej4M5xlPL_04a9yQ `SimLinkStat` يلخّص عدد البايتات/الحزم المرسل والمستقبل لكل اتجاه، إضافةً إلى أسباب الفقد (عشوائي، طابور، دلو رموز، NAT، MTU، CoDel، بئر سوداء) ووسم ECN وعدّاد إعادة إرسال TCP.
+9mfCX_6EakCM5JFVEQ_6BQ # `SimNat`
+GP6VIxZ09HJhE_poSd65FA `SimNat` بوابة حالة حقيقية تُوجَّه حسب `NatType`: تحافظ على إسقاطات مستقلة عن الطرف النهائي للـ NAT المخروطي، وتُسنِد المنافذ حسب مجموعة الوجهة للـ NAT المتماثل، وتنفّذ تصفية واردة مستقلة عن الطرف النهائي، مرتبطة بالعنوان، ومرتبطة بالمنفذ على التوالي. يمكن لـ`with_port_range` تضييق أو توسيع فضاء منافذ الإسقاط لصناعة سيناريوهات تماثل صارم.
+u_8nWtiWlGug79XNNAIVUQ # دفع الجلسات
+k4dVSdQofn7fC_vrK0SVxA `drive_session_pair(world, cli, srv, cli_link_li, srv_link_li, step)`: دفع إرسال واستقبال ومؤقتات زوج من الجلسات.
+87l9aHy7_dRAzgc3_H_WVw `drive_flow_li(world, flow_li, step)`: دفع عدة مجموعات من `SimFlow` في آنٍ واحد، مع تقاسم عقدة عنق الزجاجة نفسها.
+dMl7ufSlYzSKmNaRgPiZqw `run_pair(world, future_a, future_b, max_sim_dur)`: استطلاع متزامن لمعياريين في الوقت الافتراضي، مناسب لعمليات غير متزامنة مثل الاختراق.
+kvbiSb53AlCpfcwpx7l5LQ # الاختراق والترحيل
+ssM6fsj4tQFPEazRJneLiQ `world.host(node_id)` يعيد `SimPunchHost` وينفّذ `mpath_punch::PunchHost`، مما يتيح استراتيجيات الاختراق الحقيقية بالعمل على العقد المُحاكاة. `SimControlPair::new(world, ep_a, ep_b, one_way)` يولّد زوجًا من قنوات التحكم بزمن انتشار، وينفّذ كلًا من `ControlChannel` و`PunchSignal`.
+1IGFiBgsbknw481R-xaNqw `RelayLink::new(inner, relay_addr, peer_addr, channel)` يضيف رأس `ChannelData` بحجم 4 بايت على أي رابط، ويعيد استخدام مرور الترحيل حسب القناة؛ `RelayQueue::push_drop_oldest` و`PushOutcome` يوفران طابورًا مقيّدًا واستراتيجية إسقاط، بينما يتولى `ChannelDataHdr` ترميز وفك ترميز الرأس.
+04dgMFWdDF22tlN7LmGFRw # التقاط الحزم والتتبع
+39nhtvQXjwBmcfqBLdaPAA `PcapWriter` يمكنه الكتابة بصيغة libpcap ليسهّل الفحص بـ Wireshark؛ `SimPacketTrace` يسجّل لكل حزمة مرسَلة العقدة ونوع الحزمة والترتيب والطول، للاستدلال على نسبة العبء وFEC.
+VvpSA-gn-G8diuglKGlTqg # وحدات crate ذات الصلة
+aOVD-aeEMxTHqRj43fSvJA [mpath-core](https://atomgit.com/net3/mpath/tree/main/mpath-core)：جلسة sans-I/O قيد الاختبار.
+kGzINtByXE6b3M6fwO05NQ [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link)：تجريدات الروابط والمخازن المؤقتة.
+iA3RvX9imNSin5d8G8nWmQ [mpath-nat](https://atomgit.com/net3/mpath/tree/main/mpath-nat)：تعريفات أنواع NAT.
+A8zMsG0Hsy2nBoqxwm7kyQ [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch)：تشغيل استراتيجية الاختراق على المضيف المحاكي.
+z46vC88oe3Pc9CyJqD0pag [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio)：تنفيذ نفس الجلسة على بيئة التشغيل الفعلية.
