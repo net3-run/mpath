@@ -435,7 +435,7 @@ impl ControlChannel for StdioControlChannel {
         }
       }
       StdioBackend::Pipe { rx, .. } => {
-        let guard = rx.lock().await;
+        let mut guard = rx.lock().await;
         let res = guard.recv().await.map_err(|_| to_ctl_err(Error::Closed))?;
         res.map_err(to_ctl_err)
       }

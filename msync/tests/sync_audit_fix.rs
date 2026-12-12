@@ -714,7 +714,10 @@ fn reserved_names_case_insensitive_and_symlink_escape_rejected() -> Void {
 fn dir_confinement_rejects_escape_over_ctl_and_resolve() -> Void {
   use std::net::{IpAddr, Ipv4Addr};
 
-  use hio::chan::{AsyncRx, MAsyncTx, mpsc};
+  use hio::{
+    chan::{AsyncRx, MAsyncTx, mpsc},
+    sync::Mutex,
+  };
   use mpath_cc::CongestionMode;
   use mpath_ctl::{ControlChannel, ControlMsg, Error as CtlError, PeerEndpoint};
   use msync::{
@@ -724,7 +727,7 @@ fn dir_confinement_rejects_escape_over_ctl_and_resolve() -> Void {
   struct MemCtl {
     ep: PeerEndpoint,
     tx: MAsyncTx<mpsc::Ring<ControlMsg>>,
-    rx: AsyncRx<mpsc::Ring<ControlMsg>>,
+    rx: Mutex<AsyncRx<mpsc::Ring<ControlMsg>>>,
   }
 
   impl ControlChannel for MemCtl {
@@ -741,7 +744,13 @@ fn dir_confinement_rejects_escape_over_ctl_and_resolve() -> Void {
     }
 
     async fn recv(&self) -> mpath_ctl::Result<ControlMsg> {
-      self.rx.recv().await.map_err(|_| CtlError::Closed)
+      self
+        .rx
+        .lock()
+        .await
+        .recv()
+        .await
+        .map_err(|_| CtlError::Closed)
     }
 
     async fn close(&self) -> mpath_ctl::Result<()> {
@@ -803,12 +812,12 @@ fn dir_confinement_rejects_escape_over_ctl_and_resolve() -> Void {
     let cli_ctl = MemCtl {
       ep: PeerEndpoint::ssh(b"srv"),
       tx: c2s_tx,
-      rx: s2c_rx,
+      rx: Mutex::new(s2c_rx),
     };
     let srv_ctl = MemCtl {
       ep: PeerEndpoint::ssh(b"cli"),
       tx: s2c_tx,
-      rx: c2s_rx,
+      rx: Mutex::new(c2s_rx),
     };
 
     let mut srv_cfg = SyncConfig::new(jail_root);
@@ -863,7 +872,10 @@ fn dir_confinement_rejects_escape_over_ctl_and_resolve() -> Void {
 fn bootstrap_over_ctl_transfers_over_aead256() -> Void {
   use std::net::{IpAddr, Ipv4Addr};
 
-  use hio::chan::{AsyncRx, MAsyncTx, mpsc};
+  use hio::{
+    chan::{AsyncRx, MAsyncTx, mpsc},
+    sync::Mutex,
+  };
   use mpath_cc::CongestionMode;
   use mpath_ctl::{ControlChannel, ControlMsg, Error as CtlError, PeerEndpoint};
   use msync::{SyncSetupReq, bootstrap_client_over_ctl, bootstrap_server_over_ctl};
@@ -871,7 +883,7 @@ fn bootstrap_over_ctl_transfers_over_aead256() -> Void {
   struct CtlPipe {
     ep: PeerEndpoint,
     tx: MAsyncTx<mpsc::Ring<ControlMsg>>,
-    rx: AsyncRx<mpsc::Ring<ControlMsg>>,
+    rx: Mutex<AsyncRx<mpsc::Ring<ControlMsg>>>,
   }
 
   impl ControlChannel for CtlPipe {
@@ -888,7 +900,13 @@ fn bootstrap_over_ctl_transfers_over_aead256() -> Void {
     }
 
     async fn recv(&self) -> mpath_ctl::Result<ControlMsg> {
-      self.rx.recv().await.map_err(|_| CtlError::Closed)
+      self
+        .rx
+        .lock()
+        .await
+        .recv()
+        .await
+        .map_err(|_| CtlError::Closed)
     }
 
     async fn close(&self) -> mpath_ctl::Result<()> {
@@ -912,12 +930,12 @@ fn bootstrap_over_ctl_transfers_over_aead256() -> Void {
     let cli_ctl = CtlPipe {
       ep: PeerEndpoint::ssh(b"srv"),
       tx: c2s_tx,
-      rx: s2c_rx,
+      rx: Mutex::new(s2c_rx),
     };
     let srv_ctl = CtlPipe {
       ep: PeerEndpoint::ssh(b"cli"),
       tx: s2c_tx,
-      rx: c2s_rx,
+      rx: Mutex::new(c2s_rx),
     };
 
     let mut srv_cfg = SyncConfig::new(srv_root.clone());

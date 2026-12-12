@@ -1,4 +1,5 @@
 use std::{
+  cell::RefCell,
   env,
   io::{Read, Write},
   process::{Child, Command, Stdio},
@@ -11,6 +12,7 @@ use hio::{
   chan::{MTx, mpsc},
   proc::{ProcSignal, ProcSpawnDriver},
   rt::current_driver,
+  sync::Mutex,
 };
 
 use super::{EVT_CAP, ExecEvent, ExecSession, READ_CHUNK};
@@ -71,7 +73,7 @@ impl ExecSession {
     Ok(Self {
       pid,
       in_tx: Some(in_tx),
-      rx: evt_rx,
+      rx: Mutex::new(evt_rx),
       closed: false,
     })
   }

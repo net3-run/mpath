@@ -716,7 +716,7 @@ fn trigger_refresh_runs_once_and_replica_skips_unready_snapshot() -> Void {
       mock_net,
     );
 
-    let (tx, rx) = replica_channel();
+    let (tx, mut rx) = replica_channel();
     svc.add_replica_tx(tx);
     assert!(rx.try_recv().is_err());
 

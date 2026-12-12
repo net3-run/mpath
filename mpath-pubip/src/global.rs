@@ -91,7 +91,7 @@ pub async fn refresh_now() -> Result<PubIpSnapshot> {
 
 /// Spawns a lightweight listener on a secondary `hio` worker core that mirrors
 /// snapshots pushed by Core 0 over an SPSC channel (zero atomics, zero locks).
-pub fn spawn_replica_listener(rx: ReplicaRx) {
+pub fn spawn_replica_listener(mut rx: ReplicaRx) {
   spawn_local(async move {
     loop {
       let Ok(snap) = rx.recv().await else {

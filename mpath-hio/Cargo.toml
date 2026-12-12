@@ -26,7 +26,7 @@ mpath-core = { version = "0.1.0", path = "../mpath-core" }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
 mpath-obfs = { version = "0.1.0", path = "../mpath-obfs" }
 mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
-hio = { workspace = true, features = ["bytes", "chan", "sync", "tcp", "udp"] }
+hio = { workspace = true, features = ["chan", "sync", "tcp", "udp"] }
 thiserror = "2"
 
 [target.'cfg(unix)'.dependencies]
@@ -41,8 +41,8 @@ quinn = { version = "0.11.12", default-features = false, features = [
   "runtime-tokio",
   "rustls-ring"
 ] }
-rcgen = "0.14.10"
-tokio = { version = "1.54.1", features = [
+rcgen = "0.14.12"
+tokio = { version = "1.54.2", features = [
   "rt-multi-thread",
   "net",
   "io-util",

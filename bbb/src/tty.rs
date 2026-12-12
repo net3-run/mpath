@@ -166,7 +166,7 @@ pub async fn watch_client_signal(tx: MAsyncTx<mpsc::Ring<ClientSignal>>, watch_r
     } else {
       base
     };
-    let Ok(sig) = Signal::open_supported(current_driver(), set) else {
+    let Ok(mut sig) = Signal::open_supported(current_driver(), set) else {
       return;
     };
     while let Ok(kind) = sig.recv().await {

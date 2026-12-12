@@ -32,6 +32,7 @@ use quinn::{
     ClientConfig as RustlsClientConfig, DigitallySignedStruct, Error as RustlsError,
     SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{CryptoProvider, ring},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
   },
 };
@@ -144,6 +145,15 @@ impl ServerCertVerifier for SkipCertVerify {
 )]
 fn crypto_arc<T>(value: T) -> Arc<T> {
   Arc::new(value)
+}
+
+/// Ring-backed provider for the quinn client; quinn enables only `rustls-ring`.
+#[expect(
+  deprecated,
+  reason = "rustls only deprecates the ring provider for lacking post-quantum groups"
+)]
+fn ring_provider() -> CryptoProvider {
+  ring::default_provider()
 }
 
 fn main() -> Result<(), BoxError> {
@@ -489,7 +499,8 @@ async fn build_quinn_pair(bind: SocketAddr) -> Result<QuinnPair, BoxError> {
   let server_endpoint = QuinnEndpoint::server(server_config, bind)?;
   let server_addr = server_endpoint.local_addr()?;
 
-  let rustls_cfg = RustlsClientConfig::builder()
+  let rustls_cfg = RustlsClientConfig::builder_with_provider(crypto_arc(ring_provider()))
+    .with_safe_default_protocol_versions()?
     .dangerous()
     .with_custom_certificate_verifier(crypto_arc(SkipCertVerify))
     .with_no_client_auth();

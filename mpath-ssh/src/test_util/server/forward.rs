@@ -2,8 +2,7 @@ use std::{net::SocketAddr, rc::Rc};
 
 use hio::{
   buf::{AsyncReadRent, WriteRentExt},
-  net::current_net_core,
-  spawn_local,
+  current_net_core, spawn_local,
   sync::Mutex,
   tcp::TcpStream,
 };

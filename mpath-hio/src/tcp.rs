@@ -12,8 +12,9 @@ use std::{
 use bytes::{Buf, BytesMut};
 use hio::{
   Either,
-  buf::{AsyncReadRent, ByteBufMut, IoBuf, IoBufMut, IoPair, WriteRentExt},
-  net::{Domain, SockOpt, current_net_core},
+  buf::{AsyncReadRent, IoBuf, IoBufMut, IoPair, WriteRentExt},
+  current_net_core,
+  net::{Domain, SockCfg},
   select,
   tcp::{
     OwnedReadHalf, OwnedWriteHalf, TcpError as HioTcpError, TcpListener as HioTcpListener, TcpSock,
@@ -26,6 +27,8 @@ use mpath_link::{
   Result as LinkResult, RxMeta,
 };
 use thiserror::Error as ThisError;
+
+use crate::bytes_buf::BytesBufMut;
 
 const TCP_MTU_HINT: u16 = 1460;
 const TCP_RX_BUF_CAP: usize = 64 * 1024;
@@ -72,10 +75,10 @@ pub struct TcpLink {
   meta: LinkMeta,
   /// Fallback length prefix reused only when a caller buffer lacks 2-byte headroom/capacity.
   hdr_tx: RefCell<Option<Box<[u8; 2]>>>,
-  /// Buffered RX stream filled directly via `hio::buf::ByteBufMut` so frames split out via `BytesMut`.
+  /// Buffered RX stream filled directly via [`BytesBufMut`] so frames split out via `BytesMut`.
   rx_buf: RefCell<Option<BytesMut>>,
   rx_closed: Cell<bool>,
-  rx_scratch: RefCell<Option<ByteBufMut>>,
+  rx_scratch: RefCell<Option<BytesBufMut>>,
 }
 
 impl TcpLink {
@@ -103,13 +106,13 @@ impl TcpLink {
       hdr_tx: RefCell::new(None),
       rx_buf: RefCell::new(Some(BytesMut::with_capacity(TCP_RX_BUF_CAP))),
       rx_closed: Cell::new(false),
-      rx_scratch: RefCell::new(Some(ByteBufMut::with_cap(TCP_RX_BUF_CAP))),
+      rx_scratch: RefCell::new(Some(BytesBufMut::with_cap(TCP_RX_BUF_CAP))),
     })
   }
 
   /// Connects cleanly to `remote`.
   pub async fn connect(remote: SocketAddr, id: LinkId) -> TcpResult<Self> {
-    let opt = SockOpt::new().with_nodelay(true);
+    let opt = SockCfg::new().with_nodelay(true);
     let stream = TcpSock::with_opt(current_net_core(), Domain::from_addr(remote), opt)
       .connect(remote)
       .await?;
@@ -118,7 +121,7 @@ impl TcpLink {
 
   /// Connects using `SO_REUSEADDR`/`SO_REUSEPORT` bound to `local` for TCP simultaneous open.
   pub async fn connect_reuse(local: SocketAddr, remote: SocketAddr, id: LinkId) -> TcpResult<Self> {
-    let opt = SockOpt::new()
+    let opt = SockCfg::new()
       .with_reuse_addr(true)
       .with_reuse_port(true)
       .with_nodelay(true);
@@ -182,7 +185,7 @@ impl TcpLink {
   }
 
   /// Receives one framed payload directly into an owned mutable `BytesMut` chunk
-  /// split from the `ByteBufMut` read buffer (zero-copy when unfragmented).
+  /// split from the `BytesBufMut` read buffer (zero-copy when unfragmented).
   pub async fn recv_frame_bytes_mut(&self) -> LinkResult<BytesMut> {
     if self.rx_closed.get() {
       return Err(LinkError::Closed);
@@ -221,7 +224,7 @@ impl TcpLink {
         } else {
           BytesMut::with_capacity(TCP_RX_BUF_CAP)
         };
-        let (res, ret) = AsyncReadRent::read(&mut rd, ByteBufMut::new(fresh)).await;
+        let (res, ret) = AsyncReadRent::read(&mut rd, BytesBufMut::new(fresh)).await;
         *self.rx_buf.borrow_mut() = Some(ret.into_inner());
         match res {
           Ok(0) => {
@@ -244,7 +247,7 @@ impl TcpLink {
         .rx_scratch
         .borrow_mut()
         .take()
-        .unwrap_or_else(|| ByteBufMut::with_cap(TCP_RX_BUF_CAP));
+        .unwrap_or_else(|| BytesBufMut::with_cap(TCP_RX_BUF_CAP));
       let (res, chunk) = AsyncReadRent::read(&mut rd, chunk).await;
       let read_res = match res {
         Ok(0) => {

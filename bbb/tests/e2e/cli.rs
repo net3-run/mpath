@@ -17,7 +17,7 @@ use bbb::{
   ipc::{IpcReq, IpcResp, SessionInfo, SessionMode, recv_ipc, send_ipc},
 };
 use bbb_term::SspClient;
-use hio::{Runtime, net::current_net_core, time::sleep, uds::UnixStream};
+use hio::{Runtime, current_net_core, time::sleep, uds::UnixStream};
 use mpath_obfs::ObfsKey;
 
 use crate::common::{

@@ -110,7 +110,10 @@ pub(super) fn spawn_rx_task<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>,
 }
 
 /// Spawns N RX tasks plus the exact-deadline pacing driver on the current `hio` runtime.
-pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(core: Rc<Core<L>>, sig_rx: SigRx) {
+pub(crate) fn spawn_task_li<L: AsyncLink<SlabPage> + 'static>(
+  core: Rc<Core<L>>,
+  mut sig_rx: SigRx,
+) {
   let link_cnt = core.link_li.borrow().len();
   for link_idx in 0..link_cnt {
     spawn_rx_task(Rc::clone(&core), link_idx);

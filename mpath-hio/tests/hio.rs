@@ -7,6 +7,7 @@ use std::{
   fs,
   io::{self, ErrorKind},
   net::SocketAddr,
+  num::NonZeroU64,
   ptr,
   rc::Rc,
   thread,
@@ -574,7 +575,8 @@ fn slab_pool_zero_leak_roundtrip() -> Void {
     let page = &mut checked[0];
     assert!(page.capacity() >= SLAB_CAP);
     let sample = b"mp-slab-io-buf";
-    for (dst, src) in IoBufMut::as_uninit(page)
+    // SAFETY: `page` owns `capacity()` writable bytes the caller may initialize.
+    for (dst, src) in unsafe { IoBufMut::as_uninit(page) }
       .iter_mut()
       .zip(sample.iter().copied())
     {
@@ -1150,7 +1152,7 @@ impl AsyncLink<SlabPage> for MockGroLink {
 #[test]
 fn hio_gro_split_and_subms_runtime() -> Void {
   RuntimeBuilder::new()
-    .tick_ns(125_000)
+    .tick_ns(NonZeroU64::new(125_000).expect("tick is nonzero"))
     .build()?
     .block_on(async {
       let lo: SocketAddr = "127.0.0.1:0".parse()?;
@@ -1609,7 +1611,8 @@ fn slab_page_open_mut_after_uninit_taint() {
   let pool = LocalSlabPool::new(2);
   let mut tainted = pool.take();
   let cap = tainted.capacity();
-  for slot in IoBufMut::as_uninit(&mut tainted).iter_mut() {
+  // SAFETY: `tainted` owns `cap` writable bytes the caller may initialize.
+  for slot in unsafe { IoBufMut::as_uninit(&mut tainted) }.iter_mut() {
     slot.write(0x7E);
   }
   // SAFETY: all `cap` bytes were initialized above.

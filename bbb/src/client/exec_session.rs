@@ -40,10 +40,10 @@ pub(super) async fn run_exec_client(conn: ClientConn, io: SessionIo) -> Result<i
     reconnect,
   } = io;
   let in_stream = conn.open_stream(StreamClass::Highspeed, true).await?;
-  let (stdin_rx, stdin_task) = spawn_stdin_reader()?;
-  let (sig_tx, sig_rx) = mpsc::bounded_async(8);
+  let (mut stdin_rx, stdin_task) = spawn_stdin_reader()?;
+  let (sig_tx, mut sig_rx) = mpsc::bounded_async(8);
   let sig_task = spawn_local(watch_client_signal(sig_tx, false));
-  let (roam_done_tx, roam_done_rx) = mpsc::bounded_async(8);
+  let (roam_done_tx, mut roam_done_rx) = mpsc::bounded_async(8);
 
   let mut stdout = io::stdout();
   let mut stderr = io::stderr();

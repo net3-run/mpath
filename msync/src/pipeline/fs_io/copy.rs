@@ -16,7 +16,7 @@ async fn write_part_and_rename(
     .await?;
   let res: Result<()> = async {
     if !data.is_empty() {
-      let (wres, _) = file.write_all_at(ByteBuf::from(data), 0).await;
+      let (wres, _) = file.write_all_at(BytesBuf::from(data), 0).await;
       wres?;
     }
     #[cfg(unix)]

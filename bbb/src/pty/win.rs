@@ -12,7 +12,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use hio::chan::{AsyncRx, MTx, mpsc, mpsc::Ring};
+use hio::{
+  chan::{AsyncRx, MTx, mpsc, mpsc::Ring},
+  sync::Mutex,
+};
 use windows_sys::Win32::{
   Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
   Security::SECURITY_ATTRIBUTES,
@@ -60,7 +63,7 @@ pub(super) struct ImpSession {
   ctl_tx: Sender<WinCtl>,
   ctl_ev: HANDLE,
   wait_handle: Option<JoinHandle<()>>,
-  rx: Option<AsyncRx<mpsc::Ring<PtyEvent>>>,
+  rx: Mutex<Option<AsyncRx<mpsc::Ring<PtyEvent>>>>,
   closed: bool,
 }
 
@@ -107,14 +110,18 @@ impl ImpSession {
   }
 
   pub(super) async fn recv(&self) -> Option<PtyEvent> {
-    match &self.rx {
+    match self.rx.lock().await.as_mut() {
       Some(rx) => rx.recv().await.ok(),
       None => None,
     }
   }
 
   pub(super) fn try_recv(&self) -> Option<PtyEvent> {
-    self.rx.as_ref().and_then(|rx| rx.try_recv().ok())
+    self
+      .rx
+      .try_lock()
+      .ok()
+      .and_then(|rx| rx.as_ref().and_then(|rx| rx.try_recv().ok()))
   }
 
   pub(super) fn terminate(&mut self) {
@@ -510,7 +517,7 @@ fn spawn_conpty(spec: &PtySpec<'_>) -> Result<ImpSession> {
     ctl_tx,
     ctl_ev,
     wait_handle: Some(wait_handle),
-    rx: Some(rx),
+    rx: Mutex::new(Some(rx)),
     closed: false,
   })
 }

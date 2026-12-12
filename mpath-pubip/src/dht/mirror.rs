@@ -2,6 +2,7 @@ use std::{
   cell::{Cell, RefCell},
   mem::take,
   net::{IpAddr, SocketAddr},
+  num::NonZeroU8,
   rc::Rc,
   str::from_utf8,
   time::{Duration, Instant},
@@ -10,13 +11,13 @@ use std::{
 use hio::{
   buf::{AsyncReadRent, LocalBuf, LocalBufMut, WriteRentExt},
   dns::{AddrList, DnsCfg, Resolver},
-  net::{NetCore, try_current_net_core},
+  net::NetCore,
   req::{AlpnPolicy, Client, parse_url},
   spawn_local,
   sync::Notify,
   tcp::TcpStream,
   time::timeout,
-  try_current_driver,
+  try_current_driver, try_current_net_core,
 };
 use ihash::{HashMap, HashMapExt};
 use log::debug;
@@ -110,7 +111,7 @@ fn build_client(host: &str, addr_li: AddrList, req_timeout: Duration) -> Result<
       .with_nameserver_li(Vec::new())
       .with_host_map(host_map)
       .with_timeout(req_timeout)
-      .with_attempt_cnt(1),
+      .with_attempt_cnt(NonZeroU8::MIN),
   );
   // Install the shared WebPKI trust roots because `hio::req::ClientBuilder`
   // starts with an empty root store unless roots are added explicitly.

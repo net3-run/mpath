@@ -7,24 +7,27 @@ use std::{
 use hio::{
   Either,
   buf::{LocalBuf, LocalBufMut},
-  dns::{DnsError, MAX_PKT_LEN, QType, decode_reply, decode_txt_li, encode_query},
   req::{Client, Response},
   select, spawn_local,
   sync::{AbortSource, Notify},
   time::timeout,
   try_current_driver,
 };
+use hio_dns::{DnsError, MAX_PKT_LEN, decode_reply, decode_txt_li, encode_query};
 use log::debug;
 
-use super::{DohAnswer, DohReply, DohResolver};
+use super::{DohAnswer, DohQType, DohReply, DohResolver};
 use crate::{
   error::{DohError, Result},
   filter::filter_addr_li,
+  wire::encode_txt_query,
 };
 
 const CONTENT_TYPE_DNS: &str = "application/dns-message";
 // RFC 1035 / 8484 maximum DNS message size (64 KiB - 1).
 const MAX_DOH_WIRE_LEN: usize = u16::MAX as usize;
+// RFC 1035 reply code for a name that does not exist.
+const RCODE_NXDOMAIN: u8 = 3;
 
 /// Aborts all spawned DoH attempts whenever `query_raced` returns or is dropped.
 struct AbortGuard(Rc<AbortSource>);
@@ -40,11 +43,9 @@ fn err_rank(err: &DohError) -> u8 {
     DohError::NxDomain => 4,
     DohError::PoisonedAnswer => 3,
     DohError::EmptyAnswer => 2,
-    DohError::ServerFail(_)
-    | DohError::HttpStatus(_)
-    | DohError::MalformedWire
-    | DohError::PointerLoop
-    | DohError::Dns(_) => 1,
+    DohError::ServerFail | DohError::HttpStatus(_) | DohError::MalformedWire | DohError::Dns(_) => {
+      1
+    }
     DohError::AllFailed
     | DohError::Timeout
     | DohError::NoRuntime
@@ -59,15 +60,19 @@ fn should_penalize(err: &DohError) -> bool {
 }
 
 impl DohResolver {
-  pub(super) async fn query_raced(&self, host: &str, qtype: QType) -> Result<DohReply> {
+  pub(super) async fn query_raced(&self, host: &str, qtype: DohQType) -> Result<DohReply> {
     if try_current_driver().is_none() {
       return Err(DohError::NoRuntime);
     }
 
-    let mut pkt_buf = [0u8; MAX_PKT_LEN];
+    let mut pkt_buf = LocalBufMut::with_cap(MAX_PKT_LEN);
     // RFC 8484 Section 4.1 mandates DNS header ID 0 for HTTP/cache friendliness.
-    let pkt_len = encode_query(&mut pkt_buf, 0, host, qtype).map_err(DohError::from_dns)?;
-    let pkt = LocalBuf::copy_from_slice(&pkt_buf[..pkt_len]);
+    let pkt_len = match qtype.addr() {
+      Some(addr) => encode_query(&mut pkt_buf, 0, host, addr),
+      None => encode_txt_query(&mut pkt_buf, 0, host),
+    }
+    .map_err(DohError::from_dns)?;
+    let pkt = LocalBuf::copy_from_slice(&pkt_buf.as_slice()[..pkt_len]);
     let host_rc: Rc<str> = Rc::from(host);
 
     let now_ns = self.core.now_ns();
@@ -261,7 +266,7 @@ async fn read_doh_body(mut resp: Response) -> Result<LocalBuf> {
 struct DohReq<'a> {
   url: &'a str,
   host: &'a str,
-  qtype: QType,
+  qtype: DohQType,
   wire: LocalBuf,
   timeout: Duration,
 }
@@ -283,8 +288,8 @@ async fn run_single_doh(client: &Client, req: DohReq<'_>, stop: &AbortSource) ->
       return Err(DohError::HttpStatus(status));
     }
     let body = read_doh_body(resp).await?;
-    if req.qtype == QType::Txt {
-      let txt = decode_txt_li(body.as_slice(), 0).map_err(DohError::from_dns)?;
+    if req.qtype == DohQType::Txt {
+      let txt = decode_txt_li(body.as_slice(), 0, req.host).map_err(DohError::from_dns)?;
       if txt.truncated {
         return Err(DohError::Dns(DnsError::Truncated));
       }
@@ -296,9 +301,13 @@ async fn run_single_doh(client: &Client, req: DohReq<'_>, stop: &AbortSource) ->
         answer: DohAnswer::Txt(txt.txt_li),
       })
     } else {
-      let dns = decode_reply(body.as_slice(), 0, req.qtype).map_err(DohError::from_dns)?;
+      let addr = req.qtype.addr().ok_or(DohError::MalformedWire)?;
+      let dns = decode_reply(body.as_slice(), 0, req.host, addr).map_err(DohError::from_dns)?;
       if dns.truncated {
         return Err(DohError::Dns(DnsError::Truncated));
+      }
+      if dns.rcode == RCODE_NXDOMAIN {
+        return Err(DohError::NxDomain);
       }
       let had_any = !dns.addr_li.is_empty();
       let addr_li = filter_addr_li(req.host, dns.addr_li);

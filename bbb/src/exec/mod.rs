@@ -16,7 +16,10 @@ use std::sync::mpsc::Sender;
 use std::{cell::Cell, rc::Rc};
 
 use bytes::Bytes;
-use hio::chan::{AsyncRx, mpsc};
+use hio::{
+  chan::{AsyncRx, mpsc},
+  sync::Mutex,
+};
 
 use crate::Result;
 
@@ -43,7 +46,7 @@ pub struct ExecSession {
   child_done: Rc<Cell<bool>>,
   #[cfg(windows)]
   in_tx: Option<Sender<win::StdinCmd>>,
-  rx: AsyncRx<mpsc::Ring<ExecEvent>>,
+  rx: Mutex<AsyncRx<mpsc::Ring<ExecEvent>>>,
   closed: bool,
 }
 
@@ -62,7 +65,7 @@ impl ExecSession {
 
   /// Receives next stdout, stderr, or exit event.
   pub async fn recv(&self) -> Option<ExecEvent> {
-    self.rx.recv().await.ok()
+    self.rx.lock().await.recv().await.ok()
   }
 }
 

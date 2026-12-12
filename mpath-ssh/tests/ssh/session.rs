@@ -4,7 +4,7 @@ use aok::{OK, Void};
 use hio::{
   Runtime,
   buf::{AsyncReadRent, WriteRentExt},
-  net::current_net_core,
+  current_net_core,
   tcp::TcpListener,
   time::timeout,
 };

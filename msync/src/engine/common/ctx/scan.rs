@@ -88,7 +88,7 @@ impl TransferCtx {
     &mut self,
     mut job: ScanJob,
   ) -> Result<(Vec<LocalIndexedEntry>, IgnoreFilter)> {
-    let rx = job.rx.take().ok_or(Error::ChannelClosed)?;
+    let mut rx = job.rx.take().ok_or(Error::ChannelClosed)?;
     let mut filter = job.filter.take().ok_or(Error::ChannelClosed)?;
     let max_inflight = (self.pool.worker_cnt().saturating_mul(4)).clamp(8, JOB_QUEUE_CAP / 2);
     let mut inflight: HashSet<u64> = HashSet::with_capacity(max_inflight);

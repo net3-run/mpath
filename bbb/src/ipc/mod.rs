@@ -16,7 +16,7 @@ use std::{
 
 use hio::{
   buf::{ReadRentExt, WriteRentExt},
-  net::current_net_core,
+  current_net_core,
   time::{sleep, timeout},
   uds::UnixStream,
 };

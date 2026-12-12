@@ -8,7 +8,7 @@ use std::{
 };
 
 use autozstd::Level;
-use hio::{net::current_net_core, spawn_local, tcp::TcpListener};
+use hio::{current_net_core, spawn_local, tcp::TcpListener};
 use mpath_boot::{
   BootCfg, CLIENT_GLARE_NONCE, PeerBootSpec, bind_multi_lane_udp_pool, boot_client_p2p,
   boot_server_p2p, local_port_li, prepare_dual_stack_punch, recv_ctl_kind,

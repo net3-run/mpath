@@ -16,7 +16,10 @@ use std::{
 };
 
 use aok::anyhow;
-use hio::chan::{AsyncRx, MAsyncTx, mpsc};
+use hio::{
+  chan::{AsyncRx, MAsyncTx, mpsc},
+  sync::Mutex,
+};
 use mpath_cc::CongestionMode;
 use mpath_codec::{Decode, Encode, Reader, Writer};
 use mpath_ctl::{ControlChannel, ControlMsg, Error as CtlError, PeerEndpoint, Result as CtlResult};
@@ -303,10 +306,12 @@ pub(super) fn make_varied_payload(total: usize, seed: u64) -> Vec<u8> {
   buf
 }
 
+pub(super) type BridgedRx = Mutex<AsyncRx<mpsc::Ring<StdResult<ControlMsg, CtlError>>>>;
+
 pub(super) struct BridgedCtl {
   remote: PeerEndpoint,
   tx: MAsyncTx<mpsc::Ring<Option<ControlMsg>>>,
-  rx: AsyncRx<mpsc::Ring<StdResult<ControlMsg, CtlError>>>,
+  rx: BridgedRx,
 }
 
 impl ControlChannel for BridgedCtl {
@@ -323,7 +328,13 @@ impl ControlChannel for BridgedCtl {
   }
 
   async fn recv(&self) -> CtlResult<ControlMsg> {
-    self.rx.recv().await.map_err(|_| CtlError::Closed)?
+    self
+      .rx
+      .lock()
+      .await
+      .recv()
+      .await
+      .map_err(|_| CtlError::Closed)?
   }
 
   async fn close(&self) -> CtlResult<()> {
@@ -406,7 +417,7 @@ pub(super) fn open_client_pipe_ctl(
 
   Ok(BridgedCtl {
     remote: PeerEndpoint::ssh(b"srv"),
-    rx: in_rx,
+    rx: Mutex::new(in_rx),
     tx: out_tx,
   })
 }

@@ -2,7 +2,7 @@ use std::{mem::MaybeUninit, ptr, rc::Rc};
 
 use hio::{
   buf::{BufPool, IoBuf, IoBufMut, PoolCfg, PooledBuf, SetLen, SizeClass},
-  net::try_current_net_core,
+  try_current_net_core,
 };
 use mpath_link::OwnedBuf;
 
@@ -185,8 +185,9 @@ unsafe impl SetLen for SlabPage {
 // SAFETY: exposes writable suffix `[head..cap]` of the stable `PooledBuf` arena block.
 unsafe impl IoBufMut for SlabPage {
   #[inline]
-  fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
-    let uninit = IoBufMut::as_uninit(&mut self.buf);
+  unsafe fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
+    // SAFETY: `PooledBuf` upholds the address-stable writable capacity contract.
+    let uninit = unsafe { IoBufMut::as_uninit(&mut self.buf) };
     let off = self.head.min(uninit.len());
     &mut uninit[off..]
   }

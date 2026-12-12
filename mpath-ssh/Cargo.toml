@@ -29,7 +29,8 @@ default = []
 test-util = []
 
 [dependencies]
-getrandom = "0.4.3"
+getrandom = "0.4.4"
+hio_dns.workspace = true
 hmac = "0.13.0"
 sha1 = "0.11"
 sha2 = "0.11.3"
@@ -63,11 +64,11 @@ workspace = true
 features = ["tcp", "uds", "dns", "chan", "sync", "watch"]
 
 [dependencies.ssh-encoding]
-version = "0.4.0-rc.2"
+version = "0.4.1"
 features = ["alloc", "base64", "pem", "digest"]
 
 [dependencies.ssh-key]
-version = "0.7.0-rc.13"
+version = "0.7.0"
 features = ["std", "ed25519", "rsa", "p256", "encryption", "getrandom"]
 
 [dependencies.x25519-dalek]

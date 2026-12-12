@@ -7,7 +7,7 @@ use std::{
 };
 
 use bbb_term::PredictMode;
-use hio::{Runtime, net::current_net_core, uds::UnixStream};
+use hio::{Runtime, current_net_core, uds::UnixStream};
 use mpath_boot::extract_udp_addr_li;
 use mpath_codec::decode_exact;
 use mpath_obfs::ObfsKey;

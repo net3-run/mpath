@@ -22,7 +22,7 @@ pub(crate) struct DirectPipeRead {
 }
 
 impl DirectPipeRead {
-  pub(super) async fn recv(&self) -> Result<Vec<u8>> {
+  pub(super) async fn recv(&mut self) -> Result<Vec<u8>> {
     self.rx.recv().await.map_err(|_| Error::Closed)?
   }
 }
@@ -106,7 +106,7 @@ impl SshByteStream {
       Self::Direct(chan) => {
         let (mut chan_rd, mut chan_wr) = chan.split();
         let (in_tx, in_rx) = mpsc::bounded_async::<Result<Vec<u8>>>(DIRECT_PIPE_CAP);
-        let (out_tx, out_rx) =
+        let (out_tx, mut out_rx) =
           mpsc::bounded_async::<(Vec<u8>, OneshotTx<Result<()>>)>(DIRECT_PIPE_CAP);
 
         let rx_task = spawn_local(async move {

@@ -10,6 +10,7 @@ mod client;
 mod error;
 mod filter;
 mod tls;
+mod wire;
 
 pub use bootstrap::{DEFAULT_PROVIDER_LI, DohProviderSpec, DohScheme};
 pub use client::{DohCfg, DohProvider, DohResolver, ProviderStat, default_resolver};

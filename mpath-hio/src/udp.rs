@@ -2,14 +2,15 @@ use std::{
   cell::Cell,
   io::{self, ErrorKind},
   net::{Ipv4Addr, SocketAddr},
+  num::NonZeroUsize,
   result,
 };
 
 use bytes::BytesMut;
 use hio::{
-  buf::ByteBufMut,
-  net::{NetCore, SockOpt, current_net_core},
-  udp::{BATCH_CAP, UdpError as HioUdpError, UdpPktMeta, UdpSock},
+  current_net_core,
+  net::{NetCore, SockCfg},
+  udp::{BATCH_CAP, SegSize, UdpError as HioUdpError, UdpPktMeta, UdpSock},
 };
 use mpath_core::{Error, Result};
 use mpath_link::{
@@ -18,6 +19,7 @@ use mpath_link::{
 };
 
 use super::slab::SlabPage;
+use crate::bytes_buf::BytesBufMut;
 
 /// Default MTU hint advertised for IPv4 UDP sockets (`1500 - 20 IP - 8 UDP`).
 const UDP_MTU_HINT_V4: u16 = 1472;
@@ -136,13 +138,13 @@ impl HioUdpLink {
   /// Binds `cnt` sockets on `addr` with sequential ports starting at
   /// `addr.port()`; port 0 binds independent OS-assigned ephemeral sockets.
   pub fn bind_pool(addr: SocketAddr, cnt: usize) -> Result<Vec<Self>> {
-    let mut li = Vec::with_capacity(cnt);
-    if cnt == 0 {
-      return Ok(li);
-    }
+    let Some(cnt) = NonZeroUsize::new(cnt) else {
+      return Ok(Vec::new());
+    };
+    let mut li = Vec::with_capacity(cnt.get());
     let core = current_net_core();
     if addr.port() == 0 {
-      for offset in 0..cnt {
+      for offset in 0..cnt.get() {
         let sock = bind_one(&core, addr)?;
         let id = LinkId(u32::try_from(offset).unwrap_or(u32::MAX));
         li.push(Self::from_sock(sock, id)?);
@@ -240,24 +242,22 @@ fn is_opt_reject_io(err: hio::IoError) -> bool {
   }
 }
 
-fn sock_opt(reuse_port: bool) -> SockOpt {
+fn sock_opt(reuse_port: bool) -> SockCfg {
   if reuse_port {
-    SockOpt::new().with_reuse_addr_port().with_dont_frag(true)
+    SockCfg::new().with_reuse_addr_port().with_dont_frag(true)
   } else {
     // UDP has no TIME_WAIT; setting SO_REUSEADDR lets Linux assign colliding ephemeral ports.
-    SockOpt::new().with_dont_frag(true)
+    SockCfg::new().with_dont_frag(true)
   }
 }
 
 /// Builds the fully tuned options applied to every bound socket.
-fn tuned_opt(reuse_port: bool) -> SockOpt {
-  sock_opt(reuse_port)
-    .with_snd_buf(SNDBUF_TARGET)
-    .with_rcv_buf(RCVBUF_TARGET)
+fn tuned_opt(reuse_port: bool) -> SockCfg {
+  sock_opt(reuse_port).with_buf_size(SNDBUF_TARGET, RCVBUF_TARGET)
 }
 
 /// Builds the OS-default fallback used when large buffers exhaust kernel memory.
-fn plain_opt(reuse_port: bool) -> SockOpt {
+fn plain_opt(reuse_port: bool) -> SockCfg {
   sock_opt(reuse_port)
 }
 
@@ -281,7 +281,7 @@ fn bind_one(core: &NetCore, addr: SocketAddr) -> Result<UdpSock> {
 }
 
 /// Binds a contiguous port run, retreating to OS-default buffers as a whole.
-fn bind_pool_at(core: &NetCore, addr: SocketAddr, cnt: usize) -> Result<Vec<UdpSock>> {
+fn bind_pool_at(core: &NetCore, addr: SocketAddr, cnt: NonZeroUsize) -> Result<Vec<UdpSock>> {
   match UdpSock::bind_pool_with_cfg(core.clone(), addr, cnt, &tuned_opt(false)) {
     Ok(sock_li) => Ok(sock_li),
     Err(ref err) if is_opt_reject(err) => {
@@ -351,7 +351,7 @@ impl AsyncLink<SlabPage> for HioUdpLink {
   }
 
   async fn recv_meta_bytes(&self, buf: BytesMut) -> (LinkResult<RxMeta>, BytesMut) {
-    let (res, buf) = self.sock.recv_meta_from(ByteBufMut::new(buf)).await;
+    let (res, buf) = self.sock.recv_meta_from(BytesBufMut::new(buf)).await;
     (map_udp_rx(res), buf.into_inner())
   }
 
@@ -385,10 +385,13 @@ impl AsyncLink<SlabPage> for HioUdpLink {
     if !gso_shape_ok(seg_li, seg_len) {
       return Some(Err(LinkError::SegLen));
     }
+    let Some(seg) = SegSize::new(seg_len) else {
+      return Some(Err(LinkError::SegLen));
+    };
     let Ok(sa) = dst.to_socket_addr() else {
       return Some(Err(LinkError::Addr));
     };
-    match self.sock.try_send_gso_vec(seg_li, sa, seg_len) {
+    match self.sock.try_send_gso_vec(seg_li, sa, seg) {
       Some(Err(err)) => {
         let err = io::Error::from(err);
         // A backend that rejects the offload never accepts it later, so one

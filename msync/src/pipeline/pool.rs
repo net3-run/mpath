@@ -215,20 +215,8 @@ impl ComputePool {
 
   /// Picks the least-loaded worker in the appropriate lane (`scan_li` vs `codec_li`)
   /// and submits `task` over its private SPSC ring.
-  pub async fn submit(&self, task: ComputeTask) -> Result<()> {
-    let group = if task.is_scan() {
-      &self.scan_li
-    } else {
-      &self.codec_li
-    };
-    let target_idx = group
-      .iter()
-      .enumerate()
-      .min_by_key(|(_, slot)| slot.in_flight.get())
-      .map(|(idx, _)| idx)
-      .ok_or(Error::ChannelClosed)?;
-    let slot = &group[target_idx];
-    let tx = slot.tx.as_ref().ok_or(Error::ChannelClosed)?;
+  pub async fn submit(&mut self, task: ComputeTask) -> Result<()> {
+    let is_scan = task.is_scan();
     let job_bytes = task.compress_bytes();
     let unit_bytes = task.compress_unit_bytes();
     let job = WorkerJob {
@@ -236,6 +224,19 @@ impl ComputePool {
       job_bytes,
       task,
     };
+    let group = if is_scan {
+      &mut self.scan_li
+    } else {
+      &mut self.codec_li
+    };
+    let target_idx = group
+      .iter()
+      .enumerate()
+      .min_by_key(|(_, slot)| slot.in_flight.get())
+      .map(|(idx, _)| idx)
+      .ok_or(Error::ChannelClosed)?;
+    let slot = &mut group[target_idx];
+    let tx = slot.tx.as_mut().ok_or(Error::ChannelClosed)?;
     tx.send(job).await.map_err(|_| Error::ChannelClosed)?;
     // Increment only after enqueuing succeeds so future cancellation cannot underflow.
     slot.in_flight.set(slot.in_flight.get().saturating_add(1));
@@ -283,15 +284,15 @@ impl ComputePool {
     }
   }
 
-  async fn recv_from_workers(&self) -> Result<ComputeOutput> {
-    let rx = self.done_rx.as_ref().ok_or(Error::ChannelClosed)?;
+  async fn recv_from_workers(&mut self) -> Result<ComputeOutput> {
+    let rx = self.done_rx.as_mut().ok_or(Error::ChannelClosed)?;
     let (is_scan, worker_idx, job_bytes, telemetry_li, out) =
       rx.recv().await.map_err(|_| Error::ChannelClosed)?;
     self.record_worker_done(is_scan, worker_idx, job_bytes, telemetry_li);
     Ok(out)
   }
 
-  fn try_recv_from_workers(&self) -> Option<ComputeOutput> {
+  fn try_recv_from_workers(&mut self) -> Option<ComputeOutput> {
     let (is_scan, worker_idx, job_bytes, telemetry_li, out) =
       self.done_rx.as_ref().and_then(|rx| rx.try_recv().ok())?;
     self.record_worker_done(is_scan, worker_idx, job_bytes, telemetry_li);

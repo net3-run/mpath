@@ -13,7 +13,7 @@ use bytes::Bytes;
 #[cfg(target_os = "linux")]
 use hio::yield_now;
 use hio::{
-  buf::{ByteBuf, IoBufMutExt},
+  buf::{IoBuf, IoBufMutExt},
   fs::{Advise, File, create_dir_all, open_opt, read as fs_read, remove_file, rename},
   spawn_local,
 };
@@ -40,6 +40,43 @@ const REFLINK_ALIGN: u64 = 4096;
 const KERNEL_COPY_STEP: usize = 16 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const FICLONERANGE_IOCTL: c_ulong = 0x4020_940d;
+
+/// Immutable `Bytes` handle a hio driver may read directly.
+#[repr(transparent)]
+pub(super) struct BytesBuf(Bytes);
+
+impl From<Bytes> for BytesBuf {
+  #[inline]
+  fn from(data: Bytes) -> Self {
+    Self(data)
+  }
+}
+
+// SAFETY: `Bytes` owns a reference-counted allocation whose address stays
+// stable across moves, so the pointer outlives the token, and `from_raw`
+// rebuilds exactly that handle.
+unsafe impl IoBuf for BytesBuf {
+  type Raw = Bytes;
+
+  #[inline]
+  fn as_init(&self) -> &[u8] {
+    &self.0
+  }
+
+  #[inline]
+  fn into_raw(self) -> (Self::Raw, *const u8, usize) {
+    let ptr = self.0.as_ptr();
+    let len = self.0.len();
+    (self.0, ptr, len)
+  }
+
+  /// # Safety
+  /// Inherits the contract of the corresponding trait method.
+  #[inline]
+  unsafe fn from_raw(raw: Self::Raw) -> Self {
+    Self(raw)
+  }
+}
 
 #[cfg(target_os = "linux")]
 #[repr(C)]

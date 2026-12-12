@@ -19,11 +19,12 @@ use attach::{SessionUdpCtx, spawn_mux_session_udp_rx, spawn_mux_tcp_rx};
 use bytes::BytesMut;
 use entry::{MuxEntry, take_tx_ctr};
 use hio::{
-  DriverCfg, RuntimeBuilder,
   buf::SizeClass,
+  rt::RuntimeBuilder,
   spawn_local,
   sync::{AbortSource, Notify},
   time::timeout,
+  r#trait::DriverCfg,
 };
 use ihash::{HashMap, HashMapExt};
 use inner::MuxInner;

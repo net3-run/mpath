@@ -53,7 +53,7 @@ impl DgramRxHandler for MuxUdpHandler {
   }
 }
 
-pub(super) fn spawn_mux_task_li(inner: Rc<MuxInner>, wake_rx: SigRx) {
+pub(super) fn spawn_mux_task_li(inner: Rc<MuxInner>, mut wake_rx: SigRx) {
   for (udp_idx, link) in inner.udp_li.iter().enumerate() {
     let inner_c = Rc::clone(&inner);
     let link_c = Rc::clone(link);

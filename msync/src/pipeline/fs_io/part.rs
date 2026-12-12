@@ -120,7 +120,7 @@ pub async fn async_write_chunk(file: &mut File, offset: u64, data: Bytes) -> Res
   if is_zero_buf(&data) && punch_hole(file, offset, data.len() as u64) {
     return Ok(());
   }
-  let (res, _) = file.write_all_at(ByteBuf::from(data), offset).await;
+  let (res, _) = file.write_all_at(BytesBuf::from(data), offset).await;
   res?;
   Ok(())
 }

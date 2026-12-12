@@ -19,7 +19,7 @@ use hio::{
   proc::{ProcSignal, ProcSpawnDriver},
   rt::current_driver,
   select, spawn_local,
-  sync::{AbortSource, Notify},
+  sync::{AbortSource, Mutex, Notify},
   watch::{ProcExitStatus, RawPollKind, wait_proc_exit, wait_raw_fd},
 };
 use libc::{EAGAIN, EINTR, EWOULDBLOCK, SIGKILL, c_void, kill, pid_t, read, setpgid, write};
@@ -122,7 +122,7 @@ impl ExecSession {
       pid,
       stdin,
       child_done,
-      rx: evt_rx,
+      rx: Mutex::new(evt_rx),
       closed: false,
     })
   }

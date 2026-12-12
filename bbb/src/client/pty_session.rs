@@ -122,7 +122,7 @@ pub(super) async fn run_pty_client(
   let (col_cnt, row_cnt) = size;
   let uuid = stat_ctx.uuid;
   let is_tty = stdin_is_tty();
-  let (stdin_rx, stdin_task) = spawn_stdin_reader()?;
+  let (mut stdin_rx, stdin_task) = spawn_stdin_reader()?;
   // Declare `raw_guard` before `renderer` so any early return leaves alt-screen before restoring termios.
   let mut raw_guard = if is_tty {
     Some(enter_raw_mode()?)
@@ -132,10 +132,10 @@ pub(super) async fn run_pty_client(
   let mut renderer = TermRenderer::new(col_cnt, row_cnt);
   renderer.enter_alt_screen();
 
-  let (sig_tx, sig_rx) = mpsc::bounded_async(16);
+  let (sig_tx, mut sig_rx) = mpsc::bounded_async(16);
   let resume_task = spawn_local(watch_client_resume(sig_tx.clone()));
   let sig_task = spawn_local(watch_client_signal(sig_tx, true));
-  let (roam_done_tx, roam_done_rx) = mpsc::bounded_async(8);
+  let (roam_done_tx, mut roam_done_rx) = mpsc::bounded_async(8);
 
   let mut ssp = SspClient::new(col_cnt, row_cnt);
   let mut pred = PredictionEngine::new(predict_mode);

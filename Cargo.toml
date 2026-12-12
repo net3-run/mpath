@@ -5,9 +5,10 @@ resolver = "3"
 members = ["mpath-*", "msync", "bbb", "bbb-term"]
 
 [workspace.dependencies]
-autozstd = "0.2.1"
-ihash = "0.2.4"
-hio = { version = "0.1.6", default-features = false }
+autozstd = "0.2.2"
+ihash = "0.2.5"
+hio = { version = "0.1.7", default-features = false }
+hio_dns = "0.1.9"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

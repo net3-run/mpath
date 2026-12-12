@@ -18,7 +18,7 @@ use std::{
 use hio::{
   Either,
   chan::OneshotTx,
-  net::current_net_core,
+  current_net_core,
   rt::current_driver,
   select,
   signal::shutdown,

@@ -36,12 +36,12 @@ hio = { workspace = true, features = [
   "watch",
   "proc"
 ] }
-rusty_alloc-api = "2.7.0"
+rusty_alloc-api = "2.7.1"
 thiserror = "2.0.21"
 bbb-term = { version = "0.1.0", path = "../bbb-term" }
-getrandom = "0.4.3"
-jiff = "1.1.0"
-memchr = "2.8.3"
+getrandom = "0.4.4"
+jiff = "1.1.1"
+memchr = "2.8.4"
 sonic-rs = "0.5.12"
 
 [lints]

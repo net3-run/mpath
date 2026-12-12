@@ -3,7 +3,7 @@ mod fs_io;
 mod pool;
 mod worker;
 
-use std::path::PathBuf;
+use std::{num::NonZeroU64, path::PathBuf};
 
 use bytes::Bytes;
 #[cfg(not(unix))]
@@ -27,7 +27,7 @@ type ChunkFileOut = (PayloadDigest, u32, Vec<ChunkMeta>);
 
 pub(crate) const JOB_QUEUE_CAP: usize = 256;
 
-const PACING_TICK_NS: u64 = 125_000;
+const PACING_TICK_NS: NonZeroU64 = NonZeroU64::new(125_000).unwrap();
 
 /// Builds a `hio` I/O reactor pinned to CPU core 0 when `pin_cpu` is enabled.
 ///

@@ -2,8 +2,7 @@ use std::{net::SocketAddr, rc::Rc, time::Duration};
 
 use aok::{OK, Void};
 use hio::{
-  Runtime,
-  net::current_net_core,
+  Runtime, current_net_core,
   tcp::TcpListener,
   time::{sleep, timeout},
 };

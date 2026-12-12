@@ -11,8 +11,7 @@ use std::{
 use hio::{
   Either,
   buf::{LocalBuf, ReadRentExt, WriteRentExt},
-  net::current_net_core,
-  select, spawn_local,
+  current_net_core, select, spawn_local,
   sync::{AbortSource, Notify},
   tcp::{TcpListener, TcpStream},
   time::timeout,

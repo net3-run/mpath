@@ -3,7 +3,7 @@ use std::{
   time::Duration,
 };
 
-use hio::{net::try_current_net_core, tcp::TcpListener};
+use hio::{tcp::TcpListener, try_current_net_core};
 use mpath_codec::{
   Decode, Encode, Reader, Result as CodecResult, Writer, decode_vec_bounded, encode_slice,
 };

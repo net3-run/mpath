@@ -4,7 +4,7 @@ use std::{
 };
 
 use aok::{OK, Void};
-use hio::{Runtime, net::current_net_core, tcp::TcpListener, time::sleep};
+use hio::{Runtime, current_net_core, tcp::TcpListener, time::sleep};
 use mpath_ssh::{Error, SshAuthConfig, SshClient};
 
 use crate::common::insecure_target;

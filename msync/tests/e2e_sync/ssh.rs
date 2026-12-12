@@ -4,8 +4,7 @@ use std::{fs, path::PathBuf, sync::mpsc::channel, thread, time::Duration};
 
 use aok::{OK, Void, anyhow};
 use hio::{
-  Runtime,
-  net::current_net_core,
+  Runtime, current_net_core,
   tcp::{TcpListener, TcpStream},
 };
 use mpath_ctl::{ControlChannel, PeerEndpoint};

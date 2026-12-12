@@ -5,6 +5,7 @@
 //! `Rc<RefCell<MpSession>>`, N RX tasks feed an inbox, and cross-core users
 //! talk through a bounded [`MpShardHandle`] (`hio::chan`).
 
+mod bytes_buf;
 mod conn;
 mod driver;
 mod handle;

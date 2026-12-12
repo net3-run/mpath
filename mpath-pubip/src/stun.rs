@@ -8,11 +8,12 @@ use std::{
 
 use hio::{
   buf::{IoBufMutExt, LocalBuf, LocalBufMut, ReadRentExt, WriteRentExt},
-  net::{Domain, NetCore, SockOpt, try_current_net_core},
+  net::{Domain, NetCore, SockCfg},
   spawn_local,
   sync::Notify,
   tcp::TcpSock,
   time::timeout,
+  try_current_net_core,
   udp::UdpSock,
 };
 use log::debug;
@@ -217,7 +218,7 @@ pub async fn reflect_tcp_socket(
   }
 
   let core = try_current_net_core().ok_or(Error::NoRuntime)?;
-  let opt = SockOpt::new().with_reuse_addr_port().with_nodelay(true);
+  let opt = SockCfg::new().with_reuse_addr_port().with_nodelay(true);
   let deadline = deadline_after(wait_dur);
   let cand_cnt = cand_li.len();
   let mut last_err = Error::NoPublicIp;
@@ -248,7 +249,7 @@ async fn probe_stun_tcp_once(
   core: &NetCore,
   local_bind: SocketAddr,
   server: SocketAddr,
-  opt: SockOpt,
+  opt: SockCfg,
 ) -> Result<(SocketAddr, SocketAddr)> {
   let mut stream = TcpSock::with_opt(core.clone(), Domain::from_addr(local_bind), opt)
     .bind(local_bind)?

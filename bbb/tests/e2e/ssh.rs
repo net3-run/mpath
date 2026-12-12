@@ -15,7 +15,7 @@ use bbb::{
   serve_session::serve_session_over_ctl,
 };
 use bbb_term::{PredictMode, SspClient};
-use hio::{Runtime, net::current_net_core, spawn_local, tcp::TcpListener, time::sleep};
+use hio::{Runtime, current_net_core, spawn_local, tcp::TcpListener, time::sleep};
 use mpath_ctl::{ControlChannel, PeerEndpoint};
 use mpath_obfs::ObfsKey;
 use mpath_ssh::{

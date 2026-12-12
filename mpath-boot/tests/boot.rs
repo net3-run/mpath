@@ -9,9 +9,8 @@ use ctor::ctor;
 use hio::{
   Runtime,
   chan::{AsyncRx, MAsyncTx, mpsc},
-  join,
-  net::current_net_core,
-  spawn_local,
+  current_net_core, join, spawn_local,
+  sync::Mutex,
   tcp::TcpListener as HioTcpListener,
 };
 use mpath_boot::{
@@ -38,7 +37,7 @@ fn init() {
 struct MemCtl {
   ep: PeerEndpoint,
   tx: MAsyncTx<mpsc::Ring<ControlMsg>>,
-  rx: AsyncRx<mpsc::Ring<ControlMsg>>,
+  rx: Mutex<AsyncRx<mpsc::Ring<ControlMsg>>>,
 }
 
 impl ControlChannel for MemCtl {
@@ -55,7 +54,13 @@ impl ControlChannel for MemCtl {
   }
 
   async fn recv(&self) -> CtlResult<ControlMsg> {
-    self.rx.recv().await.map_err(|_| CtlError::Closed)
+    self
+      .rx
+      .lock()
+      .await
+      .recv()
+      .await
+      .map_err(|_| CtlError::Closed)
   }
 
   async fn close(&self) -> CtlResult<()> {
@@ -70,12 +75,12 @@ fn mem_ctl_pair() -> (MemCtl, MemCtl) {
     MemCtl {
       ep: PeerEndpoint::ssh(b"cli"),
       tx: tx_a,
-      rx: rx_a,
+      rx: Mutex::new(rx_a),
     },
     MemCtl {
       ep: PeerEndpoint::ssh(b"srv"),
       tx: tx_b,
-      rx: rx_b,
+      rx: Mutex::new(rx_b),
     },
   )
 }

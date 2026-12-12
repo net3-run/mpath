@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - 构造时探测 GSO 与 Linux `UDP_GRO`；`with_mtu` 覆盖通告的路径 MTU。
 - `set_ttl` 设置 IPv4 TTL 或 IPv6 跳数，`set_ecn` 切换出站 ECN 标记。
 
-`TcpLink` 提供 `[u16_be 长度 | 负载]` 分帧的可靠流，声明 `LinkCaps::RELIABLE_STREAM` 并通过 2 字节预留头与 `hio::buf::ByteBufMut` 支持零拷贝分帧收发（另提供 `recv_frame_bytes_mut` 直接切出可控 `BytesMut` 帧）。`connect` 建链，`connect_reuse` 与 `sim_open_reuse` 支持 TCP 同时打开，`TcpListener::bind` 与 `accept` 接受连接。`TcpError` 与 `TcpResult` 汇总错误。
+`TcpLink` 提供 `[u16_be 长度 | 负载]` 分帧的可靠流，声明 `LinkCaps::RELIABLE_STREAM` 并通过 2 字节预留头与零拷贝 `BytesMut` 适配缓冲支持分帧收发（另提供 `recv_frame_bytes_mut` 直接切出可控 `BytesMut` 帧）。`connect` 建链，`connect_reuse` 与 `sim_open_reuse` 支持 TCP 同时打开，`TcpListener::bind` 与 `accept` 接受连接。`TcpError` 与 `TcpResult` 汇总错误。
 
 ### `HioMpConn` 与 `HioMpListener`
 

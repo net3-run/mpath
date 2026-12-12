@@ -18,9 +18,7 @@ use bbb::{
 };
 use bbb_term::{Screen, SspClient};
 use ctor::ctor;
-use hio::{
-  Runtime, chan::oneshot, net::current_net_core, spawn_local, time::timeout, uds::UnixStream,
-};
+use hio::{Runtime, chan::oneshot, current_net_core, spawn_local, time::timeout, uds::UnixStream};
 use mpath_core::{MpConfig, Role};
 use mpath_hio::{HioLink, HioMpConn, SlabPage, dial_mux_tcp};
 use mpath_link::LinkAddr;

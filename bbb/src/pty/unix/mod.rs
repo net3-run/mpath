@@ -16,7 +16,7 @@ use hio::{
   Either,
   chan::{AsyncRx, MAsyncTx, mpsc},
   select, spawn_local,
-  sync::{AbortSource, Notify},
+  sync::{AbortSource, Mutex, Notify},
   time::timeout,
   watch::{ProcExitStatus, RawPollKind, wait_proc_exit, wait_raw_fd},
 };
@@ -125,7 +125,7 @@ impl ImpReactor {
 
     Ok(ImpSession {
       shared,
-      rx: evt_rx,
+      rx: Mutex::new(evt_rx),
       closed: false,
       _slave_hold: slave_hold,
     })
@@ -134,7 +134,7 @@ impl ImpReactor {
 
 pub(super) struct ImpSession {
   shared: Rc<PtyShared>,
-  rx: AsyncRx<mpsc::Ring<PtyEvent>>,
+  rx: Mutex<AsyncRx<mpsc::Ring<PtyEvent>>>,
   closed: bool,
   /// Keeps the slave side alive so BSD/macOS masters keep returning buffered output after the
   /// child exits; `None` on platforms that already keep the queue.
@@ -245,11 +245,11 @@ impl ImpSession {
   }
 
   pub(super) async fn recv(&self) -> Option<PtyEvent> {
-    self.rx.recv().await.ok()
+    self.rx.lock().await.recv().await.ok()
   }
 
   pub(super) fn try_recv(&self) -> Option<PtyEvent> {
-    self.rx.try_recv().ok()
+    self.rx.try_lock().ok().and_then(|rx| rx.try_recv().ok())
   }
 
   pub(super) fn terminate(&mut self) {

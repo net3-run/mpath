@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, time::Duration};
 
 use aok::{OK, Void};
-use hio::{Runtime, net::current_net_core, tcp::TcpListener, time::timeout};
+use hio::{Runtime, current_net_core, tcp::TcpListener, time::timeout};
 use mpath_ctl::{ControlChannel, ControlMsg, PeerEndpoint};
 use mpath_ssh::{
   CipherKind, Error, SshAuthConfig, SshClient, SshControlChannel, SshTarget,

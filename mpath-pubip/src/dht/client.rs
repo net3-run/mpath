@@ -6,8 +6,8 @@ use std::{
 
 use hio::{
   buf::{LocalBuf, LocalBufMut},
-  net::try_current_net_core,
   time::timeout,
+  try_current_net_core,
   udp::UdpSock,
 };
 use log::debug;

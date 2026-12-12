@@ -25,6 +25,7 @@ hio = { workspace = true, features = [
 ] }
 thiserror = "2.0.21"
 webpki-root-certs = "1.0.12"
+hio_dns.workspace = true
 
 [lints]
 workspace = true

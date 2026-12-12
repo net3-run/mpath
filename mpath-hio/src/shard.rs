@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{cell::RefCell, time::Duration};
 
 use bytes::Bytes;
 use hio::{
@@ -49,12 +49,42 @@ fn map_try_send_err<T>(err: TrySendErr<T>) -> Error {
   }
 }
 
+/// Temporarily owns a receiver taken out of its slot and restores it on drop.
+///
+/// Taking the receiver without a `RefCell` borrow lets a cancelled `recv`
+/// future put the receiver back, so `select` cancellation never loses it.
+struct SlotGuard<'a, T> {
+  slot: &'a RefCell<Option<T>>,
+  val: Option<T>,
+}
+
+impl<'a, T> SlotGuard<'a, T> {
+  fn take(slot: &'a RefCell<Option<T>>) -> Option<Self> {
+    Some(Self {
+      slot,
+      val: Some(slot.borrow_mut().take()?),
+    })
+  }
+
+  fn get_mut(&mut self) -> &mut T {
+    self.val.as_mut().expect("slot guard owns the receiver")
+  }
+}
+
+impl<T> Drop for SlotGuard<'_, T> {
+  fn drop(&mut self) {
+    if let Some(val) = self.val.take() {
+      *self.slot.borrow_mut() = Some(val);
+    }
+  }
+}
+
 /// Handle handed to worker tasks: sends `Bytes` chunks, unreliable datagrams,
 /// and lane-switch commands by value with hard backpressure and receives delivered data.
 pub struct MpShardHandle {
   cmd_tx: Option<CmdTx>,
-  chunk_rx: ChunkRx,
-  dgram_rx: DgramRx,
+  chunk_rx: RefCell<Option<ChunkRx>>,
+  dgram_rx: RefCell<Option<DgramRx>>,
   sig_tx: SigTx,
   sig_tag: u64,
   close_rx: CloseRx,
@@ -98,8 +128,8 @@ impl MpShardHandle {
   ) -> Self {
     Self {
       cmd_tx: Some(cmd_tx),
-      chunk_rx,
-      dgram_rx,
+      chunk_rx: RefCell::new(Some(chunk_rx)),
+      dgram_rx: RefCell::new(Some(dgram_rx)),
       sig_tx,
       sig_tag,
       close_rx,
@@ -120,7 +150,7 @@ impl MpShardHandle {
   /// Wakes the driver once the application has drained enough chunks to let a
   /// backpressured `pending_chunk` make progress immediately.
   fn maybe_wake_rx(&self) {
-    let len = self.chunk_rx.len();
+    let len = self.chunk_rx.borrow().as_ref().map_or(0, |rx| rx.len());
     if len == SHARD_CHUNK_CAP - 1 || len == SHARD_CHUNK_WAKE_LOW || len == 0 {
       self.wake();
     }
@@ -139,7 +169,10 @@ impl MpShardHandle {
 
   /// Receives one delivered chunk; `None` once the session closed.
   pub async fn recv(&self) -> Option<Chunk> {
-    let chunk = self.chunk_rx.recv().await.ok();
+    let chunk = {
+      let mut guard = SlotGuard::take(&self.chunk_rx)?;
+      guard.get_mut().recv().await.ok()
+    };
     if chunk.is_some() {
       self.maybe_wake_rx();
     }
@@ -208,7 +241,11 @@ impl MpShardHandle {
 
   /// Non-blocking receive.
   pub fn try_recv(&self) -> Option<Chunk> {
-    let chunk = self.chunk_rx.try_recv().ok();
+    let chunk = self
+      .chunk_rx
+      .borrow()
+      .as_ref()
+      .and_then(|rx| rx.try_recv().ok());
     if chunk.is_some() {
       self.maybe_wake_rx();
     }
@@ -238,12 +275,17 @@ impl MpShardHandle {
 
   /// Receives one delivered unreliable datagram; `None` once the session closed.
   pub async fn recv_datagram(&self) -> Option<Bytes> {
-    self.dgram_rx.recv().await.ok()
+    let mut guard = SlotGuard::take(&self.dgram_rx)?;
+    guard.get_mut().recv().await.ok()
   }
 
   /// Non-blocking unreliable datagram receive.
   pub fn try_recv_datagram(&self) -> Option<Bytes> {
-    self.dgram_rx.try_recv().ok()
+    self
+      .dgram_rx
+      .borrow()
+      .as_ref()
+      .and_then(|rx| rx.try_recv().ok())
   }
 }
 

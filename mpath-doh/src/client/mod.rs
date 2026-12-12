@@ -1,13 +1,13 @@
-use std::{cell::RefCell, net::IpAddr, rc::Rc, time::Duration};
+use std::{cell::RefCell, net::IpAddr, num::NonZeroU8, rc::Rc, time::Duration};
 
 use hio::{
-  dns::{AddrList, DnsCache, DnsCfg, QType, QueryKey, Resolver},
+  dns::{AddrList, DnsCache, DnsCfg, QueryKey, Resolver},
   join,
-  net::try_current_net_core,
   req::{AlpnPolicy, Client},
   time::timeout,
-  try_current_driver,
+  try_current_driver, try_current_net_core,
 };
+use hio_dns::{AddrQType, HostName};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -22,6 +22,36 @@ mod race;
 use health::ProviderHealth;
 
 const NS_PER_SEC: u64 = 1_000_000_000;
+
+/// Record type of one DoH query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DohQType {
+  A,
+  Aaaa,
+  Txt,
+}
+
+impl DohQType {
+  /// Address record type, or `None` for the text type.
+  #[inline]
+  pub(super) const fn addr(self) -> Option<AddrQType> {
+    match self {
+      Self::A => Some(AddrQType::A),
+      Self::Aaaa => Some(AddrQType::Aaaa),
+      Self::Txt => None,
+    }
+  }
+}
+
+impl From<AddrQType> for DohQType {
+  #[inline]
+  fn from(qtype: AddrQType) -> Self {
+    match qtype {
+      AddrQType::A => Self::A,
+      AddrQType::Aaaa => Self::Aaaa,
+    }
+  }
+}
 
 /// Runtime configuration of one DoH upstream provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,7 +138,7 @@ pub struct ProviderStat {
 struct DohCore {
   cfg: DohCfg,
   addr_cache: Rc<DnsCache>,
-  txt_cache: RefCell<HashMap<QueryKey, TxtCacheEntry>>,
+  txt_cache: RefCell<HashMap<HostName, TxtCacheEntry>>,
   health_li: RefCell<Vec<ProviderHealth>>,
   client_li: RefCell<Vec<Option<Client>>>,
   url_li: Vec<String>,
@@ -182,7 +212,7 @@ impl DohCore {
       .with_nameserver_li(Vec::new())
       .with_host_map(host_map)
       .with_timeout(self.cfg.attempt_timeout)
-      .with_attempt_cnt(1);
+      .with_attempt_cnt(NonZeroU8::MIN);
     let net = try_current_net_core().ok_or(DohError::NoRuntime)?;
     let resolver = Resolver::new(net, dns_cfg);
     let mut builder = Client::builder(driver)
@@ -237,12 +267,12 @@ impl DohResolver {
 
   /// Resolves `host` for IPv4 `A` records.
   pub async fn resolve_a(&self, host: &str) -> Result<AddrList> {
-    self.resolve_addr(host, QType::A).await
+    self.resolve_addr(host, AddrQType::A).await
   }
 
   /// Resolves `host` for IPv6 `AAAA` records.
   pub async fn resolve_aaaa(&self, host: &str) -> Result<AddrList> {
-    self.resolve_addr(host, QType::Aaaa).await
+    self.resolve_addr(host, AddrQType::Aaaa).await
   }
 
   /// Concurrently resolves `AAAA` and `A` records over DoH, returning `(v6, v4)`
@@ -254,12 +284,12 @@ impl DohResolver {
       self.core.cfg.total_timeout,
       join(
         async {
-          if let Ok(li) = self.resolve_addr(host, QType::Aaaa).await {
+          if let Ok(li) = self.resolve_addr(host, AddrQType::Aaaa).await {
             v6 = li;
           }
         },
         async {
-          if let Ok(li) = self.resolve_addr(host, QType::A).await {
+          if let Ok(li) = self.resolve_addr(host, AddrQType::A).await {
             v4 = li;
           }
         },
@@ -271,14 +301,14 @@ impl DohResolver {
 
   /// Resolves `TXT` records for `host` (used e.g. for `stun.easytier.cn`).
   pub async fn resolve_txt(&self, host: &str) -> Result<Vec<String>> {
-    let key = QueryKey::new(host, QType::Txt).map_err(DohError::from_dns)?;
+    let host = HostName::new(host).ok_or(DohError::InvalidName)?;
     let now_ns = self.core.now_ns();
-    if let Some(hit) = self.core.txt_cache.borrow().get(&key)
+    if let Some(hit) = self.core.txt_cache.borrow().get(&host)
       && hit.expire_ns > now_ns
     {
       return Ok(hit.txt_li.clone());
     }
-    let reply = self.query_raced(key.host(), QType::Txt).await?;
+    let reply = self.query_raced(host.as_str(), DohQType::Txt).await?;
     let DohAnswer::Txt(txt_li) = reply.answer else {
       return Err(DohError::EmptyAnswer);
     };
@@ -290,7 +320,7 @@ impl DohResolver {
       let expire_ns = now_ns.saturating_add(u64::from(reply.min_ttl).saturating_mul(NS_PER_SEC));
       let cap = self.core.cfg.cache_cap.max(1);
       let mut cache = self.core.txt_cache.borrow_mut();
-      if cache.len() >= cap && !cache.contains_key(&key) {
+      if cache.len() >= cap && !cache.contains_key(&host) {
         cache.retain(|_, v| v.expire_ns > now_ns);
         if cache.len() >= cap
           && let Some(evict) = cache.keys().next().cloned()
@@ -299,7 +329,7 @@ impl DohResolver {
         }
       }
       cache.insert(
-        key,
+        host,
         TxtCacheEntry {
           txt_li: txt_li.clone(),
           expire_ns,
@@ -328,13 +358,13 @@ impl DohResolver {
       .collect()
   }
 
-  async fn resolve_addr(&self, host: &str, qtype: QType) -> Result<AddrList> {
+  async fn resolve_addr(&self, host: &str, qtype: AddrQType) -> Result<AddrList> {
     self.core.addr_cache.enable_reclaim();
     let key = QueryKey::new(host, qtype).map_err(DohError::from_dns)?;
     if let Some(hit) = self.core.addr_cache.get(&key) {
-      return Ok(hit);
+      return Ok((*hit).clone());
     }
-    let reply = self.query_raced(key.host(), qtype).await?;
+    let reply = self.query_raced(key.host(), qtype.into()).await?;
     let DohAnswer::Addr(addr_li) = reply.answer else {
       return Err(DohError::EmptyAnswer);
     };

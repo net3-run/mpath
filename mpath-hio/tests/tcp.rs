@@ -11,8 +11,7 @@ use bytes::BytesMut;
 use hio::{
   Runtime,
   buf::WriteRentExt,
-  net::current_net_core,
-  spawn_local,
+  current_net_core, spawn_local,
   sync::Notify,
   tcp::TcpStream as HioTcpStream,
   time::{sleep, timeout},

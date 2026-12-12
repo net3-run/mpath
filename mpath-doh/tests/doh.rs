@@ -13,15 +13,13 @@ use aok::{OK, Void};
 use hio::{
   Runtime,
   buf::{AsyncReadRent, LocalBuf, LocalBufMut, WriteRentExt},
-  dns::{
-    DnsError, DnsReply, MAX_PKT_LEN, QType, TxtReply, decode_reply, decode_txt_li, encode_query,
-  },
   net::NetCore,
   spawn_local,
   sync::AbortSource,
   tcp::{TcpListener, TcpStream},
   time::{sleep, timeout},
 };
+use hio_dns::{AddrQType, DnsError, DnsReply, MAX_PKT_LEN, decode_reply, encode_query};
 use mpath_doh::{DohCfg, DohError, DohProvider, DohResolver, DohScheme, is_sane_dns_ip};
 
 const EDNS_OPT_LEN: usize = 11;
@@ -59,15 +57,15 @@ fn query_to_resp_prefix(req_wire: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn wire_query_encode_decode_a_aaaa_txt() -> Void {
-  let mut buf = [0u8; MAX_PKT_LEN];
-  let n = encode_query(&mut buf, 0, "dht.libtorrent.org.", QType::Aaaa)?;
+fn wire_query_encode_decode_a_aaaa() -> Void {
+  let mut buf = LocalBufMut::with_cap(MAX_PKT_LEN);
+  let n = encode_query(&mut buf, 0, "dht.libtorrent.org.", AddrQType::Aaaa)?;
   assert!(n > 17);
   // Header ID must be 0 per RFC 8484 Section 4.1.
-  assert_eq!(&buf[..2], &[0, 0]);
+  assert_eq!(&buf.as_slice()[..2], &[0, 0]);
 
   // Craft an AAAA response for `dht.libtorrent.org` using compression pointer 0xC00C.
-  let mut resp = query_to_resp_prefix(&buf[..n]);
+  let mut resp = query_to_resp_prefix(&buf.as_slice()[..n]);
   resp.extend_from_slice(&[0xC0, 0x0C]); // compressed name -> offset 12
   resp.extend_from_slice(&28u16.to_be_bytes()); // AAAA
   resp.extend_from_slice(&1u16.to_be_bytes()); // IN
@@ -76,24 +74,9 @@ fn wire_query_encode_decode_a_aaaa_txt() -> Void {
   let expected_v6: Ipv6Addr = "2a02:752:0:18::128".parse()?;
   resp.extend_from_slice(&expected_v6.octets());
 
-  let reply: DnsReply = decode_reply(&resp, 0, QType::Aaaa)?;
+  let reply: DnsReply = decode_reply(&resp, 0, "dht.libtorrent.org", AddrQType::Aaaa)?;
   assert_eq!(reply.min_ttl, 120);
   assert_eq!(reply.addr_li.as_slice(), &[IpAddr::V6(expected_v6)]);
-
-  // Craft a TXT response.
-  let tn = encode_query(&mut buf, 0, "stun.easytier.cn", QType::Txt)?;
-  let mut tresp = query_to_resp_prefix(&buf[..tn]);
-  tresp.extend_from_slice(&[0xC0, 0x0C]);
-  tresp.extend_from_slice(&16u16.to_be_bytes());
-  tresp.extend_from_slice(&1u16.to_be_bytes());
-  tresp.extend_from_slice(&60u32.to_be_bytes());
-  let txt = b"211.159.178.231:8489";
-  tresp.extend_from_slice(&(u16::try_from(txt.len() + 1)?).to_be_bytes());
-  tresp.push(u8::try_from(txt.len())?);
-  tresp.extend_from_slice(txt);
-
-  let treply: TxtReply = decode_txt_li(&tresp, 0)?;
-  assert_eq!(treply.txt_li, vec!["211.159.178.231:8489".to_owned()]);
   OK
 }
 
@@ -384,7 +367,7 @@ fn empty_answer_and_nxdomain_do_not_trigger_cooldown() -> Void {
       ..DohCfg::default()
     });
     let err = resolver_nx.resolve_a("missing.example").await.unwrap_err();
-    assert!(matches!(err, DohError::NxDomain));
+    assert!(matches!(err, DohError::NxDomain), "unexpected: {err:?}");
     let stat_li = resolver_nx.stat_li();
     assert_eq!(stat_li[0].fail_streak, 0);
     assert_eq!(stat_li[1].fail_streak, 1);

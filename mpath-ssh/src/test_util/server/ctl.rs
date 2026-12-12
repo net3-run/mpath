@@ -56,7 +56,7 @@ pub struct CtlEchoCfg {
 /// Server-side [`ControlChannel`] bridged onto an accepted SSH `"exec"` channel.
 pub struct MockControlChannel {
   remote: PeerEndpoint,
-  rx: CtlRx,
+  rx: Mutex<CtlRx>,
   tx: RefCell<Option<CtlTx>>,
   rx_task: RefCell<Option<JoinHandle<()>>>,
   tx_task: RefCell<Option<JoinHandle<()>>>,
@@ -87,7 +87,13 @@ impl ControlChannel for MockControlChannel {
   }
 
   async fn recv(&self) -> CtlResult<ControlMsg> {
-    self.rx.recv().await.map_err(|_| CtlError::Closed)?
+    self
+      .rx
+      .lock()
+      .await
+      .recv()
+      .await
+      .map_err(|_| CtlError::Closed)?
   }
 
   async fn close(&self) -> CtlResult<()> {
@@ -244,7 +250,7 @@ impl MockSshSession {
     let tx_rx = Rc::clone(&tx_shared);
 
     let (in_tx, in_rx) = mpsc::bounded_async::<StdResult<ControlMsg, CtlError>>(64);
-    let (out_tx, out_rx) = mpsc::bounded_async::<Option<ControlMsg>>(64);
+    let (out_tx, mut out_rx) = mpsc::bounded_async::<Option<ControlMsg>>(64);
 
     let rx_task = spawn_local(async move {
       let mut stream_buf = Vec::new();
@@ -311,7 +317,7 @@ impl MockSshSession {
 
     MockControlChannel {
       remote,
-      rx: in_rx,
+      rx: Mutex::new(in_rx),
       tx: RefCell::new(Some(out_tx)),
       rx_task: RefCell::new(Some(rx_task)),
       tx_task: RefCell::new(Some(tx_task)),

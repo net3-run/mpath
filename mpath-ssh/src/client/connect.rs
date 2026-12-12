@@ -6,12 +6,14 @@ use std::{
 };
 
 use hio::{
-  dns::{self, DEFAULT_CACHE_ENTRY, DnsCache, DnsCfg, Resolver, connect_happy_with, race_connect},
-  net::{NetCore, try_current_net_core},
+  dns::{DEFAULT_CACHE_ENTRY, DnsCache, DnsCfg, Resolver, connect_happy_with},
+  net::NetCore,
   spawn_blocking,
   tcp::TcpStream,
   time::timeout,
+  try_current_net_core,
 };
+use hio_dns::{CONNECT_DELAY, load_system_cfg, race_connect};
 
 use crate::{Error, Result};
 
@@ -39,7 +41,7 @@ async fn load_cached_dns(core: &NetCore) -> Result<Resolver> {
     None => {
       let cfg = spawn_blocking(|| {
         let mut c = DnsCfg::new();
-        dns::load_system_cfg(&mut c);
+        load_system_cfg(&mut c);
         c
       })
       .await?;
@@ -99,7 +101,7 @@ async fn race_connect_addr_li(
     )));
   }
   let dial_core = core.clone();
-  race_connect(addr_li, dns::CONNECT_DELAY, move |addr| {
+  race_connect(addr_li, CONNECT_DELAY, move |addr| {
     let core = dial_core.clone();
     async move { TcpStream::connect(core, addr).await }
   })

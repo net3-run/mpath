@@ -17,11 +17,10 @@ use std::{
 use hio::{
   Either,
   buf::{LocalBuf, LocalBufMut},
-  net::try_current_net_core,
   select, spawn_local,
   sync::{AbortSource, Notify},
   time::{sleep, timeout},
-  try_current_driver,
+  try_current_driver, try_current_net_core,
   udp::UdpSock,
 };
 use log::debug;

@@ -48,8 +48,8 @@ mod imp {
 
   use hio::{
     buf::{ReadRentExt, WriteRentExt},
-    net::try_current_net_core,
     time::timeout,
+    try_current_net_core,
     uds::UnixStream,
   };
 
