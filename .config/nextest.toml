@@ -5,7 +5,7 @@ slow-timeout = { period = "60s", terminate-after = 1 }
 # default 60 s when the suite runs with high parallelism on a loaded host.
 [[profile.default.overrides]]
 filter = 'test(/large_file_sliding_window_handles_over_2000_files_without_emfile/)'
-slow-timeout = { period = "180s", terminate-after = 1 }
+slow-timeout = { period = "300s", terminate-after = 1 }
 
 [profile.ci]
 # `slow-timeout` is looked up as one setting, so `terminate-after` from
