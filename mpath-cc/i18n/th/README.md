@@ -64,7 +64,7 @@ fn main() {
 
 `switch_mode(mode, now)` แทนที่อัลกอริทึมในจุดเดิมและคืนค่า `SwitchEvent` ซึ่งประกอบด้วยโหมดเก่า โหมดใหม่ และค่าที่สืบทอดมา เช่น `cwnd`, `ssthresh`, `srtt`, `min_rtt`, `inflight`, `pacing_rate`
 
-`mode`, `cfg`, `tuning` / `set_tuning`, `core_ref` / `into_core` ใช้สำหรับ查询หรือย้ายสถานะภายใน
+`mode`、`cfg`、`tuning` / `set_tuning`、`core_ref` / `into_core` ใช้สำหรับตรวจสอบหรือย้ายสถานะภายใน
 
 ### อินพุตเหตุการณ์
 

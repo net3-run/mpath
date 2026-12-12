@@ -84,7 +84,7 @@ Full source: [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-
 - Probes GSO and Linux `UDP_GRO` at construction; `with_mtu` overrides the advertised path MTU.
 - `set_ttl` sets IPv4 TTL or IPv6 hop limit; `set_ecn` toggles the outbound ECN mark.
 
-`TcpLink` provides a reliable stream framed as `[u16_be length | payload]`, declares `LinkCaps::RELIABLE_STREAM`, and supports zero-copy framed send/receive via a 2-byte reserved header and `hio::buf::ByteBufMut` (it also provides `recv_frame_bytes_mut` to directly carve out a controllable `BytesMut` frame). `connect` establishes a link, `connect_reuse` and `sim_open_reuse` support TCP simultaneous open, and `TcpListener::bind` and `accept` accept connections. `TcpError` and `TcpResult` aggregate errors.
+`TcpLink` provides a reliable stream with `[u16_be length | payload]` framing, declares `LinkCaps::RELIABLE_STREAM`, and supports framed I/O via a 2-byte reserved header and zero-copy `BytesMut` adaptive buffering (also provides `recv_frame_bytes_mut` to directly slice out a controllable `BytesMut` frame). `connect` establishes a link, `connect_reuse` and `sim_open_reuse` support TCP simultaneous open, and `TcpListener::bind` with `accept` handle incoming connections. `TcpError` and `TcpResult` aggregate errors.
 
 ### `HioMpConn` and `HioMpListener`
 

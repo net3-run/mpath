@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - 構築時に GSO と Linux の `UDP_GRO` を検出；`with_mtu` で通告されたパス MTU を上書き。
 - `set_ttl` は IPv4 TTL または IPv6 ホップ数を設定、`set_ecn` は送信側 ECN マークを切り替え。
 
-`TcpLink` は `[u16_be 長さ | ペイロード]` でフレーミングする信頼性ストリームを提供し、`LinkCaps::RELIABLE_STREAM` を宣言するとともに、2 バイトの予約ヘッダと `hio::buf::ByteBufMut` によってゼロコピーのフレーミング送受信をサポートする（さらに `recv_frame_bytes_mut` により制御可能な `BytesMut` フレームを直接切り出すこともできる）。`connect` で接続を確立し、`connect_reuse` と `sim_open_reuse` は TCP 同時オープンをサポートし、`TcpListener::bind` と `accept` で接続を受け付ける。`TcpError` と `TcpResult` はエラーを集約する。
+`TcpLink` は `[u16_be 長さ | ペイロード]` 形式のフレーム分割を行う信頼性の高いストリームを提供し、`LinkCaps::RELIABLE_STREAM` を宣言します。また、2バイトの予約ヘッダーとゼロコピーの `BytesMut` を用いてバッファを適応させ、フレームの送受信をサポートします（さらに、`recv_frame_bytes_mut` によって制御可能な `BytesMut` フレームを直接切り出すことも可能です）。`connect` で接続を確立し、`connect_reuse` と `sim_open_reuse` は TCP の同時オープンに対応します。`TcpListener::bind` と `accept` で接続を受信します。`TcpError` と `TcpResult` はエラーをまとめて扱います。
 
 ### `HioMpConn` と `HioMpListener`
 

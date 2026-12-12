@@ -99,7 +99,7 @@ Nutrūkimo nustatymo pagrindas – kliento gauti pranešimai. Kad laisvos sesijo
 
 Kai serverio sesija jau nebeegzistuoja (pvz., nutolus `--timeout` baigėsi arba demonas paleistas iš naujo), perkraunimas sukuria naują sesiją, sena grandinės `conv_id` nebeprasideda ir atsigavimas nepavyksta; tokiu atveju valymui ir perkraunimui naudoti `bbb --restart user@host`.
 
-Diagnostikos perjungikliai (normaliai nenaudoti): `BBB_ROAM_TEST_SEC=<sek>` priverstinai paleidžia atsigavimą tam tikrame sesijos sekų žymyje; `BBB_ROAM_TEST_SSH_ONLY=1` praleidžia pirmuosius du žingsnius ir只用 SSH perkraunimo maršrutą.
+Diagnostinis jungiklis (įprastai nenaudoti): `BBB_ROAM_TEST_SEC=<sekundės>` po nurodyto sekundžių skaičiaus nuo sesijos pradžios priverstinai atlieka vieną atkūrimą; `BBB_ROAM_TEST_SSH_ONLY=1` praleidžia pirmuosius du žingsnius ir atlieka tik SSH pakartotinį prisijungimą.
 
 ### Demonas ir saugumas
 

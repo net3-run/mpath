@@ -184,7 +184,7 @@ Only one write session per directory is allowed at a time: `.msync/state.lock` i
 - `sync <LOCAL_DIR> <PEER>`: Bidirectional sync.
 - `probe`: Print the local NAT and interface profile; can be combined with `--json`.
 
-## Benchmark Details
+## Performance Benchmark Details
 
 ${ ./bench/pairwise.md }
 

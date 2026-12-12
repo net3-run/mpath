@@ -89,7 +89,7 @@ Output terdiri dari tiga bagian: `daemon` menampilkan port yang didengarkan, jum
 
 ### Pemulihan Jaringan Lemah
 
-Pemulihan diaktifkan secara default,无需 konfigurasi. Klien diam 600 ms langsung dianggap hilang kontak, pemulihan dilakukan dengan urutan berikut:
+Pemulihan diaktifkan secara bawaan, tidak memerlukan konfigurasi. Jika klien diam selama 600 ms, koneksi dianggap terputus, pulihkan dengan urutan berikut:
 
 1. Ulangi hole punching menggunakan alamat kandidat terakhir yang diketahui (UDP, anggaran 2,5 detik);
 2. Secara bersamaan sambung langsung ke port TCP bersama pihak lawan, yang berhasil lebih dulu yang menang;

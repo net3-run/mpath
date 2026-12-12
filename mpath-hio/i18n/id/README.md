@@ -84,7 +84,7 @@ Kode lengkap dapat dilihat di [examples/basic.rs](https://atomgit.com/net3/mpath
 - Saat konstruksi, mendeteksi GSO dan `UDP_GRO` Linux; `with_mtu` menimpa MTU jalur yang diumumkan.
 - `set_ttl` mengatur TTL IPv4 atau hop count IPv6, `set_ecn` menoggle penanda ECN keluar.
 
-`TcpLink` menyediakan aliran andal dengan framing `[u16_be panjang | payload]`, mendeklarasikan `LinkCaps::RELIABLE_STREAM` dan mendukung pengiriman/penerimaan framing zero-copy melalui header cadangan 2 byte serta `hio::buf::ByteBufMut` (juga menyediakan `recv_frame_bytes_mut` untuk langsung memotong frame `BytesMut` yang dapat dikendalikan). `connect` membangun koneksi, `connect_reuse` dan `sim_open_reuse` mendukung TCP simultaneous open, `TcpListener::bind` dan `accept` menerima koneksi. `TcpError` dan `TcpResult` merangkum error.
+`TcpLink` menyediakan stream andal ber-framing `[u16_be panjang | payload]`, mendeklarasikan `LinkCaps::RELIABLE_STREAM`, dan mendukung kirim-terima framing melalui header cadangan 2 byte serta buffer adaptif `BytesMut` zero-copy (juga menyediakan `recv_frame_bytes_mut` untuk memotong secara langsung frame `BytesMut` yang terkontrol). `connect` membangun koneksi, `connect_reuse` dan `sim_open_reuse` mendukung TCP simultaneous open, `TcpListener::bind` dan `accept` menerima koneksi. `TcpError` dan `TcpResult` mengagregasi error.
 
 ### `HioMpConn` dan `HioMpListener`
 

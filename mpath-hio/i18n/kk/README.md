@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - Конструция кезінде GSO мен Linux `UDP_GRO` анықталады; `with_mtu` хабарланған жол MTU-ін басқарады.
 - `set_ttl` IPv4 TTL немесе IPv6 секісу санын орнатады, `set_ecn` шығатын ECN белгісін ауыстырады.
 
-`TcpLink` `[u16_be ұзындық | жүктеме]` кадрлау арқылы сенімді ағын ұсынады, `LinkCaps::RELIABLE_STREAM` декларациялайды және 2 байтлық резервтелген басыпана мен `hio::buf::ByteBufMut` арқылы нөлдік көшірулі кадрлау жіберу/қабылдауды қолдайды (қосымша `recv_frame_bytes_mut` басқарылатын `BytesMut` кадрды тікелей бөліп алу мүмкіндігін ұсынады). `connect` тізбекті құрады, `connect_reuse` және `sim_open_reuse` TCP бір мезетте ашуды қолдайды, `TcpListener::bind` және `accept` қосылуларды қабылдайды. `TcpError` және `TcpResult` қателерді жинақтайды.
+`TcpLink` `[u16_be ұзындық | жүктеме]` кадрлауы арқылы сенімді ағынды ұсынады, `LinkCaps::RELIABLE_STREAM` тіркейді және 2 байт қорытынды торап пен нөл-копия `BytesMut` буфер бейімдеуі арқылы кадрлау қабылдау-жіберуді қолдайды (сондай-ақ `recv_frame_bytes_mut` арқылы басқарылатын `BytesMut` кадрларын тікелей бөліп алу мүмкіндігі ұсынылады). `connect` байланыс орнатады, `connect_reuse` мен `sim_open_reuse` TCP бір мезгілде ашуын қолдайды, `TcpListener::bind` мен `accept` қосылымды қабылдайды. `TcpError` мен `TcpResult` қателерді жинақтайды.
 
 ### `HioMpConn` мен `HioMpListener`
 

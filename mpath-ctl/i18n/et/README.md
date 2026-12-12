@@ -7,7 +7,7 @@ Sõnumeid suunatakse vastavalt `kind` nimesaamile, `req_id` seob palvete ja vast
 ## Kasutamine ja liides
 
 ```rust
-////! Näitab kahe mälus asuva kontrollkanali ControlMsg'ide vahetamist ning lõpp-punktide ja koormuste kodeerimist/dekodeerimist.
+//! Näitab kahe mälus asuva kontrollkanali ControlMsg'ide vahetamist ning lõpp-punktide ja koormuste kodeerimist/dekodeerimist.
 
 use std::{
   cell::RefCell,

@@ -2,7 +2,7 @@
 
 Gjev tretthetskontroll utan I/O, utan allokering og utan trait-objekt for kvar logisk veka: inngang av stadfestings-, pakkeltap- og timeout-prøver, utgang av vindauge, pacing og sendingsslag. Tid vert send inn av kallar som `Instant`; kontrolleren startar ikkje timer.
 
-Kvar veka i same tilkobling held ein uavhengig instans. Dei fire algoritmene vert statisk分发ert via `match`, og kan skiftast på staden under kjøring medan vindauge, RTT, in-flight-byte og pacing-status vert overta.
+Same connection’s multiple paths each hold an independent instance. The four algorithms use `match` for static dispatch; during runtime, they can switch in place while inheriting window, RTT, bytes in flight, and pacing state.
 
 ## Yttingsjamføring
 

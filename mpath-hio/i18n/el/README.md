@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - Κατά την κατασκευή, ανίχνευση GSO και Linux `UDP_GRO`· το `with_mtu` υπερανοίγει το διαδιδόμενο MTU διαδρομής.
 - Το `set_ttl` ορίζει το TTL IPv4 ή τα hops IPv6, το `set_ecn` εναλλάσσει τον εξερχόμενο ECN.
 
-`TcpLink` προσφέρει αξιόπιστο ρεύμα με πλαισίωση `[u16_be μήκος | φορτίο]`, δηλώνει `LinkCaps::RELIABLE_STREAM` και υποστηρίζει μη-αντιγραφή (zero-copy) πλαισίωση εκπομπής/λαβής μέσω κεφαλίδας 2 βαρύτων (reserved) και `hio::buf::ByteBufMut` (παρέχεται επίσης `recv_frame_bytes_mut` για άμεση εξαγωγή ελεγχόμενου πλαισίου `BytesMut`). `connect` δημιουργεί σύνδεση, `connect_reuse` και `sim_open_reuse` υποστηρίζουν ταυτόχρονο άνοιγμα TCP, `TcpListener::bind` και `accept` αποδέχονται συνδέσεις. `TcpError` και `TcpResult` συνοψίζουν τα σφάλματα.
+`TcpLink` παρέχει αξιόπιστη ροή με πλαισίωση `[u16_be μήκος | φορτίο]`, δηλώνει `LinkCaps::RELIABLE_STREAM` και υποστηρίζει πλαισιωμένη αποστολή και λήψη μέσω κεφαλίδας 2 βύτων αποθεματικής και προσαρμοστικού ενδιάμεσου μνήμης `BytesMut` με μηδενική αντιγραφή (συμπεριλαμβάνεται και `recv_frame_bytes_mut` για άμεση αποκοπή ελεγχόμενων πλαισίων `BytesMut`). Το `connect` ιδρύει τη σύνδεση, τα `connect_reuse` και `sim_open_reuse` υποστηρίζουν ταυτόχρονο άνοιγμα TCP, ενώ τα `TcpListener::bind` και `accept` αποδέχονται συνδέσεις. Τα `TcpError` και `TcpResult` συνοψίζουν τα σφάλματα.
 
 ### `HioMpConn` και `HioMpListener`
 

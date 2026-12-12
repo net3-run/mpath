@@ -13,7 +13,7 @@ ${ ./bench/overview.md }
 ## Utilisation et interface
 
 ```rust
-// ! Démonstration de l'établissement de deux pairs `MpSession` sans runtime sur une file en boucle mémoire, avec échange de données.
+//! ! Démonstration de l'établissement de deux pairs `MpSession` sans runtime sur une file en boucle mémoire, avec échange de données.
 
 use std::{
   collections::VecDeque,

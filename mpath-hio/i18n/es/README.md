@@ -84,7 +84,7 @@ Véase el código completo en [examples/basic.rs](https://atomgit.com/net3/mpath
 - En la construcción se detecta GSO y `UDP_GRO` de Linux; `with_mtu` sobrescribe el MTU del camino anunciado.
 - `set_ttl` configura el TTL de IPv4 o los saltos de IPv6; `set_ecn` alterna la marca ECN de salida.
 
-`TcpLink` proporciona un flujo confiable con framing `[u16_be longitud | carga útil]`, declara `LinkCaps::RELIABLE_STREAM` y, mediante una cabecera reservada de 2 bytes y `hio::buf::ByteBufMut`, admite envío y recepción con framing de copia cero (además ofrece `recv_frame_bytes_mut` para extraer directamente un frame `BytesMut` controlable). `connect` establece la conexión, `connect_reuse` y `sim_open_reuse` admiten la apertura simultánea de TCP, `TcpListener::bind` y `accept` aceptan conexiones. `TcpError` y `TcpResult` agrupan los errores.
+`TcpLink` proporciona un flujo fiable con segmentación en `[u16_be longitud | carga útil]`, declara `LinkCaps::RELIABLE_STREAM` y, mediante un encabezado reservado de 2 bytes y `BytesMut` de copia cero, adapta el búfer para admitir el envío y la recepción segmentados (además, ofrece `recv_frame_bytes_mut` para extraer directamente marcos `BytesMut` controlables). `connect` establece la conexión; `connect_reuse` y `sim_open_reuse` permiten abrir simultáneamente conexiones TCP; `TcpListener::bind` y `accept` aceptan conexiones entrantes. `TcpError` y `TcpResult` agrupan los errores.
 
 ### `HioMpConn` y `HioMpListener`
 

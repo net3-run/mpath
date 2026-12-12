@@ -84,7 +84,7 @@ Volledige code zie [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/
 - Bij constructie worden GSO en Linux `UDP_GRO` gedetecteerd; `with_mtu` overschrijft de aangekondigde pad-MTU.
 - `set_ttl` stelt de IPv4-TTL of IPv6-hopcount in; `set_ecn` schakelt de uitgaande ECN-markering in of uit.
 
-`TcpLink` biedt een betrouwbare stream met `[u16_be lengte | payload]`-framing, declareert `LinkCaps::RELIABLE_STREAM` en ondersteunt zero-copy framen via een gereserveerde 2-byte-header en `hio::buf::ByteBufMut` (daarnaast `recv_frame_bytes_mut`, die een bestuurbare `BytesMut`-frame direct afsnijdt). `connect` legt de verbinding aan, `connect_reuse` en `sim_open_reuse` ondersteunen TCP-gelijkopen, `TcpListener::bind` en `accept` accepteren verbindingen. `TcpError` en `TcpResult` bundelen fouten.
+`TcpLink` biedt een betrouwbare stream met framing van `[u16_be lengte | payload]`, declareert `LinkCaps::RELIABLE_STREAM` en ondersteunt geframed verzenden en ontvangen via een gereserveerde header van 2 bytes en een zero-copy `BytesMut`-adaptorbuffer (biedt daarnaast `recv_frame_bytes_mut` om direct een beheersbare `BytesMut`-frame uit te snijden). `connect` legt de verbinding tot stand, `connect_reuse` en `sim_open_reuse` ondersteunen TCP simultaneous open, `TcpListener::bind` en `accept` accepteren verbindingen. `TcpError` en `TcpResult` bundelen fouten.
 
 ### `HioMpConn` en `HioMpListener`
 

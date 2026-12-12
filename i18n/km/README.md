@@ -126,7 +126,7 @@ Workspace មាន 17 packages ដែលមាន cohesion ខ្ពស់ ប�
 
 ### ឯកសារចុង, ម៉ាស៊ីនសំយូត និង package សេមុលយ៉ាស
 
-- [bbb-term](./bbb-term)៖ កម្មវិធីស្ថានភាពឯកសារចុងដែលគ្មាន runtime dependency (VT ក្បួនបកស្រាយ, Screen grid ការគណនាភាពខុសគ្នា, ANSI 增量 rendering និង កម្មវិធី local prediction echo engine)។
+- [bbb-term](./bbb-term)៖ ម៉ាស៊ីនស្ថានភាពសម្អែងដែលមិនពឹងផ្អែកលើកម្មវិធីដំណើរការ (ម៉ាស៊ីនវិភាគ VT, ការគណនាភាពខុសគ្នានៃក្រឡា Screen, ការវាយសកម្មភាព ANSI បន្ត និងម៉ាស៊ីន echo ប៉ាន់ប្រមាណក្នុងមកយុត្តិធម៌)។
 - [bbb](./bbb)៖ ឯកសារចុង អន្តរកម្ម បណ្ដាញខ្សោយច្រើនផ្លូវឆ្លងទ្វារទ្វារ និង ឧបករណ៍អនុវត្ត command line មួយរៀង រួមជាមួយ `mpath-boot` ពេញឆានែល NAT punching, `bbb-term` ការទស្សន៍ទាញ echo និង ការភ្ជាប់ឡើងវិញដោយស្វ័យប្រវែងរលូន។
 - [msync](./msync)៖ ម៉ាស៊ីនសំយូតច្រើនផ្លូវលឿនខ្ពស់ បំបែកជាដំណាក់កាល ផ្អែក FastCDC កាត់, ការប្រៀងធៀប range ការរុំ, zero RTT ដំណាក់កាល straight push, `Rc<[ChunkMeta]>` និង cross-core SPSC `ComputePool`, កែសម្រួល `zstd` បញ្ជូនតាម, SSH ការដំណើរការ bootstrap បញ្ជា, OS random fixed ច្រើន port pool និង ការដកចេញ UDP/TCP concurrent ម៉ាស៊ីនសំយូតច្រើនផ្លូវលឿនខ្ពស់។
 - [mpath-sim](./mpath-sim)៖ សេមុលយ៉ាសបណ្ដាញ discrete event ពិតប្រាកដ, ISP token bucket កំណត់អត្រា, `ChannelData` relay `RelayLink` ប្រើប្រាស់វិញ, 9-state virtual NAT និង end-to-end failure ចូល និង NAT punching ក្នុងតេសា package (`publish = false`)។

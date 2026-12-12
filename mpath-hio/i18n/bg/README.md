@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - При инициализация се откриват GSO и Linux `UDP_GRO`; `with_mtu` заобикаля обявената пътечна MTU.
 - `set_ttl` задава IPv4 TTL или брой скокове за IPv6, `set_ecn` превключва изходящата ECN маркировка.
 
-`TcpLink` осигурява надежден поток с кадриране `[u16_be дължина | натоварване]`, декларира `LinkCaps::RELIABLE_STREAM` и чрез 2-байтен запазен заглавен ред и `hio::buf::ByteBufMut` поддържа zero-copy кадриране за изпращане и приемане (също така предлага `recv_frame_bytes_mut`, който директно изрязва контролируем `BytesMut` кадър). `connect` изгражда връзката, `connect_reuse` и `sim_open_reuse` поддържат едновременно отваряне на TCP, а `TcpListener::bind` и `accept` приемат връзки. `TcpError` и `TcpResult` агрегират грешките.
+`TcpLink` осигурява надежден поток с кадриране `[u16_be дължина | товар]`, декларира `LinkCaps::RELIABLE_STREAM` и поддържа кадрирано изпращане и получаване чрез 2-байтов резервиран хедър и нулев-копир адаптивен буфер `BytesMut` (освен това предлага `recv_frame_bytes_mut` за директно изрязване на контролируем кадър `BytesMut`). `connect` създава връзка, `connect_reuse` и `sim_open_reuse` поддържат едновременен TCP open, `TcpListener::bind` и `accept` приемат връзки. `TcpError` и `TcpResult` обобщават грешките.
 
 ### `HioMpConn` и `HioMpListener`
 

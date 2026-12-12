@@ -71,7 +71,7 @@ sequenceDiagram
 
   alt Syarat sambungan terus dipenuhi
     Note over A,B: Pilih strategi mengikut matriks NAT 9x9 (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-    A->>B: Isyarat定时 koperatif PunchStrategy::initiate
+    A->>B: PunchStrategy::initiate koordinasi pensinyalan berjadual
     B-->>A: Respons PunchStrategy::respond dan ikat soket tempatan
     A<-->B: Sonda serentak pada pemegang yang sama dan pengesahan PunchPacket
     Note over A,B: Serah Vec<PunchedPath> ke pengagregatan pelbagai laluan mpath-core tanpa tukar fd

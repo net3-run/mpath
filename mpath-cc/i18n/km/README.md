@@ -11,7 +11,7 @@ ${ ./bench/overview.md }
 ## ការប្រើប្រាស់ និង interface
 
 ```rust
-// ! បង្ហាញការ submit បំណែក ACK និង packet loss ការ consume send decision និងប្តូរ mode គ្រប់គ្រងការច្រាស in-place
+//! ! បង្ហាញការ submit បំណែក ACK និង packet loss ការ consume send decision និងប្តូរ mode គ្រប់គ្រងការច្រាស in-place
 
 use std::time::{Duration, Instant};
 
@@ -72,7 +72,7 @@ fn main() {
 
 `persistent` របស់ `LossSample` បង្ហាញថា recovery round មួយនៅមិនទាន់សម្រេច។ `on_loss` submit packet loss `on_loss_detail(sample, repeat_loss)` ប្រើ `repeat_loss` ដាក់ label retransmitted packet បាត់ម្តងទៀត (LADR) ។ Packet loss ចម្រើនក្នុង recovery cooldown period មិនកាត់បន្ថយ window រាល់ដងទេ។
 
-`on_timeout(now)` ទម្លាត in-flight bytes បង្ហោះ window ទៅ下限 និង probe ឡើងវិញ។ `on_ecn_ce(now)` / `on_ecn_ce_cnt(now, cnt)` ដំណើរការ ECN congestion mark `refund_spurious_loss(byte)` បង្វាម packet loss ដែលបានសម្រេចខុស។
+`on_timeout(now)` បំបែក byte ដែលកំពុងផ្ទេរ បង្គូនចុះដល់កម្រិតអង្កត់ ហើយវិសោធនឡើងវិញ។ `on_ecn_ce(now)` / `on_ecn_ce_cnt(now, cnt)` ដំណើរការសញ្ញាប្រមូលផ្តុំ ECN `refund_spurious_loss(byte)` ត្រលប់ការបាត់បង់ packet ដែលប្រមាណកុំ។
 
 ### ការចុះកម្ម និងការសួរលើការផ្ញើ
 
@@ -109,8 +109,8 @@ Queuing delay របស់ `Smooth` គឺ `rtt - min_rtt - ack_delay` ។ ប�
 | វាល                  | តម្លៃ default | អត្ថន័យ                           |
 | -------------------- | ----------- | ----------------------------- |
 | `initial_cwnd`       | 12 000 byte   | window ដំបូង                      |
-| `min_cwnd`           | 2 400 byte    | 下限 window                       |
-| `max_cwnd`           | 64 MiB        | 上限 window                       |
+| `min_cwnd`           | 2 400 បាយត  | កម្រិតអង្កត់នៃបង្គូន                      |
+| `max_cwnd`           | 64 MiB      | កម្រិតខាងលើនៃបង្គូន                      |
 | `pacing_gain_ppm`    | 1 000 000     | gain pacing គិតជាមួយភាគរយនៃមួយលាន |
 | `burst_byte_max`     | 64 KiB        | ceiling burst មួយដង               |
 | `target_queue_delay` | 10 ms         | queuing delay ទៅសម្រាប់ `Smooth`  |

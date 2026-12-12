@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `reserve_head` / `advance` / `unadvance`፦ በመስመር ላይ በቦታው ላይ ራዕይ ማጣፋት/መውረድ፣ ክብደትን አያንቀሳቀስም።
 - `prepare_for_rx` / `prepare_len`፦ ከመቀበል በፊት ርዝመትን እና ሊጻፍ-ሚችል ወሰንን ያዘጋጃል።
 
-`LocalSlabPool::new(prealloc)` አሬናን ቅድመ-አከፋፍል፣ `take` ትይዩ ገጽ ይገኛል፣ `take_for(cap)` `cap`ን ይዞ ሊችል የትንሹን ገጽ ይገኛል፣ `put` ገና ይመልሳል፣ `trim_idle_rss` ሲቆይ የፊዚካል ገጾችን ለስርዓቱ ይመልሳል።
+`LocalSlabPool::new(prealloc)` አሬናውን በቅድሚያ ያስገዝያል፣ `take` የሠሪ ደረጃ ገጽ ይወስዳል፣ `take_for(cap)` `cap`ን ለማኖር የሚበቃውን ትንሹ ገጽ ይወስዳል፣ `SlabPage` ከ`Drop` ጋር ወዲያውኑ ወደ ጋሪው ይመለሳል፣ `trim_idle_rss` በመኖሪያ ጊዜ የፊዚካል ገጾችን ወደ ሥርዓቱ ይመልሳል።
 
 ### UDP እና TCP አጓጭቶች
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - በመገንባት ወቅት GSO እና Linux `UDP_GRO`ን ይመርም፤ `with_mtu` የተመዘገበ መንገድ MTUን ይገልጥ።
 - `set_ttl` IPv4 TTL ወይም IPv6 ንግግ ግምትን ያስገባል፣ `set_ecn` የወጪ ECN ምልክትን ይቀይራል።
 
-`TcpLink` `[u16_be ርዝመት | ክብደት]` ፍሬሚንግ አላማከን ፍሰትን ያቀርባል፣ `LinkCaps::RELIABLE_STREAM`ን ይገልጻል። `connect` መስመርን ይፈጥራል፣ `connect_reuse` እና `sim_open_reuse` TCP ተመሳሳይ-ክፍትን ይደግፋሉ፣ `TcpListener::bind` እና `accept` ግንኙነትን ይቀበላሉ። `TcpError` እና `TcpResult` ስህተቶችን ይጠቃሉ።
+`TcpLink` `[u16_be ርዝመት | ጭነት]` የሚለውን የፍሬም ስጪጭት ያለውን ተረጋጋ ፍሰት ይሰጣል፣ `LinkCaps::RELIABLE_STREAM`ን ይገልጻል፤ በ2 ባይት የተቀመጠ መግርጃ ክፍል ከዜሮ-ኮፒ `BytesMut` የተስፋፋ ቅርጫት አማካኝነት ለፍሬም ማስተላለፍና ማቀበል ይደግፋል (በተጨማሪም ቁጥጥር ለሚደረግበት `BytesMut` ፍሬም በቀጥታ የሚቆረጥ `recv_frame_bytes_mut` ይሰጣል)። `connect` ግንኙነትን ይገንባል፣ `connect_reuse` እና `sim_open_reuse` የTCPን በአንድ ጊዜ መክፈት ይደግፋሉ፣ `TcpListener::bind` እና `accept` ግንኙነቶችን ይቀበላሉ። `TcpError` እና `TcpResult` ስህተቶችን ያጠቃልላሉ።
 
 ### `HioMpConn` እና `HioMpListener`
 

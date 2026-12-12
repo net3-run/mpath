@@ -73,7 +73,7 @@ Is é `SlabPage` leathanach atá á ré-úsáid ó árna áitiúil na snáithe, 
 - `reserve_head` / `advance` / `unadvance`: ceann a chur in ionad ar an nasc, ceann a bhaint, gan an t-ualach a iompú.
 - `prepare_for_rx` / `prepare_len`: faigh an fhad agus an eatras scríofa slán roimh ghlacadh.
 
-`LocalSlabPool::new(prealloc)` sainaighniú an árna, `take` faigh leathanach réamhshocraithe, `take_for(cap)` faigh an leathanach is lú a nascann `cap`, `put` tabhair ar ais láithreach, `trim_idle_rss` tabhair leathanaigh fhisiciúil ar ais don chóras nuair atá sé laige.
+`LocalSlabPool::new(prealloc)` réamh-chorraíonn an t-áireann, faigheann `take` an leathanach réamhshocraithe, faigheann `take_for(cap)` an leathanach is lú a ghlacfaidh `cap`, agus ar `SlabPage` a scriosadh aisghailear láithreach leis an bpoll; cuireann `trim_idle_rss` na leathanaigh fhisiciúla ar ais chuig an gcóras nuair atá siad neamhúsáidte.
 
 ### Iompróirí UDP agus TCP
 
@@ -84,7 +84,7 @@ Cuimsíonn `HioUdpLink` socad UDP a chothú, agus soláthraíonn `AsyncLink<Slab
 - Aithníonn sé GSO agus `UDP_GRO` Linux ag tógáil; forghabhann `with_mtu` an MTU cosúil a thugann an t-ábhar amach.
 - `set_ttl` socraíonn IPv4 TTL nó IPv6 léim; `set_ecn` athraíonn marc ECN amach.
 
-Cuirtear `TcpLink` sruth inbhuanaithe le frámaíocht `[u16_be fad | ualach]`, agus aighneas `LinkCaps::RELIABLE_STREAM`. `connect` tógann nasc, `connect_reuse` agus `sim_open_reuse` tacaíonn le TCP oscailt comhthráthach, glacann `TcpListener::bind` agus `accept` naisc. `TcpError` agus `TcpResult` comhsholáthraíonn earráidí.
+Soláthraíonn `TcpLink` sruth iontaofa a fhrámaíonn sonraí mar `[u16_be fad | luchtú]`, aighníonn `LinkCaps::RELIABLE_STREAM`, agus tacaíonn sé le seoladh agus glacadh frámaí trí cheann 2 bhait réamhshocraithe agus buafair oiriúnaithe gan chóipeáil le `BytesMut` (soláthraíonn sé freisin `recv_frame_bytes_mut` chun frámaí `BytesMut` rialaithe a ghearradh go díreach). Cruthaíonn `connect` an nasc, tacaíonn `connect_reuse` agus `sim_open_reuse` le TCP a oscailt ag an am céanna, agus glacann `TcpListener::bind` agus `accept` nascanna. Cruinníonn `TcpError` agus `TcpResult` earráidí.
 
 ### `HioMpConn` agus `HioMpListener`
 

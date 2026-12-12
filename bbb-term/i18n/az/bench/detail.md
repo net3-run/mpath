@@ -1,6 +1,6 @@
 Qiymətləndirmə vaxtı: 2026-12-01; Apple M2 Max (12 nüvə, 64 GiB), macOS arm64, `rustc 1.102.0-nightly`.
 
-### VT解析
+### VT təhlili
 
 Cədvəldəki vahid `MiB/s`-dir, nə qədər böyük olsa, bir o qədər yaxşıdır; girişlər hamısı 200×60 ekranın bir kadrıdır.
 
@@ -42,7 +42,7 @@ Cədvəldə proqnoz vahidi `ns`-dir, qalan vahidlər `µs`-dir.
 
 ### Qiymətləndirmə metodologiyası
 
-VT解析 əvvəlcədən yaradılmış 200×60 kadrların təkrar qidalanması ilə aparılır və sırf ASCII, CJK, SGR ilə sürüşən ekran doldurmanı əhatə edir; diff və render tam ekran və tək hücrə dəyişikliyi üzərində ayrı-ayrılıqda ölçülür; proqnoz bir klavişin növbəyə yerləşdirilməsi və lokal əks-sədanın ölçülməsi ilə aparılır; SSP parçaları 40 kadrın sıxılması və 280 baytın tərs sıra ilə yenidən qurulması ilə ölçülür.
+VT təhlili əvvəlcədən yaradılmış 200×60 kadrı təkrar-təkrar qidalandıraraq sırf ASCII, CJK, SGR və sürüşən ekran yazılarını örtür; fərqlər və renderləmə tam ekranda və tək hüceyrənin yenidən yazılmasında ayrıca ölçülür; proqnoz ölçməsi bir düymənin növbəyə salınmasını və lokal əks-sədanı ölçür; SSP parçalanması 40 kadrın sıxılmasını və 280 baytın tərs sıralanma ilə yenidən birləşdirilməsini ölçür.
 
 ### Təkrarlama
 

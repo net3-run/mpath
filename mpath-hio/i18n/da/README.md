@@ -11,7 +11,7 @@ ${ ./bench/overview.md }
 ## Brug og interface
 
 ```rust
-//!/ Demonstrerer oprettelse af en to-link UDP-multipath session på hio-kørertiden og transport af én stream.
+//! Demonstrerer oprettelse af en to-link UDP-multipath session på hio-kørertiden og transport af én stream.
 
 use std::{error::Error, io, net::SocketAddr, time::Duration};
 
@@ -84,7 +84,7 @@ Se komplet kode i [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/m
 - Ved konstruktion opdages GSO og Linux `UDP_GRO`; `with_mtu` overstyrer den annoncerede sti-MTU.
 - `set_ttl` sætter IPv4 TTL eller IPv6 hopantal, `set_ecn` skifter udgående ECN-mærkning.
 
-`TcpLink` leverer en rammesat pålidelig strøm med formatet `[u16_be længde | payload]`, erklærer `LinkCaps::RELIABLE_STREAM` og understøtter nul-kopi rammesending og -modtagelse via 2 bytes reserveret header og `hio::buf::ByteBufMut` (yderligere leveres `recv_frame_bytes_mut` for direkte udskæring af en kontrollerbar `BytesMut`-ramme). `connect` opretter tilslutning, `connect_reuse` og `sim_open_reuse` understøtter TCP-samtidig åbning, `TcpListener::bind` og `accept` accepterer forbindelser. `TcpError` og `TcpResult` samler fejltyper.
+`TcpLink` tilbyder en pålidelig strøm med rammer i formatet `[u16_be længde | payload]`, deklarerer `LinkCaps::RELIABLE_STREAM` og understøtter rammebaseret modtagning og afsendelse via et 2-byte reservede headerfelt samt zero-copy-tilpasning med `BytesMut`-buffere (derudover tilbydes `recv_frame_bytes_mut`, som direkte udskærer kontrollerbare `BytesMut`-rammer). `connect` etablerer forbindelsen, mens `connect_reuse` og `sim_open_reuse` understøtter samtidig TCP-åbning; `TcpListener::bind` og `accept` tager imod forbindelser. `TcpError` og `TcpResult` samler fejlmeddelelser.
 
 ### `HioMpConn` og `HioMpListener`
 

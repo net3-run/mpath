@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `reserve_head` / `advance` / `unadvance`: ଲିଙ୍କ ଉପରେ ସ୍ଥାନାନ୍ତର ନକରି ସ୍ଥାନରେ ଗୋଡ଼ ଯୋଡ଼ିବା, ଗୋଡ଼ କାଢ଼ିବା, ପେଲୋଡ୍ ସ୍ଥାନାନ୍ତର ନହୁଏ।
 - `prepare_for_rx` / `prepare_len`: ପ୍ରାପ୍ତ ପୂର୍ବରୁ ଦୈର୍ଘ୍ୟ ଓ ଲେଖନୀୟ ଅଞ୍ଚଳ ସଜ୍ଜିତ କରାଯାଏ।
 
-`LocalSlabPool::new(prealloc)` ଆଗଠୁ ଆରେନା ଅଲୋକେଟ୍ କରେ, `take` ମୂଳଦ୍ୱାରା ପେଜ ନିଏ, `take_for(cap)` `cap` ଧାରଣ କରିପାରୁଥିବା ସର୍ବକ୍ଷୁଦ୍ର ପେଜ ନିଏ, `put` ତୁରନ୍ତ ପ୍ରତିଦାନ କରେ, `trim_idle_rss` ଓଚ୍ଛ୍‌ସମୟରେ ଭୌତିକ ପେଜ ଟି ସିଷ୍ଟମ୍‌କୁ ପ୍ରତିଦାନ କରେ।
+`LocalSlabPool::new(prealloc)` arena ପ୍ରାକ୍-ଆବଣ୍ଟନ କରେ, `take` ଡିଫଲ୍ଟ ପୃଷ୍ଠା ନେଇଥାଏ, `take_for(cap)` `cap` ଧରିପାରୁଥିବା ସର୍ବନିମ୍ନ ପୃଷ୍ଠା ନେଇଥାଏ, `SlabPage` `Drop` ସହିତ ସଙ୍ଗେ ସଙ୍ଗେ ପୁଲକୁ ଫେରିଯାଏ, `trim_idle_rss` ନିଷ୍କ୍ରିୟ ସମୟରେ ଭୌତିକ ପୃଷ୍ଠାଗୁଡ଼ିକୁ ସିଷ୍ଟମକୁ ଫେରାଇଦିଏ।
 
 ### UDP ଓ TCP କାରିଅର୍
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - ସୃଷ୍ଟି ସମୟରେ GSO ଓ Linux `UDP_GRO` ଖୋଜାଯାଏ; `with_mtu` ବିଜ୍ଞାପିତ ପଥ MTUକୁ ଅତିକ୍ରମ କରେ।
 - `set_ttl` IPv4 TTL କିମ୍ବା IPv6 ହପ୍-କୁଣ୍ଟ୍ ସେଟ୍ କରେ, `set_ecn` ଆଉଟ୍-ଗୋଇଂ ECN ମାର୍କର୍ ବଦଳାଏ।
 
-`TcpLink` `[u16_be ଦୈର୍ଘ୍ୟ | ପେଲୋଡ୍]` ଫ୍ରେମିଂ ବିଶିଷ୍ଟ ବିଶ୍ୱସନୀୟ ଷ୍ଟ୍ରିମ୍ ପ୍ରଦାନ କରେ, `LinkCaps::RELIABLE_STREAM` ଦେଖାଏ। `connect` ଲିଙ୍କ ସ୍ଥାପନ କରେ, `connect_reuse` ଓ `sim_open_reuse` TCP ସମମୁହୂର୍ତ୍ତକ ଖୋଲିବାକୁ ସହାୟତା କରେ, `TcpListener::bind` ଓ `accept` ସଂଯୋଗ ଗ୍ରହଣ କରେ। `TcpError` ଓ `TcpResult` ତ୍ରୁଟି ସଂକଳନ କରେ।
+`TcpLink` `[u16_be ଲମ୍ବ | ପେଲୋଡ୍]` ଫ୍ରେମିଂ ବିଶିଷ୍ଟ ବିଶ୍ୱସନୀୟ ସ୍ଟ୍ରିମ୍ ପ୍ରଦାନ କରେ, `LinkCaps::RELIABLE_STREAM` ଘୋଷଣା କରେ ଏବଂ 2-ବାଇଟ୍ ରିଜର୍ଭ୍ଡ ହେଡର ଏବଂ ଜିରୋ-କପି `BytesMut` ଅନୁକୂଳିତ ବଫର୍ ମାଧ୍ୟମରେ ଫ୍ରେମିଂ ପ୍ରେରଣ ଓ ଗ୍ରହଣକୁ ସମର୍ଥନ କରେ (`recv_frame_bytes_mut` ମଧ୍ୟ ପ୍ରଦାନ କରେ, ଯାହା ସିଧାସଳଖ ନିୟନ୍ତ୍ରିତ `BytesMut` ଫ୍ରେମ୍ କାଟି ବାହାର କରେ)। `connect` ଲିଙ୍କ୍ ସ୍ଥାପନ କରେ, `connect_reuse` ଓ `sim_open_reuse` TCP ସମକାଳୀନ ଓପନ୍କୁ ସମର୍ଥନ କରେ, `TcpListener::bind` ଓ `accept` ସଂଯୋଗ ଗ୍ରହଣ କରେ। `TcpError` ଓ `TcpResult` ତ୍ରୁଟିଗୁଡ଼ିକୁ ଏକତ୍ରିତ କରେ।
 
 ### `HioMpConn` ଓ `HioMpListener`
 

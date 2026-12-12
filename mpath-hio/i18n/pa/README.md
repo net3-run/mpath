@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - ਬਣਾਉਣ 'ਤੇ GSO ਅਤੇ Linux `UDP_GRO` ਦੀ ਖੋਜ ਕਰਦਾ ਹੈ; `with_mtu` ਘੋਸ਼ਿਤ ਕੀਤੇ ਪਾਥ MTU 'ਤੇ ਓਵਰਰਾਈਡ ਕਰਦਾ ਹੈ।
 - `set_ttl` IPv4 TTL ਜਾਂ IPv6 ਹੌਪ ਕਾਊਂਟ ਸੈੱਟ ਕਰਦਾ ਹੈ, `set_ecn` ਆਉਟਗੋਇੰਗ ECN ਮਾਰਕਰ ਟੋਗਲ ਕਰਦਾ ਹੈ।
 
-`TcpLink` `[u16_be ਲੰਬਾਈ | ਪੇਲੋਡ]` ਫਰੇਮਿੰਗ ਵਾਲੀ ਭਰੋਸੇਯੋਗ ਸਟ੍ਰੀਮ ਪ੍ਰਦਾਨ ਕਰਦਾ ਹੈ, `LinkCaps::RELIABLE_STREAM` ਘੋਸ਼ਿਤ ਕਰਦਾ ਹੈ ਅਤੇ 2-ਬਾਈਟ ਰਿਜ਼ਰਵਡ ਹੈਡਰ ਅਤੇ `hio::buf::ByteBufMut` ਰਾਹੀਂ ਜ਼ੀਰੋ-ਕਾਪੀ ਫਰੇਮ ਸੈਂਡ/ਰਿਸੀਵ ਦਾ ਸਮਰਥਨ ਕਰਦਾ ਹੈ (ਨਾਲ ਹੀ `recv_frame_bytes_mut` ਸਿੱਧਾ ਕੰਟਰੋਲਯੋਗ `BytesMut` ਫਰੇਮ ਕੱਟਣ ਲਈ ਦਿੰਦਾ ਹੈ)। `connect` ਕਨੈਕਸ਼ਨ ਸਥਾਪਿਤ ਕਰਦਾ ਹੈ, `connect_reuse` ਅਤੇ `sim_open_reuse` TCP ਦੇ ਇੱਕੋ ਸਮੇਂ ਖੁੱਲ੍ਹਣ (simultaneous open) ਦਾ ਸਮਰਥਨ ਕਰਦੇ ਹਨ, `TcpListener::bind` ਅਤੇ `accept` ਕਨੈਕਸ਼ਨ ਸਵੀਕਾਰ ਕਰਦੇ ਹਨ। `TcpError` ਅਤੇ `TcpResult` ਗਲਤੀਆਂ ਨੂੰ ਸੰਖੇਪ ਕਰਦੇ ਹਨ।
+`TcpLink` `[u16_be ਲੰਬਾਈ | ਪੇਲੋਡ]` ਆਧਾਰਿਤ ਫਰੇਮਿੰਗ ਵਾਲਾ ਭਰੋਸੇਯੋਗ ਸਟ੍ਰੀਮ ਪ੍ਰਦਾਨ ਕਰਦਾ ਹੈ, `LinkCaps::RELIABLE_STREAM` ਦਾ ਐਲਾਨ ਕਰਦਾ ਹੈ ਅਤੇ 2-ਬਾਈਟ ਰਿਜ਼ਰਵ ਕੀਤੇ ਹੈੱਡਰ ਤੇ ਜ਼ੀਰੋ-ਕਾਪੀ `BytesMut` ਬਫ਼ਰ ਅਨੁਕੂਲਨ ਰਾਹੀਂ ਫਰੇਮਾਂ ਦੇ ਭੇਜਣ-ਪ੍ਰਾਪਤ ਕਰਨ ਦਾ ਸਮਰਥਨ ਦਿੰਦਾ ਹੈ (ਇਸ ਤੋਂ ਇਲਾਵਾ `recv_frame_bytes_mut` ਸਿੱਧਾ ਨਿਯੰਤਰਿਤ `BytesMut` ਫਰੇਮ ਕੱਢ ਕੇ ਦਿੰਦਾ ਹੈ)। `connect` ਕਨੈਕਸ਼ਨ ਬਣਾਉਂਦਾ ਹੈ, `connect_reuse` ਅਤੇ `sim_open_reuse` TCP ਨੂੰ ਇੱਕੋ ਸਮੇਂ ਖੋਲ੍ਹਣ ਦਾ ਸਮਰਥਨ ਦਿੰਦੇ ਹਨ, ਜਦਕਿ `TcpListener::bind` ਅਤੇ `accept` ਕਨੈਕਸ਼ਨਾਂ ਨੂੰ ਸਵੀਕਾਰ ਕਰਦੇ ਹਨ। `TcpError` ਅਤੇ `TcpResult` ਤਰੁੱਟੀਆਂ ਨੂੰ ਸੰਖੇਪ ਕਰਦੇ ਹਨ।
 
 ### `HioMpConn` ਅਤੇ `HioMpListener`
 

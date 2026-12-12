@@ -4,7 +4,7 @@
 
 throughput ယူနစ်မှာ `MiB/s` ဖြစ်ပြီး၊ round-trip encode/decode latency ယူနစ်မှာ `ns/op` ဖြစ်သည်:
 
-| load bytes | mpath-obfs (MiB/s) | AES-128-GCM (MiB/s) | mpath-obfs (ns) | AES-128-GCM (ns) | speedup ratio |
+| ပayload bytes | mpath-obfs (MiB/s) | AES-128-GCM (MiB/s) | mpath-obfs (ns) | AES-128-GCM (ns) | အမြန်နှုန်း |
 | -------- | -----------------: | ------------------: | --------------: | ---------------: | -----: |
 | 64         |             1454.0 |               146.8 |            42.0 |            415.7 |         9.90x |
 | 512        |             4663.7 |               199.9 |           104.7 |           2442.4 |        23.33x |
@@ -15,8 +15,8 @@ terminal state machine နှင့် shared port multiplexing ပေါင်�
 | metric                                      |     တိုင်းတာသော ပျမ်းမျှ |
 | ------------------------------- | -----------------------: |
 | `bbb-term` VT parse (200x60)                |              144.4 MiB/s |
-| `bbb-term` screen diff / ANSI render        |        86.9 us / 63.1 us |
-| `bbb-term` key prediction response          |               11.6 ns/op |
-| `HioMpMux` 4 session shared port forwarding | 31.4 Kpps (31.81 us/pkt) |
+| `bbb-term` စက်ရံ ကွဲပြားမှု / ANSI ပြသခြင်း |        86.9 us / 63.1 us |
+| `bbb-term` ကီး ခန့်မှန်း တုံ့ပြန်မှု         |               11.6 ns/op |
+| `HioMpMux` 4 ဆီးရှင် မျှဝေ port forwarding   | 31.4 Kpps (31.81 us/pkt) |
 | loopback key RTT (P50 / P95)                |           31.2 / 67.2 us |
-| UDP port switch roaming delay               |                 260.9 us |
+| UDP port ပြောင်းလဲ handover နောက်ကျမှု          |                 260.9 us |

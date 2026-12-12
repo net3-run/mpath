@@ -84,7 +84,7 @@ Kompletan kod pogledati u [examples/basic.rs](https://atomgit.com/net3/mpath/tre
 - Prilikom konstruisanja detektuju se GSO i Linux `UDP_GRO`; `with_mtu` prekriva najavljeni MTU puta.
 - `set_ttl` postavlja IPv4 TTL ili IPv6 broj skokova, `set_ecn` preklopi izlazni ECN oznaka.
 
-`TcpLink` обезбеђује поуздан ток са `[u16_be дужина | оптерећење]` кадровањем, декларише `LinkCaps::RELIABLE_STREAM` и подржава безкопијско слање и пријем кадрова кроз 2-бајтно резервисано заглавље и `hio::buf::ByteBufMut` (додатно пружа `recv_frame_bytes_mut` за директно издвајање контролисаних `BytesMut` кадра). `connect` успоставља везу, `connect_reuse` и `sim_open_reuse` подржавају истовремено отварање TCP-а, `TcpListener::bind` и `accept` прихватају везе. `TcpError` и `TcpResult` сабирају грешке.
+`TcpLink` пружа поуздан ток који дели податке на оквире у формату `[u16_be дужина | оптерећење]`, наводи `LinkCaps::RELIABLE_STREAM` и, преко заглавља од 2 бајта резервисаног простора и `BytesMut` меморије без копирања, прилагођава бафер за пријем и слање оквира (пружа и `recv_frame_bytes_mut` за директно издвајање контролисаних оквира типа `BytesMut`). `connect` успоставља везу, док `connect_reuse` и `sim_open_reuse` омогућавају истовремено отварање TCP везе, а `TcpListener::bind` и `accept` прихватају везе. `TcpError` и `TcpResult` обједињују грешке.
 
 ### `HioMpConn` i `HioMpListener`
 

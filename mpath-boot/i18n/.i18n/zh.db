@@ -4231,3 +4231,156 @@ sYtqmsQ9w_p12Elub_2p6g # Холболт үүсгэх, мультиплекслэ
 fLfIq26qUIM4bUF5IhwRzw `boot_client_p2p` / `boot_server_p2p`: нэг сешнтэй P2P хос стекийн холболт үүсгэх ба ар талд нүхлэлтийн халуун конвергенцийг хангах.
 1Mq0iomNl6ajMQCQ74Pl-g `boot_mux_client` / `mux_daemon_spray`: хуваалцсан демоны порт дээрх олон сешнтэй обфускацлагдсан холболт үүсгэх, симметрик NAT-ийн хамтын шүршилт ба TCP-ийн зэрэгцээ нээлт (`obfs_tcp_sim_open`).
 UTHcCD3V9vYqq7clbrZYow `roam_obfs_udp`: сүлжээ солигдсоны дараа шинэ UDP портоор шалгаж, одоо байгаа олон замын сешнийг шилжүүлнэ.
+@README.md/no/8PNCbJsZEY5DmCLSGNVbWA
+IWQyPc2ureV6CpQRnobc_Q # Dubbelstak-portpunching og multipath-bootstrap
+Pzc4pWnRjO7Z2Qvt4NUs3g `mpath-boot` utskiller multipath-apps tilkoblingsprosess i et uavhengig bootstrap-lag: STUN-refleks, firekanals portpunching i parallell over offentligt nett og overlay/innernett, UDP-racing, TCP-samtidig åpning og portroaming ved nettverksendring – felles for [msync](https://atomgit.com/net3/mpath/tree/main/msync) og [bbb](https://atomgit.com/net3/mpath/tree/main/bbb).
+BI-Bu71qRR1i7PoWI5azqQ Underlaget bruker [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch), [mpath-pubip](https://atomgit.com/net3/mpath/tree/main/mpath-pubip), [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) og [mpath-obfs](https://atomgit.com/net3/mpath/tree/main/mpath-obfs).
+EkHf6LLgWG4GkKUWtQlzZw Klienten bruker konverterende fallover i henhold til RFC 8305: etter 200 ms fra UDP-portpunch-start dialeres alle TCP-kandidater samtidig; den som lykkes først vinner, og når UDP er blokkert ventes det ikke ut hele punch-vinduet. Kandidatprofilen skanner først lokale grensesnitt; mangler offentlig eller ULA IPv6, hoppes v6 STUN over.
+BXoO_HU2cZBOVow1rNM8zA # Bruk og grensesnitt
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+JUqpgYcmV_5a_Dic4O1RjA //! ! Demonstrerer konstruksjon av delt portvisning, dubbelstak-kandidatprofil og klartekst/kamouflasjebærere.
+PI8Apl1WOYBaS6pL9QeHgw use std::net::{IpAddr, Ipv4Addr};
+YfQ8F8EVWXSgyvRRhIilqA use hio::Runtime;
+L4wsDSs2wrpLgox7TI-6aw use mpath_boot::{
+6x5IqLk07OOa-3qaIAuZ0g BootPortSpec, CLIENT_GLARE_NONCE, ObfsCarrier, PlainCarrier, SharedBootPool, extract_tcp_addr_li,
+8BlHeZcwT4OmadLCcmLWbA extract_udp_addr_li,
+otunwx5mFsTZmxa8_CBUBQ use mpath_obfs::ObfsKey;
+Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
+d0CidW7Iuo29I-Pn6HqTww let rt = Runtime::new()?;
+YQ3W4aXrLjpA7Qan4giQwg rt.block_on(async {
+Q_8ra8bqM0s-AqoYKxyEDA // Samler de delte firebaner-UDP-portene og TCP-lytteportene
+0F1Zynn55jRKjUd4SmjJnQ let spec = BootPortSpec {
+UFApi0IH6-0Pv7Xwjy5BeA udp_v4_port_li: vec![45_001, 45_002],
+fTcSTi0_jyaUCxdNe7aWjw udp_v6_port_li: vec![45_003],
+YXTyYz9XG8yCGewKMBELVg priv_v4_port_li: vec![45_004],
+S_jGj9E22fZtHMfviQxsPg priv_v6_port_li: vec![],
+BsIRw__91qn1_x8-RpbxOw tcp_v4_port: 46_000,
+e1fwHbsN9-Jjlh64qvm25A tcp_v6_port: 46_001,
+NCd3NpW4OGxOxQEfjUYoPA let pool = SharedBootPool::from_parts(spec, Default::default(), Default::default());
+FmDVHbfQ9DhMZLfZCDuKjg // Bygger portpunch-kandidatprofil mot motpartens synlige IP og trekker ut UDP/TCP-adresselister
+1wSVJr6jCoj8qppvFJuW3Q let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+U82fo4KELVYIT60xFvGHbw let profile = pool.build_profile(CLIENT_GLARE_NONCE, Some(loopback));
+ewH1WBQ-WjPjJOK4VR--EQ let udp_li = extract_udp_addr_li(&profile);
+zzyOkMjmH-UoBPrCByOg8g let tcp_li = extract_tcp_addr_li(&profile, Some(loopback), 46_000, 46_001);
+9wM0zLMAFkEu-0fDTYAwSQ assert_eq!(udp_li.len(), 2);
+PRjALgePli26u5GpxsJZrQ assert_eq!(tcp_li.len(), 1);
+xmR3_CQmK92gK0O9RkEUrA // Konfigurasjonsfrie klartekst- eller kamouflasjebærere for senere tilkoblingsvalg
+jmWY889byu6Od28CSFeCzg let _plain = PlainCarrier;
+WT_sTlpFbyy3lKIvK0CxXQ let _obfs = ObfsCarrier::client(ObfsKey::from_uuid([0x11; 16]));
+LijjbvEbBW3jP02Jkm-QTw Ok::<_, aok::Error>(())
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+cV1dO4XBG1urXJe192h04g # Transportbærere
+w5w65OqxCT4S0CLn3xQ8VA `PlainCarrier`: Direkte klartekst UDP/TCP-transport via `HioLink`.
+zQgv5kND0530TA67HzVorw `ObfsCarrier`: Bruker `ObfsLink` for hver UDP/TCP-understi, tilpasset demultiplexering på delte porter.
+n1dsJewSM_Jss_tIiC-6Sg `AeadCarrier`: Retningsbestemt AES-256-GCM-bærer; to nøkkeldrivninger utvides kun én gang og deles via `Rc` til alle portpunch-socketer.
+aB6P5lb27BVEEw-t7FH5Vg # Portpulje og kandidatprofiler
+YJnGG-mqLetQhfGTmUGvuA `bind_multi_lane_udp_pool` / `prepare_dual_stack_punch`: Binder parallelle v4/v6-kanaler over offentligt nett og overlay-nett, og fullfører STUN-refleks.
+N2K1gXuPgoI9-LI5rjC4Fg `SharedBootPool`: Misker STUN-mappinger, lokal NIC-visning og lytteports fra daemon-prosessen; `fetch_refresh` / `apply_refresh` støtter låsfrie bakgrunnsoppdateringer med inkrementelt fornying.
+XOjhrw19GRrQ57Ad8DfuRg Gateways portmapping: Detekterer standardgateway ved oppstart, ber om UDP/TCP-leaser i henhold til RFC 6886 NAT-PMP / RFC 6887 PCP, fornyes i bakgrunn etter leasetid og frigis ved destruksjon. Hver forespørsel har kort tidsfrist; manglende gateway eller CI-miljø blokkerer ikke bootstrapping.
+sYtqmsQ9w_p12Elub_2p6g # Tilkobling, gjenbruk og roaming
+fLfIq26qUIM4bUF5IhwRzw `boot_client_p2p` / `boot_server_p2p`: Peer-to-peer dubbelstak-tilkobling for enkeltsesjon med bakgrunnsportpunching og het konvergens.
+1Mq0iomNl6ajMQCQ74Pl-g `boot_mux_client` / `mux_daemon_spray`: Flersesjons kamouflert tilkobling på delt daemon-port, koordinert spraying ved symmetrisk NAT og TCP-samtidig åpning (`obfs_tcp_sim_open`).
+UTHcCD3V9vYqq7clbrZYow `roam_obfs_udp`: Etter nettverkskval detekteres ny UDP-port og eksisterende multipath-sesjoner migreres.
+@README.md/si/8PNCbJsZEY5DmCLSGNVbWA
+IWQyPc2ureV6CpQRnobc_Q # ද්විත්‍ර-ස්ටැක් හෝල්-පන්චිං සහ බහු-පථ මාර්ගදර්ශනය
+Pzc4pWnRjO7Z2Qvt4NUs3g `mpath-boot` යනු බහු-පථ යෙදුම්වල සම්බන්ධතා ගොඩනැගුම් ප්‍රකාශනය තනි මාර්ගදර්ශන ස්ථරයක් ලෙස ඉවත් කරයි: STUN ප්‍රතිබිම්බනය, මහජන ජාලය සහ ආවරණ/අභ්‍යන්තර ජාලවල සිවු-පංති ගණ්ඩානු හෝල්-පන්චිං, UDP තර්භා, TCP එකවර විවෘත කිරීම සහ ජාල විඳීමෙන් වර්තන මාරු ගමන්, මෙය [msync](https://atomgit.com/net3/mpath/tree/main/msync) සහ [bbb](https://atomgit.com/net3/mpath/tree/main/bbb) දෙකටම පොදුවේ සේවය කරයි.
+BI-Bu71qRR1i7PoWI5azqQ පහළ දර්ශනය [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch), [mpath-pubip](https://atomgit.com/net3/mpath/tree/main/mpath-pubip), [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) සහ [mpath-obfs](https://atomgit.com/net3/mpath/tree/main/mpath-obfs) භාවිතා කරයි.
+EkHf6LLgWG4GkKUWtQlzZw ගිණුම්කරු RFC 8305 අනුව ගණ්ඩානු ආපසු හැරවුම භාවිතා කරයි: UDP හෝල්-පන්චිං ආරම්භයෙන් 200 ms පසුව TCP අභිරුචි සියල්ල එකවර අමතයි, පළමුව සාර්ථක වූ අය ජය ගනී, UDP අවහිර වූ විට මුළු හෝල්-පන්චිං කාලයම රැක සිට නොමැත. අභිරුචි පින්දුව ආරම්භයේදී මේකින් අන්තර්ගතයක් ස්කන්තනය කරයි, මහජන ජාලයක් හෝ ULA IPv6 නොමැති විට v6 STUN පනිවිල් කරයි.
+BXoO_HU2cZBOVow1rNM8zA # භාවිතය සහ අන්තර්මුහුර්ත
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+JUqpgYcmV_5a_Dic4O1RjA //! බෙදාගත් වර්තන දසුන, ද්විත්‍ර-ස්ටැක් අභිරුචි පින්දුව සහ සූදා/කූටනි කාය ගොඩනැගීම පෙන්වයි.
+PI8Apl1WOYBaS6pL9QeHgw use std::net::{IpAddr, Ipv4Addr};
+YfQ8F8EVWXSgyvRRhIilqA use hio::Runtime;
+L4wsDSs2wrpLgox7TI-6aw use mpath_boot::{
+6x5IqLk07OOa-3qaIAuZ0g BootPortSpec, CLIENT_GLARE_NONCE, ObfsCarrier, PlainCarrier, SharedBootPool, extract_tcp_addr_li,
+8BlHeZcwT4OmadLCcmLWbA extract_udp_addr_li,
+otunwx5mFsTZmxa8_CBUBQ use mpath_obfs::ObfsKey;
+Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
+d0CidW7Iuo29I-Pn6HqTww let rt = Runtime::new()?;
+YQ3W4aXrLjpA7Qan4giQwg rt.block_on(async {
+Q_8ra8bqM0s-AqoYKxyEDA // පොදු සිවු-පථ UDP වර්තන සහ TCP ශ්‍රවණ වර්තන එකට එකතු කිරීම
+0F1Zynn55jRKjUd4SmjJnQ let spec = BootPortSpec {
+UFApi0IH6-0Pv7Xwjy5BeA udp_v4_port_li: vec![45_001, 45_002],
+fTcSTi0_jyaUCxdNe7aWjw udp_v6_port_li: vec![45_003],
+YXTyYz9XG8yCGewKMBELVg priv_v4_port_li: vec![45_004],
+S_jGj9E22fZtHMfviQxsPg priv_v6_port_li: vec![],
+BsIRw__91qn1_x8-RpbxOw tcp_v4_port: 46_000,
+e1fwHbsN9-Jjlh64qvm25A tcp_v6_port: 46_001,
+NCd3NpW4OGxOxQEfjUYoPA let pool = SharedBootPool::from_parts(spec, Default::default(), Default::default());
+FmDVHbfQ9DhMZLfZCDuKjg // ප්‍රතිවාදී දසුන IP එකට හෝල්-පන්චිං අභිරුචි පින්දුව ගොඩනැගීම සහ UDP/TCP ලක්ෂ්‍ය යටත්වෘත්තය ලබා ගැනීම
+1wSVJr6jCoj8qppvFJuW3Q let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+U82fo4KELVYIT60xFvGHbw let profile = pool.build_profile(CLIENT_GLARE_NONCE, Some(loopback));
+ewH1WBQ-WjPjJOK4VR--EQ let udp_li = extract_udp_addr_li(&profile);
+zzyOkMjmH-UoBPrCByOg8g let tcp_li = extract_tcp_addr_li(&profile, Some(loopback), 46_000, 46_001);
+9wM0zLMAFkEu-0fDTYAwSQ assert_eq!(udp_li.len(), 2);
+PRjALgePli26u5GpxsJZrQ assert_eq!(tcp_li.len(), 1);
+xmR3_CQmK92gK0O9RkEUrA // පසුකාලීන සම්බන්ධතා තෝරාගැනීම සඳහා සකසුමක් නොමැති සූදා හෝ කූටනි කාය
+jmWY889byu6Od28CSFeCzg let _plain = PlainCarrier;
+WT_sTlpFbyy3lKIvK0CxXQ let _obfs = ObfsCarrier::client(ObfsKey::from_uuid([0x11; 16]));
+LijjbvEbBW3jP02Jkm-QTw Ok::<_, aok::Error>(())
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+cV1dO4XBG1urXJe192h04g # ප්‍රවාහන කාය
+w5w65OqxCT4S0CLn3xQ8VA `PlainCarrier`: `HioLink` හි සූදා UDP/TCP ප්‍රවාහනය සෘජුව භාවිතා කරයි.
+zQgv5kND0530TA67HzVorw `ObfsCarrier`: UDP/TCP ධාරීය පථය ට්ට `ObfsLink` යොදයි, බෙදාගත් වර්තන විසර්ජනය අනුකූල කරයි.
+n1dsJewSM_Jss_tIiC-6Sg `AeadCarrier`: දිශානුක්ෂත AES-256-GCM කාය, යුගල යතුර පද්ධතිය දෙවරක් ප්‍රසාරණය කර `Rc` හරහා හෝල්-පන්චිං සොකට් සියල්ලට බෙදා ගනී.
+aB6P5lb27BVEEw-t7FH5Vg # වර්තන පොල් සහ අභිරුචි පින්දුව
+YJnGG-mqLetQhfGTmUGvuA `bind_multi_lane_udp_pool` / `prepare_dual_stack_punch`: මහජන සහ ආවරණ ජාලවල v4/v6 ගණ්ඩානු පථ බන්ධනය කර STUN ප්‍රතිබිම්බනය සම්පූර්ණ කරයි.
+N2K1gXuPgoI9-LI5rjC4Fg `SharedBootPool`: ආරක්ෂක මාර්ගදර්ශකයේ STUN මැප්පිං, ප්‍රාදේශීය කාඩ් දසුන සහ ශ්‍රවණ වර්තන නිවේදනය කරයි; `fetch_refresh` / `apply_refresh` අලක්ෂිත පසුබිම් ආරක්ෂක යාවත්කාලීන සහය දක්වයි.
+XOjhrw19GRrQ57Ad8DfuRg ගේට්‍වේ වර්තන මැප්පිං: ආරම්භයේදී ඉලක්ක ගේට්‍වේ එක මිනුම් කර, RFC 6886 NAT-PMP / RFC 6887 PCP අනුව UDP/TCP ප්‍රතිශේෂ ඉල්ලීම් කරයි, පසුබිමේදී ප්‍රතිශේෂ කාලය අනුව නවත්වයි සහ විනාශ කිරීමේදී නිදහස් කරයි. ඉල්ලීම සෑමක් කෙලින්ම කෙලින්ම, ගේට්‍වේ නොමැති හෝ CI පරිසරයේදී මාර්ගදර්ශනය අවහිර නොවේ.
+sYtqmsQ9w_p12Elub_2p6g # සම්බන්ධතා, පුනර්භාවිතය සහ ගමන්
+fLfIq26qUIM4bUF5IhwRzw `boot_client_p2p` / `boot_server_p2p`: තනි සැසිය P2P ද්විත්‍ර-ස්ටැක් සම්බන්ධතා ගොඩනැගීම සහ පසුබිමේ හෝල්-පන්චිං තාප එකතු කිරීම.
+1Mq0iomNl6ajMQCQ74Pl-g `boot_mux_client` / `mux_daemon_spray`: බෙදාගත් ආරක්ෂක වර්තන මත බහු-සැසිය කූටනි සම්බන්ධතා, සමමිතික NAT එකට ආපසු කිරීම සහ TCP එකවර විවෘත කිරීම (`obfs_tcp_sim_open`).
+UTHcCD3V9vYqq7clbrZYow `roam_obfs_udp`: ජාල මාරු වූ පසු නව UDP වර්තනයෙන් පරීක්ෂා කර වර්තමාන බහු-පථ සැසිය ගමන් කරයි.
+@README.md/et/8PNCbJsZEY5DmCLSGNVbWA
+IWQyPc2ureV6CpQRnobc_Q # Topeltstacki augusteerimine ja mitmesuunaline lähtestamine
+Pzc4pWnRjO7Z2Qvt4NUs3g `mpath-boot` eraldab mitmesuunalise rakenduse ühenduse loomise protsessi iseseisvaks lähtestamiskihiks: STUN peegeldus, avaliku võrgu ja katkevõrgu/sisemvõrgu neli kanalit paralleelse augusteerimise, UDP reaalajas võitlus, TCP samalajaline avamine ning võrguühenduse katkemisel portide vahetus ja ümberliikumine – seda jagavad nii [msync](https://atomgit.com/net3/mpath/tree/main/msync) kui [bbb](https://atomgit.com/net3/mpath/tree/main/bbb).
+BI-Bu71qRR1i7PoWI5azqQ Alapakis kasutab [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch), [mpath-pubip](https://atomgit.com/net3/mpath/tree/main/mpath-pubip), [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) ja [mpath-obfs](https://atomgit.com/net3/mpath/tree/main/mpath-obfs).
+EkHf6LLgWG4GkKUWtQlzZw Klient järgib RFC 8305 paralleelset taandamist: 200 ms pärast UDP augusteerimise käivitamist helistatakse korraga kõigile TCP kandidaatidele; esimene edukas võidab ja kui UDP on blokeeritud, ei oodata täit augusteerimise akeni. Kandidaatprofiili koostamisel skannitakse esmalt kohaliku masina liidesed; avaliku IP või ULA IPv6 puudumisel jäetakse v6 STUN vahele.
+BXoO_HU2cZBOVow1rNM8zA # Kasutamine ja liidesed
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+JUqpgYcmV_5a_Dic4O1RjA //! Demodab jagatud porta vaate, topeltstacki kandidaatprofiili ning avatud/segadustatud kandja loomist.
+PI8Apl1WOYBaS6pL9QeHgw use std::net::{IpAddr, Ipv4Addr};
+YfQ8F8EVWXSgyvRRhIilqA use hio::Runtime;
+L4wsDSs2wrpLgox7TI-6aw use mpath_boot::{
+6x5IqLk07OOa-3qaIAuZ0g BootPortSpec, CLIENT_GLARE_NONCE, ObfsCarrier, PlainCarrier, SharedBootPool, extract_tcp_addr_li,
+8BlHeZcwT4OmadLCcmLWbA extract_udp_addr_li,
+otunwx5mFsTZmxa8_CBUBQ use mpath_obfs::ObfsKey;
+Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
+d0CidW7Iuo29I-Pn6HqTww let rt = Runtime::new()?;
+YQ3W4aXrLjpA7Qan4giQwg rt.block_on(async {
+Q_8ra8bqM0s-AqoYKxyEDA // Kogub jagatud nelja-kanali UDP porte ja TCP kuuldeporte
+0F1Zynn55jRKjUd4SmjJnQ let spec = BootPortSpec {
+UFApi0IH6-0Pv7Xwjy5BeA udp_v4_port_li: vec![45_001, 45_002],
+fTcSTi0_jyaUCxdNe7aWjw udp_v6_port_li: vec![45_003],
+YXTyYz9XG8yCGewKMBELVg priv_v4_port_li: vec![45_004],
+S_jGj9E22fZtHMfviQxsPg priv_v6_port_li: vec![],
+BsIRw__91qn1_x8-RpbxOw tcp_v4_port: 46_000,
+e1fwHbsN9-Jjlh64qvm25A tcp_v6_port: 46_001,
+NCd3NpW4OGxOxQEfjUYoPA let pool = SharedBootPool::from_parts(spec, Default::default(), Default::default());
+FmDVHbfQ9DhMZLfZCDuKjg // Koostab vastasele nähtavate IP aadresside järgi augusteerimise kandidaatprofiili ning võtab välja UDP/TCP aadresside loendi
+1wSVJr6jCoj8qppvFJuW3Q let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+U82fo4KELVYIT60xFvGHbw let profile = pool.build_profile(CLIENT_GLARE_NONCE, Some(loopback));
+ewH1WBQ-WjPjJOK4VR--EQ let udp_li = extract_udp_addr_li(&profile);
+zzyOkMjmH-UoBPrCByOg8g let tcp_li = extract_tcp_addr_li(&profile, Some(loopback), 46_000, 46_001);
+9wM0zLMAFkEu-0fDTYAwSQ assert_eq!(udp_li.len(), 2);
+PRjALgePli26u5GpxsJZrQ assert_eq!(tcp_li.len(), 1);
+xmR3_CQmK92gK0O9RkEUrA // Edasiseks ühenduse loomiseks valitavad konfigureerimata avatud või segadustatud kandja
+jmWY889byu6Od28CSFeCzg let _plain = PlainCarrier;
+WT_sTlpFbyy3lKIvK0CxXQ let _obfs = ObfsCarrier::client(ObfsKey::from_uuid([0x11; 16]));
+LijjbvEbBW3jP02Jkm-QTw Ok::<_, aok::Error>(())
+IiaUsE3iirBwE11e74ZaEA Ok(())
+j9puHgaNvpb1sY_XsgqlVw ```
+cV1dO4XBG1urXJe192h04g # Kandjad
+w5w65OqxCT4S0CLn3xQ8VA `PlainCarrier`: kasutab otse `HioLink` avatud UDP/TCP edastust.
+zQgv5kND0530TA67HzVorw `ObfsCarrier`: rakendab iga UDP/TCP alamrajale `ObfsLink`, kohandatud jagatud porta demitultiplexeriks.
+n1dsJewSM_Jss_tIiC-6Sg `AeadCarrier`: suunaline AES-256-GCM kandja; kaks võtmeajastust laiendatakse üks kord ja jagatakse `Rc` abil kõigile augusteerimise soketitele.
+aB6P5lb27BVEEw-t7FH5Vg # Portide pool ja kandidaatprofiil
+YJnGG-mqLetQhfGTmUGvuA `bind_multi_lane_udp_pool` / `prepare_dual_stack_punch`: seob avaliku võrgu ja katkevõrgu v4/v6 paralleelsed kanalid ning lõpetab STUN peegelduse.
+N2K1gXuPgoI9-LI5rjC4Fg `SharedBootPool`: salvestab taustaprotsessi STUN kaardistuse, kohaliku võrgukaardi vaate ja kuuldeportide; `fetch_refresh` / `apply_refresh` toetavad lukustuseta taustal toimuvat järgmist uuendamist.
+XOjhrw19GRrQ57Ad8DfuRg Värava porta kaardistus: käivitamisel tuvastatakse vaikimisi värav, taotletakse UDP/TCP rendi RFC 6886 NAT-PMP / RFC 6887 PCP kaudu, taustal uuendatakse rendiperioodi järgi ja vabastatakse destrueerimisel. Igal taotlusel on lühike ajastus; värava puudumisel või CI keskkonnas ei takistata lähtestamist.
+sYtqmsQ9w_p12Elub_2p6g # Ühenduse loomine, taaskasutamine ja ümberliikumine
+fLfIq26qUIM4bUF5IhwRzw `boot_client_p2p` / `boot_server_p2p`: ühe sessiooni punkti-punkti topeltstacki ühenduse loomine ja tausta augusteerimise kuum kokkupandmine.
+1Mq0iomNl6ajMQCQ74Pl-g `boot_mux_client` / `mux_daemon_spray`: jagatud taustaprotsessi porta mitme sessiooni segadustatud ühenduse loomine, sümmeetrilise NAT koostöö spray ja TCP samalajaline avamine (`obfs_tcp_sim_open`).
+UTHcCD3V9vYqq7clbrZYow `roam_obfs_udp`: võrgu vahetamisel uue UDP porta kaudu tuvastamine ja olemasoleva mitmesuunalise sessiooni ümberliikumine.

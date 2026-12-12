@@ -1,6 +1,6 @@
 # 경량 바이너리 인코딩/디코딩
 
-`mpath-codec`은 전송 프로토콜을 위해 수동 작성된 빅엔디안 인코딩/디코딩 원시를 제공합니다: 고정 길이 정수, 표준 LEB128 가변 길이 정수, RFC 9000 QUIC 2비트 접두 가변 길이 정수, 그리고 제로拷贝 슬라이싱이 가능한 `Reader`.
+`mpath-codec`는 전송 프로토콜에 대한 수작업 작성의 빅엔디안 인코딩/디코딩 원어를 제공합니다: 고정 길이 정수, 표준 LEB128 가변 길이 정수, RFC 9000 QUIC 2비트 접두 가변 길이 정수, 그리고 제로코피 슬라이싱이 가능한 `Reader`.
 
 `Encode` / `Decode` 트레이트를 통해 사용자 정의 타입을 연결하며, 직렬화 프레임워크에 의존하지 않고 중간 버퍼를 할당하지 않습니다.
 
@@ -21,7 +21,7 @@ fn main() -> mpath_codec::Result<()> {
     w.position()
   };
 
-  // 같은 버퍼에서 제로拷贝로 읽기
+  // 동일한 버퍼에서 제로코피로 읽기
   let mut r = Reader::new(&buf[..len]);
   assert_eq!(r.varint()?, 42);
   assert_eq!(<&str>::decode(&mut r)?, "mpath");
@@ -48,7 +48,7 @@ fn main() -> mpath_codec::Result<()> {
 
 `Writer::new(&mut [u8])`은 고정 버퍼에서 쓰며, 범위를 벗어나면 `BufferFull`을 반환합니다. `position` / `rewind`는 뒷채움 또는 재쓰기에 사용되고, `fill_u32_be`는 예약된 위치에 길이를 후서할 수 있습니다. `finish`는 쓰인 슬라이스를 반환합니다.
 
-`Reader::new(&[u8])`은 제로拷贝로 읽습니다. `take(n)`는 참조 슬라이스를 반환하고, `take_rest`는 나머지 부분을 가져오며, `array::<N>()`은 고정 길이 배열을 복사하고, `skip`은 전진합니다. `position` / `remaining` / `is_empty`는 경계 판단에 사용됩니다.
+`Reader::new(&[u8])`으로 제로코피 읽기. `take(n)`는 차용 슬라이스를 반환하고, `take_rest`는 나머지 부분을 가져오며, `array::<N>()`은 고정 길이 배열을 복사하고, `skip`은 위치를 앞으로 이동시킵니다. `position` / `remaining` / `is_empty`는 경계 판단에 사용됩니다.
 
 ### 가변 길이 정수
 

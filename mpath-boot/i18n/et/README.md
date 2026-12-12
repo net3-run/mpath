@@ -9,7 +9,7 @@ Klient järgib RFC 8305 paralleelset taandamist: 200 ms pärast UDP augusteerimi
 ## Kasutamine ja liidesed
 
 ```rust
-//!/ Demodab jagatud porta vaate, topeltstacki kandidaatprofiili ning avatud/segadustatud kandja loomist.
+//! Demodab jagatud porta vaate, topeltstacki kandidaatprofiili ning avatud/segadustatud kandja loomist.
 
 use std::net::{IpAddr, Ipv4Addr};
 

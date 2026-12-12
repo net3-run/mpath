@@ -118,7 +118,7 @@ Rust에서 일반적인 네트워크 시뮬레이션 스키마 비교는 다음�
 ### 혼잡 제어, 코어, 펀칭 및 런타임 레이어
 
 - [mpath-cc](./mpath-cc): 멀티스트래티지 정적 열거형 혼잡 제어 엔진 (`Congestion` 이 공유 `CoreState` 를 승격, `Highspeed`, `Smooth`, `Balanced`, `Fixed` 전략 및 핫스위치 포함).
-- [mpath-core](./mpath-core): 순수 sans-I/O 멀티패스 ARQ 상태머신, 독립 패킷 번호 공간, `FlightRing` 고정 길이 링 인플라이트 추적, 슬라이딩 비트맵 `RecvBitmap`, 크로스패스 64-bit `SNACK`, `ACK_FREQUENCY` 주파수 감소, `SkipSeq` 리타이어, `RELIABLE_STREAM` 바이패스, 초미세 레dundancy尾页 클론 및 `on_datagram_bytes` 제로카피 수신 경로 제공.
+- [mpath-core](./mpath-core): 순수 sans-I/O 멀티패스 ARQ 상태 머신으로, 독립적인 패킷 번호 공간, `FlightRing` 고정 길이 링 인플라이트 추적, 슬라이딩 비트맵 `RecvBitmap`, 경로 간 64-bit `SNACK`, `ACK_FREQUENCY` 주파수 감소, `SkipSeq` 리타이어, `RELIABLE_STREAM` 바이패스, 마이크로 중복 테일 패킷 클로닝 및 `on_datagram_bytes` 제로 카피 수신 경로를 제공합니다.
 - [mpath-punch](./mpath-punch): 듀얼스택 동시 펀칭 오케스트레이션 및 멀티스트래티지 구현, 내장 `DualStackProfile`, `PunchCoordinator` 및 Cone UDP (`0x0200`), 대칭 NAT 예측 스윕 (`0x0300`), TCP 동시 열기 (`0x0400`) 전략.
 - [mpath-hio](./mpath-hio): `hio` 기반 싱글코어 제로카피 비동기 런타임 및 전송 캐리어, `SlabPage`, `LocalSlabPool`, 일괄 수신통신 및 `UDP_SEGMENT` / `ECN_ECT0` 오프로드, 4단계 비트맵 `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` 동적 핫패스 추가 및 죽은 경로 슬롯 회수, `MpShardHandle` 제공.
 - [mpath-boot](./mpath-boot): 재사용 가능한 듀얼스택 4채널 펀칭, UDP 레이스, TCP 동시 열기, 핫 어그리게이션 및 로밍 부트스트랩 레이어, `msync` 및 `bbb` 등 상위 도구 직접 접속 지원.

@@ -16,7 +16,7 @@ terminal state machine සහ shared port multiplexing සාරාංශය (�
 | ------------------------------- | -----------------------: |
 | `bbb-term` VT විශ්ලේෂණය (200x60)            |              144.4 MiB/s |
 | `bbb-term` තිර වෙනස / ANSI rendering        |        86.9 us / 63.1 us |
-| `bbb-term` key prediction response          |               11.6 ns/op |
-| `HioMpMux` 4 session shared port forwarding | 31.4 Kpps (31.81 us/pkt) |
+| `bbb-term` චිප්පු අනුමාන ප්‍රතිචාර         |               11.6 ns/op |
+| `HioMpMux` සැසි 4 සහජ පෝර්ට් ආරෝපණය   | 31.4 Kpps (31.81 us/pkt) |
 | loopback key RTT (P50 / P95)                |           31.2 / 67.2 us |
-| UDP port-switch roaming delay               |                 260.9 us |
+| UDP පෝර්ට් පෙරදැමුම් මාරුව අපේක්ෂා ප්‍රමාද          |                 260.9 us |

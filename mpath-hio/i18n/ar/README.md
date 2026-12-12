@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - يكتشف GSO و`UDP_GRO` في Linux وقت الإنشاء؛ `with_mtu` يتجاوز MTU المسار المُعلَن.
 - `set_ttl` يضبط TTL في IPv4 أو عدد القفزات في IPv6، `set_ecn` يبدّل علامَة ECN الصادرة.
 
-يوفر `TcpLink` تدفقًا موثوقًا بتجزئة الإطارات بصيغة `[u16_be الطول | الحمولة]`، ويعلن عن `LinkCaps::RELIABLE_STREAM`، ويدعم الإرسال والاستلام بتجزئة بدون نسخ عبر ترويسة محجوزة من بايْتَين ومعه `hio::buf::ByteBufMut` (ويوفر أيضًا `recv_frame_bytes_mut` لاستخراج إطار `BytesMut` قابل للتحكّم بشكل مباشر). ويُنشئ `connect` التوافق، ويدعم `connect_reuse` و`sim_open_reuse` الفتح المتزامن للـ TCP، ويقبل `TcpListener::bind` و`accept` الاتصالات. وتلخّص `TcpError` و`TcpResult` الأخطاء.
+يوفّر `TcpLink` تدفّقًا موثوقًا بإطارات على صيغة `[u16_be طول | حمّال]`، ويعلن عن `LinkCaps::RELIABLE_STREAM`، ويدعم الإرسال والاستقبال بالإطار عبر رأس محجوز من بايتَين وخزان تكيّف `BytesMut` بدون نسخ (ويوفّر كذلك `recv_frame_bytes_mut` لاستخراج إطار `BytesMut` قابل للتحكّم مباشرةً). يُنشئ `connect` الاتصال، ويدعم `connect_reuse` و`sim_open_reuse` الفتح المتزامن لـ TCP، وتُقبل الاتصالات عبر `TcpListener::bind` و`accept`. تجمع `TcpError` و`TcpResult` الأخطاء.
 
 ### `HioMpConn` و`HioMpListener`
 

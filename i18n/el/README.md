@@ -48,10 +48,10 @@ flowchart TD
 
 - `0x0000..=0x00FF`: session initialization και multi-path metadata negotiation
 - `0x0100..=0x01FF`: punch-through capability profile exchange και dual-end anti-collision coordination
-- `0x0200..=0x02FF`: Cone UDP multi-port collaborative punch-through signaling
+- `0x0200..=0x02FF`：Συντονισμένη σήμανση πολλαπλών θυρών UDP για διάτρηση Cone NAT
 - `0x0300..=0x03FF`: symmetric NAT port prediction και sweep punch-through signaling
-- `0x0400..=0x04FF`: TCP simultaneous open coordination signaling
-- `0x8000..=0xFFFF`: upper-layer business custom control extensions
+- `0x0400..=0x04FF`：Συντονισμένη σήμανση ταυτόχρονης ενεργοποίησης TCP
+- `0x8000..=0xFFFF`：Προσαρμόσιμες επεκτάσεις ελέγχου για υπηρεσίες ανώτερου επιπέδου
 
 ```mermaid
 sequenceDiagram
@@ -69,12 +69,12 @@ sequenceDiagram
   end
   Note over A,B: Όταν και οι δύο εκκινούν punch-through ταυτόχρονα, stateless breaking of anti-collision deadlock via local_nonce > remote_nonce
 
-  alt Direct connection conditions met
-    Note over A,B: Strategy selection via 9x9 NAT matrix (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-    A->>B: PunchStrategy::initiate collaborative timing signaling
+  alt Συντρέχουν οι προϋποθέσεις άμεσης σύνδεσης
+    Note over A,B: Επιλογή στρατηγικής βάσει πίνακα NAT 9x9 (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
+    A->>B: Συντονισμένη χρονισμένη σήμανση PunchStrategy::initiate
     B-->>A: PunchStrategy::respond response και binding τοπικού socket
     A<-->B: Concurrent probing same handle και PunchPacket validation
-    Note over A,B: Zero fd switch, transfer Vec<PunchedPath> to mpath-core multi-path aggregation
+    Note over A,B: Μετάβαση με μηδενικό fd· παράδοση του Vec<PunchedPath> στην πολυδιαδρομική συσσώρευση mpath-core
   else Symmetric wall blocking ή path timeout backoff
     Note over A,B: Entry into backoff και blacklist protection, retention of RelayLink fallback path
   end
@@ -129,4 +129,4 @@ sequenceDiagram
 - [bbb-term](./bbb-term): Runtime-dependency-free terminal state machine (VT parser, Screen grid diff computation, ANSI incremental rendering και local speculative echo engine).
 - [bbb](./bbb): Cross-platform multi-path weak-network interactive terminal και single-line command execution tool, συνδυάζει `mpath-boot` full-channel punch-through, `bbb-term` predictive echo και seamless auto-reconnect.
 - [msync](./msync): FastCDC chunking-based, range-digest comparison, zero-RTT incremental direct-push, `Rc<[ChunkMeta]>` και per-core SPSC `ComputePool`, adaptive `zstd` passthrough, SSH control bootstrap, OS-randomized fixed multi-port pool και decoupled UDP/TCP concurrent multi-path high-speed incremental sync engine.
-- [mpath-sim](./mpath-sim): Deterministic discrete-event network simulation, ISP token-bucket rate limiting, `ChannelData` reusable relay `RelayLink`, 9-state virtual NAT και end-to-end fault injection及 NAT punch-through test package (`publish = false`).
+- [mpath-sim](./mpath-sim)：Ντετερμινιστική προσομοίωση δικτύου διακριτών συμβάντων, περιορισμός ρυθμού με κουβά διακριτών συμβάντων ISP, επαναχρησιμοποίηση `ChannelData` μέσω `RelayLink`, εικονικό NAT 9 καταστάσεων, έγχυση σφαλμάτων από άκρο σε άκρο και πακέτα δοκιμής διάτρησης NAT (`publish = false`).

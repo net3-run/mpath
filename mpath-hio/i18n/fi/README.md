@@ -84,7 +84,7 @@ Koko koodi löytyy osoitteesta [examples/basic.rs](https://atomgit.com/net3/mpat
 - Rakenteessa tarkistaa GSO:n ja Linuxin `UDP_GRO`:n; `with_mtu` ohittaa ilmoitetun polun MTU:n.
 - `set_ttl` asettaa IPv4-TTL:n tai IPv6-hypyn, ja `set_ecn` kytkee lähetys ECN-merkinnän päälle tai pois.
 
-`TcpLink` tarjoaa luotettavan virran, joka kehystetään muodossa `[u16_be pituus | hyötykuorma]`, ilmoittaa `LinkCaps::RELIABLE_STREAM` ja tukee nollakopioista kehystettyä lähetystä ja vastaanottoa 2 tavun varatun otsakkeen ja `hio::buf::ByteBufMut`:n avulla (lisäksi tarjolla `recv_frame_bytes_mut`, joka leikkaa suoraan hallittavan `BytesMut`-kehyksen). `connect` muodostaa yhteyden, `connect_reuse` ja `sim_open_reuse` tukevat TCP:n samanaikaista avaamista, `TcpListener::bind` ja `accept` ottavat yhteyksiä vastaan. `TcpError` ja `TcpResult` kokoavat virheet.
+`TcpLink` tarjoaa luotettavan virran, joka jakaa datan `[u16_be-pituus | hyötykuorma]`-kehyksiin. Se ilmoittaa ominaisuuden `LinkCaps::RELIABLE_STREAM` ja tukee kehyksien lähetystä sekä vastaanottamista kahden tavun varatun otsikon ja nollakopiointia hyödyntävän `BytesMut`-puskurin avulla (lisäksi tarjolla on `recv_frame_bytes_mut`, jolla voidaan suoraan irrottaa hallittu `BytesMut`-kehys). `connect` muodostaa yhteyden, kun taas `connect_reuse` ja `sim_open_reuse` tukevat samanaikaista TCP-yhteyden avaamista. `TcpListener::bind` ja `accept` vastaanottavat yhteydet. `TcpError` ja `TcpResult` kokoavat virheet yhteen.
 
 ### `HioMpConn` ja `HioMpListener`
 

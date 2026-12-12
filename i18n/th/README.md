@@ -71,7 +71,7 @@ sequenceDiagram
 
   alt เงื่อนไข direct connect เป็นไปตาม
     Note over A,B: เลือก strategy ตาม NAT matrix 9x9 (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-    A->>B: PunchStrategy::initiate coordinated timing signaling
+    A->>B: PunchStrategy::initiate สัญญาณประสานเวลา
     B-->>A: PunchStrategy::respond ตอบกลับและ bind local socket
     A<-->B: concurrent probe บน handle เดียวกันและ validation ของ PunchPacket
     Note over A,B: handover Vec<PunchedPath> ไปยัง mpath-core แบบ zero-fd-switch สำหรับ aggregation มัลติพาท
@@ -121,7 +121,7 @@ Workspace ประกอบด้วย 17 แพ็กเก็ต high-cohesi
 - [mpath-core](./mpath-core): state machine มัลติพาท ARQ แบบ pure sans-I/O ให้ independent packet number space, `FlightRing` แบบ fixed-length ring สำหรับ in-flight tracking, sliding bitmap `RecvBitmap`, cross-path 64-bit `SNACK`, `ACK_FREQUENCY` frequency reduction, `SkipSeq` retirement, `RELIABLE_STREAM` bypass, micro-redundancy tail packet cloning และ zero-copy reception path ของ `on_datagram_bytes`
 - [mpath-punch](./mpath-punch): การประสานเจาะทะลุแบบ concurrent dual-stack และการ implement หลาย policy ฝัง `DualStackProfile`, `PunchCoordinator` และ strategies Cone UDP (`0x0200`), symmetric NAT predictive sweep (`0x0300`), TCP simultaneous open (`0x0400`)
 - [mpath-hio](./mpath-hio): runtime อสังโครนแบบ zero-copy single-core บน `hio` พร้อมพาเยอร์การส่งข้อมูล ให้ `SlabPage`, `LocalSlabPool`, batch send/receive พร้อม `UDP_SEGMENT` / `ECN_ECT0` offload, 4-level bitmap `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` dynamic hot-add path และ dead path slot recycling พร้อม `MpShardHandle`
-- [mpath-boot](./mpath-boot): เลเยอร์ bootstrap แบบ reusable สำหรับเจาะทะลุ dual-stack 4 ช่อง, UDP racing, TCP simultaneous open, hot aggregation และ roaming สำหรับให้ `msync` และ `bbb` รวมถึงเครื่องมือระดับบนอื่น接入ตรงได้
+- [mpath-boot](./mpath-boot)：เลเยอร์ที่นำกลับมาใช้ใหม่ได้สำหรับเจาะรู 4 ช่องแบบสแต็กคู่ การแข่งความเร็ว UDP การเปิด TCP พร้อมกัน การรวมกลุ่มแบบร้อน และการนำทาง roaming ให้เครื่องมือระดับบน เช่น `msync` และ `bbb` สามารถเชื่อมต่อได้โดยตรง。
 - [mpath-ssh](./mpath-ssh): ช่องทางควบคุมระนาบ SSHv2 อสังโครน implement แบบ native บน `hio` ไม่ต้อง spawn `ssh` process ภายนอก ส่ง `ControlMsg` ได้ผ่าน standard stream
 
 ### เทอร์มินัลแอปพลิเคชัน เอนจินซิงค์_INCREMENTAL และแพ็กเก็ต simulation

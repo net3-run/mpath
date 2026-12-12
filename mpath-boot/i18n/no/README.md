@@ -9,7 +9,7 @@ Klienten bruker konverterende fallover i henhold til RFC 8305: etter 200 ms fra 
 ## Bruk og grensesnitt
 
 ```rust
-// ! Demonstrerer konstruksjon av delt portvisning, dubbelstak-kandidatprofil og klartekst/kamouflasjebærere.
+//! ! Demonstrerer konstruksjon av delt portvisning, dubbelstak-kandidatprofil og klartekst/kamouflasjebærere.
 
 use std::net::{IpAddr, Ipv4Addr};
 

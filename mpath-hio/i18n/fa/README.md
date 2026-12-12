@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - در زمان ساخت، GSO و `UDP_GRO` لینوکس شناسایی می‌شوند؛ `with_mtu` MTU اعلام‌شدهٔ مسیر را برمی‌زند.
 - `set_ttl` TTL در IPv4 یا تعداد پرش در IPv6 را تنظیم می‌کند و `set_ecn` نشانگر ECN خروجی را جابه‌جا می‌کند.
 
-`TcpLink` جریان قابل اعتماد با قاب‌بندی `[u16_be 长度 | 负载]` را فراهم می‌کند، `LinkCaps::RELIABLE_STREAM` را اعلام می‌کند و از طریق سرآیند رزروشده 2 بایتی و `hio::buf::ByteBufMut` ارسال و دریافت قاب‌بندی‌شده بدون کپی را پشتیبانی می‌کند (همچنین `recv_frame_bytes_mut` را برای برش مستقیم قاب قابل کنترل `BytesMut` ارائه می‌دهد). `connect` پیوند برقرار می‌کند، `connect_reuse` و `sim_open_reuse` باز شدن همزمان TCP را پشتیبانی می‌کنند، و `TcpListener::bind` و `accept` اتصال‌ها را می‌پذیرند. `TcpError` و `TcpResult` خطاها را جمع‌آوری می‌کنند.
+`TcpLink` یک جریان قابل‌اعتماد با چارچوب‌بندی `[u16_be طول | بار]` ارائه می‌دهد، `LinkCaps::RELIABLE_STREAM` را اعلام می‌کند و از طریق هدر ۲ بایتی ذخیره‌شده و بافر تطبیقی صفر-کاپی `BytesMut`، فرستادن و دریافت چارچوب‌بندی‌شده را پشتیبانی می‌نماید (علاوه بر این، `recv_frame_bytes_mut` امکان برش مستقیم چارچوب قابل‌کنترل `BytesMut` را فراهم می‌آورد). `connect` پیوند را برقرار می‌کند، `connect_reuse` و `sim_open_reuse` بازکردن هم‌زمان TCP را پشتیبانی می‌کنند و `TcpListener::bind` و `accept` اتصال‌ها را می‌پذیرند. `TcpError` و `TcpResult` خطاها را گردآوری می‌کنند.
 
 ### `HioMpConn` و `HioMpListener`
 

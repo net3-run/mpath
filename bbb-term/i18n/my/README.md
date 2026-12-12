@@ -11,7 +11,7 @@ ${ ./bench/overview.md }
 ## အသုံးပြုနည်းနှင့် API
 
 ```rust
-`//! SspHost၊ SspClient သို့ chunked sync၊ screen diff နှင့် local input prediction ကို ပြသပါသည်။`
+//! `//! SspHost၊ SspClient သို့ chunked sync၊ screen diff နှင့် local input prediction ကို ပြသပါသည်။`
 
 use std::time::{Duration, Instant};
 
@@ -28,17 +28,17 @@ fn main() -> aok::Result<()> {
   let mut pred = PredictionEngine::new(PredictMode::Adaptive);
   pred.update_srtt(Duration::from_millis(60));
 
-  `// Client မှ keypress များကို queue ထားပြီး၊ local display layer တွင် adaptive prediction echo ချက်ချင်းလုပ်သည်`
+  // `// Client မှ keypress များကို queue ထားပြီး၊ local display layer တွင် adaptive prediction echo ချက်ချင်းလုပ်သည်`
   let seq = client.queue_key(b"a");
   pred.on_user_bytes(b"a", client.screen(), seq, start);
 
-  `// Remote PTY မှ characters echo လုပ်ကာ，SSP compressed state chunks များကို pack လုပ်သည်`
+  // `// Remote PTY မှ characters echo လုပ်ကာ，SSP compressed state chunks များကို pack လုပ်သည်`
   let _reply = host.push_pty_bytes(b"a", start);
   let prev = Screen::new(80, 24);
   let frag_li = host.poll_frame_li(start + Duration::from_millis(20), 1200, true);
   assert!(!frag_li.is_empty());
 
-  `// Client မှ state chunks များကို reassemble လုပ်ပြီး，confirmed local predictions များကို converge လုပ်သည်`
+  // `// Client မှ state chunks များကို reassemble လုပ်ပြီး，confirmed local predictions များကို converge လုပ်သည်`
   let mut latest_ack = 0;
   for pkt in frag_li {
     if let Some(upd) = client.on_wire_fragment(&pkt)? {
@@ -51,7 +51,7 @@ fn main() -> aok::Result<()> {
     start + Duration::from_millis(30),
   );
 
-  `// Incremental state frames များကို encode လုပ်ပြီး local တွင် replay လုပ်ကာ，ထရမ္inal ကို refresh အောင် ANSI control sequences များ generate လုပ်သည်`
+  // `// Incremental state frames များကို encode လုပ်ပြီး local တွင် replay လုပ်ကာ，ထရမ္inal ကို refresh အောင် ANSI control sequences များ generate လုပ်သည်`
   let mut wire = Vec::new();
   encode_diff_to_vec(Some(&prev), client.screen(), &mut wire)?;
   let mut synced = prev.clone();

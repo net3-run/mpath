@@ -1,6 +1,6 @@
 စက်တစ်လုံးတည်း Criterion microbenchmark (Apple M2 Max (core 12, 64 GiB), macOS arm64, `rustc 1.102.0-nightly`)။ Data plane throughput:
 
-![mpath-core data plane hot path throughput](https://x-0.kdns.fr/G-rgqcejc-5XKwTs5fJg4t6G2HHV-ksXrOOA3lrN8fU)
+![mpath-core ဒေတာပလိန်း ဟော့ပတ်လမ်း ဖြတ်သန်းနှုန်း](https://x-0.kdns.fr/G-rgqcejc-5XKwTs5fJg4t6G2HHV-ksXrOOA3lrN8fU)
 
 ဇယားအတွင်း ယူနစ်မှာ `GiB/s` ဖြစ်ပြီး၊ များလေလေ ကောင်းလေလေဖြစ်သည်:
 

@@ -84,7 +84,7 @@ Kumpletong code ay makikita sa [examples/basic.rs](https://atomgit.com/net3/mpat
 - Sa pag-co-construct, sinusukat ang GSO at Linux `UDP_GRO`; `with_mtu` ay i-override ang advertised path MTU.
 - `set_ttl` ay mag-set ng IPv4 TTL o IPv6 hop count, `set_ecn` ay i-toggle ang outbound ECN marking.
 
-Ang `TcpLink` ay nagbibigay ng reliable stream na may framing base sa `[u16_be haba | payload]`, inideklara ang `LinkCaps::RELIABLE_STREAM` at isinuportahan ang zero-copy framing sa pagpadala at pagtanggap gamit ang 2-byte reserved header at `hio::buf::ByteBufMut` (karagdagang nagbibigay ng `recv_frame_bytes_mut` para direktang magslice ng kontrollable na `BytesMut` frame). Ang `connect` ay bumubuo ng link, ang `connect_reuse` at `sim_open_reuse` ay sumusuporta sa TCP simultaneous open, ang `TcpListener::bind` at `accept` ay tumatanggap ng koneksyon. Ang `TcpError` at `TcpResult` ang naglilingkod bilang error summary.
+`TcpLink` ay nagbibigay ng reliable stream na may `[u16_be haba | payload]` na framing, nagdeklara ng `LinkCaps::RELIABLE_STREAM`, at sumusuporta sa pag-iframe ng pagpadala at pagtanggap gamit ang 2-byte na reserved header at zero-copy na `BytesMut` adapter buffer (may dagdag ding `recv_frame_bytes_mut` na direktang nagkaka-slice ng controllable na `BytesMut` frame). Ang `connect` ay nagbabangon ng link, ang `connect_reuse` at `sim_open_reuse` ay sumusuporta sa TCP simultaneous open, at ang `TcpListener::bind` at `accept` ay tumatanggap ng koneksyon. Ang `TcpError` at `TcpResult` ay nagpupupulong ng mga error.
 
 ### `HioMpConn` at `HioMpListener`
 

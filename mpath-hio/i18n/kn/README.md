@@ -11,7 +11,7 @@ ${ ./bench/overview.md }
 ## ಬಳಕೆ ಮತ್ತು ಇಂಟರ್‌ಫೇಸ್
 
 ```rust
-// hio ರನ್‌ಟೈಮ್ ಮೇಲೆ ದ್ವಿ-ಲಿಂಕ್ UDP ಮಲ್ಟಿ-ಪಾಸ್ ಸೆಷನ್ ಸ್ಥಾಪಿಸಿ ಒಂದು ಸ್ಟ್ರೀಂ ತಲುಪಿಸುವ ಡೆಮೋ.
+//! hio ರನ್‌ಟೈಮ್ ಮೇಲೆ ದ್ವಿ-ಲಿಂಕ್ UDP ಮಲ್ಟಿ-ಪಾಸ್ ಸೆಷನ್ ಸ್ಥಾಪಿಸಿ ಒಂದು ಸ್ಟ್ರೀಂ ತಲುಪಿಸುವ ಡೆಮೋ.
 
 use std::{error::Error, io, net::SocketAddr, time::Duration};
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - ನಿರ್ಮಾಣ ಕಾಲದಲ್ಲಿ GSO ಮತ್ತು Linux `UDP_GRO` ಅನ್ವೇಷಿಸಲಾಗುತ್ತದೆ; `with_mtu` ಸೂಚಿಸಿದ ಪಾಸ್ MTU ಅನ್ನು ಮುಚ್ಚಿಹಾಕುತ್ತದೆ.
 - `set_ttl` IPv4 TTL ಅಥವಾ IPv6 ಟ್ಟೆಪ್‌ಸೈಟ್‌ನನ್ನು ಹೊಂದಿಸುತ್ತದೆ, `set_ecn` ಹೊರಗಿನ ECN ಅಚ್ಚು ಸ್ವಿಚ್ ಮಾಡುತ್ತದೆ.
 
-`TcpLink` `[u16_be ಉದ್ದ | ಪ್ಯಾಲೋಡ್]` ಫ್ರೇಮ್ ಮಾಡುವ ವಿಶ್ವಸನೀಯ ಪ್ರವಾಹವನ್ನು ನೀಡುತ್ತದೆ, `LinkCaps::RELIABLE_STREAM` ಪ್ರಕಟಿಸುತ್ತದೆ ಮತ್ತು 2-ಬೈಟ್ ಕಾಯ್ದಿರಿಸಿದ ಹೆಡರ್ ಹಾಗೂ `hio::buf::ByteBufMut` ಮೂಲಕ ಶೂನ್ಯ-ಕಾಪಿ ಫ್ರೇಮ್ ಸಾಗಣೆಯನ್ನು ಬೆಂಬಲಿಸುತ್ತದೆ (`recv_frame_bytes_mut` ಮೂಲಕ ನಿಯಂತ್ರಿಸಬಹುದಾದ `BytesMut` ಫ್ರೇಮ್‌ನನ್ನು ನೇರವಾಗಿ ಕಡ್ಡಿ ಮಾಡುತ್ತದೆ). `connect` ಲಿಂಕ್ ಸ್ಥಾಪಿಸುತ್ತದೆ, `connect_reuse` ಮತ್ತು `sim_open_reuse` TCP ಸಮಕಾಲೀನ ಆಪನ್‌ಗೆ ಬೆಂಬಲಿಸುತ್ತವೆ, `TcpListener::bind` ಮತ್ತು `accept` ಸಂಪರ್ಕಗಳನ್ನು ಒಪ್ಪಿಕೊಳ್ಳುತ್ತವೆ. `TcpError` ಮತ್ತು `TcpResult` ದೋಷಗಳನ್ನು ಸಂಕಲಿಸುತ್ತವೆ.
+`TcpLink` `[u16_be ಉದ್ದ | ಪೇಲೋಡ್]` ಫ್ರೇಮಿಂಗ್ ಹೊಂದಿರುವ ವಿಶ್ವಸನೀಯ ಸ್ಟ್ರೀಮ್‌ನನ್ನು ಒದಗಿಸುತ್ತದೆ, `LinkCaps::RELIABLE_STREAM` ಘೋಷಿಸಿದೆ ಮತ್ತು 2-ಬೈಟ್ ರಿಸರ್ವ್ಡ್ ಹೆಡರ್ ಹಾಗೂ zero-copy `BytesMut` ಅನುಕೂಲಿಸಿದ ಬಫರ್ ಮೂಲಕ ಫ್ರೇಮ್ ಸಂವಹನಕ್ಕೆ ಬೆಂಬಲ ನೀಡುತ್ತದೆ (ಹೆಚ್ಚುವರಿಯಾಗಿ `recv_frame_bytes_mut` ನೇರವಾಗಿ ನಿಯಂತ್ರಿತ `BytesMut` ಫ್ರೇಮ್‌ನನ್ನು ಕತ್ತರಿಸಿಕೊಡುತ್ತದೆ). `connect` ಲಿಂಕ್ ಸ್ಥಾಪಿಸುತ್ತದೆ, `connect_reuse` ಮತ್ತು `sim_open_reuse` TCP ಸಮಾನಕಾಲಿಕ ಓಪನ್‌ಗೆ ಬೆಂಬಲ ನೀಡುತ್ತವೆ, `TcpListener::bind` ಮತ್ತು `accept` ಸಂಪರ್ಕಗಳನ್ನು ಸ್ವೀಕರಿಸುತ್ತವೆ. `TcpError` ಮತ್ತು `TcpResult` ದೋಷಗಳನ್ನು ಸಂಕಲನಗೊಳಿಸುತ್ತವೆ.
 
 ### `HioMpConn` ಮತ್ತು `HioMpListener`
 
@@ -96,7 +96,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `handle()`: ಕ್ರಾಸ್-ಕೋರ್ ವರ್ಕರ್‌ನ `&MpShardHandle` ಪಡೆಯುತ್ತದೆ.
 - `local_addr_li()`: ನಿಯೆರ್-ಲೆವೆಲ್ ಲಿಂಕ್ ಬೈಂಡ್ ವಿಳಾಸ.
 - `path_adder()` / `add_punched_path` / `add_punched_path_li`: ನಡೆಯುತ್ತಿರುವ ಸೆಷನ್‌ಗೆ ಒಂದೇಬಾರಿಗೆ ಪಾಸ್‌ಗಳನ್ನು ಸೇರಿಸುವುದು.
-- `path_delivered_li()` / `path_rx_byte_li()`: ಪಾಸ್‌ವಾರಿ acked / RX ಬೈಟ್‌ಗಳನ್ನು积ಲಿಸುತ್ತದೆ.
+- `path_delivered_li()` / `path_rx_byte_li()`: ಪ್ರತಿ ಪಾಸ್‌ನು ಸಂಕಲನ acked / RX ಬೈಟ್‌ಗಳು.
 - `telemetry()`: ಹೊರಹಾಕದ ಟೆಲಿಮೆಟ್ರಿ ಓದು ಹ್ಯಾಂಡಲ್.
 - `into_handle()`: ಹ್ಯಾಂಡಲ್‌ನನ್ನು ಬಳಸಿಕೊಂಡು `MpShardHandle` ಅನ್ನು ತೆಗೆದುಕೊಂಡು ಕ್ರಾಸ್-ಥ್ರೆಡ್ ವ್ಯವಹರಿಸಲು ಮಾಡುವುದು.
 

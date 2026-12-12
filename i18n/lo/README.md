@@ -50,7 +50,7 @@ flowchart TD
 - `0x0100..=0x01FF`: ການແບ່ງປັນ punch capability profile ແລະ dual-end anti-collision coordination
 - `0x0200..=0x02FF`: Cone UDP ຫຼາຍ port coordinated punch signaling
 - `0x0300..=0x03FF`: Symmetric NAT port prediction ແລະ sweep punch signaling
-- `0x0400..=0x04FF`: TCP simultaneous open coordination signaling
+- `0x0400..=0x04FF`：ສັນຍານປະສານງານການເປີດຮ່ວມກັນຂອງ TCP
 - `0x8000..=0xFFFF`: ຄວາມປະຕິບັດຂອງ app layer ທີ່ຢາກຈະຕັ້ງ control extension ດຽວ
 
 ```mermaid
@@ -69,9 +69,9 @@ sequenceDiagram
   end
   Note over A,B: ທັງສອງຂ້າງກະດານດ້ານເທື່ອດຽວກັນ ໃຊ້ local_nonce > remote_nonce stateless ເພື່ອ ເຮັດໃຫ້ anti-collision ມີແຖບ
 
-  alt direct connection conditions met
+  alt ເງື່ອນໄຂການເຊື່ອມຕໍ່ໂດຍກົງເປັນຈິງ
     Note over A,B: ເລືອກ ສະເທັດ ຕາມ 9x9 NAT matrix (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-    A->>B: PunchStrategy::initiate collaborative timing signaling
+    A->>B: PunchStrategy::initiate ສັນຍານຕາມເວລາປະສານງານກັນ
     B-->>A: PunchStrategy::respond ຕອບໂຕ້ ແລະ bind ທ້ອງຖິ່ນ socket
     A<-->B: ສາມາດ parallel probe ແລະ PunchPacket verification
     Note over A,B: zero fd switch ຄ້ານເລີ່ມ Vec<PunchedPath> ໄປ mpath-core ຫຼາຍເສັ້ນທາງ aggregation

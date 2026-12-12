@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - निर्माण पर GSO और Linux `UDP_GRO` का अन्वेषण; `with_mtu` संकेतित पैथ MTU को ओवरराइट करता है।
 - `set_ttl` IPv4 TTL या IPv6 होप काउंट सेट करता है, `set_ecn` आउटबाउंड ECN मार्किंग टॉगल करता है।
 
-`TcpLink` `[u16_be लंबाई | पेलोड]` फ़्रेमिंग वाली विश्वसनीय स्ट्रीम प्रदान करता है, `LinkCaps::RELIABLE_STREAM` घोषित करता है और 2-बाइट आरक्षित हेडर तथा `hio::buf::ByteBufMut` के माध्यम से शून्य-कॉपी फ़्रेमिंग भेजना/प्राप्त करना समर्थित करता है (इसके अतिरिक्त `recv_frame_bytes_mut` प्रदान करता है जो सीधे नियंत्रणीय `BytesMut` फ़्रेम काटता है)। `connect` लिंक स्थापित करता है, `connect_reuse` और `sim_open_reuse` TCP साथ-साथ खोलने (simultaneous open) का समर्थन करते हैं, `TcpListener::bind` और `accept` कनेक्शन स्वीकार करते हैं। `TcpError` और `TcpResult` त्रुटियों को एकत्रित करते हैं।
+`TcpLink` `[u16_be लंबाई | पेयलोड]` फ्रेमिंग वाली विश्वसनीय स्ट्रीम प्रदान करता है, `LinkCaps::RELIABLE_STREAM` घोषित करता है, और 2-बाइट रिज़र्व्ड हेडर तथा zero-copy `BytesMut` एडैप्टर बफर के माध्यम से फ्रेम भेजना/पाना समर्थित करता है (इसके अतिरिक्त `recv_frame_bytes_mut` भी उपलब्ध है जो नियंत्रणीय `BytesMut` फ्रेम सीधे कटौती कर देता है)। `connect` लिंक स्थापित करता है, `connect_reuse` और `sim_open_reuse` TCP सिमल्टेनियस ओपन का समर्थन करते हैं, `TcpListener::bind` और `accept` कनेक्शन स्वीकार करते हैं। `TcpError` और `TcpResult` त्रुटियों को सारांशित करते हैं।
 
 ### `HioMpConn` और `HioMpListener`
 

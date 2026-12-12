@@ -84,7 +84,7 @@ Pełny kod: [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-h
 - Przy konstrukcji wykrywa GSO i Linux `UDP_GRO`; `with_mtu` nadpisuje zgłoszony MTU ścieżki.
 - `set_ttl` ustawia TTL IPv4 lub liczbę skoków IPv6; `set_ecn` przełącza oznaczenie ECN ruchu wyjściowego.
 
-`TcpLink` zapewnia niezawodny strumień z ramkowaniem `[u16_be długość | ładunek]`, deklaruje `LinkCaps::RELIABLE_STREAM` i poprzez 2-bajtowy nagłówek rezerwowy oraz `hio::buf::ByteBufMut` obsługuje zero-kopiowe ramkowane wysyłanie i odbiór (dodatkowo udostępnia `recv_frame_bytes_mut` do bezpośredniego wycinania kontrolowalnych ramek `BytesMut`). `connect` nawiązuje połączenie, `connect_reuse` i `sim_open_reuse` obsługują jednoczesne otwarcie TCP, `TcpListener::bind` i `accept` przyjmują połączenia. `TcpError` i `TcpResult` agregują błędy.
+`TcpLink` zapewnia niezawodny strumień z podziałem na ramki w formacie `[u16_be długość | dane]`, deklarując `LinkCaps::RELIABLE_STREAM` i wykorzystując 2-bajtowy nagłówek rezerwowy oraz bufor `BytesMut` z zerowym kopiowaniem do obsługi wysyłania i odbierania ramek (dostępna jest również funkcja `recv_frame_bytes_mut`, która bezpośrednio wycina kontrolowane ramki typu `BytesMut`). `connect` inicjuje połączenie, natomiast `connect_reuse` i `sim_open_reuse` umożliwiają jednoczesne otwieranie połączeń TCP; `TcpListener::bind` oraz `accept` służą do przyjmowania połączeń. `TcpError` i `TcpResult` zbierają informacje o błędach.
 
 ### `HioMpConn` i `HioMpListener`
 

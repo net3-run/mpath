@@ -2,7 +2,7 @@ Microbenchmark Criterion satu mesin (Apple M2 Max (12 inti, 64 GiB), macOS arm64
 
 ![Throughput parsing terminal bbb-term untuk setiap beban](https://x-0.kdns.fr/ERAnyL_rOVkRnOrk8yg-M2f461V94WPcdIP_6dHB46g)
 
-衡Satuan dalam tabel `MiB/s`, semakin besar semakin baik:
+Satuan dalam tabel `MiB/s`, semakin besar semakin baik:
 
 | Beban               | Throughput |
 | --------------- | -----: |

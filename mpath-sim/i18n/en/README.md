@@ -15,7 +15,7 @@ use bytes::Bytes;
 use mpath_core::{MpConfig, MpSession, Role, StreamClass};
 use mpath_link::{LinkCaps, LinkKind};
 use mpath_nat::NatType;
-use mpath_sim::{LinkProfile, SimWorld, drive_sessions};
+use mpath_sim::{LinkProfile, SimWorld, drive_session_pair};
 
 fn main() -> Result<(), Box<dyn Error>> {
   // A fixed seed makes loss, jitter, and timing fully reproducible.
@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn Error>> {
   // Advance virtual time by 2 ms per step until both sides complete the handshake.
   let step = Duration::from_millis(2);
   while !cli.is_active() || !srv.is_active() {
-    drive_sessions(
+    drive_session_pair(
       &world,
       &mut cli,
       &mut srv,
@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
   let mut got = Vec::new();
   while got.is_empty() {
-    drive_sessions(
+    drive_session_pair(
       &world,
       &mut cli,
       &mut srv,
@@ -122,7 +122,7 @@ Describes the physical and carrier characteristics of a unidirectional link; the
 
 ### Driving Sessions
 
-- `drive_sessions(world, cli, srv, cli_link_li, srv_link_li, step)`: advance I/O and timers for a session pair.
+- `drive_session_pair(world, cli, srv, cli_link_li, srv_link_li, step)`：Advances the I/O and timers for a session pair.
 - `drive_flow_li(world, flow_li, step)`: advance multiple `SimFlow` groups concurrently, sharing a single bottleneck node.
 - `run_pair(world, future_a, future_b, max_sim_dur)`: concurrently poll two futures on virtual time, suitable for async flows such as hole-punching.
 

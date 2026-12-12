@@ -73,7 +73,7 @@ Die volledige kode is te vind in [examples/basic.rs](https://atomgit.com/net3/mp
 - `reserve_head` / `advance` / `unadvance`: plaas 'n kop op of verwyder 'n kop van die skakel in pleks, sonder om die belasting te verskuif.
 - `prepare_for_rx` / `prepare_len`: berei die lengte en skryfbare interval voor vóór ontvangs.
 
-`LocalSlabPool::new(prealloc)` verdeel die arena vooraf; `take` haal die verstelde blaaie; `take_for(cap)` haal die kleinste blaaie wat `cap` kan akkommodeer; `put` gee onmiddellik terug; `trim_idle_rss` gee fisiese blaaie aan die stelsel terug wanneer dit onaktief is.
+`LocalSlabPool::new(prealloc)` preallokeer die arena; `take` neem die verstekbladsy; `take_for(cap)` neem die kleinste bladsy wat `cap` kan akkommodeer; `SlabPage` word by `Drop` onmiddellik aan die poel terugbesorg; `trim_idle_rss` gee fisiese bladsye aan die stelsel terug wanneer dit ledig is.
 
 ### UDP- en TCP-draers
 
@@ -84,7 +84,7 @@ Die volledige kode is te vind in [examples/basic.rs](https://atomgit.com/net3/mp
 - By konstruktie word GSO en Linux se `UDP_GRO` ondersoek; `with_mtu` oorskryf die gemeldde paa-MTU.
 - `set_ttl` stel die IPv4-TTL of IPv6-hops; `set_ecn` skakel die uitgaande ECN-merke.
 
-`TcpLink` bied 'n betroubare stroom met `[u16_be lengte | belasting]`-raamwerk en verklaar `LinkCaps::RELIABLE_STREAM`. `connect` bou die skakel; `connect_reuse` en `sim_open_reuse` ondersteun TCP-geltimeerde opening; `TcpListener::bind` en `accept` aanvaar verbindinge. `TcpError` en `TcpResult` bundel foute.
+`TcpLink` bied 'n betroubare stroom met raamverdeling volgens `[u16_be lengte | lading]`, verklaar `LinkCaps::RELIABLE_STREAM` en ondersteun raamgebaseerde ontvangs en versending deur 'n 2-greep voorafgereserveerde kop en 'n zero-copy `BytesMut`-aanpassingsbuffer (bied ook `recv_frame_bytes_mut` om direk beheerbare `BytesMut`-rame uit te sny). `connect` vestig 'n skakel; `connect_reuse` en `sim_open_reuse` ondersteun gelyktydige TCP-oopening; `TcpListener::bind` en `accept` aanvaar verbindings. `TcpError` en `TcpResult` versamel foute.
 
 ### `HioMpConn` en `HioMpListener`
 

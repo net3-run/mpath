@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - 생성 시 GSO 및 Linux `UDP_GRO`를 탐지합니다; `with_mtu`로 공지된 패스 MTU를 오버라이드합니다.
 - `set_ttl`은 IPv4 TTL 또는 IPv6 홉 수를 설정하고, `set_ecn`은 송출 ECN 마크를 전환합니다.
 
-`TcpLink` 는 `[u16_be 길이 | 페이로드]` 프레임 단위의 신뢰성 스트림을 제공하며，`LinkCaps::RELIABLE_STREAM` 을 선언하고 2바이트 예약 헤더와 `hio::buf::ByteBufMut` 로 제로카피 프레임 송수신을 지원한다（추가로 `recv_frame_bytes_mut` 를 제공하여 제어 가능한 `BytesMut` 프레임을 직접 슬라이싱으로 추출 가능）。`connect` 로 연결을 수립하고，`connect_reuse` 와 `sim_open_reuse` 는 TCP 동시 오픈을 지원하며，`TcpListener::bind` 와 `accept` 로 연결을 수락한다。`TcpError` 와 `TcpResult` 가 오류를 집계한다。
+`TcpLink`는 `[u16_be 길이 | 페이로드]` 프레임 분할 방식을 제공하는 신뢰성 있는 스트림을 구현하며, `LinkCaps::RELIABLE_STREAM`을 선언하고 2바이트 예약 헤더와 제로 카피 `BytesMut`를 통해 버퍼를 지원하여 프레임 단위의 송수신을 가능하게 합니다(또한 `recv_frame_bytes_mut`를 통해 제어 가능한 `BytesMut` 프레임을 직접 추출할 수 있습니다). `connect`는 연결을 생성하고, `connect_reuse`와 `sim_open_reuse`는 TCP 동시 연결을 지원하며, `TcpListener::bind`와 `accept`는 연결을 수락합니다. `TcpError`와 `TcpResult`는 오류를 통합하여 제공합니다.
 
 ### `HioMpConn` 및 `HioMpListener`
 

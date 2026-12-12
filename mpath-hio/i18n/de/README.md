@@ -84,7 +84,7 @@ Den vollständigen Code finden Sie unter [examples/basic.rs](https://atomgit.com
 - Bei der Konstruktion werden GSO und Linux `UDP_GRO` erkannt; `with_mtu` überschreibt den angekündigten Pfad-MTU.
 - `set_ttl` setzt die IPv4-TTL bzw. die IPv6-Hop-Zahl; `set_ecn` schaltet die ausgehende ECN-Markierung.
 
-`TcpLink` stellt einen zuverlässigen Stream mit `[u16_be Länge | Nutzlast]`-Framing bereit, deklariert `LinkCaps::RELIABLE_STREAM` und unterstützt kopienfreies Framing für Senden und Empfangen über einen 2-Byte-Reservierkopf und `hio::buf::ByteBufMut` (zusätzlich bietet `recv_frame_bytes_mut` kontrollierbare `BytesMut`-Frames direkt an). `connect` errichtet die Verbindung, `connect_reuse` und `sim_open_reuse` unterstützen das TCP-Simultaneous-Open, `TcpListener::bind` und `accept` akzeptieren Verbindungen. `TcpError` und `TcpResult` bündeln Fehler.
+`TcpLink` stellt zuverlässige Datenströme mit der Rahmenstruktur `[u16_be Länge | Nutzlast]` bereit, deklariert `LinkCaps::RELIABLE_STREAM` und unterstützt den rahmenbasierten Datenaustausch über einen 2-Byte-Reservkopf und Zero-Copy-`BytesMut`-Pufferanpassung (zusätzlich steht `recv_frame_bytes_mut` zur Verfügung, um `BytesMut`-Rahmen direkt und kontrolliert auszuschneiden). `connect` führt den Verbindungsaufbau durch, `connect_reuse` und `sim_open_reuse` unterstützen das TCP Simultaneous Open, `TcpListener::bind` und `accept` nehmen eingehende Verbindungen an. `TcpError` und `TcpResult` bündeln die Fehlermeldungen.
 
 ### `HioMpConn` und `HioMpListener`
 

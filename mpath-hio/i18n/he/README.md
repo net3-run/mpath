@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - בחיוון נבדקים GSO ו־`UDP_GRO` ב־Linux; `with_mtu` דורש את ה־MTU של הנתיב המודע.
 - `set_ttl` קובע TTL ל־IPv4 או ספירת קפיצות ל־IPv6, `set_ecn` מתג את סימון ECN היוצא.
 
-`TcpLink` מספק זרם אמין עם חלוקה למסגרות של `[u16_be אורך | מטען]`, מצהיר על `LinkCaps::RELIABLE_STREAM` ותומך בשליחה וקבלה של מסגרות ללא העתקה באמצעות כותרת שמורה של 2 בתים ו-`hio::buf::ByteBufMut` (בנוסף מספק `recv_frame_bytes_mut` לחיתוך ישיר של מסגרות `BytesMut` נשלטות). `connect` יוצר חיבור, `connect_reuse` ו-`sim_open_reuse` תומכים בפתיחה סימולטנית של TCP, `TcpListener::bind` ו-`accept` מקבלים חיבורים. `TcpError` ו-`TcpResult` מרכזים שגיאות.
+`TcpLink` מספקת זרם אמינו עם פריימינג `[u16_be אורך | מטען]`, מצהירה על `LinkCaps::RELIABLE_STREAM` ותומכת בפריימינג שליחה-קבלה באמצעות כותרת שמורה של 2 בתים ומאגר הסתאגות `BytesMut` ללא העתקה (zero-copy) (נוסף, `recv_frame_bytes_mut` מאפשרת חיתוך ישיר של פריים `BytesMut` שניתן לשלוט בו). `connect` יוצר קישור, `connect_reuse` ו-`sim_open_reuse` תומכים ב-simultaneous open של TCP, ו-`TcpListener::bind` ו-`accept` מקבלים חיבורים. `TcpError` ו-`TcpResult` מאגדים שגיאות.
 
 ### `HioMpConn` ו־`HioMpListener`
 

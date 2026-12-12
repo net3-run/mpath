@@ -16,7 +16,7 @@ Hora de evaluación: 2026-11-27T14:40:36.140Z; todos los hosts superaron la vali
 
 ### Detalle de comparación entre obfuscar y AES-128-GCM
 
-Unidades:吞吐 `MiB/s`, latencia de empaquetado + desempaquetado por operación `ns`.
+Unidad: throughput `MiB/s`, latencia de empaquetado + desempaquetado por operación `ns`.
 
 | Host    | Bytes | Obfs (MiB/s) | AES-GCM (MiB/s) | Obfs (ns) | AES-GCM (ns) | Factor de aceleración |
 | ------- | -----: | -----------: | --------------: | --------: | -----------: | ------: |
@@ -50,7 +50,7 @@ Unidades:吞吐 `MiB/s`, latencia de empaquetado + desempaquetado por operación
 
 ### Detalle del renderizado de la máquina de estados del terminal
 
-Unidades:吞吐 de análisis VT `MiB/s`, latencias de análisis/diferencia/renderizado `us`, predicción local de teclas `ns`.
+Unidad: throughput de análisis VT `MiB/s`, latencia de análisis/diferencia/renderizado `us`, predicción de pulsación de teclas locales `ns`.
 
 | Host    | Análisis VT (MiB/s) | Análisis VT (us) | Diferencia (us) | Renderizado ANSI (us) | Predicción (ns) |
 | ------- | --------------: | -----------: | --------: | -------------: | --------: |

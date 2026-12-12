@@ -84,7 +84,7 @@ Kod lengkap terdapat di [examples/basic.rs](https://atomgit.com/net3/mpath/tree/
 - Semasa pembinaan, deteksi GSO dan `UDP_GRO` Linux; `with_mtu` mengatasi MTU laluan yang diumumkan.
 - `set_ttl` tetapkan TTL IPv4 atau bilangan lompat IPv6, `set_ecn` togol tanda ECN keluar.
 
-`TcpLink` menyediakan aliran boleh dipercayai berbingkai `[u16_be panjang | muatan]`, mengisytiharkan `LinkCaps::RELIABLE_STREAM` dan melalui pengepala rizab 2 bait serta `hio::buf::ByteBufMut` menyokong penghantaran dan penerimaan berbingkai tanpa salinan (juga menyediakan `recv_frame_bytes_mut` untuk terus mengeluarkan bingkai `BytesMut` yang boleh dikawal). `connect` menubuhkan pautan, `connect_reuse` dan `sim_open_reuse` menyokong pembukaan serentak TCP, `TcpListener::bind` dan `accept` menerima sambungan. `TcpError` dan `TcpResult` merangkum ralat.
+`TcpLink` menyediakan aliran boleh dipercayai dengan pengbingkaisan `[u16_be panjang | beban]`, mengisytiharkan `LinkCaps::RELIABLE_STREAM` dan menyokong penghantaran/penerimaan bingkai melalui kepala dua baitya terbiar serta penimbal penyesuai `BytesMut` salinan sifar (juga menyediakan `recv_frame_bytes_mut` untuk memotong terus bingkai `BytesMut` boleh kawal). `connect` membina pautan, `connect_reuse` dan `sim_open_reuse` menyokong pembukaan serentak TCP, `TcpListener::bind` dan `accept` menerima sambungan. `TcpError` dan `TcpResult` merangkum ralat.
 
 ### `HioMpConn` dan `HioMpListener`
 

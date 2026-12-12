@@ -84,7 +84,7 @@ Komplett kod finns i [examples/basic.rs](https://atomgit.com/net3/mpath/tree/mai
 - Detekterar GSO och Linux `UDP_GRO` vid konstruktion; `with_mtu` åsidosätter den tillkännagivna vägens MTU.
 - `set_ttl` ställer in IPv4 TTL eller IPv6 hoppräkning; `set_ecn` växlar utåtriktad ECN-markering.
 
-`TcpLink` tillhandahåller en pålitlig ström med `[u16_be längd | nyttolast]`-ramindelning, deklarerar `LinkCaps::RELIABLE_STREAM` och stöder nollkopiering av rambaserad sändning och mottagning via ett 2-byte förbehållet huvud och `hio::buf::ByteBufMut` (tillhandahåller dessutom `recv_frame_bytes_mut` för att direkt skära ut en hanterbar `BytesMut`-ram). `connect` upprättar en anslutning, `connect_reuse` och `sim_open_reuse` stöder TCP simultaneous open, och `TcpListener::bind` samt `accept` tar emot anslutningar. `TcpError` och `TcpResult` sammanfattar fel.
+`TcpLink` tillhandahåller en tillförlitlig ström med ramar av typen `[u16_be längd | nyttolast]`, deklarerar `LinkCaps::RELIABLE_STREAM` och stödjer ram-baserad sändning och mottagning genom en 2-byte reservhuvud och nollkopiering med `BytesMut`-buffertar (dessutom finns `recv_frame_bytes_mut` som direkt extraherar en kontrollerbar `BytesMut`-ram). `connect` etablerar en anslutning, medan `connect_reuse` och `sim_open_reuse` stödjer samtidig TCP-anslutning. `TcpListener::bind` och `accept` tar emot anslutningar. `TcpError` och `TcpResult` sammanfattar fel.
 
 ### `HioMpConn` och `HioMpListener`
 

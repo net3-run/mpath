@@ -84,7 +84,7 @@ Tam kod [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-hio/e
 - Kurulumda GSO ve Linux `UDP_GRO`'yu algılar; `with_mtu` duyurulan yol MTU'sunu geçersiz kılar.
 - `set_ttl` IPv4 TTL veya IPv6 sıçrama sayısını ayarlar; `set_ecn` giden ECN işaretlemesini anahtarlar.
 
-`TcpLink`, `[u16_be uzunluk | yük]` çerçevelemeli güvenilir bir akış sunar; `LinkCaps::RELIABLE_STREAM` beyan eder ve 2 baytlık yedek başlık ile `hio::buf::ByteBufMut` sayesinde sıfır kopyalı çerçeve alım-verimini destekler (ayrıca `recv_frame_bytes_mut`, yönetilebilir bir `BytesMut` çerçevesini doğrudan dilimleyerek sunar). `connect` bağlantıyı kurar; `connect_reuse` ve `sim_open_reuse`, TCP eşzamanlı açmayı destekler; `TcpListener::bind` ve `accept`, bağlantıları kabul eder. `TcpError` ve `TcpResult`, hataları bir araya getirir.
+`TcpLink`, `[u16_be uzunluk | yük]` çerçevelemesiyle güvenilir akış sağlar, `LinkCaps::RELIABLE_STREAM` beyan eder ve 2 baytlık rezerve başlık ile kopyasız `BytesMut` uyarlamalı tamponlar üzerinden çerçeveli gönderim ve alımı destekler (ayrıca `recv_frame_bytes_mut`, kontrol edilebilir `BytesMut` çerçevelerini doğrudan dilimlemeyi sunar). `connect` bağlantı kurar, `connect_reuse` ve `sim_open_reuse` TCP eşzamanlı açmayı destekler, `TcpListener::bind` ve `accept` bağlantıları kabul eder. `TcpError` ve `TcpResult` hataları toplar.
 
 ### `HioMpConn` ve `HioMpListener`
 

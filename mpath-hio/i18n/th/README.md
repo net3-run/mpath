@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - สร้างแล้วตรวจ GSO และ `UDP_GRO` ของ Linux; `with_mtu` ล้างค่า MTU ของเส้นทางที่ประกาศมา
 - `set_ttl` ตั้งค่า TTL ของ IPv4 หรือ hop count ของ IPv6 `set_ecn` สลับเครื่องหมาย ECN ฝั่งขาออก
 
-`TcpLink` ให้สตรีมแบบเชื่อถือได้พร้อมการแยกเฟรม `[ความยาว u16_be | payload]`, ประกาศ `LinkCaps::RELIABLE_STREAM` และรองรับการส่ง-รับแบบ zero-copy ด้วยหัวจอง 2 ไบต์ร่วมกับ `hio::buf::ByteBufMut` (มี `recv_frame_bytes_mut` สำหรับตัดเฟรม `BytesMut` ที่ควบคุมได้โดยตรง) , `connect` สร้างลิงก์, `connect_reuse` และ `sim_open_reuse` รองรับ TCP simultaneous open, `TcpListener::bind` และ `accept` รับการเชื่อมต่อ, `TcpError` และ `TcpResult` รวบรวมข้อผิดพลาด
+`TcpLink` ให้สตรีมที่เชื่อถือได้พร้อมการแบ่งเฟรม `[u16_be ความยาว | เพย์โหลด]` ประกาศ `LinkCaps::RELIABLE_STREAM` และรองรับการส่ง/รับเฟรมผ่านเฮดเดอร์ 2 ไบต์ที่สำรองไว้พร้อมบัฟเฟอร์อะแดปเตอร์ `BytesMut` แบบ zero-copy (มี `recv_frame_bytes_mut` สำหรับตัดเฟรม `BytesMut` ที่ควบคุมได้โดยตรง) `connect` สร้างการเชื่อมต่อ `connect_reuse` และ `sim_open_reuse` รองรับ TCP Simultaneous Open `TcpListener::bind` และ `accept` รับการเชื่อมต่อ `TcpError` และ `TcpResult` รวบรวมข้อผิดพลาด
 
 ### `HioMpConn` และ `HioMpListener`
 
@@ -146,7 +146,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 - [hio](https://atomgit.com/net3/hio): รันไทม์ async แบบ completion-based ระดับล่างและซ็อกเก็ต
 - [mpath-core](https://atomgit.com/net3/mpath/tree/main/mpath-core): state machine ของโปรโตคอลแบบหลายเส้นทาง
-- [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link): การ抽象ลิงก์และ trait ของบัฟเฟอร์
+- [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link)：ลิงก์เชิงนามธรรมและ trait ของบัฟเฟอร์
 - [mpath-obfs](https://atomgit.com/net3/mpath/tree/main/mpath-obfs): การ obfuscate และห่อ AEAD
 - [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch): สตราเตจีเจาะทะลุและการทำงานประสาน
 

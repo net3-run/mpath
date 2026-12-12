@@ -1,4 +1,4 @@
-# Multi-path Congestion Control
+# လမ်းကြောင်းများ congestion control
 
 Logical path တစ်ခုချင်းစီအတွက် I/O မပါဝင်၊ allocation မပါဝင်၊ trait object မပါဝင်သော congestion control ပေးစွမ်းသည် - ACK၊ packet loss နှင့် timeout sample များကို input အဖြစ်လက်ခံပြီး window၊ pacing နှင့် send decision ကို output အဖြစ်ပေးပို့သည်။ အချိန်ကို caller က `Instant` ဖြင့်ပို့ပေးပြီး controller က timer မဖွင့်ပါ။
 
@@ -94,7 +94,7 @@ fn main() {
 | Mode        | ဆိုရင်းအကျိုး                                                                                                    | အသုံးပြုရာ                                 |
 | ----------- | ------------------------------------------------------------- | -------------------- |
 | `Highspeed` | Bandwidth နှင့် minimum RTT ကို estimate လုပ်ပြီး ProbeBw rotation နှင့် ProbeRtt window reduction probe လုပ်သည် | ဂဏန်းကြီး file၊ backup                     |
-| `Smooth`    | Queue delay ကို target value ပေါ်သို့နည်းနည်းနီးစေပြီး baseline RTT ကို周期မရှိမရှိ refresh လုပ်သည်              | Background update၊ video၊ game             |
+| `Smooth`    | queue delay ကို target value နီးအောင်ယူ၊ baseline RTT ကို periodically refresh                      | backend update, video, game |
 | `Balanced`  | Slow start၊ cubic growth၊ RFC 9438 loss backoff (beta = 0.7) နှင့် recovery cooldown                             | Default general purpose                    |
 | `Fixed`     | Fixed window နှင့် fixed pacing rate                                                                             | Bandwidth-limited link၊ deterministic test |
 
@@ -108,12 +108,12 @@ fn main() {
 
 | Field                | Default      | အဓိပ္ပာယ်                                 |
 | -------------------- | ----------- | ----------------------------- |
-| `initial_cwnd`       | 12 000 bytes | Initial window                            |
-| `min_cwnd`           | 2 400 bytes  | Window lower bound                        |
+| `initial_cwnd`       | 12 000 ဘိုင် | ပေါင်းစပ်ကင်းဝင်း                      |
+| `min_cwnd`           | 2 400 ဘိုင်  | ကင်းဝင်းအနိမ့်ဆုံး                      |
 | `max_cwnd`           | 64 MiB       | Window upper bound                        |
 | `pacing_gain_ppm`    | 1 000 000    | Pacing gain၊ parts per million ယူနစ်ဖြင့် |
-| `burst_byte_max`     | 64 KiB       | Single-burst upper limit                  |
-| `target_queue_delay` | 10 ms        | `Smooth` ၏ target queue delay             |
+| `burst_byte_max`     | 64 KiB      | တစ်ကြိမ် burst အတက်ဆုံး                  |
+| `target_queue_delay` | 10 ms       | `Smooth` ၏ ရည်မှန်း queue delay       |
 
 `Fixed` mode တွင် `pacing_gain_ppm` သည် fixed pacing rate ကိုဖော်ပြပြီး၊ unit သည် bytes per second ဖြစ်ကာ gain မဟုတ်ပါ။ `sanitized()` သည် window နှင့် target delay များကို reasonableness range အတွင်း clip လုပ်သည်။
 
@@ -123,6 +123,6 @@ fn main() {
 
 `num` မော်ဂျူးသည် `mul_div`၊ `mul_div_ppm`၊ `mul_div_ns`၊ `byte_per_sec` တို့ကို ပံ့ပိုးပေးပြီး 64-bit fixed-point တွက်ချက်မှုဖြင့် software 128-bit division ကို ရှောင်ရှားသည်။ `time` မော်ဂျူးသည် `micro` ကို ပံ့ပိုးပေးသည်။ `MinMax` သည် O(1) ရွေ့လျားဝင်းဒိုး အစွန်းတန်ဖိုး စစ်ထုတ်ကိရိယာ ဖြစ်သည်။ ပို့ဆောင်မှု bandwidth ကို ကိုယ်တိုင် ခန့်မှန်းလိုပါက `DeliveryRateEstimator` နှင့် `RateSample`၊ `PktRateState` တို့ကို တိုက်ရိုက် အသုံးပြုနိုင်သည်။
 
-## Performance Benchmark Details
+## Performance evaluation အသေးစိတ်
 
 ${ ./bench/detail.md }

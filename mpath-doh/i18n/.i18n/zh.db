@@ -1990,3 +1990,27 @@ CCDai8a0A7gSumioweFlYQ # چۈشەندۈرۈش ئۇسۇللىرى
 B1mJia464yFmHGZ_yJNKfg `resolve_a`، `resolve_aaaa`، `resolve_txt` ۋە `resolve_dual` لىرىنىڭ ھەممىسى پەرەزلىك ھوسۇسلاش ئۇسۇلىدا مۇسابىقە قىلىدۇ. `NxDomain` گە ئۇچرىغاندا ئالاھىدە ئىنكارىي جاۋاب مەنىسى ساقلىنىدۇ؛ `resolve_dual` AAAA بىلەن A تەكشۈرۈشلىرىنى بىرلا ۋاقىتتا يوللاپ، ئىككى ستېكىتتۇق بىرىنچى پاكېت مۇناسىۋەت قۇرۇلىش كېچىكىشىنى تۆۋەنلىتىدۇ.
 K0jND-uSy8zpFRwTjIlMQw # جاۋاب سۈزۈش
 8oRVT2jkTJOnSmq4DJgIZA `is_sane_dns_ip` جاۋاب ئادرېسلىرىنىڭ دۇنيا مىقياسىدا يوللىنالايدىغان يۇلتۇر رايونىغا كىرىدۇ يوقلۇقىنى تەكشۈرۈپ، شەخسىي تور سېگمېنتلىرىنى، CGNAT (`100.64.0.0/10`)، Fake-IP، Teredo ۋە ئادەتتىكى DNS زەھەرلىك ھالو بوشلۇق IP لىرىنى توسىدۇ.
+@README.md/nn/VNSuxedV8rGgrzgu_SPhsA
+LKIoT5rpaH1EUZHS8Esl7w # Fleirkjeldes rekursiv DoH-løysing
+_fStB4GwNHoDHEZDlP7F1g `mpath-doh` er bygd på [hio](https://atomgit.com/net3/hio), ei enkjerna, fullføringsbasert asynkron kjørnetid, og implementerer ein RFC 8484 DoH-opsløyjar. Ved start er det innebygde start-IP for krypterte knutepunkt innanlands (Ali, Tencent, 360) og internasjonalt (Cloudflare, Google, Quad9), noko som gjer at samtidige konkurrerande opsløyingar skjer utan klarteks-DNS.
+STemt9R-WAhI_9s-9xbmUQ `# Bruk og grensesnitt`
+BXoO_HU2cZBOVow1rNM8zA # ```rust
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+Jm3LjBv9_1cevC5eZHASqA use aok::{OK, Void};
+YfQ8F8EVWXSgyvRRhIilqA use hio::Runtime;
+Rk89UYeBSBKI43GnhZoiEw use mpath_doh::{DohCfg, DohResolver};
+2MQWiJUCFWLGlMSFSkdKdQ fn main() -> Void {
+GbudWtmMsKQZOLoPlq0v0g Runtime::new()?.block_on(async {
+xEPBbPKn0uug1h0yD54-RQ // `// Løys parallelt AAAA- og A-postar, og filtrer automatisk forgifting eller ikkje-pubilikke adressar`
+_NqHMpOCK9AhO3yA3QABjA let resolver = DohResolver::new(DohCfg::default());
+DHaHkhC94sKuRQUvAjRO7w // Løys AAAA- og A-postar parallelt, og filtrer automatisk forgifting eller ikkje-offentlege adressar
+rU_qKLqtgeC9wQYQbJfI7g let (v6_li, v4_li) = resolver.resolve_dual("dht.transmissionbt.com").await;
+vA9-VX-7GGIX2akxZuhd4A println!("IPv6={v6_li:?} IPv4={v4_li:?}");
+x7mxxQYI-Gcr9JqGNKnYCg OK
+j9puHgaNvpb1sY_XsgqlVw ```
+kkbx3Oxntz31n1h5s5-vrA # `DohResolver::new` opprettar ein trådlokal løysar basert på `DohCfg`. Kvar oppstrømsknode knyt seg til ei eiga bootstrapping-IP-vitliste. Standard er at nasjonale nodar prioriterast, og dei er gruperte og spreidde etter fleire operatørar.
+MGagk_KpVoqPmb_TEllZmw `DohResolver::new` oppretter ein trådlokal opsløyjar basert på `DohCfg`. Kvart opptrekk er bunde til ein eigen hvitliste med start-IP, med innanlandske knutepunkt som standardprioritet, og fordelte i grupper per fleire operatørar.
+CCDai8a0A7gSumioweFlYQ # `resolve_a`, `resolve_aaaa`, `resolve_txt` og `resolve_dual` brukar alle parallell hedge-skedulering. Ved treff på `NxDomain` blir den autoritative negative svarsemantikken bevart. `resolve_dual` sender AAAA- og A-forespurningar samstundes for å redusere latensen for første pakke ved dobbelstakk-forbindelse.
+B1mJia464yFmHGZ_yJNKfg `resolve_a`, `resolve_aaaa`, `resolve_txt` og `resolve_dual` brukar alle samtidige konkurrerande opsløyingar med hedging. Ved treff på `NxDomain` bevarest semantikken for autoritativt neikast svar; `resolve_dual` sender både AAAA- og A-førespurningar samstundes for å redusere tverrgangen for første pakke ved dual-stack-oppsett.
+K0jND-uSy8zpFRwTjIlMQw # `is_sane_dns_ip` validerer om svarsadressa tilhöyrer eit globalt rutebart pubilikt intervall, og blokkerer private nettsegment, CGNAT (`100.64.0.0/10`), Fake-IP, Teredo og vanlege DNS-forgiftingsblackhol-IP-ar.
+8oRVT2jkTJOnSmq4DJgIZA `is_sane_dns_ip` validerer om svarsadressa ligg i eit globalt rutebart offentleg intervall, og blokkerer private nettsegment, CGNAT (`100.64.0.0/10`), Fake-IP, Teredo og vanlege DNS-forgiftingssvartehol-IP-ar.

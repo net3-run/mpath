@@ -11,7 +11,7 @@ ${ ./bench/overview.md }
 ## Ishlatish va interfeys
 
 ```rust
-// Tasdiqlash va paket yo'qotilishi namunalarini yuborish, yuborish qaroridan foydalanish va qonotish boshqaruvi rejimini joyida almashdirishni ko'rsatadi.
+//! Tasdiqlash va paket yo'qotilishi namunalarini yuborish, yuborish qaroridan foydalanish va qonotish boshqaruvi rejimini joyida almashdirishni ko'rsatadi.
 
 use std::time::{Duration, Instant};
 

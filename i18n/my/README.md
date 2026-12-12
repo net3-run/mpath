@@ -50,8 +50,8 @@ flowchart TD
 - `0x0100..=0x01FF`။ ပေါက်ဖောက်ခြင်း ability profile exchange နှင့် နှစ်ဖက် head-on collision ကာကွယ် coordination
 - `0x0200..=0x02FF`။ Cone UDP မိုလို port coordinated punch-through signaling
 - `0x0300..=0x03FF`။ symmetric NAT port prediction နှင့် frequency-sweep punch-through signaling
-- `0x0400..=0x04FF`။ TCP simultaneous open coordination signaling
-- `0x8000..=0xFFFF`။ upper-layer application custom control extension
+- `0x0400..=0x04FF`：TCP တစ်ပြိုင်နက်တည်း ဖွင့်ခြင်း ညှိနှိုင်းရေး အချက်ပြ
+- `0x8000..=0xFFFF`- အပေါ်လွှာ လုပ်ငန်း စိတ်ကြိုက် ထိန်းချုပ်မှု တိုးချဲ့မှု
 
 ```mermaid
 sequenceDiagram
@@ -71,7 +71,7 @@ sequenceDiagram
 
   alt direct connection condition ဖြည့်ဝပါက
     Note over A,B: 9x9 NAT matrix အရ strategy ရွေးချယ်ခြင်း (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-    A->>B: PunchStrategy::initiate coordinated timing signaling
+    A->>B: PunchStrategy::initiate ပူးပေါင်းဆောင်ရွက်မှု အချိန်သတ်မှတ် အချက်ပြစနစ်
     B-->>A: PunchStrategy::respond ပြန်ကြားပြီး local socket ချိတ်ဆက်ခြင်း
     A<-->B: တစ်လုံးတည်း handle ဖြင့် concurrent probe နှင့် PunchPacket verify
     Note over A,B: သုည fd switch ဖြင့် Vec<PunchedPath> ကို mpath-core မိုလိုအက်ပ်သွက် aggregation သို့ handover

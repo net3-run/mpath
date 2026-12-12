@@ -84,7 +84,7 @@ Kodi kamili iko katika [examples/basic.rs](https://atomgit.com/net3/mpath/tree/m
 - Kwakutengwa, inakamua GSO na `UDP_GRO` ya Linux; `with_mtu` inabadilisha MTU ya njia iliyotangaziwa.
 - `set_ttl` kuweka TTL ya IPv4 au umbali wa IPv6, `set_ecn` kubadilisha alama ya ECN ya kutuma.
 
-`TcpLink` hutoa mtiririko unaotegemewa wenye fremu za `[u16_be 长度 | 负载]`, hutangaza `LinkCaps::RELIABLE_STREAM` na kupitia kichwa cha akiba cha baiti 2 na `hio::buf::ByteBufMut` huwezesha utumaji na upokeaji wa fremu bila kunakili (pia hutoa `recv_frame_bytes_mut` ili kukata moja kwa moja fremu ya `BytesMut` inayodhibitiwa). `connect` huunda kiungo, `connect_reuse` na `sim_open_reuse` huwezesha ufunguzi wa wakati mmoja wa TCP, `TcpListener::bind` na `accept` hupokea miunganisho. `TcpError` na `TcpResult` hujumuisha makosa.
+`TcpLink` hutoa mtiririko thabiti unaofungwa katika fremu za `[u16_be urefu | mizigo]`, inatangaza `LinkCaps::RELIABLE_STREAM` na kurekebisha kumbukumbu ili kuwezesha kutuma na kupokea fremu kwa kutumia kichwa cha baiti 2 kilichohifadhiwa pamoja na `BytesMut` ya usafirishaji sifuri (pia hutoa `recv_frame_bytes_mut` iliyo na uwezo wa kuchukua fremu za `BytesMut` zinazodhibitiwa moja kwa moja). `connect` huunda muunganisho, `connect_reuse` na `sim_open_reuse` huwezesha ufunguzi wa pamoja wa TCP, huku `TcpListener::bind` na `accept` zikikubali muunganisho. `TcpError` na `TcpResult` hujumuisha makosa.
 
 ### `HioMpConn` na `HioMpListener`
 

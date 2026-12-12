@@ -73,7 +73,7 @@ Pilnas kodas: [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath
 - `reserve_head` / `advance` / `unadvance`: vietoje pridėti ir nuimti galvą ryšyje, nepajudinant duomenų.
 - `prepare_for_rx` / `prepare_len`: gavimo paruošimas – ilgio ir įrašymo intervalo tvarkymas.
 
-`LocalSlabPool::new(prealloc)` išankstai skiria arena, `take` imtu numatytą puslapį, `take_for(cap)` imtu mažiausią puslapį, talpinantį `cap`, `put` grąžina iškart, `trim_idle_rss` laisvu metu grąžina fizinius puslapius sistemai.
+`LocalSlabPool::new(prealloc)` iš anksto rezervuoja areną, `take` paima numatytąjį puslapį, `take_for(cap)` paima mažiausią puslapį, talpinantį `cap`, `SlabPage` kartu su `Drop` nedelsiant grąžinamas į baseiną, o `trim_idle_rss` neveiksmo metu grąžina fizinius puslapius sistemai.
 
 ### UDP ir TCP nešikliai
 
@@ -84,7 +84,7 @@ Pilnas kodas: [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath
 - Sukūrimo metu tiriamas GSO ir Linux `UDP_GRO`; `with_mtu` perrašo paskelbtą kelių MTU.
 - `set_ttl` nustato IPv4 TTL arba IPv6 šuolių skaičių, `set_ecn` perjungia išėjimo ECN ženklinimą.
 
-`TcpLink` suteikia `[u16_be ilgis | duomenys]` kadruojamą patikimą srautą, deklaruoja `LinkCaps::RELIABLE_STREAM`. `connect` sujungia, `connect_reuse` ir `sim_open_reuse` palaiko TCP vienu metu atidarymą, `TcpListener::bind` ir `accept` priima ryšius. `TcpError` ir `TcpResult` apibendrina klaidas.
+`TcpLink` užtikrina patikimą srautą, suskaidytą į `[u16_be ilgis | naudingoji apkrova]` kadrus; deklaruojamas `LinkCaps::RELIABLE_STREAM`, o 2 baitus užimantis rezervuotas antraštės laukas ir nulinio kopijavimo `BytesMut` talpykla leidžia kadrų siuntimą bei priėmimą (taip pat pateikiamas `recv_frame_bytes_mut`, tiesiogiai išskiriantis valdomą `BytesMut` kadrą). `connect` užmezga ryšį, `connect_reuse` ir `sim_open_reuse` palaiko vietaus TCP jungčių atidarymą, o `TcpListener::bind` ir `accept` priima jungtis. `TcpError` ir `TcpResult` apibendrina klaidas.
 
 ### `HioMpConn` ir `HioMpListener`
 

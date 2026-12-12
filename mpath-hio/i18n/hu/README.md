@@ -84,7 +84,7 @@ A `LocalSlabPool::new(prealloc)` előre lefoglalja az arena-t, a `take` az alap�
 - Konstrukciókor detektálja a GSO-t és a Linux `UDP_GRO`-t; `with_mtu` felülbírálja a közölt útvonal-MTU-t.
 - `set_ttl`: beállítja az IPv4 TTL-t vagy az IPv6 ugrásszámot, `set_ecn`: átváltja a kimeneti ECN jelölést.
 
-A `TcpLink` egy `[u16_be hossz | hasznos terhelés]` keretezésű megbízható adatfolyamot biztosít, deklarálja a `LinkCaps::RELIABLE_STREAM` képességet, és egy 2 bájtos fenntartott fejléccel, valamint a `hio::buf::ByteBufMut` segítségével támogatja a nulla másolású keretezett küldést és fogadást (emellett `recv_frame_bytes_mut`-et is biztosít, amellyel közvetlenül kivágható egy irányítható `BytesMut` keret). A `connect` kapcsolatot létesít, a `connect_reuse` és a `sim_open_reuse` támogatják a TCP egyidejű megnyitását, a `TcpListener::bind` és az `accept` fogadják a kapcsolatokat. A `TcpError` és a `TcpResult` összesítik a hibákat.
+A `TcpLink` megbízható áramlást biztosít `[u16_be hossz | hasznos adat]` formátumú keretekben, deklarálja a `LinkCaps::RELIABLE_STREAM` lehetőséget, és 2 bájtos, előre lefoglalt fejléc, valamint nullamásolásos `BytesMut`-alapú pufferillesztés révén támogatja a keretek küldését és fogadását (emellett a `recv_frame_bytes_mut` közvetlenül levágható, kezelhető `BytesMut`-kereteket is biztosít). A `connect` kapcsolatot létesít, a `connect_reuse` és a `sim_open_reuse` támogatja a TCP-kapcsolat egyidejű megnyitását, míg a `TcpListener::bind` és az `accept` a csatlakozásokat fogadja. A `TcpError` és a `TcpResult` összegzi a hibákat.
 
 ### `HioMpConn` és `HioMpListener`
 

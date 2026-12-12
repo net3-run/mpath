@@ -122,7 +122,7 @@ Simülasyon paketi `Cargo.toml` içinde `publish = false` olarak ayarlanmıştı
 - [mpath-punch](./mpath-punch): Çift yığın eşzamanlı delme koordinasyonu ve çok stratejili uygulama; `DualStackProfile`, `PunchCoordinator` ve Cone UDP (`0x0200`), simetrik NAT tahminli tarama (`0x0300`), TCP eşzamanlı açma (`0x0400`) stratejileri dahildir.
 - [mpath-hio](./mpath-hio): `hio` tabanlı çekirdek başına sıfır kopya asenkron çalışma zamanı ve aktarım taşıyıcısı; `SlabPage`, `LocalSlabPool`, toplu alım-verim ve `UDP_SEGMENT` / `ECN_ECT0` dışa aktarma, 4 kademeli bit haritası `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` dinamik sıcak yol ekleme ve ölü yol yuvası geri kazanımı ile `MpShardHandle` sağlar.
 - [mpath-boot](./mpath-boot): Yeniden kullanılabilir çift yığın 4 kanal delme, UDP yarışması, TCP eşzamanlı açma, sıcak birleştirme ve gezinme başlatma katmanı; `msync` ve `bbb` gibi üst düzey araçların doğrudan erişimine sunulur.
-- [mpath-ssh](./mpath-ssh): `hio` üzerinde yerel olarak实现的 asenkron SSHv2 kontrol düzlem kanalı; dış `ssh` süreci türetmeden standart akış üzerinden `ControlMsg` iletimi sağlar.
+- [mpath-ssh](./mpath-ssh): `hio` üzerinde yerel olarak uygulanan asenkron bir SSHv2 kontrol düzlemi kanalı; harici bir `ssh` süreci başlatmaya gerek kalmadan standart akışlar üzerinden `ControlMsg` taşır.
 
 ### Uygulama Ucu, Senkronizasyon Motoru ve Simülasyon Paketi
 

@@ -2,7 +2,7 @@
 
 ### Physical host environment နှင့် verify fingerprint
 
-| Host    | System architecture | Processor                                                                 | Obfs Parity        | Term Parity        |
+| Host    | စနစ်အသွင်        | ပရောဆက်ဆာ                                                                    | Obfs Parity        | Term Parity        |
 | ------- | --------------- | ------------------------------------------------------------------------- | ------------------ | ------------------ |
 | `c1`    | linux/x86_64        | AMD EPYC Processor (with IBPB)                                            | `8149652f7cd0a744` | `40b048265b95bb14` |
 | `c2`    | linux/x86_64        | AMD EPYC Processor (with IBPB)                                            | `8149652f7cd0a744` | `40b048265b95bb14` |
@@ -16,9 +16,9 @@
 
 ### Obfs send/receive နှင့် AES-128-GCM compare detail
 
-Unit: throughput `MiB/s`, single packet + unpack latency `ns`။
+ယူနစ် - Throughput `MiB/s`၊ တစ်ပက်ကတ်ဖွဲ့+ခွဲ ကြာမြင့်ချိန် `ns`။
 
-| Host    | Byte count | Obfs (MiB/s) | AES-GCM (MiB/s) | Obfs (ns) | AES-GCM (ns) | Speedup ratio |
+| Host    | ဘိုင်နစ်ကိန်းလုံး | Obfs (MiB/s) | AES-GCM (MiB/s) | Obfs (ns) | AES-GCM (ns) |  အမြန်နှုန်းချိန် |
 | ------- | -----: | -----------: | --------------: | --------: | -----------: | ------: |
 | `c1`    |         64 |       1417.5 |           341.5 |      43.1 |        178.7 |         4.15x |
 | `c1`    |        512 |       4132.8 |           492.3 |     118.2 |        991.8 |         8.39x |
@@ -48,11 +48,11 @@ Unit: throughput `MiB/s`, single packet + unpack latency `ns`။
 | `warm`  |        512 |       3158.7 |            13.0 |     154.6 |      37492.5 |       242.60x |
 | `warm`  |       1400 |        713.2 |            12.8 |    1872.1 |     104221.7 |        55.67x |
 
-### Terminal state machine render detail
+### Terminal အခြေအနေစက် ပြသမှုအသေးစိတ်
 
-Unit: VT parse throughput `MiB/s`, parse/diff/render latency `us`, local key press prediction `ns`။
+ယူနစ် - VT ဖတ်ရှု Throughput `MiB/s`၊ ဖတ်ရှု/ခြားနား/ပြသ ကြာမြင့်ချိန် `us`၊ နေရာခံ ကီးနှိပ် ခန့်မှန်း `ns`။
 
-| Host    | VT parse (MiB/s) | VT parse (us) | Diff (us) | ANSI render (us) | Prediction (ns) |
+| Host    | VT ဖတ်ရှု (MiB/s) | VT ဖတ်ရှု (us) | Diff (us) | ANSI ပြသ (us) | ခန့်မှန်း (ns) |
 | ------- | --------------: | -----------: | --------: | -------------: | --------: |
 | `c1`    |            139.0 |        2031.1 |     64.27 |            53.41 |            11.6 |
 | `c2`    |            111.0 |        2543.1 |     82.42 |            73.25 |            14.1 |
@@ -68,7 +68,7 @@ Unit: VT parse throughput `MiB/s`, parse/diff/render latency `us`, local key pre
 
 Unit: reuse forward rate `Kpps`, single packet time `us/pkt`, key RTT နှင့် port switch roam time `us`။
 
-| Host    | 4-session forward (Kpps) | Single packet time (us) | RTT P50 (us) | RTT P95 (us) | Roam switch (us) |
+| Host    | အစောင့် ၄ တိုက်ရိုက်ပို့ (Kpps) | တစ်ပက်ကတ် ယူချိန် (us) | RTT P50 (us) | RTT P95 (us) | ရိုအင်းလှန် (us) |
 | ------- | ---------------: | ------------: | -----------: | -----------: | ------------: |
 | `c1`    |                     43.2 |                   23.15 |         23.3 |         48.3 |            244.5 |
 | `c2`    |                     28.3 |                   35.36 |         38.8 |         65.2 |            333.8 |

@@ -4,7 +4,7 @@
 
 throughput ৰ একক `MiB/s`, round-trip codec latency ৰ একক `ns/op`:
 
-| load bytes | mpath-obfs (MiB/s) | AES-128-GCM (MiB/s) | mpath-obfs (ns) | AES-128-GCM (ns) | speedup ratio |
+| লোড বাইট | mpath-obfs (MiB/s) | AES-128-GCM (MiB/s) | mpath-obfs (ns) | AES-128-GCM (ns) | ত্বৰণ অনুপাত |
 | -------- | -----------------: | ------------------: | --------------: | ---------------: | -----: |
 | 64         |             1454.0 |               146.8 |            42.0 |            415.7 |         9.90x |
 | 512        |             4663.7 |               199.9 |           104.7 |           2442.4 |        23.33x |
@@ -12,11 +12,11 @@ throughput ৰ একক `MiB/s`, round-trip codec latency ৰ একক `ns/op`
 
 terminal state machine আৰু shared port multiplexing ৰ summary (জ্যামিতিক গড়):
 
-| metric                                      |            measured mean |
+| সূচক                            |                 পৰীক্ষামূলক গড় মান |
 | ------------------------------- | -----------------------: |
 | `bbb-term` VT parsing (200x60)              |              144.4 MiB/s |
-| `bbb-term` screen diff / ANSI rendering     |        86.9 us / 63.1 us |
-| `bbb-term` key prediction response          |               11.6 ns/op |
-| `HioMpMux` 4 session shared port forwarding | 31.4 Kpps (31.81 us/pkt) |
+| `bbb-term` স্ক্ৰীণ পাৰ্থক্য / ANSI ৰেণ্ডাৰিং |        86.9 us / 63.1 us |
+| `bbb-term` কী-প্ৰেছ পূৰ্বানুমান প্ৰতিক্ৰিয়া         |               11.6 ns/op |
+| `HioMpMux` 4 ছেশ্যনৰ শ্বেয়াৰ্ড প'ৰ্ট ফ'ৱাৰ্ডিং   | 31.4 Kpps (31.81 us/pkt) |
 | loopback key RTT (P50 / P95)                |           31.2 / 67.2 us |
-| UDP port switching roaming latency          |                 260.9 us |
+| UDP প'ৰ্ট সলনি ৰোমিং সুইচিং বিলম্ব          |                 260.9 us |

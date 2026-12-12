@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - Constructor वर GSO आणि Linux `UDP_GRO` detect करते; `with_mtu` announced path MTU override करते.
 - `set_ttl` IPv4 TTL किंवा IPv6 hop count set करते; `set_ecn` outbound ECN marking switch करते.
 
-`TcpLink` `[u16_be लांबी | पेलोड]` फ्रेमिंगसह विश्वासार्ह स्ट्रीम पुरवते, `LinkCaps::RELIABLE_STREAM` घोषित करते आणि 2-बाइट राखीव हेडर व `hio::buf::ByteBufMut` द्वारे शून्य-कॉपी फ्रेम्ड पाठवणे-घेणे समर्थित करते (शिवाय नियंत्रित `BytesMut` फ्रेम थेट कापून देण्यासाठी `recv_frame_bytes_mut` पुरवते). `connect` कनेक्शन तयार करते, `connect_reuse` आणि `sim_open_reuse` TCP एकाच वेळी उघडणे समर्थित करतात, `TcpListener::bind` आणि `accept` कनेक्शन स्वीकारतात. `TcpError` आणि `TcpResult` त्रुटी एकत्रित करतात.
+`TcpLink` हा `[u16_be लांबी | पेलोड]` फ्रेमिंग असलेली विश्वसनीय स्ट्रीम प्रदान करतो; `LinkCaps::RELIABLE_STREAM` घोषित करून, 2-बाइट रिझर्व्ह्ड हेडर आणि झिरो-कॉपी `BytesMut` बफर अॅडॅप्टेशनद्वारे फ्रेम-आधारित पाठवणी-प्राप्ती समर्थित करतो (तसेच नियंत्रित `BytesMut` फ्रेम थेट कापून काढण्यासाठी `recv_frame_bytes_mut` देखील देतो). `connect` कनेक्शन तयार करतो, `connect_reuse` आणि `sim_open_reuse` TCP सिम्युलटेनियस ओपनला समर्थन देतात, `TcpListener::bind` आणि `accept` कनेक्शन स्वीकारतात. `TcpError` आणि `TcpResult` त्रुटींचा सारांश देतात.
 
 ### `HioMpConn` आणि `HioMpListener`
 
@@ -96,8 +96,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `handle()`: cross-core worker साठी `&MpShardHandle` मिळवते.
 - `local_addr_li()`: नीवळ लिंक bound address.
 - `path_adder()` / `add_punched_path` / `add_punched_path_li`: चालू session मध्ये hot path जोडते.
-- `path_delivered_li()` / `path_rx_byte_li()`: per-path cumulative acked / RX bytes.
-- `telemetry()`: non-owning telemetry read handle.
+- `path_delivered_li()` / `path_rx_byte_li()`: प्रत्येक पथावर acked / RX बाइट्सची संचयी माहिती.
+- `telemetry()`: नॉन-ओनिंग टेलिमेट्री वाचन हँडल.
 - `into_handle()`: handle consume करते; `MpShardHandle` घेऊन cross-thread move करते.
 
 `HioMpListener::plan(addr, port_cnt, cfg)` फक्त binding plan नोंदवतो; `accept` करताना hio runtime मध्ये port bind करून server-side `HioMpConn<HioUdpLink>` परत देतो; `plan_addr_li` दिलेल्या address reuse करू शकतो.
@@ -107,7 +107,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 `HioMpConn` आणि `MuxSessionHandle` दोन्ही `Deref` वापरून `MpSessionHandle` reuse करतात; stream, datagram, handshake आणि stats methods एकदाच implement होतात:
 
 - `open_stream` / `send` / `recv`: reliable stream.
-- `send_datagram` / `try_send_datagram` / `recv_datagram` / `try_recv_datagram`: unreliable datagram.
+- `send_datagram` / `try_send_datagram` / `recv_datagram` / `try_recv_datagram`: अविश्वसनीय डेटाग्राम.
 - `close`: graceful close.
 - `wait_established` / `is_established`: handshake पूर्ण होण्याची प्रतीक्षा किंवा तपास.
 - `stats` / `srtt` / `last_recv_at` / `path_stat_into`: stats आणि path snapshot.
@@ -124,7 +124,7 @@ Cross-core coroutines आणि reactor मधला bound handle; `send` / `rec
 - `new(udp_li, tcp_listener_li)`: single-threaded multiplexer start करते.
 - `register(key, cfg)`: `ObfsKey` ने session register करते; `MuxSessionHandle` परत देते.
 - `attach_udp_link` / `attach_tcp_link`: roaming किंवा fallback कॅरियर existing session ला attach करते.
-- `unregister`, `has_session`, `session_cnt`, `udp_addr_li`, `udp_port_li`, `tcp_port_li`: management-plane queries.
+- `unregister`, `has_session`, `session_cnt`, `udp_addr_li`, `udp_port_li`, `tcp_port_li`: व्यवस्थापन-पृष्ठ प्रश्न.
 - `send_punch`: shared UDP socket मधून obfuscated punch probe packet पाठवतो.
 - `dial_mux_tcp`: peer shared TCP listen port कडे dial करून auth पूर्ण करते.
 
@@ -145,7 +145,7 @@ Cross-core coroutines आणि reactor मधला bound handle; `send` / `rec
 ### संबंधित crates
 
 - [hio](https://atomgit.com/net3/hio): नीवळ completion-based async runtime आणि sockets.
-- [mpath-core](https://atomgit.com/net3/mpath/tree/main/mpath-core): multi-path protocol state machine.
+- [mpath-core](https://atomgit.com/net3/mpath/tree/main/mpath-core): मल्टीपाथ प्रोटोकॉल स्टेट मशीन.
 - [mpath-link](https://atomgit.com/net3/mpath/tree/main/mpath-link): लिंक abstraction आणि buffer traits.
 - [mpath-obfs](https://atomgit.com/net3/mpath/tree/main/mpath-obfs): obfuscation आणि AEAD wrapping.
 - [mpath-punch](https://atomgit.com/net3/mpath/tree/main/mpath-punch): punch strategies आणि coordination.

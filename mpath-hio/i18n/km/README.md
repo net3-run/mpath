@@ -11,7 +11,7 @@ ${ ./bench/overview.md }
 ## ការប្រើប្រាស់ និង interface
 
 ```rust
-// ! បង្ហាញការបង្កើត session multi-path ដែលមាន link UDP ពីរ និងផ្លាស់បញ្ជូន stream មួយ លើ hio runtime ។
+//! ! បង្ហាញការបង្កើត session multi-path ដែលមាន link UDP ពីរ និងផ្លាស់បញ្ជូន stream មួយ លើ hio runtime ។
 
 use std::{error::Error, io, net::SocketAddr, time::Duration};
 
@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - `reserve_head` / `advance` / `unadvance`៖ លើ link បន្ថែម header ដក header នៅកន្លែងដើម មិនផ្លាស់ payload ។
 - `prepare_for_rx` / `prepare_len`៖ មុនពេលទទួល រៀបចំប្រវែង និងម្តុំដែលអាចសរសេរ ។
 
-`LocalSlabPool::new(prealloc)` បែងចែក arena មុន `take` យកទំព័រ default `take_for(cap)` យកទំព័រតូចបំផុតដែលអាចផ្ទុក `cap` `put` កម្រុងយកមកវិញភ្លាម `trim_idle_rss` ពេលប្រកបដោយសុខដុម បញ្ជាក់ physical page ត្រឡប់ទៅប្រព័ន្ធ ។
+`LocalSlabPool::new(prealloc)` កំណត់ arena ជាមុន, `take` យកទំព័រស្តង់ដារ, `take_for(cap)` យកទំព័រតូចបំផុតដែលអាចផ្ទុក `cap` បាន, `SlabPage` ត្រូវបានប្រគល់ត្រឡប់ទៅក្នុងហ្វូងភ្លាមៗនៅពេល `Drop`, ហើយ `trim_idle_rss` ប្រគល់ទំព័ររូបវន្តត្រឡប់ទៅប្រព័ន្ធក្នុងពេលស្ងប់ស្ងាត់។
 
 ### មធ្យម UDP និង TCP
 
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 - នៅពេលបង្កើត ប្រឹង GSO និង Linux `UDP_GRO` ។ `with_mtu` គ្របដណ្តប់ path MTU ដែលបានផ្តល់ ។
 - `set_ttl` កំណត់ IPv4 TTL ឬ IPv6 hop count ។ `set_ecn` ប្តូរ ECN mark របស់ outbound ។
 
-`TcpLink` ផ្តល់ reliable stream ដែលបែង frame ជា `[u16_be ប្រវែង | ទិន្នន័យ]` ប្រកាស `LinkCaps::RELIABLE_STREAM` ។ `connect` បង្កើត link ។ `connect_reuse` និង `sim_open_reuse` គាំទ្រ TCP simultaneous open ។ `TcpListener::bind` និង `accept` ទទួល connection ។ `TcpError` និង `TcpResult` បង្រួបបង្រួម error ។
+`TcpLink` ផ្តល់នូវលំហូរដែលអាចទុកចិត្តបានដោយបែងចែកជាឆ្លុះ `[u16_be ប្រវែង | បន្ទុក]` ដោយប្រកាស `LinkCaps::RELIABLE_STREAM` និងសម្របសម្រួលការទទួល-ផ្ញើឆ្លុះតាមរយៈក្បាលបម្រុង 2 បៃត និង `BytesMut` គ្មានការចម្លងដើម្បីគាំទ្រប៊ូហ្វស៍ (ក្រៅពីនេះ វាក៏ផ្តល់ `recv_frame_bytes_mut` សម្រាប់កាត់យកឆ្លុះ `BytesMut` ដែលអាចគ្រប់គ្រងបានដោយផ្ទាល់ផងដែរ)។ `connect` បង្កើតតំណ, `connect_reuse` និង `sim_open_reuse` គាំទ្រការបើក TCP ទាំងពីរភាគីក្នុងពេលតែមួយ, ហើយ `TcpListener::bind` និង `accept` ទទួលតំណ។ `TcpError` និង `TcpResult` សង្ខេបកំហុសទាំងអស់។
 
 ### `HioMpConn` និង `HioMpListener`
 
@@ -107,7 +107,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 `HioMpConn` និង `MuxSessionHandle` ទាំងពីរតាម `Deref` ប្រើរួម `MpSessionHandle` ។ វិធីសាស្ត្រ stream datagram handshake និង stats ត្រូវ implement តែម្តង៖
 
 - `open_stream` / `send` / `recv`៖ reliable stream ។
-- `send_datagram` / `try_send_datagram` / `recv_datagram` / `try_recv_datagram`៖ unreliable datagram ។
+- `send_datagram` / `try_send_datagram` / `recv_datagram` / `try_recv_datagram`៖ ដាតាហ្គ្រាមដែលមិនអាចទុកចិត្តបាន។
 - `close`៖ បិទដោយពេញបរិយាកាស ។
 - `wait_established` / `is_established`៖ ចង់បាន ឬសួរ handshake បានរួច ។
 - `stats` / `srtt` / `last_recv_at` / `path_stat_into`៖ ការរាប់ និង snapshot របស់ path ។

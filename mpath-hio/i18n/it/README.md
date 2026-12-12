@@ -84,7 +84,7 @@ Il codice completo è in [examples/basic.rs](https://atomgit.com/net3/mpath/tree
 - Allo stato di costruzione rileva GSO e `UDP_GRO` di Linux; `with_mtu` sovrascrive l'MTU del percorso annunciato.
 - `set_ttl` imposta il TTL IPv4 o il hop-count IPv6; `set_ecn` commuta il marcatore ECN in uscita.
 
-`TcpLink` fornisce un flusso affidabile con framing `[u16_be lunghezza | payload]`, dichiara `LinkCaps::RELIABLE_STREAM` e supporta l'invio e la ricezione con framing zero-copy tramite un'intestazione riservata di 2 byte e `hio::buf::ByteBufMut` (offre inoltre `recv_frame_bytes_mut` per ritagliare direttamente un frame `BytesMut` controllabile). `connect` stabilisce la connessione, `connect_reuse` e `sim_open_reuse` supportano l'apertura simultanea TCP, `TcpListener::bind` e `accept` accettano le connessioni. `TcpError` e `TcpResult` raccolgono gli errori.
+`TcpLink` fornisce un flusso affidabile con framing `[u16_be lunghezza | payload]`, dichiara `LinkCaps::RELIABLE_STREAM` e supporta l'invio e la ricezione inquadrate tramite un header riservato di 2 byte e un buffer di adattamento zero-copy `BytesMut` (offre inoltre `recv_frame_bytes_mut` per estrarre direttamente un frame `BytesMut` controllabile). `connect` stabilisce la connessione, `connect_reuse` e `sim_open_reuse` supportano l'apertura simultanea TCP, `TcpListener::bind` e `accept` accettano le connessioni. `TcpError` e `TcpResult` aggregano gli errori.
 
 ### `HioMpConn` e `HioMpListener`
 

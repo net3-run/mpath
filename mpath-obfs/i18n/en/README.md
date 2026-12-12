@@ -58,6 +58,6 @@ Implements the `AsyncLink<B>` trait of [mpath-link](https://atomgit.com/net3/mpa
 - All constructors assign each link an independent 23-bit sender ID via `getrandom`, ensuring sibling paths of the same session never reuse a nonce; `with_tx_ctr` overwrites only the low 40-bit packet counter and returns `mpath_link::Error::NonceExhausted` when exhausted.
 - Passes through the underlying link's `send_many` and Linux GSO batch-send capabilities.
 
-## Evaluation Details
+## Performance Evaluation Details
 
 ${ ./bench/detail.md }

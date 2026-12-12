@@ -49,11 +49,15 @@ fn main() -> aok::Result<()> {
 
 `LinkAddr` uses a unified layout for various link addresses: `kind`, `port_hint`, a 16-byte `ip` (IPv4 stored as `::ffff:a.b.c.d`), and `scope_id`; the fixed-length encoding is `ADDR_WIRE_LEN` bytes.
 
-`unspec(kind)` produces a placeholder address; `from_socket_addr` / `from_tcp_addr` construct from `SocketAddr`; `to_socket_addr` returns a result only for UDP/TCP addresses; `is_v4_mapped` checks for the IPv4-mapped prefix.
+`unspec(kind)` generates a placeholder address; `loopback_v4(port)` constructs an IPv4 loopback link address of `127.0.0.1` for testing and loopback benchmarks; `from_socket_addr` / `from_tcp_addr` construct from `SocketAddr`; `to_socket_addr` returns a result only for UDP/TCP addresses; `is_v4_mapped` checks the IPv4-mapped prefix.
 
 `is_public_ipv4` / `is_public_ipv6` / `is_public_ip` determine whether an address is globally routable, excluding private ranges, CGNAT, Fake-IP, loopback, link-local, and documentation addresses; `mpath-pubip` and `mpath-doh` reuse this check.
 
 `LinkMeta` is a description that does not change after binding: link ID `id`, type `kind`, capabilities `caps`, per-packet limit `mtu`, GSO max segments `gso_max_seg`, and local address `local`.
+
+### Optional IP Encoding/Decoding
+
+`encode_opt_ip(ip, w)` / `decode_opt_ip(r)` encode optional IPv4/IPv6 endpoints using a 1-byte family tag (`0` / `4` / `6`) plus a 4/16-byte address, for reuse in the control-plane messages of `bbb` and `msync`.
 
 ### `LinkKind` and `LinkCaps`
 

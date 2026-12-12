@@ -81,7 +81,7 @@ All of them implement `PunchStrategy`, providing `method`, `signal_range`, `init
 
 `PunchHost` abstracts I/O and the clock: buffer allocation and reclamation, UDP binding, port-pool binding, TCP simultaneous open, sleeping, current time, reflexive addresses, and TTL settings. Real implementations are found in `HioPunchHost` and `ObfsPunchHost` in `mpath-hio`; the simulated implementation is `SimPunchHost`.
 
-`PunchSignal` only requires sending and receiving `ControlMsg`. `CtlPunchSignal` can adapt any `mpath_ctl::ControlChannel` into a signaling channel; `select2` and `Either` are used to race between two single-threaded futures without depending on `tokio` or `Send`.
+`PunchSignal` only requires sending and receiving `ControlMsg`. `CtlPunchSignal` can adapt any `mpath_ctl::ControlChannel` into a signaling channel.
 
 ### Related Crates
 

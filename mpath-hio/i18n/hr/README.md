@@ -84,7 +84,7 @@ Kompletan kod vidi u [examples/basic.rs](https://atomgit.com/net3/mpath/tree/mai
 - Pri izgradnji otkriva GSO i Linux `UDP_GRO`; `with_mtu` prekriva objavljeni putni MTU.
 - `set_ttl` postavlja IPv4 TTL ili IPv6 skok, `set_ecn` prebacuje izlazni ECN označitelj.
 
-`TcpLink` pruža pouzdan tok s uokvirivanjem `[u16_be duljina | korisni teret]`, deklarira `LinkCaps::RELIABLE_STREAM` i putem 2-bajtnog rezerviranog zaglavlja i `hio::buf::ByteBufMut` podržava zero-copy uokvireno slanje i primanje (također pruža `recv_frame_bytes_mut` za izravno izdvajanje kontroliranog `BytesMut` okvira). `connect` uspostavlja vezu, `connect_reuse` i `sim_open_reuse` podržavaju istovremeno otvaranje TCP-a, `TcpListener::bind` i `accept` prihvaćaju veze. `TcpError` i `TcpResult` sažimaju pogreške.
+`TcpLink` pruža pouzdan tok s okvirima `[u16_be duljina | opterećenje]`, deklariša `LinkCaps::RELIABLE_STREAM` i podržava slanje i primitok okvirima putem 2-bajtne rezervirane zaglavlja i adaptivnog buferiranja `BytesMut` bez kopiranja (također pruža `recv_frame_bytes_mut` koji izravno izdvaja kontrolabilan `BytesMut` okvir). `connect` uspostavlja vezu, `connect_reuse` i `sim_open_reuse` podržavaju simultano otvaranje TCP-a, `TcpListener::bind` i `accept` prihvaćaju veze. `TcpError` i `TcpResult` sažimaju greške.
 
 ### `HioMpConn` i `HioMpListener`
 

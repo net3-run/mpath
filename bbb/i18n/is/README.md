@@ -99,7 +99,7 @@ Aðskilnaðar staðla er boð sem vinnslubúnaður tekur móttekna. Til að for�
 
 Þegar miðull skil er ekki lengur til ( t.d. fjarlæg `--timeout` lauk eða vörðunarferil endurræstur ), endurræs styrking mynda nýr skil, gömul tengsl `conv_id` passar ekki lengur, endurhæfing mistekst; þá notast við `bbb --restart user@host` til að hreinsa og endurtengja.
 
-Heilbrigðis stiklar ( stilltu ekki í venj
+Greiningarrostar (ekki ætti að stilla í venjulegri notkun): `BBB_ROAM_TEST_SEC=<sek>` þvingar endurræsingu einu skipti þegar samtal er komið að þessari sekúndutölu; `BBB_ROAM_TEST_SSH_ONLY=1` sleppur fyrri tveimur skrefunum og framkvæmir eingörum SSH-endurræsingu。
 
 ### Vörðunarferlar og öryggi
 

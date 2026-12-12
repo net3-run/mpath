@@ -43,7 +43,7 @@ bbb --restart
 # Helyi bbb folyamat, kapcsolat és lyukasztási állapot megtekintése
 bbb --status
 
-# Távoli主机 állapotának egyidejű megtekintése (SSH-n keresztül egyetlen snap-shot letöltése)
+# Távoli host állapotának egyidejű megtekintése (SSH-n keresztül, egyetlen snapshottal)
 bbb --status user@host
 
 # Gépi olvasható kimenet

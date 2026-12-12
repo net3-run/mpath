@@ -84,7 +84,7 @@ Komplett kode finnes i [examples/basic.rs](https://atomgit.com/net3/mpath/tree/m
 - Ved initialisering detekteres GSO og Linux `UDP_GRO`; `with_mtu` overskriver den annonserte stiens MTU.
 - `set_ttl` setter IPv4-TTL eller IPv6-hoppantall, og `set_ecn` slår om utgående ECN-merking.
 
-`TcpLink` tilbyr en pålitelig strøm med rammeinndeling `[u16_be lengde | nyttelast]`, deklarerer `LinkCaps::RELIABLE_STREAM` og støtter nullkopi rammeinndelt sending og mottak via en 2-bytes reservert header og `hio::buf::ByteBufMut` (tilbyr i tillegg `recv_frame_bytes_mut` som skjærer ut en kontrollerbar `BytesMut`-ramme direkte). `connect` oppretter forbindelse, `connect_reuse` og `sim_open_reuse` støtter samtidig TCP-åpning, `TcpListener::bind` og `accept` tar imot tilkoblinger. `TcpError` og `TcpResult` samler feil.
+`TcpLink` gir en pålitelig strøm med `[u16_be lengde | last]`-ramming, erklærer `LinkCaps::RELIABLE_STREAM` og støtter ramming ved sending og mottak gjennom en reservert 2-bytet overskrift og nullkopiert `BytesMut`-buffer (tilbys i tillegg `recv_frame_bytes_mut` for å skille ut kontrollerbare `BytesMut`-rammer direkte). `connect` etablerer tilkoblingen, `connect_reuse` og `sim_open_reuse` støtter samtidige TCP-åpninger, `TcpListener::bind` og `accept` aksepterer tilkoblinger. `TcpError` og `TcpResult` samler feil.
 
 ### `HioMpConn` og `HioMpListener`
 

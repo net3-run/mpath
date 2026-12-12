@@ -27,7 +27,7 @@
 | ANSI rendering                     |     27.46 |
 | Diff encoding cell เดียว           |     0.419 |
 | ANSI rendering cell เดียว          |     0.427 |
-| Scroll diff encoding               |     1.383 |
+| การเข้ารหัสผลต่างแบบเลื่อน | 1.383 |
 | Scroll ANSI rendering              |     1.202 |
 
 ### การทำนายและ State Synchronization
@@ -37,8 +37,8 @@
 | Baseline                           | ค่าเฉลี่ย |
 | ---------------------- | ----: |
 | การทำนายคีย์                       |      44.2 |
-| SSP Dictionary diff encoding       |     47.91 |
-| SSP Reverse-shard reassembly 280 B |     88.01 |
+| การเข้ารหัสผลต่างพจนานุกรม SSP | 47.91 |
+| การประกอบชิ้นส่วน SSP ย้อนลำดับ 280 B | 88.01 |
 
 ### วิธีการทดสอบ
 

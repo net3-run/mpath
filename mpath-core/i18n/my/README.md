@@ -10,7 +10,7 @@ core သည် async runtime အပေါ် မမူတည်ပါ။ wire fo
 
 ${ ./bench/overview.md }
 
-## Usage and API
+## အသုံးပြုမှုနှင့် အင်တာဖေ့စ်
 
 ```rust
 //! memory loopback queue အပေါ်တွင် runtime မပါသော `MpSession` peer (၂) ခုကို တည်ဆောက်ပြီး data များကို exchange လုပ်ရန် ဟောပြပါ။
@@ -121,7 +121,7 @@ session-level unreliable datagram များကို `max_datagram_payload`�
 
 ### Configuration
 
-| Field                              | Default value  | Meaning                                  |
+| ဖီးလ်                               | ပုံမှန်တန်ဖိုး     | အဓိပ္ပာယ်           |
 | ---------------------------------- | -------------- | ------------------ |
 | `mtu_base` / `mtu_max`             | 1340 / 1472    | Initial နှင့် upper-limit MTU            |
 | `init_wnd` / `max_wnd`             | 4 MiB / 64 MiB | Session window                           |
@@ -129,8 +129,8 @@ session-level unreliable datagram များကို `max_datagram_payload`�
 | `ack_delay` / `ack_every_pkt`      | 4 ms / 16      | Delayed နှင့် rate-limited ACK           |
 | `keepalive` / `idle_timeout`       | 15 s / 60 s    | Keep-alive နှင့် idle timeout            |
 | `fec_group_len` / `fec_parity_cnt` | 8 / 0          | FEC group size နှင့် parity packet count |
-| `cc`                               | Default        | Path congestion control configuration    |
+| `cc`                               | ပုံမှန်         | လမ်းကြောပိတ်ဆို့မှု ထိန်းချုပ်မှု ပုံသေန့် |
 
-## Performance benchmark details
+## စွမ်းဆောင်ရည် အကဲဖြတ်မှု အသေးစိတ်အချက်အလက်
 
 ${ ./bench/detail.md }

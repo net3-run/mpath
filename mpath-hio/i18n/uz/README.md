@@ -84,7 +84,7 @@ Toʻliq kod [examples/basic.rs](https://atomgit.com/net3/mpath/tree/main/mpath-h
 - Qurilishda GSO va Linux `UDP_GRO` aniqlanadi; `with_mtu` e'lon qilingan yoʻl MTU'ni qoplash uchun ishlatiladi.
 - `set_ttl` IPv4 TTL yoki IPv6 sakrashlar sonini oʻrnatadi, `set_ecn` chiqish ECN belgisini almashtiradi.
 
-`TcpLink` `[u16_be uzunlik | yuklama]` formatida kadrllashtirilgan ishonchli oqimni taqdim etadi, `LinkCaps::RELIABLE_STREAM` e'lon qiladi va 2 baytli zaxira sarlavha hamda `hio::buf::ByteBufMut` yordamida noldan nusxalanish bilan kadrllashtirilgan yuborish-qabul qilishni qo'llab-quvvatlaydi (qo'shimcha ravishda `recv_frame_bytes_mut` boshqariladigan `BytesMut` kadrini to'g'ridan-to'ri ajratib beradi). `connect` aloqani o'rnatadi, `connect_reuse` va `sim_open_reuse` TCP bir vaqtda ochishni qo'llab-quvvatlaydi, `TcpListener::bind` va `accept` ulanishlarni qabul qiladi. `TcpError` va `TcpResult` xatoliklarni umumlashtiradi.
+`TcpLink` `[u16_be uzunlik | yuk]` kadrli ishonchli oqimni taʼminlaydi, `LinkCaps::RELIABLE_STREAM` ni eʼlon qiladi va 2 baytli zaxira sarlavha hamda nol-kopiyali `BytesMut` moslashtirilgan bufer yordamida kadrli yuborish va qabul qilishni qoʻllab-quvvatlaydi (shuningdek, `recv_frame_bytes_mut` orqali boshqariladigan `BytesMut` kadrini bevosita ajratib olish imkoniyati mavjud). `connect` ulanishni oʻrnatadi, `connect_reuse` va `sim_open_reuse` TCP bir vaqtda ochilishini qoʻllab-quvvatlaydi, `TcpListener::bind` va `accept` ulanishlarni qabul qiladi. `TcpError` va `TcpResult` xatolarni jamlab koʻrsatadi.
 
 ### `HioMpConn` va `HioMpListener`
 
