@@ -2507,7 +2507,7 @@ ju0-F5IYSRimnxj0NrSSlA # Csak a helyi démon újraindítása
 WH5i2OtdL3Lh-d-B1OEOog bbb --restart
 pXXIvbhyhFW_Efwc8WcokQ # Helyi bbb folyamat, kapcsolat és lyukasztási állapot megtekintése
 CHpB4yajeAdtgZIrezcDMQ bbb --status
-KeZcqEINqSYz4ApJJ6P88g # Távoli主机 állapotának egyidejű megtekintése (SSH-n keresztül egyetlen snap-shot letöltése)
+KeZcqEINqSYz4ApJJ6P88g # Távoli host állapotának egyidejű megtekintése (SSH-n keresztül, egyetlen snapshottal)
 R_MFc3NeH5RynUPRK5aJ6w bbb --status user@host
 EpaqZWtJKt1m1TovcoxbEA # Gépi olvasható kimenet
 YIIpkKRS1ox8W4afn8H1jg bbb --status --json
@@ -2703,7 +2703,7 @@ Y8cK6iKGoVJRtQ-rXC3HPA status tetap dapat dibaca meskipun daemon hanging atau se
 53JO_KDPnLGIb8q4AGeLxQ ukuran snapshot memiliki batas atas tetap, tabel jalur maksimal 32 entri, tidak membesar secara linear seiring jumlah jalur.
 B8iGFPbPxmvNXwB7h__o4w Output terdiri dari tiga bagian: `daemon` menampilkan port yang didengarkan, jumlah sesi, dan strategi keluar saat idle; `client` menampilkan pihak lawan, durasi sesi, tahap, rtt/loss, total kirim-terima kumulatif, dan jumlah jalur; `paths` menampilkan per slot tipe lane, status, rtt, loss, window, in-flight, total kirim-terima kumulatif, serta alamat lokal/pihak lawan. Di terminal, diwarnai berdasarkan status; di non-terminal atau dengan `--json`, output berupa teks polos atau JSON.
 HBGTH55QCrwVlxY1H65xKQ # Pemulihan Jaringan Lemah
-X86VUzVRO5BbY0SnULqW_g Pemulihan diaktifkan secara default,无需 konfigurasi. Klien diam 600 ms langsung dianggap hilang kontak, pemulihan dilakukan dengan urutan berikut:
+X86VUzVRO5BbY0SnULqW_g Pemulihan diaktifkan secara bawaan, tidak memerlukan konfigurasi. Jika klien diam selama 600 ms, koneksi dianggap terputus, pulihkan dengan urutan berikut:
 eIGufYYNgHOHPk2RYMVrJQ Ulangi hole punching menggunakan alamat kandidat terakhir yang diketahui (UDP, anggaran 2,5 detik);
 n6Lec0BuL0AHezHeBS7m7g Secara bersamaan sambung langsung ke port TCP bersama pihak lawan, yang berhasil lebih dulu yang menang;
 0RVTVWxGH65Kr_EMAnhV3w Jika keduanya gagal, bootstrap ulang via SSH: jalankan `--serve-session` di sisi jarak jauh, tukarkan profil hole punching terbaru kedua pihak, server melakukan hole punching ulang ke alamat baru klien, dan jalur baru di-hot-join ke sesi mpath yang sama (uuid tidak berubah, PTY jarak jauh dan status aliran tetap dipertahankan).
@@ -2789,7 +2789,7 @@ n6Lec0BuL0AHezHeBS7m7g Samstundis beint tengist mótpola deilda TCP gátt, sá s
 0RVTVWxGH65Kr_EMAnhV3w Þegar báðir tapa, endurræsa SSH styrkingu: ræsa fjarlæg `--serve-session`, skipta um nýjasta holstíflun skrá fyrir báða, miðill holstíflir aftur í nýjan vinnslubúnað netefni, og nýr tengsl er hita bætt við sama mpath skil (uuid breytt ekki, fjarlæg PTY og streymi stöð heldur).
 D1NmWkXJ2bzlkwB5CNGBjQ Aðskilnaðar staðla er boð sem vinnslubúnaður tekur móttekna. Til að forðast hvílu skil vera ranglega greindur, sendir vörðunarferil hvílu tíma hverja sekúndu stöðu samtíma (PTY) eða 2 bytes hjartslag (exec), og svara samstundis hverju vinnslubúnað hjartslagi; aðeins þegar tvíhylta hagnýta kemur á farið endurhæfing. Skref 3 notar venjulega út gangi TCP SSH til að endurnýta valkostur netefni, miðill er óvirkur fyrir sama uuid `CreateSession`, aðeins endurræs holstíflun, ekki endurgera skil. Ein endurhæfing hefur 60 sekúndur fjárhagsstefna, eftir misskapi endurræsa með 2/3/5/8/10 sekúndur afturhrun.
 3PsVMD5KiGVlXmozycOQ3Q Þegar miðull skil er ekki lengur til ( t.d. fjarlæg `--timeout` lauk eða vörðunarferil endurræstur ), endurræs styrking mynda nýr skil, gömul tengsl `conv_id` passar ekki lengur, endurhæfing mistekst; þá notast við `bbb --restart user@host` til að hreinsa og endurtengja.
-h0efW32zRo0MMB1jcnmKLg Heilbrigðis stiklar ( stilltu ekki í venj
+h0efW32zRo0MMB1jcnmKLg Greiningarrostar (ekki ætti að stilla í venjulegri notkun): `BBB_ROAM_TEST_SEC=<sek>` þvingar endurræsingu einu skipti þegar samtal er komið að þessari sekúndutölu; `BBB_ROAM_TEST_SSH_ONLY=1` sleppur fyrri tveimur skrefunum og framkvæmir eingörum SSH-endurræsingu。
 Khx8YE9G4FalBGRHW73W9w # Vörðunarferlar og öryggi
 enbdV38gCA-4QpI_mo7Z2g Eftir normalíseringu stakkamöppu er eigandi og `0700` réttindi staðfest; stakkur sjálfur er `0600`.
 8QKWymjd2hXkO2SCE6olpg Áður en fyrsti pakkinn kemur, er mismunandi UID vinnslubúnaður hindraður með `SO_PEERCRED` (Linux) / `getpeereid` (macOS).
@@ -3027,7 +3027,7 @@ X86VUzVRO5BbY0SnULqW_g აღდგენა ნადაგუფარად �
 eIGufYYNgHOHPk2RYMVrJQ ბოლო ცნობილ კანდიდატურ მისამართით ხვრელის ხელახლა გახსნა (UDP, 2.5 წამის ბიუჯეტი);
 n6Lec0BuL0AHezHeBS7m7g ერთდროულად პირდაპირი შეერთება მხარის გაზიარებულ TCP პორტთან; პირველი წარმატებულნი იმარჯვებს;
 0RVTVWxGH65Kr_EMAnhV3w ორივე გათვრის შემთხვევაში SSH-ით ხელახლა ჩასახმა: მცველი `--serve-session`-ის დასატვირთვა, ორივე მხარის ბოლო ხვრელის არქივის შეცვლა, სერვერის მიერ კლიენტის ახალ მისამართზე ხვრელის ხელახლა გახსნა და ახალი ხაზის ცხელი მიმატება იმავე mpath სესიაში (uuid უცვლელია, მცველი PTY და ნაკადის მდგომარეობა შენარჩუნებულია).
-D1NmWkXJ2bzlkwB5CNGBjQ შეუღეროვანობის განსაზღვრის საფუძველია კლიენტის მიღებული წერილები. უქმე სესიის არასწორი განსაზღვრის თავიდან ასაცილებლად, მცველი პროცესი უქმეობისას ყოველ წამზე იძულებით აგზავნის მდგომარეობის სინქრონიზაციას (PTY) ან 2-ბაიტრი გულისკვირვებას (exec) და立აუყოვნებლივ პასუხობს კლიენტის თითოეულ გულისკვირვებას; მხოლოდ ნამდვილ ორმხრივ წუწილს აღდგენის პროცესი იწყება. 3-ე ნაბიჯი SSH-ზე დამოკიდებულია — რუტინული გასავსი TCP ხაზით კანდიდატურ მისამართთა ხელახლა მოსაზრება; სერვერი იგივე uuid-ის `CreateSession`-ისთვის იდემპოტენტურია, მხოლოდ ხვრელს ხელახლა ხსნის, სესიას არ აკეთებს. ერთი აღდგენის ოთხი ბიუჯეტი 60 წამია; გათვრის შემდეგ 2/3/5/8/10 წამის შვითითი გაუქმებით.
+D1NmWkXJ2bzlkwB5CNGBjQ დაკარგული კავშირის დაადგენის საფუძველია კლიენტის მიღებული პაკეტები. არააქტიური სესიის არასწორი კლასიფიკაციის თავიდან ასაცილებლად, დემონი არააქტიურობის დროს ყოველ წამს იძულებით გასატყენს სტატუსის სინქრონიზაციას (PTY) ან 2-ბაიტიან ჰარტბეტს (exec) და მყისიერად პასუხობს კლიენტის თითოეულ ჰარტბეტს; აღდგენაში გადასვლა ხდება მხოლოდ იმ შემთხვევაში, თუ ორივე მხარეს წარმოიქმნება სრული დუმილი. 3-ე ნაბიჯი ეყრდნობა SSH-ის ჩვეულებრივ გადამოსავალ TCP-კავშირს კანდიდატური მისამართების ხელახლა დასაბბილად; სერვერი იმავე uuid-სთვის `CreateSession` იდემპენტურია და მხოლოდ ხვრელს ხელახლა გააშლის, სესიას არ შექმნის. ერთი აღდგენის ჯამური ბიუჯეტი 60 წამია, წარუმატებლობის შემდეგ განმეორება ხდება 2/3/5/8/10 წამიანი ბეკოფით.
 3PsVMD5KiGVlXmozycOQ3Q როცა სერვერის სესია უკვე არსებობს (მაგალითად, მცველი `--timeout` ვადა გასულა ან მცველი პროცესი ხელახლა დატვირთულია), ხელახლა ჩასახმა ახალი სესიას შექმნის; ძველი ხაზის `conv_id` უკვე არ ემთხვევა, აღდგენა წარუმატებელია; ამ დროს `bbb --restart user@host`-ით გაწმენდის შემდეგ ხელახლა შეერთება.
 h0efW32zRo0MMB1jcnmKLg დიაგნოსტიკური გასრული (ნორმალური გამოყენებისას დაყენებული არ უნდა იყოს): `BBB_ROAM_TEST_SEC=<წამი>` — სესიის მუშაობის მითხმულ წამზე ერთი აღდგენის იძულებითი შესრულება; `BBB_ROAM_TEST_SSH_ONLY=1` — პირველ ორ ნაბიჯს გამოტოვება, მხოლოდ SSH-ით ხელახლა ჩასახმა.
 Khx8YE9G4FalBGRHW73W9w # მცველი პროცესი და უსაფრთხოება
@@ -3669,7 +3669,7 @@ n6Lec0BuL0AHezHeBS7m7g tuo pačiu metu tiesiogiai jungiamasi prie priešingos ga
 0RVTVWxGH65Kr_EMAnhV3w kai abu pabunda iš naujo paleidžiamas per SSH: nutolus paleidžiamas `--serve-session`, keičiamas abiejų pusių naujausias angų pralaužimo profilis, serveris pralaužia angą naujam kliento adresui, o naujas kanalas karštai įterpiamas į tą pačią mpath sesiją (uuid nesikeičia, nutolus PTY ir srauto būsena išsaugoma).
 D1NmWkXJ2bzlkwB5CNGBjQ Nutrūkimo nustatymo pagrindas – kliento gauti pranešimai. Kad laisvos sesijos nebūtumėnt klaidingai nustatytos, demonas neveiklos metu kas sekundę priverstinai siunčia būsenos sinkronizavimą (PTY) ar 2 baitų signalą (exec) ir nedelsdamas atsako į kiekvieną kliento signalą; tik kai abi pusės tikroju tylos režimu, prasideda atsigavimas. 3 žingsnis remiasi SSH kaip įprastu išoriniu TCP, per kurį derybos dėl naujų kandidatų adresų atnaujintos, serveris to paties uuid `CreateSession` idempotinis – tik pralaužiamos angos, sesija nesukuriama iš naujo. Vieno atsigavimo bendras biudžetas – 60 s, nesėkmei atvejame bandymai kartojami su 2/3/5/8/10 s atšakomis.
 3PsVMD5KiGVlXmozycOQ3Q Kai serverio sesija jau nebeegzistuoja (pvz., nutolus `--timeout` baigėsi arba demonas paleistas iš naujo), perkraunimas sukuria naują sesiją, sena grandinės `conv_id` nebeprasideda ir atsigavimas nepavyksta; tokiu atveju valymui ir perkraunimui naudoti `bbb --restart user@host`.
-h0efW32zRo0MMB1jcnmKLg Diagnostikos perjungikliai (normaliai nenaudoti): `BBB_ROAM_TEST_SEC=<sek>` priverstinai paleidžia atsigavimą tam tikrame sesijos sekų žymyje; `BBB_ROAM_TEST_SSH_ONLY=1` praleidžia pirmuosius du žingsnius ir只用 SSH perkraunimo maršrutą.
+h0efW32zRo0MMB1jcnmKLg Diagnostinis jungiklis (įprastai nenaudoti): `BBB_ROAM_TEST_SEC=<sekundės>` po nurodyto sekundžių skaičiaus nuo sesijos pradžios priverstinai atlieka vieną atkūrimą; `BBB_ROAM_TEST_SSH_ONLY=1` praleidžia pirmuosius du žingsnius ir atlieka tik SSH pakartotinį prisijungimą.
 Khx8YE9G4FalBGRHW73W9w # Demonas ir saugumas
 enbdV38gCA-4QpI_mo7Z2g Sokelių katalogui supaprastintam patikrinamas savininkas ir `0700` teisės, pats sokelis – `0600`.
 8QKWymjd2hXkO2SCE6olpg Prieš pirmąjį paketą pagal `SO_PEERCRED` (Linux) / `getpeereid` (macOS) blokuojami kito UID klientai.
@@ -3907,7 +3907,7 @@ X86VUzVRO5BbY0SnULqW_g പുനഃസ്ഥാപനം ഡിഫോൾട്�
 eIGufYYNgHOHPk2RYMVrJQ കഴിഞ്ഞ തവണ അറിഞ്ഞ ഏറ്റവും പുതിയ കാൻഡിഡേറ്റ് അഡ്രസ് ഉപയോഗിച്ച് പുനഃ ഹോൾ-പഞ്ചിംഗ് (UDP, 2.5 സെക്കൻഡ് ബഡ്ജറ്റ്);
 n6Lec0BuL0AHezHeBS7m7g ഒരേസമയം കൺടർ-പാർട്ടിയുടെ ഷെയർഡ് TCP പോർട്ടിന് നേരിട്ട് കണക്റ്റ് ചെയ്യുക; ആദ്യം വിജയിച്ചത് ജയിക്കും;
 0RVTVWxGH65Kr_EMAnhV3w രണ്ടും തോറ്റാൽ SSH വഴി പുനഃ ബൂട്ട്‌സ്ട്രാപ്പ്: റിമോട്ട് `--serve-session` ആരംഭിക്കുക, രണ്ട് പക്ഷങ്ങളുടെയും ഏറ്റവും പുതിയ ഹോൾ-പഞ്ചിംഗ് പ്രൊഫൈലുകൾ കൈമാറുക, സെർവർ ക്ലയന്റിന്റെ പുതിയ അഡ്രസിന് പുനഃ ഹോൾ-പഞ്ചിംഗ് ചെയ്യുക, പുതിയ ലിംക്ക് അതേ mpath സെഷനിൽ ഹോട്ട്-ആഡ് ചെയ്യുക (uuid മാറ്റമില്ല, റിമോട്ട് PTY യും സ്‌ട്രീം-സ്റ്റേറ്റസും സംരക്ഷിക്കപ്പെടുന്നു).
-D1NmWkXJ2bzlkwB5CNGBjQ വിച്ഛേദന വിധിക്കാനുള്ള അടിസ്ഥാനം ക്ലയന്റ് റിസീവ് ചെയ്യുന്ന പാക്കറ്റുകളാണ്. ഐഡിൾ സെഷനുകൾ തെറ്റായി വിധിക്കുന്നത് ഒഴിവാക്കാൻ, ഡീമൺ ഐഡിൾ ആയിരിക്കുമ്പോൾ സെക്കൻഡ് ഓരോമ刷强제로ട്ത് സ്റ്റേറ്റസ് സിംഗ് (PTY) അല്ലെങ്കിൽ 2-ബൈറ്റ് ഹാർട്ട്ബീറ്റ് (exec) അയയ്ക്കുന്നു, ക്ലയന്റിന്റെ ഓരോ ഹാർട്ട്ബീട്ടിനും ഉടൻ പ്രതികരിക്കുന്നു; യഥാർത്ഥ ദ്വൈ-ദിശാ ഏകാലിതത്വമാണ് പുനഃസ്ഥാപനം ആരംഭിക്കുന്നത്. ഘട്ടം 3 SSH-ന്റെ സാധാരണ ഔട്ടബൗണ്ട് TCP-യെ വിശ്വസിക്കുന്നു, കാൻഡിഡേറ്റ് അഡ്രസുകൾ പുനഃ നെഗോഷ്യേറ്റ് ചെയ്യാൻ; സെർവർ അതേ uuid-യ്ക്ക് `CreateSession` ഇഡിയോപോട്ടന്റ് ആണ്, ഹോൾ-പഞ്ചിംഗ് മാത്രം പുനഃ ചെയ്യുന്നു, സെഷൻ പുനഃ സൃഷ്ടിക്കുന്നില്ല. ഒരു പുനഃസ്ഥാപനത്തിന്റെ മൊത്തം ബഡ്ജറ്റ് 60 സെക്കൻഡ്; തോൽക്കുമ്പോൾ 2/3/5/8/10 സെക്കൻഡ് ബാക്ക്ഓഫ്-റിട്രൈ.
+D1NmWkXJ2bzlkwB5CNGBjQ അബന്ധം സംഭവിച്ചതായി കണക്കാക്കാനുള്ള അടിസ്ഥാനം ക്ലയന്റ് ഏറ്റുവാങ്ങിയ പാക്കറ്റുകളാണ്. ഖരമുള്ള സെഷനുകൾ തെറ്റായി കണക്കാക്കുന്നത് തടയാൻ, ഡെമൺ ഖരമുള്ളപ്പോൾ ഓരോ സെക്കൻഡിലും ഒരു സാന്നിധ്യ-സമാന്തരണം (PTY) അല്ലെങ്കിൽ 2 ബൈറ്റ് ഹാർട്ട്ബീറ്റ് (exec) പ്രേരിതമായി അയയ്ക്കുകയും ക്ലയന്റിന്റെ ഓരോ ഹാർട്ട്ബീറ്റിനും ഉടൻ മറുപടി നൽകുകയും ചെയ്യുന്നു; യഥാർത്ഥത്തിൽ രണ്ടിടത്തുനിന്നും നിശ്ശബ്ദത ഉള്ളപ്പോൾ മാത്രമേ പുനരുജ്ഞാപന ഘട്ടത്തിലേക്ക് നീങ്ങൂ. 3-ാം ഘട്ടം സാധാരണ പുറംപോക്ക് TCP-ലൂടെ SSH-ൽ സ്ഥാനാർത്ഥി വിലാസങ്ങൾ പുനർസംവദനം ചെയ്യുന്നതിനെ ആശ്രയിക്കുന്നു; സെർവർ ഒരേ uuid-യുള്ള `CreateSession`-ന് ഐഡിംപോട്ടന്റ് ആണ് — വെറും ഹോൾ-പഞ്ചിംഗ് മാത്രം, സെഷൻ പുനർനിർമ്മണം ഇല്ല. ഒറ്റ പുനരുജ്ഞാപനത്തിന് ആകെ ബജറ്റ് 60 സെക്കൻഡ്; പരാജയപ്പെട്ടാൽ 2/3/5/8/10 സെക്കൻഡ് ബാക്ക്ഓഫ് ഇടവേളകളിൽ പുനർശ്രമിക്കുന്നു.
 3PsVMD5KiGVlXmozycOQ3Q സെർവർ-സൈഡ് സെഷൻ ഇല്ലാത്ത അവസ്ഥയിൽ (ഉദാ., റിമോട്ട് `--timeout` കാലാവധി അല്ലെങ്കിൽ ഡീമൺ റീസ്റ്റാർട്ട്), പുനഃ ബൂട്ട്‌സ്ട്രാപ്പ് പുതിയ സെഷൻ സൃഷ്ടിക്കും, പഴയ ലിങ്കിന്റെ `conv_id` ഇനി പൊരുത്തപ്പെടില്ല, പുനഃസ്ഥാപനം തോൽക്കും; `bbb --restart user@host` ഉപയോഗിച്ച് ക്ലീൻ-അപ്പ് ചെയ്ത് വീണ്ടും കണക്റ്റ് ചെയ്യുക.
 h0efW32zRo0MMB1jcnmKLg ഡൈഗ്നോസ്റ്റിക് സ്വിച്ചുകൾ (സാധാരണ ഉപയോഗത്തിൽ സെറ്റ് ചെയ്യില്ല): `BBB_ROAM_TEST_SEC=<സെക്കൻഡ്>` സെഷൻ ആ സെക്കൻഡിൽ എത്തുമ്പോൾ ഒരു പുനഃസ്ഥാപനം നിർബന്ധിതം; `BBB_ROAM_TEST_SSH_ONLY=1` ആദ്യത്തെ രണ്ട് ഘട്ടങ്ങൾ skip ചെയ്ത് SSH പുനഃ ബൂട്ട്‌സ്ട്രാപ്പ് മാത്രം.
 Khx8YE9G4FalBGRHW73W9w # ഡീമൺ ഉം സിക്യൂരിറ്റി ഉം
@@ -5907,8 +5907,8 @@ X86VUzVRO5BbY0SnULqW_g เปิดใช้การกู้คืนโดย
 eIGufYYNgHOHPk2RYMVrJQ เจาะอุโมงค์ใหม่โดยใช้ที่อยู่ผู้สมัครล่าสุดที่เคยทราบ (UDP งบ 2.5 วินาที);
 n6Lec0BuL0AHezHeBS7m7g เชื่อมตรงถึงพอร์ต TCP แบบแบ่งปันของคู่เทียบพร้อมกัน ใครสำเร็จก่อนชนะ;
 0RVTVWxGH65Kr_EMAnhV3w ถ้าทั้งสองล้มเหลว บูตสตร้าปใหม่ผ่าน SSH: เปิด `--serve-session` ฝั่งไกล、แลกเปลี่ยนโปรไฟล์เจาะอุโมงค์ล่าสุดของทั้งสองฝั่ง、เซิร์ฟเวอร์เจาะอุโมงค์ใหม่ถึงที่อยู่ใหม่ของไคลเอนต์、และรวมลิงก์ใหม่เข้าเซสชัน mpath เดิม (uuid ไม่เปลี่ยน PTY ฝั่งไกลและสถานะสตรีมยังคงอยู่)
-D1NmWkXJ2bzlkwB5CNGBjQ หลักตัดสินการขาดการเชื่อมต่อคือแพ็กเก็ตที่ไคลเอนต์รับได้ เพื่อไม่ให้เป็นเซสชันว่างถูกตัดสินผิด เดaมอนจะบังคับส่งซิงค์สถานะ (PTY) หรือฮาร์ทบีท 2 ไบต์ (exec) ทุกวินาทีเมื่อว่าง และตอบฮาร์ทบีทของไคลเอนต์ทันที; เพียงเงียบสองทางจริงเท่านั้นจึงเข้าสู่การกู้คืน ขั้น 3 ต้องอาศัย SSH เป็น TCP ออกแบบปกติเพื่อเจรจาที่อยู่ผู้สมัครใหม่ เซิร์ฟเวอร์幂等สำหรับ `CreateSession` uuid เดิม เจาะอุโมงค์ใหม่เท่านั้น ไม่สร้างเซสชันใหม่ งบรวมการกู้คืนครั้งเดียว 60 วินาที ล้มเหลวแล้วลองใหม่แบบ backoff 2/3/5/8/10 วินาที
-3PsVMD5KiGVlXmozycOQ3Q เมื่อเซสชันฝั่งเซิร์ฟเวอร์ไม่อยู่แล้ว (เช่น `--timeout` ฝั่งไกลครบกำหนดหรือเดaมอนรีสตาร์ท) บูตสตร้าปใหม่จะสร้างเซสชันใหม่ `conv_id` ของลิงก์เก่าไม่ตรงอีกต่อไป การกู้คืนล้มเหลว;此时用 `bbb --restart user@host` ล้างก่อนแล้วเชื่อมใหม่
+D1NmWkXJ2bzlkwB5CNGBjQ เกณฑ์ตัดสินการหลุดคอนเนกชันคือแพ็กเก็ตที่ไคลเอนต์ได้รับ เพื่อป้องกันเซสชันว่างถูกตัดสินผิดพลาด เดมอนจะบังคับส่งซิงค์สถานะ (PTY) หรือฮาร์ทบีต 2 ไบต์ (exec) ทุกวินาทีเมื่ออยู่ในสถานะว่าง และตอบฮาร์ทบีตจากไคลเอนต์ทุกครั้งทันที จะเข้าโหมดกู้คืนก็ต่อเมื่อทั้งสองฝ่ายเงียบจริง ๆ เท่านั้น ขั้นตอนที่ 3 ใช้ช่องทาง SSH (TCP ออกจากเครื่อง) ทั่วไปเจรจาที่อยู่สำรองใหม่ ฝั่งเซิร์ฟเวอร์จัดการ `CreateSession` uuid เดิมแบบ idempotent เพียงเจาะ tunnel ใหม่ ไม่สร้างเซสชันใหม่ งบเวลารวมต่อการกู้คืนหนึ่งครั้ง 60 วินาที ล้มเหลวให้ลองใหม่ด้วย backoff 2/3/5/8/10 วินาที
+3PsVMD5KiGVlXmozycOQ3Q เมื่อเซสชันฝั่งเซิร์ฟเวอร์ไม่อยู่แล้ว (เช่น `--timeout` ฝั่งไกลครบกำหนดหรือเดมอนรีสตาร์ท) การบูตใหม่จะสร้างเซสชันใหม่ ทำให้ `conv_id` ของลิงก์เดิมไม่ตรงกัน และการกู้คืนจึงล้มเหลว ในกรณีนี้ให้ใช้ `bbb --restart user@host` ล้างแล้วเชื่อมต่อใหม่
 h0efW32zRo0MMB1jcnmKLg สวิตช์วินิจฉัย (อย่าตั้งค่าในการใช้งานปกติ): `BBB_ROAM_TEST_SEC=<วินาที>` บังคับกู้คืนครั้งหนึ่งเมื่อเซสชันถึงวินาทีดังกล่าว; `BBB_ROAM_TEST_SSH_ONLY=1` ข้ามสองขั้นแรก ใช้เฉพาะ SSH บูตสตร้าปใหม่
 Khx8YE9G4FalBGRHW73W9w # เดaมอนและความปลอดภัย
 enbdV38gCA-4QpI_mo7Z2g ไดเรกทอรีซ็อกเก็ตหลัง normalize แล้วตรวจสอบเจ้าของและสิทธิ์ `0700` ตัวซ็อกเก็ตเองเป็น `0600`
@@ -7948,7 +7948,7 @@ uT1Og8A3a8BKH612nkR7zg | `s1`    | linux/x86_64    | AMD EPYC 7452 32-Core Proce
 BtLCIj4oA2rElTSHU-_3Rg | `sea`   | linux/x86_64    | Intel(R) Xeon(R) Platinum 8269CY CPU @ 2.50GHz                            | `8149652f7cd0a744` | `40b048265b95bb14` |
 OlY_By1KczrNTQ8p1KAfow | `warm`  | windows/aarch64 | ARMv8 (64-bit) Family 8 Model 805 Revision D0E, Qualcomm Technologies Inc | `8149652f7cd0a744` | `40b048265b95bb14` |
 _g6K8fZlE9nkkGZTbWHyTg # Detalle de comparación entre obfuscar y AES-128-GCM
-CP3cpdBtXpLjjkK3YTZCaw Unidades:吞吐 `MiB/s`, latencia de empaquetado + desempaquetado por operación `ns`.
+CP3cpdBtXpLjjkK3YTZCaw Unidad: throughput `MiB/s`, latencia de empaquetado + desempaquetado por operación `ns`.
 xxrZUmGJum9MsE18Lp3Bpg | Host    | Bytes | Obfs (MiB/s) | AES-GCM (MiB/s) | Obfs (ns) | AES-GCM (ns) | Factor de aceleración |
 W81Yjpckd6h8v3ZnHt0Eiw | `c1`    |    64 |       1417.5 |           341.5 |      43.1 |        178.7 |                 4.15x |
 TBOBD9ZMNsALzDykoNgXAw | `c1`    |   512 |       4132.8 |           492.3 |     118.2 |        991.8 |                 8.39x |
@@ -7978,7 +7978,7 @@ Nh-6GefgYfHJkop4xnCu9Q | `warm`  |    64 |       1271.0 |            24.2 |     
 pVK55-1RTIuHO2iZ0XECTA | `warm`  |   512 |       3158.7 |            13.0 |     154.6 |      37492.5 |               242.60x |
 y4W95emZp0s1214-oOjxNw | `warm`  |  1400 |        713.2 |            12.8 |    1872.1 |     104221.7 |                55.67x |
 kTaa2mdv0mSa_rsbiNHe8Q # Detalle del renderizado de la máquina de estados del terminal
-TgoV4BEeLJ5JbUDdB5eGwQ Unidades:吞吐 de análisis VT `MiB/s`, latencias de análisis/diferencia/renderizado `us`, predicción local de teclas `ns`.
+TgoV4BEeLJ5JbUDdB5eGwQ Unidad: throughput de análisis VT `MiB/s`, latencia de análisis/diferencia/renderizado `us`, predicción de pulsación de teclas locales `ns`.
 nztAZEHDalbc3tBnVHFCSg | Host    | Análisis VT (MiB/s) | Análisis VT (us) | Diferencia (us) | Renderizado ANSI (us) | Predicción (ns) |
 zusOzQ1eO4RCS_pv2ISL9g | `c1`    |               139.0 |           2031.1 |           64.27 |                 53.41 |            11.6 |
 zr9KJKKgRYeOrxLXUOk33A | `c2`    |               111.0 |           2543.1 |           82.42 |                 73.25 |            14.1 |
@@ -10385,7 +10385,7 @@ j9puHgaNvpb1sY_XsgqlVw ```
 @bench/detail.md/my/Qx7mmyjjzZ-SM7xUjGTm7g
 DW9iwpBW6h2aTYuEAtFpzQ စမ်းသပ်ချိန်: 2026-11-27T14:40:36.140Z; Host အားလုံးသည် deterministic result fingerprint `parity` verify ကို ဖြတ်ကျော်ခဲ့သည်။
 OUsCAXGAq98i_QUFdiQmlA # Physical host environment နှင့် verify fingerprint
-crz2YuN_rIuMOPjXphbItg | Host    | System architecture | Processor                                                                 | Obfs Parity        | Term Parity        |
+crz2YuN_rIuMOPjXphbItg | Host    | စနစ်အသွင်        | ပရောဆက်ဆာ                                                                    | Obfs Parity        | Term Parity        |
 QGtKxMvsHH-3CRD8dR924g | `c1`    | linux/x86_64        | AMD EPYC Processor (with IBPB)                                            | `8149652f7cd0a744` | `40b048265b95bb14` |
 yhlSJVGLt3C6hq96Olp6xQ | `c2`    | linux/x86_64        | AMD EPYC Processor (with IBPB)                                            | `8149652f7cd0a744` | `40b048265b95bb14` |
 K8jDeQpr9eYcuHrUxJE0rg | `c3`    | linux/x86_64        | AMD EPYC Processor (with IBPB)                                            | `8149652f7cd0a744` | `40b048265b95bb14` |
@@ -10396,8 +10396,8 @@ uT1Og8A3a8BKH612nkR7zg | `s1`    | linux/x86_64        | AMD EPYC 7452 32-Core P
 BtLCIj4oA2rElTSHU-_3Rg | `sea`   | linux/x86_64        | Intel(R) Xeon(R) Platinum 8269CY CPU @ 2.50GHz                            | `8149652f7cd0a744` | `40b048265b95bb14` |
 OlY_By1KczrNTQ8p1KAfow | `warm`  | windows/aarch64     | ARMv8 (64-bit) Family 8 Model 805 Revision D0E, Qualcomm Technologies Inc | `8149652f7cd0a744` | `40b048265b95bb14` |
 _g6K8fZlE9nkkGZTbWHyTg # Obfs send/receive နှင့် AES-128-GCM compare detail
-CP3cpdBtXpLjjkK3YTZCaw Unit: throughput `MiB/s`, single packet + unpack latency `ns`။
-xxrZUmGJum9MsE18Lp3Bpg | Host    | Byte count | Obfs (MiB/s) | AES-GCM (MiB/s) | Obfs (ns) | AES-GCM (ns) | Speedup ratio |
+CP3cpdBtXpLjjkK3YTZCaw ယူနစ် - Throughput `MiB/s`၊ တစ်ပက်ကတ်ဖွဲ့+ခွဲ ကြာမြင့်ချိန် `ns`။
+xxrZUmGJum9MsE18Lp3Bpg | Host    | ဘိုင်နစ်ကိန်းလုံး | Obfs (MiB/s) | AES-GCM (MiB/s) | Obfs (ns) | AES-GCM (ns) |  အမြန်နှုန်းချိန် |
 W81Yjpckd6h8v3ZnHt0Eiw | `c1`    |         64 |       1417.5 |           341.5 |      43.1 |        178.7 |         4.15x |
 TBOBD9ZMNsALzDykoNgXAw | `c1`    |        512 |       4132.8 |           492.3 |     118.2 |        991.8 |         8.39x |
 w4ZKsAoDj35tc1eislH72Q | `c1`    |       1400 |       5525.6 |           513.0 |     241.6 |       2602.5 |        10.77x |
@@ -10425,9 +10425,9 @@ KRvr_U7CvNQujlkfiVKlCw | `sea`   |        512 |       3282.4 |           394.2 |
 Nh-6GefgYfHJkop4xnCu9Q | `warm`  |         64 |       1271.0 |            24.2 |      48.0 |       2522.3 |        52.52x |
 pVK55-1RTIuHO2iZ0XECTA | `warm`  |        512 |       3158.7 |            13.0 |     154.6 |      37492.5 |       242.60x |
 y4W95emZp0s1214-oOjxNw | `warm`  |       1400 |        713.2 |            12.8 |    1872.1 |     104221.7 |        55.67x |
-kTaa2mdv0mSa_rsbiNHe8Q # Terminal state machine render detail
-TgoV4BEeLJ5JbUDdB5eGwQ Unit: VT parse throughput `MiB/s`, parse/diff/render latency `us`, local key press prediction `ns`။
-nztAZEHDalbc3tBnVHFCSg | Host    | VT parse (MiB/s) | VT parse (us) | Diff (us) | ANSI render (us) | Prediction (ns) |
+kTaa2mdv0mSa_rsbiNHe8Q # Terminal အခြေအနေစက် ပြသမှုအသေးစိတ်
+TgoV4BEeLJ5JbUDdB5eGwQ ယူနစ် - VT ဖတ်ရှု Throughput `MiB/s`၊ ဖတ်ရှု/ခြားနား/ပြသ ကြာမြင့်ချိန် `us`၊ နေရာခံ ကီးနှိပ် ခန့်မှန်း `ns`။
+nztAZEHDalbc3tBnVHFCSg | Host    | VT ဖတ်ရှု (MiB/s) | VT ဖတ်ရှု (us) | Diff (us) | ANSI ပြသ (us) | ခန့်မှန်း (ns) |
 zusOzQ1eO4RCS_pv2ISL9g | `c1`    |            139.0 |        2031.1 |     64.27 |            53.41 |            11.6 |
 zr9KJKKgRYeOrxLXUOk33A | `c2`    |            111.0 |        2543.1 |     82.42 |            73.25 |            14.1 |
 ffFRZ7Ztq7ZVAT4e_GhWog | `c3`    |            117.8 |        2395.4 |     64.86 |            54.45 |            10.8 |
@@ -10439,7 +10439,7 @@ JIGyHozuEpyCrv8jAtzG7A | `sea`   |            115.9 |        2436.3 |    242.15 
 EcaAztwr40R8BlcBPOaOWw | `warm`  |             34.4 |        8199.2 |    422.23 |           297.11 |            61.1 |
 8JEp6t-TS6uhwmmFZ3IoBQ # Shared port reuse နှင့် loopback roam detail
 jO_IQ1TcL5RcAQFhy5ODKg Unit: reuse forward rate `Kpps`, single packet time `us/pkt`, key RTT နှင့် port switch roam time `us`။
-iHC7wouKV4o-XzXmSfWkGQ | Host    | 4-session forward (Kpps) | Single packet time (us) | RTT P50 (us) | RTT P95 (us) | Roam switch (us) |
+iHC7wouKV4o-XzXmSfWkGQ | Host    | အစောင့် ၄ တိုက်ရိုက်ပို့ (Kpps) | တစ်ပက်ကတ် ယူချိန် (us) | RTT P50 (us) | RTT P95 (us) | ရိုအင်းလှန် (us) |
 nuExYGpHUgyKw2lpTL3S5A | `c1`    |                     43.2 |                   23.15 |         23.3 |         48.3 |            244.5 |
 -hxfYJ672bsM-OfcYMNAOg | `c2`    |                     28.3 |                   35.36 |         38.8 |         65.2 |            333.8 |
 1xTvoutuaD5ri-0HjCLQYw | `c3`    |                     44.8 |                   22.33 |         23.1 |         35.1 |            263.3 |
@@ -12682,18 +12682,18 @@ DbRPii35lRRRfdKGf1LeoA | تأخير تبديل تجوّل UDP عبر منفذ   
 1OD8b7dU9Gs4QcsEiIjYbA ৯ টি বৈষম্যপূৰ্ণ প্ৰকৃত যন্ত্ৰৰ (একেই যন্ত্ৰ, একেই ফ্ৰিকোৱেন্সি; নিৰ্ণয়তমক `parity` পৰীক্ষা প্ৰাপ্ত) ভিত্তিত জ্যামিতিক গড়ৰ তুলনামূলক ফলাফল:
 eI0k1UZ7_dngBa8jL1VdNw ![bbb obfuscation speedup আৰু বহু-হ'ষ্ট প্ৰকৃত যন্ত্ৰৰ পৰিৱৰ্তন তুলনা](https://x-0.kdns.fr/gS_lxeA4VqI5Ux4KB9oZQOgKp_P6Y_Ar1jmzUvPc5pk)
 X9VgFlf5nfOdCohWRBLmBw throughput ৰ একক `MiB/s`, round-trip codec latency ৰ একক `ns/op`:
-zwjo6FxUWpkbvVKBBgjCOw | load bytes | mpath-obfs (MiB/s) | AES-128-GCM (MiB/s) | mpath-obfs (ns) | AES-128-GCM (ns) | speedup ratio |
+zwjo6FxUWpkbvVKBBgjCOw | লোড বাইট | mpath-obfs (MiB/s) | AES-128-GCM (MiB/s) | mpath-obfs (ns) | AES-128-GCM (ns) | ত্বৰণ অনুপাত |
 VQY8DVqbFKW-C847jbJKIQ | 64         |             1454.0 |               146.8 |            42.0 |            415.7 |         9.90x |
 vwgRQgn357OJlfbfl8Zk5g | 512        |             4663.7 |               199.9 |           104.7 |           2442.4 |        23.33x |
 gp2wVAvJf1p4S-Q7zVtVTg | 1400       |             5030.4 |               203.2 |           265.4 |           6569.1 |        24.75x |
 JSxQbVbI32Gfd4bEsIR6MQ terminal state machine আৰু shared port multiplexing ৰ summary (জ্যামিতিক গড়):
-Q9eVTeYO8E7kj89p7IPfLQ | metric                                      |            measured mean |
+Q9eVTeYO8E7kj89p7IPfLQ | সূচক                            |                 পৰীক্ষামূলক গড় মান |
 sunJ3qRXBL0xIRp9bi02dg | `bbb-term` VT parsing (200x60)              |              144.4 MiB/s |
-Hyu_I0zXibPOmuzzzkOesw | `bbb-term` screen diff / ANSI rendering     |        86.9 us / 63.1 us |
-e6Rixtpa2_sNA91kmoWojA | `bbb-term` key prediction response          |               11.6 ns/op |
-tSF_2ggRxUN00zZUqilueQ | `HioMpMux` 4 session shared port forwarding | 31.4 Kpps (31.81 us/pkt) |
+Hyu_I0zXibPOmuzzzkOesw | `bbb-term` স্ক্ৰীণ পাৰ্থক্য / ANSI ৰেণ্ডাৰিং |        86.9 us / 63.1 us |
+e6Rixtpa2_sNA91kmoWojA | `bbb-term` কী-প্ৰেছ পূৰ্বানুমান প্ৰতিক্ৰিয়া         |               11.6 ns/op |
+tSF_2ggRxUN00zZUqilueQ | `HioMpMux` 4 ছেশ্যনৰ শ্বেয়াৰ্ড প'ৰ্ট ফ'ৱাৰ্ডিং   | 31.4 Kpps (31.81 us/pkt) |
 ZFKjN3wE-mVKJHmlYFYZ6A | loopback key RTT (P50 / P95)                |           31.2 / 67.2 us |
-DbRPii35lRRRfdKGf1LeoA | UDP port switching roaming latency          |                 260.9 us |
+DbRPii35lRRRfdKGf1LeoA | UDP প'ৰ্ট সলনি ৰোমিং সুইচিং বিলম্ব          |                 260.9 us |
 @bench/overview.md/az/R9erLc6uakJgJDq6vpxrBQ
 1OD8b7dU9Gs4QcsEiIjYbA 9 heterogen fiziki cihaz (eyni cihaz, eyni tezlik, deterministik `parity` yoxlamadan keçmiş) əsasında həndəsi ortaçı müqayisə nəticələri：
 eI0k1UZ7_dngBa8jL1VdNw ![bbb qarışdırma sürətləndirməsi və çoxhostlu fiziki cihaz performans müqayisəsi](https://x-0.kdns.fr/gS_lxeA4VqI5Ux4KB9oZQOgKp_P6Y_Ar1jmzUvPc5pk)
@@ -13450,18 +13450,18 @@ DbRPii35lRRRfdKGf1LeoA | Kelewatan pertukaran port UDP pengembaraan         |   
 1OD8b7dU9Gs4QcsEiIjYbA 9 ကွန်ယက်ကွဲလဲသော စစ်တကယ်စက်များပေါ်မူတည် (တစ်လုံးတည်း စက်၊ တစ်လုံးတည်း အမြန်နှုန်း၊ သေချာသော `parity` စစ်ဆေးမှု ဖြတ်သန်းပြီး) geometric mean နှိုင်းယှဉ် ရလဒ်:
 eI0k1UZ7_dngBa8jL1VdNw ![bbb obfuscation မြန်ဆန်မှုနှင့် မကြီးစက်များ စစ်တကယ်စက် လုပ်ဆောင်ချက် နှိုင်းယှဉ်](https://x-0.kdns.fr/gS_lxeA4VqI5Ux4KB9oZQOgKp_P6Y_Ar1jmzUvPc5pk)
 X9VgFlf5nfOdCohWRBLmBw throughput ယူနစ်မှာ `MiB/s` ဖြစ်ပြီး၊ round-trip encode/decode latency ယူနစ်မှာ `ns/op` ဖြစ်သည်:
-zwjo6FxUWpkbvVKBBgjCOw | load bytes | mpath-obfs (MiB/s) | AES-128-GCM (MiB/s) | mpath-obfs (ns) | AES-128-GCM (ns) | speedup ratio |
+zwjo6FxUWpkbvVKBBgjCOw | ပayload bytes | mpath-obfs (MiB/s) | AES-128-GCM (MiB/s) | mpath-obfs (ns) | AES-128-GCM (ns) | အမြန်နှုန်း |
 VQY8DVqbFKW-C847jbJKIQ | 64         |             1454.0 |               146.8 |            42.0 |            415.7 |         9.90x |
 vwgRQgn357OJlfbfl8Zk5g | 512        |             4663.7 |               199.9 |           104.7 |           2442.4 |        23.33x |
 gp2wVAvJf1p4S-Q7zVtVTg | 1400       |             5030.4 |               203.2 |           265.4 |           6569.1 |        24.75x |
 JSxQbVbI32Gfd4bEsIR6MQ terminal state machine နှင့် shared port multiplexing ပေါင်းစုံ (geometric mean):
 Q9eVTeYO8E7kj89p7IPfLQ | metric                                      |     တိုင်းတာသော ပျမ်းမျှ |
 sunJ3qRXBL0xIRp9bi02dg | `bbb-term` VT parse (200x60)                |              144.4 MiB/s |
-Hyu_I0zXibPOmuzzzkOesw | `bbb-term` screen diff / ANSI render        |        86.9 us / 63.1 us |
-e6Rixtpa2_sNA91kmoWojA | `bbb-term` key prediction response          |               11.6 ns/op |
-tSF_2ggRxUN00zZUqilueQ | `HioMpMux` 4 session shared port forwarding | 31.4 Kpps (31.81 us/pkt) |
+Hyu_I0zXibPOmuzzzkOesw | `bbb-term` စက်ရံ ကွဲပြားမှု / ANSI ပြသခြင်း |        86.9 us / 63.1 us |
+e6Rixtpa2_sNA91kmoWojA | `bbb-term` ကီး ခန့်မှန်း တုံ့ပြန်မှု         |               11.6 ns/op |
+tSF_2ggRxUN00zZUqilueQ | `HioMpMux` 4 ဆီးရှင် မျှဝေ port forwarding   | 31.4 Kpps (31.81 us/pkt) |
 ZFKjN3wE-mVKJHmlYFYZ6A | loopback key RTT (P50 / P95)                |           31.2 / 67.2 us |
-DbRPii35lRRRfdKGf1LeoA | UDP port switch roaming delay               |                 260.9 us |
+DbRPii35lRRRfdKGf1LeoA | UDP port ပြောင်းလဲ handover နောက်ကျမှု          |                 260.9 us |
 @bench/overview.md/ne/R9erLc6uakJgJDq6vpxrBQ
 1OD8b7dU9Gs4QcsEiIjYbA 9 विषम भौतिक मेसिनहरूमा (एकै मेसिन, एकै आवृत्ति, निर्धारित `parity` प्रमाणण सफल) आधारित ज्यामितीय औसत तुलना परिणामहरू:
 eI0k1UZ7_dngBa8jL1VdNw ![bbb अस्पष्टीकरण प्रवेग र बहु-मेसिन भौतिक प्रदर्शन तुलना](https://x-0.kdns.fr/gS_lxeA4VqI5Ux4KB9oZQOgKp_P6Y_Ar1jmzUvPc5pk)
@@ -13634,10 +13634,10 @@ JSxQbVbI32Gfd4bEsIR6MQ terminal state machine සහ shared port multiplexing �
 Q9eVTeYO8E7kj89p7IPfLQ | සූචිය                                       |        මිනුම් මධ්‍යන්‍යය |
 sunJ3qRXBL0xIRp9bi02dg | `bbb-term` VT විශ්ලේෂණය (200x60)            |              144.4 MiB/s |
 Hyu_I0zXibPOmuzzzkOesw | `bbb-term` තිර වෙනස / ANSI rendering        |        86.9 us / 63.1 us |
-e6Rixtpa2_sNA91kmoWojA | `bbb-term` key prediction response          |               11.6 ns/op |
-tSF_2ggRxUN00zZUqilueQ | `HioMpMux` 4 session shared port forwarding | 31.4 Kpps (31.81 us/pkt) |
+e6Rixtpa2_sNA91kmoWojA | `bbb-term` චිප්පු අනුමාන ප්‍රතිචාර         |               11.6 ns/op |
+tSF_2ggRxUN00zZUqilueQ | `HioMpMux` සැසි 4 සහජ පෝර්ට් ආරෝපණය   | 31.4 Kpps (31.81 us/pkt) |
 ZFKjN3wE-mVKJHmlYFYZ6A | loopback key RTT (P50 / P95)                |           31.2 / 67.2 us |
-DbRPii35lRRRfdKGf1LeoA | UDP port-switch roaming delay               |                 260.9 us |
+DbRPii35lRRRfdKGf1LeoA | UDP පෝර්ට් පෙරදැමුම් මාරුව අපේක්ෂා ප්‍රමාද          |                 260.9 us |
 @bench/overview.md/sk/R9erLc6uakJgJDq6vpxrBQ
 1OD8b7dU9Gs4QcsEiIjYbA Výsledky porovnania založené na geometrickom priemere z 9 heterogénnych fyzických strojov (rovnaký stroj a rovnaká frekvencia, deterministická kontrola `parity` prešla):
 eI0k1UZ7_dngBa8jL1VdNw ![Porovnanie zrýchlenia obfuskácie bbb a reálneho výkonu na viacerých hostiteľoch](https://x-0.kdns.fr/gS_lxeA4VqI5Ux4KB9oZQOgKp_P6Y_Ar1jmzUvPc5pk)
@@ -13942,755 +13942,3 @@ e6Rixtpa2_sNA91kmoWojA | `bbb-term` 按鍵預測回應           |              
 tSF_2ggRxUN00zZUqilueQ | `HioMpMux` 4 工作階段共用端口轉發 | 31.4 Kpps (31.81 us/pkt) |
 ZFKjN3wE-mVKJHmlYFYZ6A | 迴圈按鍵 RTT (P50 / P95)          |           31.2 / 67.2 us |
 DbRPii35lRRRfdKGf1LeoA | UDP 換端口漫遊切換延遲            |                 260.9 us |
-@README.md/id/EtwLyd3DZPinsY0zlewNuQ
-0I36pY8NPQI5iRYpXBfFhg # Terminal Multi-Path Jaringan Lemah Lintas Platform
-fyvzTngmNRoXC4veGVXRKQ `bbb` adalah terminal interaktif jaringan lemah lintas platform sekaligus alat eksekusi perintah satu baris. Alat ini menggunakan [mpath-ssh](https://atomgit.com/net3/mpath/tree/main/mpath-ssh) untuk bootstrapping control plane SSH dan otomatis memulai sesi jarak jauh, melalui [mpath-boot](https://atomgit.com/net3/mpath/tree/main/mpath-boot) yang secara bersamaan mencoba empat kanal UDP hole punching untuk publik IPv4 / IPv6, overlay, dan LAN serta agregasi TCP bersama, dengan [bbb-term](https://atomgit.com/net3/mpath/tree/main/bbb-term) yang menyediakan sinkronisasi status, passthrough gaya kursor, dan prediksi tombol lokal.
-abddvo6sNZW6fSBNwAjOFA Semua sesi berbagi pool port daemon latar belakang yang sama. Setelah perpindahan antar Wi-Fi dan seluler atau gangguan jaringan sementara, hole punching ulang dan pemulihan sesi asli dilakukan secara otomatis tanpa perlu keluar dari terminal jarak jauh atau memuat ulang `tmux`.
-rJDqMkA9i-JbCmQwE4q1yg # Perbandingan Performa
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-4hZR5xh1i1rh15f-AfF42A # Instalasi
-MlBsMm39iwPrcq08PgX37A Jalankan `bbb` di kedua ujung secara bersamaan. Bisa dibangun dari repo ini lalu didistribusikan sesuai konfigurasi `~/.config/action`, atau langsung dikompilasi secara lokal:
-84MNbPqybBXcVFq6tDEmOA ```bash
-KvVHKhZZvhy62S4LBNfZdg cargo build --release -p bbb
-wq9ef-Ln-Ho3tcbFtTQn5A ./bbb/deploy.js
-j9puHgaNvpb1sY_XsgqlVw ```
-BToVobQvOJ2eIicmbQg8UA # Penggunaan
-PQeD9XFQBnUgThbT-2-_NA Sintaks login interaktif dan perintah satu baris sama dengan `ssh`; saat bertemu TTY dan perintah jarak jauh, PTY dialokasikan atau dilewati secara otomatis sesuai konvensi SSH.
-84MNbPqybBXcVFq6tDEmOA ```bash
-CJWVzPrXFcpNRpJKqH6qgw # Login interaktif ke terminal jarak jauh
-xkfSyigyfSNM3WgnyISkKw bbb user@host
-MD1d6N6sIsc1oKY2yuhnOg # Eksekusi perintah satu baris jarak jauh (tanpa alokasi PTY)
-5FPTaksfUWfZdN1kMr7thw bbb user@host ls -la
-0c_AJsNxzoXBw2ig2GjT2A # Paksakan alokasi PTY untuk masuk ke program interaktif jarak jauh
-Mu3FuHH2GJPUtJLM7MzH_w bbb -t user@host tmux attach
-TESdZiASHwAMuNRmiv58Bg # Koneksi langsung ke port daemon dan UUID sesi yang diketahui tanpa melalui SSH
-NRcbhCH0Y0em3JHskUiKHg bbb --direct 203.0.113.10:60000 --uuid 0123456789abcdef0123456789abcdef
-7iqMeqDh-KadFDqNmZrzHw # Restart daemon jarak jauh (dieksekusi setelah upgrade bbb di sisi jarak jauh)
-VA51LPfQHptfINf3hC6FVg bbb --restart user@host
-ju0-F5IYSRimnxj0NrSSlA # Hanya restart daemon lokal
-WH5i2OtdL3Lh-d-B1OEOog bbb --restart
-pXXIvbhyhFW_Efwc8WcokQ # Lihat proses bbb, koneksi, dan status hole punching lokal
-CHpB4yajeAdtgZIrezcDMQ bbb --status
-KeZcqEINqSYz4ApJJ6P88g # Sekaligus lihat status host jarak jauh (mengambil satu snapshot via SSH)
-R_MFc3NeH5RynUPRK5aJ6w bbb --status user@host
-EpaqZWtJKt1m1TovcoxbEA # Output yang dapat dibaca mesin
-YIIpkKRS1ox8W4afn8H1jg bbb --status --json
-j9puHgaNvpb1sY_XsgqlVw ```
-m85DdSlF6beqnm-eM6WW4A Ketika protokol bootstrap klien dan `bbb` jarak jauh tidak konsisten, ketidakcocokan versi dilaporkan langsung pada fase bootstrap tanpa degradasi diam-diam. Setelah memutakhirkan biner di kedua ujung, gunakan `bbb --restart user@host` agar daemon jarak jauh beralih ke biner baru; restart akan menghentikan sesi yang sedang berjalan di daemon tersebut.
-85w3nHWVsuIW9sanIqthRg # Parameter Baris Perintah
-b-0-Ogp67rBMUuHStGak3A `-t`, `--tty`: Paksakan alokasi pseudo-terminal meskipun perintah jarak jauh telah ditentukan.
-L7dGp7NZev0ca9AKrlsvTQ `-T`, `--no-tty`: Nonaktifkan alokasi pseudo-terminal, tidak boleh digunakan bersamaan dengan `-t`.
-RcP2BSDqvUllyvvAL0_MMA `-p`, `--port <PORT>`: Override port SSH jarak jauh.
-3_xzOvFaHq3v0MIzWVywaw `-i`, `--identity <PATH>`: Tentukan jalur kunci privat SSH.
-rn5RHOHiR2HuExGk1ZIC3w `--ssh-host-key <POLICY>`: Kebijakan kunci host SSH, pilihan: `strict`, `accept-new` (default), `no`.
-KyX0eFebZjY7Fpyt-4bVMA `--remote-bin <BIN>`: Nama file biner `bbb` yang dijalankan di sisi jarak jauh melalui SSH, default `bbb`.
-4XCmUWPrXDvy2moE6tidoA `--predict <MODE>`: Prediksi echo lokal, pilihan: `always` (default), `adaptive`, `never`, `experimental`.
-qMnxdZV59Se9Adbp4gUOsQ `--ports <N>`: Jumlah port UDP yang diikat secara bersamaan per famili alamat, rentang `1..=8`, default `4`.
-bYpCbjOchOOPZfCrEiUAiw `--tcp-only`: Nonaktifkan UDP hole punching, gunakan langsung kanal TCP bersama.
--e1ey9PkhaQdnR97Uzk_GQ `--timeout <SEC>`: Jumlah detik untuk menarik PTY sesi jarak jauh setelah tidak ada heartbeat dan tidak ada paket data, default `86400`, `0` berarti tidak menarik.
-qL90cG8k-Nw1VcgSwpVIfg `--daemon-idle <SEC>`: Jumlah detik setelah jumlah sesi nol sebelum daemon keluar dan menghapus socket, default `60`, `0` berarti berjalan terus.
-fLS9aa6tqxh1q_nbQGTIiA `--sock <PATH>`: Override jalur socket Unix untuk daemon tingkat pengguna lokal.
-2hiANNs9eznSB-QOJ3eL7Q `--restart`: Restart daemon tingkat pengguna; dengan `[user@]host` akan me-restart host tersebut via SSH, tanpa argumen akan me-restart mesin lokal.
--rkFbaeASNhuCzHvdu5Jcw `--direct <ADDR>`: Koneksi langsung ke endpoint UDP/TCP daemon yang sedang berjalan tanpa melalui SSH.
-zMo_zpraWM9U0SJwr_i8Lg `--uuid <HEX>`: Kunci sesi 32-bit heksadesimal yang digunakan bersama `--direct`.
-6STzub4ph48j00T1yap_3g `--status`: Tampilkan status daemon dan sesi lokal; dengan `[user@]host` akan juga menampilkan status jarak jauh.
-8LHqZamQ9XeKWutfdW94qA `--json`: Keluarkan hasil `--status` atau `--ls` dalam format JSON.
-7iAlkZ_YZ92tqYWf3X18RQ `--daemon`: Jalankan secara eksplisit dalam mode daemon latar belakang berbagi port.
-7olRN7U19d8dXHmJEBxuVg `--serve-session`: Jalankan bootstrap frame `MPCTL1` melalui stdin/stdout, delegasikan satu sesi ke daemon tingkat pengguna.
-iops0YTiLwsdB2KZgnW3Sg `--ls`: Daftarkan sesi aktif di daemon tingkat pengguna lokal.
-gx6IW2WMyCgvs74KRn5pUw `--attach <ID>`: Sambung ulang ke PTY sesi aktif lokal dan sinkronkan tampilan full-screen mulai dari frame 0; di TTY, `Ctrl-^ d` untuk memisahkan tanpa menutup sesi jarak jauh, `Ctrl-^ .` untuk memutus koneksi.
-HUNRf4JXNgoyte65gZrqcA `--kill <ID>`: Hentikan sesi aktif dengan ID sesi 32-bit heksadesimal yang ditentukan.
-KsCLIOu8NxmDfkQa1K5uAg # Pengecekan Status
-letDH0odTNYu-92pIWF2NA `bbb --status` membaca snapshot ber-versi yang ditulis setiap proses ke direktori runtime, default `<socket 目录>/bbb-stat/<pid>.stat`, disegarkan setiap detik, dan dibersihkan setelah proses keluar atau hilang kontak 30 detik. Oleh karena itu:
-i0dA2W109gSoIJHvP2ZWYA tidak ada pesan IPC baru antara `--status` dan daemon, sehingga tidak ada kopling versi protokol;
-Y8cK6iKGoVJRtQ-rXC3HPA status tetap dapat dibaca meskipun daemon hanging atau sebelum jaringan pulih;
-53JO_KDPnLGIb8q4AGeLxQ ukuran snapshot memiliki batas atas tetap, tabel jalur maksimal 32 entri, tidak membesar secara linear seiring jumlah jalur.
-B8iGFPbPxmvNXwB7h__o4w Output terdiri dari tiga bagian: `daemon` menampilkan port yang didengarkan, jumlah sesi, dan strategi keluar saat idle; `client` menampilkan pihak lawan, durasi sesi, tahap, rtt/loss, total kirim-terima kumulatif, dan jumlah jalur; `paths` menampilkan per slot tipe lane, status, rtt, loss, window, in-flight, total kirim-terima kumulatif, serta alamat lokal/pihak lawan. Di terminal, diwarnai berdasarkan status; di non-terminal atau dengan `--json`, output berupa teks polos atau JSON.
-HBGTH55QCrwVlxY1H65xKQ # Pemulihan Jaringan Lemah
-X86VUzVRO5BbY0SnULqW_g Pemulihan diaktifkan secara bawaan, tidak memerlukan konfigurasi. Jika klien diam selama 600 ms, koneksi dianggap terputus, pulihkan dengan urutan berikut:
-eIGufYYNgHOHPk2RYMVrJQ Ulangi hole punching menggunakan alamat kandidat terakhir yang diketahui (UDP, anggaran 2,5 detik);
-n6Lec0BuL0AHezHeBS7m7g Secara bersamaan sambung langsung ke port TCP bersama pihak lawan, yang berhasil lebih dulu yang menang;
-0RVTVWxGH65Kr_EMAnhV3w Jika keduanya gagal, bootstrap ulang via SSH: jalankan `--serve-session` di sisi jarak jauh, tukarkan profil hole punching terbaru kedua pihak, server melakukan hole punching ulang ke alamat baru klien, dan jalur baru di-hot-join ke sesi mpath yang sama (uuid tidak berubah, PTY jarak jauh dan status aliran tetap dipertahankan).
-D1NmWkXJ2bzlkwB5CNGBjQ Dasar penentuan hilang kontak adalah pesan yang diterima klien. Agar sesi idle tidak terdeteksi salah, daemon mengirim paksa sinkronisasi status (PTY) atau heartbeat 2 byte (exec) setiap detik saat idle, dan langsung merespons setiap heartbeat klien; hanya ketika benar-benar sunyi dua arah yang pemulihan dipicu. Langkah ke-3 bergantung pada TCP keluar biasa lewat SSH untuk menegosiasi ulang alamat kandidat, sisi server membuat `CreateSession` dengan uuid yang sama bersifat idempoten—hanya mengulang hole punching, bukan membangun ulang sesi. Anggaran total satu kali pemulihan 60 detik, setelah gagal dilakukan retry dengan backoff 2/3/5/8/10 detik.
-3PsVMD5KiGVlXmozycOQ3Q Ketika sesi di sisi server sudah tidak ada (misalnya `--timeout` jarak jauh sudah lewat atau daemon di-restart), bootstrap ulang akan membuat sesi baru, `conv_id` jalur lama tidak lagi cocok sehingga pemulihan gagal; pada saat itu gunakan `bbb --restart user@host` untuk membersihkan lalu sambung ulang.
-h0efW32zRo0MMB1jcnmKLg Switch diagnostik (jangan diset untuk penggunaan normal): `BBB_ROAM_TEST_SEC=<detik>` memaksa satu kali pemulihan saat sesi mencapai detik ke-n tersebut; `BBB_ROAM_TEST_SSH_ONLY=1` melewati dua langkah pertama, hanya melakukan bootstrap ulang via SSH.
-Khx8YE9G4FalBGRHW73W9w # Daemon dan Keamanan
-enbdV38gCA-4QpI_mo7Z2g Setelah direktori socket dinormalkan, kepemilikan dan izin `0700` divalidasi, socket-nya sendiri berukuran `0600`.
-8QKWymjd2hXkO2SCE6olpg Sebelum paket pertama, klien dengan UID berbeda diblokir via `SO_PEERCRED` (Linux) / `getpeereid` (macOS).
-aHAxLdFliKAVR8tI6Egp2A Demon hanya mengambil alih socket lama yang persis cocok dengan `--sock` baris perintah dan jalur dirinya sendiri, serta pihak lawannya sudah keluar atau tidak merespons.
-t_KmRSkNU1R4qFL0XtKgoQ Linux menggunakan `pidfd_open` + `pidfd_send_signal`, Unix lainnya memverifikasi ulang identitas di latar belakang, sehingga TOCTOU akibat reuse PID dihilangkan.
-pcC5WisDcxUxr-MbKS3wQQ Input PTY, stdin exec (Unix), dan antrean output daemon semuanya dibatasi backpressure 4 MiB untuk menghindari blokir atau melumpuhkan seluruh sistem.
-GNakZMKWONZNsIWmoFjxLQ # Rincian Evaluasi Performa
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@README.md/hu/EtwLyd3DZPinsY0zlewNuQ
-0I36pY8NPQI5iRYpXBfFhg # Kross-platformos, több útvonalú gyenge hálózati terminál
-fyvzTngmNRoXC4veGVXRKQ A `bbb` egy kross-platformos gyenge hálózati interaktív terminál és egy soros parancsfuttató eszköz. A [mpath-ssh](https://atomgit.com/net3/mpath/tree/main/mpath-ssh) használatával végzi az SSH vezérlési sík betöltését és automatikusan felindítja a távoli sessiont, a [mpath-boot](https://atomgit.com/net3/mpath/tree/main/mpath-boot) segítségével pedig egyszerre próbálja a nyilvános IPv4 / IPv6, fedett hálózat és LAN négy csatornás UDP lyukasztást és a megosztott TCP aggregációt, míg a [bbb-term](https://atomgit.com/net3/mpath/tree/main/bbb-term) biztosítja az állapot szinkronizálását, a kurzor stílus áthaladását és a helyi billentyűzet predikciót.
-abddvo6sNZW6fSBNwAjOFA Minden session megosztja ugyanazt a háttér démon portpoolját. Wi-Fi és mobilhálózati váltás vagy átmeneti hálózati szünet után automatikusan újralyukaszt és visszaállítja az eredeti sessiont, anélkül, hogy ki kellene lépni a távoli terminálból vagy újratölteni a `tmux`-ot.
-rJDqMkA9i-JbCmQwE4q1yg # Teljesítmény-összehasonlítás
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-4hZR5xh1i1rh15f-AfF42A # Telepítés
-MlBsMm39iwPrcq08PgX37A Mindkét oldalon futtassa a `bbb`-t. A repository buildelése után a `~/.config/action` beállítás szerinti elosztás is lehetséges, vagy közvetlenül lokálisan fordulhat:
-84MNbPqybBXcVFq6tDEmOA ```bash
-KvVHKhZZvhy62S4LBNfZdg cargo build --release -p bbb
-wq9ef-Ln-Ho3tcbFtTQn5A ./bbb/deploy.js
-j9puHgaNvpb1sY_XsgqlVw ```
-BToVobQvOJ2eIicmbQg8UA # Használat
-PQeD9XFQBnUgThbT-2-_NA Az interaktív bejelentkezés és az egy soros parancsok szintaxisa megegyezik az `ssh`-ével; TTY és távoli parancs esetén az SSH-szerződés szerint automatikusan kioszt vagy kihagy a PTY-t.
-84MNbPqybBXcVFq6tDEmOA ```bash
-CJWVzPrXFcpNRpJKqH6qgw # Interaktív bejelentkezés távoli terminálba
-xkfSyigyfSNM3WgnyISkKw bbb user@host
-MD1d6N6sIsc1oKY2yuhnOg # Távoli egy soros parancsfuttatás (PTY nélkül)
-5FPTaksfUWfZdN1kMr7thw bbb user@host ls -la
-0c_AJsNxzoXBw2ig2GjT2A # PTY kényszeres kiosztása távoli interaktív programhoz
-Mu3FuHH2GJPUtJLM7MzH_w bbb -t user@host tmux attach
-TESdZiASHwAMuNRmiv58Bg # Közvetlen csatlakozás ismert démon porthoz és session UUID-hoz SSH nélkül
-NRcbhCH0Y0em3JHskUiKHg bbb --direct 203.0.113.10:60000 --uuid 0123456789abcdef0123456789abcdef
-7iqMeqDh-KadFDqNmZrzHw # Távoli démon újraindítása (távoli bbb frissítése után futtassa)
-VA51LPfQHptfINf3hC6FVg bbb --restart user@host
-ju0-F5IYSRimnxj0NrSSlA # Csak a helyi démon újraindítása
-WH5i2OtdL3Lh-d-B1OEOog bbb --restart
-pXXIvbhyhFW_Efwc8WcokQ # Helyi bbb folyamat, kapcsolat és lyukasztási állapot megtekintése
-CHpB4yajeAdtgZIrezcDMQ bbb --status
-KeZcqEINqSYz4ApJJ6P88g # Távoli host állapotának egyidejű megtekintése (SSH-n keresztül, egyetlen snapshottal)
-R_MFc3NeH5RynUPRK5aJ6w bbb --status user@host
-EpaqZWtJKt1m1TovcoxbEA # Gépi olvasható kimenet
-YIIpkKRS1ox8W4afn8H1jg bbb --status --json
-j9puHgaNvpb1sY_XsgqlVw ```
-m85DdSlF6beqnm-eM6WW4A Ha a kliens és a távoli `bbb` bootstrapping protokollja nem egyezik meg, a bootstrapping szakaszban közvetlenül verzió-egybeférhetetlenséget jelez, nem csendben esik le alacsonyabb szintre. Mindkét végpont binárisainak frissítése után a `bbb --restart user@host` paranccsal cserélje át a távoli démon új binárisára; az újraindítás megszakítja az adott démonon futó sessionokat.
-85w3nHWVsuIW9sanIqthRg # Parancssori argumentumok
-b-0-Ogp67rBMUuHStGak3A `-t`, `--tty`: Kényszerű pszeudo-terminal kiosztás, még távoli parancs megadása esetén is.
-L7dGp7NZev0ca9AKrlsvTQ `-T`, `--no-tty`: Pszeudo-terminal kiosztás letiltása, nem használható `-t`-vel egyidejűleg.
-RcP2BSDqvUllyvvAL0_MMA `-p`, `--port <PORT>`: Távoli SSH port felülírása.
-3_xzOvFaHq3v0MIzWVywaw `-i`, `--identity <PATH>`: SSH privát kulcs útvonala.
-rn5RHOHiR2HuExGk1ZIC3w `--ssh-host-key <POLICY>`: SSH gazdagepeckulcs-stratégia, elérhető opciók: `strict`, `accept-new` (alapértelmezett), `no`.
-KyX0eFebZjY7Fpyt-4bVMA `--remote-bin <BIN>`: A távoli oldalon SSH-n keresztül elindított `bbb` futtatható fájl neve, alapértelmezetten `bbb`.
-4XCmUWPrXDvy2moE6tidoA `--predict <MODE>`: Helyi visszajelzés predikció, elérhető opciók: `always` (alapértelmezett), `adaptive`, `never`, `experimental`.
-qMnxdZV59Se9Adbp4gUOsQ `--ports <N>`: Az egyes címcsaládokhoz párhuzamosan kötött UDP portok száma, tartomány `1..=8`, alapértelmezett `4`.
-bYpCbjOchOOPZfCrEiUAiw `--tcp-only`: UDP lyukasztás letiltása, közvetlen megosztott TCP csatorna használata.
--e1ey9PkhaQdnR97Uzk_GQ `--timeout <SEC>`: A távoli session PTY-jének visszavonásához szükséges másodpercek nulla szívdobogó és nulla csomag kapcsolat esetén, alapértelmezett `86400`, `0` nem von vissza.
-qL90cG8k-Nw1VcgSwpVIfg `--daemon-idle <SEC>`: A sessionok száma nullára csökkenése után a démon kilépéséhez és a szökletek eltávolításához szükséges másodpercek, alapértelmezett `60`, `0` folyamatosan fut.
-fLS9aa6tqxh1q_nbQGTIiA `--sock <PATH>`: A helyi felhasználói szintű démon Unix szöklet útvonalának felülírása.
-2hiANNs9eznSB-QOJ3eL7Q `--restart`: Felhasználói szintű démon újraindítása; `[user@]host` esetén SSH-n keresztül újraindítja az adott gépet, paraméter nélkül a helyi gépet indítja újra.
--rkFbaeASNhuCzHvdu5Jcw `--direct <ADDR>`: SSH nélkül közvetlen kapcsolat a futó démon UDP/TCP végpontjához.
-zMo_zpraWM9U0SJwr_i8Lg `--uuid <HEX>`: 32 bites hexadecimális session kulcs a `--direct`-tel együtt használva.
-6STzub4ph48j00T1yap_3g `--status`: Helyi démon és sessionok állapotának kiírása; `[user@]host` esetén a távoli állapotot is megjeleníti.
-8LHqZamQ9XeKWutfdW94qA `--json`: A `--status` vagy `--ls` eredményét JSON formátumban adja ki.
-7iAlkZ_YZ92tqYWf3X18RQ `--daemon`: Nyíltan háttérben, megosztott portú démon módban indít.
-7olRN7U19d8dXHmJEBxuVg `--serve-session`: A szándard be- és kimeneten keresztül `MPCTL1` csomag betöltése, egyetlen session átkötése a felhasználói szintű démonra.
-iops0YTiLwsdB2KZgnW3Sg `--ls`: A helyi felhasználói szintű démonban élő sessionok listázása.
-gx6IW2WMyCgvs74KRn5pUw `--attach <ID>`: Helyi él session PTY-jéhez újbóli csatlakozás, 0. csomagtól teljes képernyős szinkron kép; TTY-ben a `Ctrl-^ d` megtartja a távoli sessiont és szétválaszt, a `Ctrl-^ .` megszakítja.
-HUNRf4JXNgoyte65gZrqcA `--kill <ID>`: Megadott 32 bites hexadecimális session azonosítójú él session leállítása.
-KsCLIOu8NxmDfkQa1K5uAg # Állapot megtekintése
-letDH0odTNYu-92pIWF2NA A `bbb --status` minden folyamat által a futtatási könyvtárba írt verziózott snapshotot olvassa, alapértelmezett `<socket 目录>/bbb-stat/<pid>.stat`, másodpercenként frissít, a folyamat kilépése vagy 30 másodperces kapcsolatvesztés után takarít. Ezért:
-i0dA2W109gSoIJHvP2ZWYA A `--status` és a démon között nincs új IPC üzenet, így nem létezik protokoll-verzió kötődés;
-Y8cK6iKGoVJRtQ-rXC3HPA A démon álmóka vagy a hálózati visszaállítás előtt is olvasható az állapot;
-53JO_KDPnLGIb8q4AGeLxQ A snap-shot mérete fix felső határral rendelkezik, az útvonal táblázat max. 32 sort tartalmaz, nem lineárisan bővül az útvonalak számával.
-B8iGFPbPxmvNXwB7h__o4w A kimenet három szakaszra oszlik: a `daemon` a figyelő portokat, sessionok számát és az üresjáratos kilépési stratégiát listszeli; a `client` a távoli végét, session időtartamát, fázist, rtt/veszteséget, összesített ad-vegy és útvonalak számát listszeli; a `paths` slot szerinti lane típus, állapot, rtt, veszteség, ablak, úton lévő, összesített ad-vegy és helyi/távoli cím. Terminálban állapot szerinti színezéssel, nem terminálban vagy `--json` esetén sima szöveg vagy JSON.
-HBGTH55QCrwVlxY1H65xKQ # Gyenge hálózati helyreállítás
-X86VUzVRO5BbY0SnULqW_g A helyreállítás alapértelmezett módon engedélyezve van, beállítás nem szükséges. A kliens 600 ms csendje után elveszett kapcsolatot állapít meg, és a következő sorrendben állít vissza:
-eIGufYYNgHOHPk2RYMVrJQ Az utolsó ismert jelölt cím újralyukasztása (UDP, 2,5 mp keret);
-n6Lec0BuL0AHezHeBS7m7g Ugyanakkor közvetlen csatlakozás a távoli vég megosztott TCP portjához, az első sikesebb nyeri;
-0RVTVWxGH65Kr_EMAnhV3w Mindkettő kudarc esetén SSH-n keresztül új betöltés: távoli `--serve-session` elindítása, mindkét fél legfrissebb lyukasztási profilmájának kicserélése, a szerver a kliens új címére újranyit lyukasztást, és az új hivatkozást forró módon adja ugyanahhoz az mpath sessionhoz (uuid változatlan, távoli PTY és folyami állapot megmarad).
-D1NmWkXJ2bzlkwB5CNGBjQ Az elveszett kapcsolat alapja a kliens által fogadott csomagok. Az üresjárat sessionok tévesztett megítélésének elkerülése érdekében a démon üresjáratban másodpercenként kényszerített állapot szinkront (PTY) vagy 2 bájt szívdobogót (exec) küld, és azonnal reagál a kliens minden szívdobogójára; csak tényleges kettőirányú csend esetén indul el a helyreállítás. A 3. lépés az SSH normál kimenő TCP-jén újragyezi a jelölt címeket, a szerver azonos uuid-re `CreateSession` idempotens, csak újranyit lyukasztást, nem épít újjá sessiont. Egyetlen helyreállítás összesített kerete 60 mp, kudarc után 2/3/5/8/10 mp backoff-szal próbálkozik újra.
-3PsVMD5KiGVlXmozycOQ3Q Ha a szerveri session már nem létezik (pl. távoli `--timeout` lejárata vagy démon újraindítása), az új betöltés új sessiont hoz létre, a régi hivatkozás `conv_id`-je már nem egyezik meg, a helyreállítás meghiúsul; ilyenkor a `bbb --restart user@host` tisztítása után csatlakozz újra.
-h0efW32zRo0MMB1jcnmKLg Diagnosztikai kapcsoló (normál használatnál ne állítson be): `BBB_ROAM_TEST_SEC=<mp>` a session megadott másodpercén kényszeres helyreállítást végez; `BBB_ROAM_TEST_SSH_ONLY=1` kihagyja az első két lépést, csak SSH-n keresztül újbóli betöltés.
-Khx8YE9G4FalBGRHW73W9w # Démon és biztonság
-enbdV38gCA-4QpI_mo7Z2g A szöklet könyvtár normalizálása után ellenőrzi a tulajdonost és a `0700` jogosultságot, maga a szöklet `0600`.
-8QKWymjd2hXkO2SCE6olpg Az első csomag előtt `SO_PEERCRED` (Linux) / `getpeereid` (macOS) alapján leblokkol más UID-s klienst.
-aHAxLdFliKAVR8tI6Egp2A A démon csak azokat a régi szöklethezet veszi át, amelyek pontosan egyeznek a parancssori `--sock` és a saját útvonala között, és ahol a távoli vég már kilépett vagy nem válaszol.
-t_KmRSkNU1R4qFL0XtKgoQ Linux-on `pidfd_open` + `pidfd_send_signal` használata, az egyéb Unix rendszereken háttérben azonosító újrabizonyítás, kiküszöböli a PID-újrahasznosítás okozta TOCTOU-t.
-pcC5WisDcxUxr-MbKS3wQQ PTY bemenet, exec stdin (Unix) és démon kimeneti sorok mind 4 MiB hátsó nyomás felső határral rendelkeznek, elkerülve a blokkolást vagy a teljes rendszer leterhelését.
-GNakZMKWONZNsIWmoFjxLQ # Teljesítményteszt részletei
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@README.md/lt/EtwLyd3DZPinsY0zlewNuQ
-0I36pY8NPQI5iRYpXBfFhg # Daugiaplatformis daugiakelis terminalas silpnoje tinkle
-fyvzTngmNRoXC4veGVXRKQ `bbb` – daugiaplatformis silpno tinkle interaktyvusis terminalas ir vieno eilutės komandų vykdytojas. Jis su [mpath-ssh](https://atomgit.com/net3/mpath/tree/main/mpath-ssh) atlieka SSH valdymo plano paleidimą ir automatiškai paleidžia nutolusią sesiją, per [mpath-boot](https://atomgit.com/net3/mpath/tree/main/mpath-boot) vienu metu bandydama viešojo IPv4 / IPv6, overlay tinklo ir LAN keturių kanalų UDP angų pralaužimą bei bendrą TCP agregaciją, o [bbb-term](https://atomgit.com/net3/mpath/tree/main/bbb-term) teikia būsenos sinkronizavimą, kursoriaus stiliaus perdavimą ir vietinę klavišų prognozę.
-abddvo6sNZW6fSBNwAjOFA Visos sesijos bendrina tą patį foninio demono portų baseklę. Perėjus tarp Wi-Fi ir ląstelinio ryšio arba laikinai nutrūkus ryšiui, angos automatiškai pralaužiamos iš naujo ir atstatoma ankstesnė sesija – nereikia išeiti iš nutolusio terminalo ar pakrauti `tmux` iš naujo.
-rJDqMkA9i-JbCmQwE4q1yg # Darbo našumo palyginimas
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-4hZR5xh1i1rh15f-AfF42A # Diegimas
-MlBsMm39iwPrcq08PgX37A Abi galuose vienu metu vykdyti `bbb`. Po šio repositoirejo surinkimo galima pasidalinti pagal `~/.config/action` konfigūraciją arba tiesiog kompiliuoti vietinis:
-84MNbPqybBXcVFq6tDEmOA ```bash
-KvVHKhZZvhy62S4LBNfZdg cargo build --release -p bbb
-wq9ef-Ln-Ho3tcbFtTQn5A ./bbb/deploy.js
-j9puHgaNvpb1sY_XsgqlVw ```
-BToVobQvOJ2eIicmbQg8UA # Naudojimas
-PQeD9XFQBnUgThbT-2-_NA Interaktyvojo prisijungimo ir vieno eilutės komandų sintaksė sutampa su `ssh`; susidūrus su TTY ir nutolusia komanda pagal SSH taisykles automatiškai skiriamas arba praleidžiamas PTY.
-84MNbPqybBXcVFq6tDEmOA ```bash
-CJWVzPrXFcpNRpJKqH6qgw # Interaktyvus nuotolinio terminalo prisijungimas
-xkfSyigyfSNM3WgnyISkKw bbb user@host
-MD1d6N6sIsc1oKY2yuhnOg # Nuotolinės vieno eilutės komandos vykdymas (PTY neskiriamas)
-5FPTaksfUWfZdN1kMr7thw bbb user@host ls -la
-0c_AJsNxzoXBw2ig2GjT2A # Priverstinis PTY skyrimas, kad būtų paleistas nuotolinis interaktyvus programos
-Mu3FuHH2GJPUtJLM7MzH_w bbb -t user@host tmux attach
-TESdZiASHwAMuNRmiv58Bg # Tiesioginis junginys prie žinomo demono ir sesijos UUID be SSH
-NRcbhCH0Y0em3JHskUiKHg bbb --direct 203.0.113.10:60000 --uuid 0123456789abcdef0123456789abcdef
-7iqMeqDh-KadFDqNmZrzHw # Nutolusio demono paleidimas iš naujo (vykdoma atnaujinus nutolusią bbb)
-VA51LPfQHptfINf3hC6FVg bbb --restart user@host
-ju0-F5IYSRimnxj0NrSSlA # Paleisti iš naujo tik vietinį demoną
-WH5i2OtdL3Lh-d-B1OEOog bbb --restart
-pXXIvbhyhFW_Efwc8WcokQ # Pažiūrėti vietinio bbb procesų, ryšių ir angų būseną
-CHpB4yajeAdtgZIrezcDMQ bbb --status
-KeZcqEINqSYz4ApJJ6P88g # Tuo pačiu metu peržiūrėti nutolusio kompiuterio būseną (SSH perkeliamas vienas vaizdas)
-R_MFc3NeH5RynUPRK5aJ6w bbb --status user@host
-EpaqZWtJKt1m1TovcoxbEA # Mašinai suprantamas išvesties formatas
-YIIpkKRS1ox8W4afn8H1jg bbb --status --json
-j9puHgaNvpb1sY_XsgqlVw ```
-m85DdSlF6beqnm-eM6WW4A Kai kliento ir nutolusio `bbb` paleidimo protokolas nesutampa, paleidimo etape tiesiogiai pranešama apie versijų nesutapimą – tylus atjungimas nevyksta. Atnaujinus abi galų binarysius, naudokite `bbb --restart user@host`, kad nutolusis demonas pradėtų naudoti naują binarysą; paleidimas iš naujo sustabdo šiame demonstrui priskirtas aktyvias sesijas.
-85w3nHWVsuIW9sanIqthRg # Komandinės eilutės parametrai
-b-0-Ogp67rBMUuHStGak3A `-t`, `--tty`: net jei nurodyta nutolusia komanda, priverstinai skiriama pseudo terminalas.
-L7dGp7NZev0ca9AKrlsvTQ `-T`, `--no-tty`: išjungia pseudo terminalo skyrimą, negalima derinti su `-t`.
-RcP2BSDqvUllyvvAL0_MMA `-p`, `--port <PORT>`: persidengia nutolusį SSH portą.
-3_xzOvFaHq3v0MIzWVywaw `-i`, `--identity <PATH>`: nurodo SSH privataus rakto kelią.
-rn5RHOHiR2HuExGk1ZIC3w `--ssh-host-key <POLICY>`: SSH priekinio rakto politika, galimi `strict`, `accept-new` (numatytasis), `no`.
-KyX0eFebZjY7Fpyt-4bVMA `--remote-bin <BIN>`: nutolus per SSH paleidžiamo `bbb` vykdomojo failo pavadinimas, numatytas `bbb`.
-4XCmUWPrXDvy2moE6tidoA `--predict <MODE>`: vietinis atvaizdavimo prognozavimas, galimi `always` (numatytasis), `adaptive`, `never`, `experimental`.
-qMnxdZV59Se9Adbp4gUOsQ `--ports <N>`: vienu metu prie kiekvieno adreso šeimos prisijungtų UDP portų skaičius, diapazonas `1..=8`, numatytas `4`.
-bYpCbjOchOOPZfCrEiUAiw `--tcp-only`: išjungia UDP angų pralaužimą, tiesiogiai naudoja bendrą TCP kanalą.
--e1ey9PkhaQdnR97Uzk_GQ `--timeout <SEC>`: sekundžių skaičius, po kurio, nebūnant jokių signalų ar duomenų paketų, nutolios sesijos PTY bus atšauktas, numatytas `86400`, `0` – neatšaukiama.
-qL90cG8k-Nw1VcgSwpVIfg `--daemon-idle <SEC>`: sekundžių skaičius, po kurio, sesijų skaičiui pasiekus nulį, demonas baigia veikti ir pašalina sokelį, numatytas `60`, `0` – veikia nuolat.
-fLS9aa6tqxh1q_nbQGTIiA `--sock <PATH>`: persidengia vietinio vartotojo lygio demono Unix sokelio kelią.
-2hiANNs9eznSB-QOJ3eL7Q `--restart`: paleisti vartotojo lygio demoną iš naujo; nurodžius `[user@]host` per SSH paleidžiamas iš naujo tas kompiuteris, nenurodžius – vietinis.
--rkFbaeASNhuCzHvdu5Jcw `--direct <ADDR>`: be SSH tiesiogiai jungtis prie veikiančio demono UDP/TCP galų.
-zMo_zpraWM9U0SJwr_i8Lg `--uuid <HEX>`: 32-skaitmenų šešiasdešimtainis sesijos raktas, naudojamas kartu su `--direct`.
-6STzub4ph48j00T1yap_3g `--status`: išveda vietinio demono ir sesijų būseną; nurodžius `[user@]host` kartu išvedama nutolios būsena.
-8LHqZamQ9XeKWutfdW94qA `--json`: `--status` arba `--ls` rezultatus išveda JSON formatu.
-7iAlkZ_YZ92tqYWf3X18RQ `--daemon`: išriškiai paleisti foninio bendrų portų demono režimu.
-7olRN7U19d8dXHmJEBxuVg `--serve-session`: per standartinę įvestį/išvestį vykdyti `MPCTL1` rėmelių paleidimą, perduodant vienkartinę sesiją vartotojo lygio demonui.
-iops0YTiLwsdB2KZgnW3Sg `--ls`: išvesti gyvų sesijų sąrašą vietiniame vartotojo lygio demonui.
-gx6IW2WMyCgvs74KRn5pUw `--attach <ID>`: prisijungti prie vietinio gyvos sesijos PTY ir iš naujo sinkronizuoti visą ekraną nuo 0 rėmelio; TTY galima `Ctrl-^ d` palikti nutolios sesiją ir atsijungti, `Ctrl-^ .` nutrūkti.
-HUNRf4JXNgoyte65gZrqcA `--kill <ID>`: nutraukti nurodyto 32-skaitmenio šešiasdešimtainio sesijos ID gyvą sesiją.
-KsCLIOu8NxmDfkQa1K5uAg # Būsenos peržiūra
-letDH0odTNYu-92pIWF2NA `bbb --status` skaito kiekvieno proceso veiklos kataloge užrašytus versuotus vaizdus, numatytas `<socket 目录>/bbb-stat/<pid>.stat`, atnaujinamas kas sekundę, valomas baigus procesą arba prabėgus 30 s be ryšio. Todėl:
-i0dA2W109gSoIJHvP2ZWYA `--status` ir demonas tarpusavyje nenaudoja naujų IPC pranešimų, todėl protokolo versijos derinimas nereikalingas;
-Y8cK6iKGoVJRtQ-rXC3HPA neteis išjungus ar atstatant tinklą būsena vis tiek skaitoma;
-53JO_KDPnLGIb8q4AGeLxQ vaizdo dydis turi fiksuotą viršutinę ribą, kelio lentelė – ne daugiau kaip 32 įrašai, neauga tiesiškai su kelio skaičiumi.
-B8iGFPbPxmvNXwB7h__o4w Išvestė suskirstyta į tris dalis: `daemon` išvardija laukiančius portus, sesijų skaičių ir neveiklos baigimo politiką; `client` išvardija priešingą galą, sesijos trukmę, etapą, rtt/praradimus, bendrą siųstą/gautą duomenų kiekį ir kelių skaičių; `paths` pagal slot išvardija lane tipą, būseną, rtt, praradimus, langą, skrydžio paketus, bendrą siųstą/gautą kiekį bei vietinės/priešingos galos adresus. Terminalui pagal būseną parenkamos spalvos, netekstiniams terminalams ar `--json` išvedamas plokščias tekstas arba JSON.
-HBGTH55QCrwVlxY1H65xKQ # Atsigavimas silpnoje tinkle
-X86VUzVRO5BbY0SnULqW_g Atsigavimas numatytai įjungtas, konfigūracijos nereikia. Klientui nutylos per 600 ms laikoma, kad ryšys nutrūko, ir atstatymas vykdomas šia tvarka:
-eIGufYYNgHOHPk2RYMVrJQ angos pralaužiamos iš naujo naudojant paskutinį žinomą kandidatą adresą (UDP, 2,5 s biudžetas);
-n6Lec0BuL0AHezHeBS7m7g tuo pačiu metu tiesiogiai jungiamasi prie priešingos galos bendro TCP porto – laimėja tas, kuris pirmas sėkmingai sujungė;
-0RVTVWxGH65Kr_EMAnhV3w kai abu pabunda iš naujo paleidžiamas per SSH: nutolus paleidžiamas `--serve-session`, keičiamas abiejų pusių naujausias angų pralaužimo profilis, serveris pralaužia angą naujam kliento adresui, o naujas kanalas karštai įterpiamas į tą pačią mpath sesiją (uuid nesikeičia, nutolus PTY ir srauto būsena išsaugoma).
-D1NmWkXJ2bzlkwB5CNGBjQ Nutrūkimo nustatymo pagrindas – kliento gauti pranešimai. Kad laisvos sesijos nebūtumėnt klaidingai nustatytos, demonas neveiklos metu kas sekundę priverstinai siunčia būsenos sinkronizavimą (PTY) ar 2 baitų signalą (exec) ir nedelsdamas atsako į kiekvieną kliento signalą; tik kai abi pusės tikroju tylos režimu, prasideda atsigavimas. 3 žingsnis remiasi SSH kaip įprastu išoriniu TCP, per kurį derybos dėl naujų kandidatų adresų atnaujintos, serveris to paties uuid `CreateSession` idempotinis – tik pralaužiamos angos, sesija nesukuriama iš naujo. Vieno atsigavimo bendras biudžetas – 60 s, nesėkmei atvejame bandymai kartojami su 2/3/5/8/10 s atšakomis.
-3PsVMD5KiGVlXmozycOQ3Q Kai serverio sesija jau nebeegzistuoja (pvz., nutolus `--timeout` baigėsi arba demonas paleistas iš naujo), perkraunimas sukuria naują sesiją, sena grandinės `conv_id` nebeprasideda ir atsigavimas nepavyksta; tokiu atveju valymui ir perkraunimui naudoti `bbb --restart user@host`.
-h0efW32zRo0MMB1jcnmKLg Diagnostinis jungiklis (įprastai nenaudoti): `BBB_ROAM_TEST_SEC=<sekundės>` po nurodyto sekundžių skaičiaus nuo sesijos pradžios priverstinai atlieka vieną atkūrimą; `BBB_ROAM_TEST_SSH_ONLY=1` praleidžia pirmuosius du žingsnius ir atlieka tik SSH pakartotinį prisijungimą.
-Khx8YE9G4FalBGRHW73W9w # Demonas ir saugumas
-enbdV38gCA-4QpI_mo7Z2g Sokelių katalogui supaprastintam patikrinamas savininkas ir `0700` teisės, pats sokelis – `0600`.
-8QKWymjd2hXkO2SCE6olpg Prieš pirmąjį paketą pagal `SO_PEERCRED` (Linux) / `getpeereid` (macOS) blokuojami kito UID klientai.
-aHAxLdFliKAVR8tI6Egp2A Demonas perima tik komandinės eilutės `--sock` ir savo kelio tiksliai atitinkančius, o priešinga pusė jau baigusi veikti arba neatšakoančius senus sokelius.
-t_KmRSkNU1R4qFL0XtKgoQ Linux `pidfd_open` + `pidfd_send_signal`, kitiems Unix fone patikrinama tapatybė, panaikinamas PID persikrovimo TOCTOU.
-pcC5WisDcxUxr-MbKS3wQQ PTY įvedimas, exec standartinė įvestis (Unix) ir demono išvesties eilė – 4 MiB atgalinio slėgio viršutinė riba, kad nebūtų užblokuotas ar neįtemptas visas kompiuteris.
-GNakZMKWONZNsIWmoFjxLQ # Darbo našumo vertinimo detalės
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@README.md/is/EtwLyd3DZPinsY0zlewNuQ
-0I36pY8NPQI5iRYpXBfFhg # Þverskiptakerfi margleiða veikanet terminal
-fyvzTngmNRoXC4veGVXRKQ `bbb` er þverskiptakerfi veikanet skilvirk terminal og einra línu skipa keyrslutól. Það notar [mpath-ssh](https://atomgit.com/net3/mpath/tree/main/mpath-ssh) til að fullkomna SSH stjórnborðsstyrkingu og sjálfvirklega ræsa fjarlæg skil, með [mpath-boot](https://atomgit.com/net3/mpath/tree/main/mpath-boot) samstundis reynir á opinnet IPv4 / IPv6, ofanáttunet og LAN fjórðu kanal UDP holstíflun og deilda TCP samþættingu, og [bbb-term](https://atomgit.com/net3/mpath/tree/main/bbb-term) veitir stöðusamhverfu, sýnikursor stillingargegnumsendingu og staðbundna lyklasmáttarspá.
-abddvo6sNZW6fSBNwAjOFA Öll skil deila sama bakgrunns vörðunarferil gáttapól. Eftir Wi-Fi og flókningsnet skipti eða tímabundna netflakk endurræsa holstíflun sjálfvirklega og endurheimta upprunalega skil, án þess að fara úr fjarlæg terminal eða endurlaða `tmux`.
-rJDqMkA9i-JbCmQwE4q1yg # Frammistöðusamanburður
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-4hZR5xh1i1rh15f-AfF42A # Uppsetning
-MlBsMm39iwPrcq08PgX37A Keyra `bbb` á báðum öndum samstundis. Má bygga úr þessu vefriti og skilgreina dreifingu eftir `~/.config/action`, eða keyra staðbundna samþættingu beint:
-84MNbPqybBXcVFq6tDEmOA ```bash
-KvVHKhZZvhy62S4LBNfZdg cargo build --release -p bbb
-wq9ef-Ln-Ho3tcbFtTQn5A ./bbb/deploy.js
-j9puHgaNvpb1sY_XsgqlVw ```
-BToVobQvOJ2eIicmbQg8UA # Notkun
-PQeD9XFQBnUgThbT-2-_NA Skiptum skilvirk innskráning og einra línu skipa sagnfræði samsvarar `ssh`; þegar TTY og fjarlægir skipur kemur upp, er PTY sjálfvirklega úthlutað eða sleppt samkvæmt SSH venjum.
-84MNbPqybBXcVFq6tDEmOA ```bash
-CJWVzPrXFcpNRpJKqH6qgw # Skilvirk innskráning í fjarlæg terminal
-xkfSyigyfSNM3WgnyISkKw bbb user@host
-MD1d6N6sIsc1oKY2yuhnOg # Fjarlæg einra línu skipa keyrsla ( án PTY úthlutunar )
-5FPTaksfUWfZdN1kMr7thw bbb user@host ls -la
-0c_AJsNxzoXBw2ig2GjT2A # Þvinga PTY úthlutun og komast inn í fjarlæg skilvirk forrit
-Mu3FuHH2GJPUtJLM7MzH_w bbb -t user@host tmux attach
-TESdZiASHwAMuNRmiv58Bg # Beint tengist þekkt vörðunarferil gátt og skil UUID án SSH
-NRcbhCH0Y0em3JHskUiKHg bbb --direct 203.0.113.10:60000 --uuid 0123456789abcdef0123456789abcdef
-7iqMeqDh-KadFDqNmZrzHw # Endurræsa fjarlæg vörðunarferil ( keyrt eftir fjarlæg bbb uppfæringu )
-VA51LPfQHptfINf3hC6FVg bbb --restart user@host
-ju0-F5IYSRimnxj0NrSSlA # Endurræsa aðeins staðbundinn vörðunarferil
-WH5i2OtdL3Lh-d-B1OEOog bbb --restart
-pXXIvbhyhFW_Efwc8WcokQ # Staðbundinn bbb ferill, tengingar og holstíflun stöðu
-CHpB4yajeAdtgZIrezcDMQ bbb --status
-KeZcqEINqSYz4ApJJ6P88g # Staðbundinn og fjarlæg veitustaða ( með einu SSH skugga )
-R_MFc3NeH5RynUPRK5aJ6w bbb --status user@host
-EpaqZWtJKt1m1TovcoxbEA # Vél lesanleg úttaka
-YIIpkKRS1ox8W4afn8H1jg bbb --status --json
-j9puHgaNvpb1sY_XsgqlVw ```
-m85DdSlF6beqnm-eM6WW4A Þegar vinnslubúnaður og fjarlæg `bbb` styrkingarsamningur er mismunandi, er útgáfumismunur beint tilkynntur í styrkingsfasi, án þess að lækka sjálfvirklega. Eftir að endurnýja bæði hliðarnar, notast við `bbb --restart user@host` til að fjarlæg vörðunarferil skipti um nýjan tvo; endurræsing lokið við skil sem keyra á vörðunarferilnum.
-85w3nHWVsuIW9sanIqthRg # Skipalínum stiklar
-b-0-Ogp67rBMUuHStGak3A `-t`, `--tty`: Þvinga lögnuð terminal úthlutun jafnvel þegar fjarlæg skipa er tilgreind.
-L7dGp7NZev0ca9AKrlsvTQ `-T`, `--no-tty`: Gera lögnuð terminal úthlutu niðurlagt, má ekki blanda við `-t`.
-RcP2BSDqvUllyvvAL0_MMA `-p`, `--port <PORT>`: Yfirskrefa fjarlæg SSH gátt.
-3_xzOvFaHq3v0MIzWVywaw `-i`, `--identity <PATH>`: Tilgreina SSH einkalykil slóð.
-rn5RHOHiR2HuExGk1ZIC3w `--ssh-host-key <POLICY>`: SSH veitulykil stefna, valkostir `strict`, `accept-new` ( sjálfgefið ), `no`.
-KyX0eFebZjY7Fpyt-4bVMA `--remote-bin <BIN>`: Fjarlæg `bbb` keyrslufærileg skrá sem er kölluð með SSH, sjálfgefið `bbb`.
-4XCmUWPrXDvy2moE6tidoA `--predict <MODE>`: Staðbundin endursendingar spá, valkostir `always` ( sjálfgefið ), `adaptive`, `never`, `experimental`.
-qMnxdZV59Se9Adbp4gUOsQ `--ports <N>`: Fjöldi UDP gátta sem eru samstundis tengd í hverri netstofnslu, bil `1..=8`, sjálfgefið `4`.
-bYpCbjOchOOPZfCrEiUAiw `--tcp-only`: Gera UDP holstíflun niðurlagt, nota beint deilda TCP kanal.
--e1ey9PkhaQdnR97Uzk_GQ `--timeout <SEC>`: Sekúndur eftir núll hjartslag og núll pakka tengsl áður en fjarlæg skil PTY er tekin til baka, sjálfgefið `86400`, `0` þýtir engin til baka taka.
-qL90cG8k-Nw1VcgSwpVIfg `--daemon-idle <SEC>`: Sekúndur áður en vörðunarferil hleypur og fjarlægr stakker eftir að skilfjöldi náði núlli, sjálfgefið `60`, `0` þýtir alltaf keyrum.
-fLS9aa6tqxh1q_nbQGTIiA `--sock <PATH>`: Yfirskrefa staðbundinn notenda stigs vörðunarferil Unix stakker slóð.
-2hiANNs9eznSB-QOJ3eL7Q `--restart`: Endurræsa notenda stigs vörðunarferil; með `[user@]host` endurræst veitan með SSH, án þess er staðbundinn endurræstur.
--rkFbaeASNhuCzHvdu5Jcw `--direct <ADDR>`: Beint tengist keyrandi vörðunarferil UDP/TCP enda án SSH.
-zMo_zpraWM9U0SJwr_i8Lg `--uuid <HEX>`: 32 stafa hexadecimal skil lykill notaður með `--direct`.
-6STzub4ph48j00T1yap_3g `--status`: Sýna staðbundinn vörðunarferil og skil stöðu; með `[user@]host` sýna einnig fjarlæg stöðu.
-8LHqZamQ9XeKWutfdW94qA `--json`: Útgefa `--status` eða `--ls` niðurstöður sem JSON.
-7iAlkZ_YZ92tqYWf3X18RQ `--daemon`: Ræsa skýrlega í bakgrunns deild gátt vörðunarferil ham.
-7olRN7U19d8dXHmJEBxuVg `--serve-session`: Keyra `MPCTL1` ramma styrkingu með staðlaðri inntök og útgif, gefa eina skil í hönd notenda stigs vörðunarferil.
-iops0YTiLwsdB2KZgnW3Sg `--ls`: Listar lifandi skil í staðbundnum notenda stigs vörðunarferil.
-gx6IW2WMyCgvs74KRn5pUw `--attach <ID>`: Endurkjá sig við staðbundinn lifandi skil PTY og samtíma mynda frá ramma 0 í fullri skjá; í TTY má nota `Ctrl-^ d` til að geyma fjarlæg skil og skilja, `Ctrl-^ .` til að skera.
-HUNRf4JXNgoyte65gZrqcA `--kill <ID>`: Ljúka við tilgreindan 32 stafa hexadecimal skil ID lifandi skil.
-KsCLIOu8NxmDfkQa1K5uAg # Stöðugreining
-letDH0odTNYu-92pIWF2NA `bbb --status` les útgáfu merktar skugga sem hver ferill skráir í keyrslumöppu, sjálfgefið `<socket 目录>/bbb-stat/<pid>.stat`, frásýn á sekúndu, hreinsað eftir að ferill slekkur eða er aðskilin 30 sekúndur. Þess vegna:
-i0dA2W109gSoIJHvP2ZWYA Engin ný IPC boð milli `--status` og vörðunarferil, þannig engin samningsútgáfu samloðun;
-Y8cK6iKGoVJRtQ-rXC3HPA Stöðu má lesa sjálfvirklega áður en vörðunarferil deyur eða net endurheimt;
-53JO_KDPnLGIb8q4AGeLxQ Skugga stærð hefur föst hámark, slóðatöluborð mætir 32 færslur, eyðkennist ekki línulega með slóðafjölda.
-B8iGFPbPxmvNXwB7h__o4w Útgaft er skipt í þrír hlutar: `daemon` listar hlustandi gáttir, skil fjölda og hvílu útskrá stefna; `client` listar mótspila, skil tíma, fasar, rtt/pakka tap, allra móttaka og út sendinga og slóðafjölda; `paths` listar samkvæmt slot lane tegund, stöðu, rtt, pakka tap, glugga, á vegi, allra móttaka og út sendinga og aðra/hliðar netefni. Í terminal litast eftir stöðu, utan terminal eða með `--json` útgefinn hreint texta eða JSON.
-HBGTH55QCrwVlxY1H65xKQ # Veikanet endurhæfing
-X86VUzVRO5BbY0SnULqW_g Endurhæfing er sjálfgefið virk, engin stilling nauðsynleg. Vinnslubúnaður ákvarðar aðskilnað eftir 600 ms hagnýta, endurhæfing fer fram í eftirfarandi röð:
-eIGufYYNgHOHPk2RYMVrJQ Endurræsa holstíflun með síðasta þekktum valkostur netefni (UDP, 2.5 sekúndur fjárhagsstefna);
-n6Lec0BuL0AHezHeBS7m7g Samstundis beint tengist mótpola deilda TCP gátt, sá sem þarf ákvarðar fyrstur vinnur;
-0RVTVWxGH65Kr_EMAnhV3w Þegar báðir tapa, endurræsa SSH styrkingu: ræsa fjarlæg `--serve-session`, skipta um nýjasta holstíflun skrá fyrir báða, miðill holstíflir aftur í nýjan vinnslubúnað netefni, og nýr tengsl er hita bætt við sama mpath skil (uuid breytt ekki, fjarlæg PTY og streymi stöð heldur).
-D1NmWkXJ2bzlkwB5CNGBjQ Aðskilnaðar staðla er boð sem vinnslubúnaður tekur móttekna. Til að forðast hvílu skil vera ranglega greindur, sendir vörðunarferil hvílu tíma hverja sekúndu stöðu samtíma (PTY) eða 2 bytes hjartslag (exec), og svara samstundis hverju vinnslubúnað hjartslagi; aðeins þegar tvíhylta hagnýta kemur á farið endurhæfing. Skref 3 notar venjulega út gangi TCP SSH til að endurnýta valkostur netefni, miðill er óvirkur fyrir sama uuid `CreateSession`, aðeins endurræs holstíflun, ekki endurgera skil. Ein endurhæfing hefur 60 sekúndur fjárhagsstefna, eftir misskapi endurræsa með 2/3/5/8/10 sekúndur afturhrun.
-3PsVMD5KiGVlXmozycOQ3Q Þegar miðull skil er ekki lengur til ( t.d. fjarlæg `--timeout` lauk eða vörðunarferil endurræstur ), endurræs styrking mynda nýr skil, gömul tengsl `conv_id` passar ekki lengur, endurhæfing mistekst; þá notast við `bbb --restart user@host` til að hreinsa og endurtengja.
-h0efW32zRo0MMB1jcnmKLg Greiningarrostar (ekki ætti að stilla í venjulegri notkun): `BBB_ROAM_TEST_SEC=<sek>` þvingar endurræsingu einu skipti þegar samtal er komið að þessari sekúndutölu; `BBB_ROAM_TEST_SSH_ONLY=1` sleppur fyrri tveimur skrefunum og framkvæmir eingörum SSH-endurræsingu。
-Khx8YE9G4FalBGRHW73W9w # Vörðunarferlar og öryggi
-enbdV38gCA-4QpI_mo7Z2g Eftir normalíseringu stakkamöppu er eigandi og `0700` réttindi staðfest; stakkur sjálfur er `0600`.
-8QKWymjd2hXkO2SCE6olpg Áður en fyrsti pakkinn kemur, er mismunandi UID vinnslubúnaður hindraður með `SO_PEERCRED` (Linux) / `getpeereid` (macOS).
-aHAxLdFliKAVR8tI6Egp2A Vörðunarferill tekur aðeins við gömlum stökum sem passa nákvæmlega við `--sock` í skipalínunni og eigin slóð og þar sem mótspili er lokið eða svara ekki.
-t_KmRSkNU1R4qFL0XtKgoQ Linux notar `pidfd_open` + `pidfd_send_signal`; aðrir Unix kerfi staðfesta auðkennið aftur í bakgrunni til að fjarlægja TOCTOU sem stafar af endurnotkun PID.
-pcC5WisDcxUxr-MbKS3wQQ PTY inntak, exec stdin (Unix) og út sendingar köðskuborð vörðunarferils eru öll háð 4 MiB bakþrýstings marki til að forðast stöðvað eða niðurdrag á öllu kerfi.
-GNakZMKWONZNsIWmoFjxLQ # Frammistöðumælingar í smáatriðum
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@bench/detail.md/es/Qx7mmyjjzZ-SM7xUjGTm7g
-DW9iwpBW6h2aTYuEAtFpzQ Hora de evaluación: 2026-11-27T14:40:36.140Z; todos los hosts superaron la validación de la huella determinística de resultados `parity`.
-OUsCAXGAq98i_QUFdiQmlA # Entorno de hardware real y huellas de validación
-crz2YuN_rIuMOPjXphbItg | Host    | Arquitectura    | Procesador                                                                | Obfs Parity        | Term Parity        |
-QGtKxMvsHH-3CRD8dR924g | `c1`    | linux/x86_64    | AMD EPYC Processor (with IBPB)                                            | `8149652f7cd0a744` | `40b048265b95bb14` |
-yhlSJVGLt3C6hq96Olp6xQ | `c2`    | linux/x86_64    | AMD EPYC Processor (with IBPB)                                            | `8149652f7cd0a744` | `40b048265b95bb14` |
-K8jDeQpr9eYcuHrUxJE0rg | `c3`    | linux/x86_64    | AMD EPYC Processor (with IBPB)                                            | `8149652f7cd0a744` | `40b048265b95bb14` |
-Ex05l-WBp_OrOLqIjL5oTA | `local` | linux/x86_64    | AMD RYZEN AI MAX+ 395 w/ Radeon 8060S                                     | `8149652f7cd0a744` | `40b048265b95bb14` |
-TjIw-rrD_mu43BbheiRf0g | `m2`    | macos/aarch64   | Apple M2 Max                                                              | `8149652f7cd0a744` | `40b048265b95bb14` |
-yVHs-ynC-oXq26CwwlTLGQ | `n1`    | linux/aarch64   | linux-aarch64                                                             | `8149652f7cd0a744` | `40b048265b95bb14` |
-uT1Og8A3a8BKH612nkR7zg | `s1`    | linux/x86_64    | AMD EPYC 7452 32-Core Processor                                           | `8149652f7cd0a744` | `40b048265b95bb14` |
-BtLCIj4oA2rElTSHU-_3Rg | `sea`   | linux/x86_64    | Intel(R) Xeon(R) Platinum 8269CY CPU @ 2.50GHz                            | `8149652f7cd0a744` | `40b048265b95bb14` |
-OlY_By1KczrNTQ8p1KAfow | `warm`  | windows/aarch64 | ARMv8 (64-bit) Family 8 Model 805 Revision D0E, Qualcomm Technologies Inc | `8149652f7cd0a744` | `40b048265b95bb14` |
-_g6K8fZlE9nkkGZTbWHyTg # Detalle de comparación entre obfuscar y AES-128-GCM
-CP3cpdBtXpLjjkK3YTZCaw Unidad: throughput `MiB/s`, latencia de empaquetado + desempaquetado por operación `ns`.
-xxrZUmGJum9MsE18Lp3Bpg | Host    | Bytes | Obfs (MiB/s) | AES-GCM (MiB/s) | Obfs (ns) | AES-GCM (ns) | Factor de aceleración |
-W81Yjpckd6h8v3ZnHt0Eiw | `c1`    |    64 |       1417.5 |           341.5 |      43.1 |        178.7 |                 4.15x |
-TBOBD9ZMNsALzDykoNgXAw | `c1`    |   512 |       4132.8 |           492.3 |     118.2 |        991.8 |                 8.39x |
-w4ZKsAoDj35tc1eislH72Q | `c1`    |  1400 |       5525.6 |           513.0 |     241.6 |       2602.5 |                10.77x |
-9Evwja3vnFRl5F1frScc0Q | `c2`    |    64 |        965.8 |           244.5 |      63.2 |        249.7 |                 3.95x |
-KTBWlICuL-OJ2nHE7tlUsg | `c2`    |   512 |       3132.1 |           355.7 |     155.9 |       1372.8 |                 8.81x |
-gh1e5lFET_0UgIpk1mMRww | `c2`    |  1400 |       3888.0 |           376.5 |     343.4 |       3546.4 |                10.33x |
-exJjdNn0vfzQFtQmarWznQ | `c3`    |    64 |       1371.6 |           303.3 |      44.5 |        201.2 |                 4.52x |
-7XgopNgIYeAGZRtVxv6Twg | `c3`    |   512 |       4301.1 |           485.9 |     113.5 |       1005.0 |                 8.85x |
-ZSHKOJo3rHawFd4yoX8c0w | `c3`    |  1400 |       5757.2 |           502.4 |     231.9 |       2657.5 |                11.46x |
-rCNXheYWgmCPRXMndkZBdg | `local` |    64 |       2991.9 |           592.1 |      20.4 |        103.1 |                 5.05x |
-cKR81IOvTysxckyJforFRw | `local` |   512 |      11484.1 |           796.3 |      42.5 |        613.2 |                14.42x |
-CuPxgX7aMUSWAiyAdxYQKA | `local` |  1400 |      21765.2 |           809.6 |      61.3 |       1649.2 |                26.88x |
-PIGJgMq3j-9yPw1NKSZC2Q | `m2`    |    64 |       3401.6 |            50.7 |      17.9 |       1204.8 |                67.14x |
-1Y86zuu1LxjXfKgyIPufUA | `m2`    |   512 |       9834.1 |            84.3 |      49.6 |       5789.2 |               116.60x |
-NsWkYjXlJcZ6QUiPnxaKNw | `m2`    |  1400 |      12246.7 |            81.5 |     109.0 |      16386.8 |               150.30x |
-nBtHPziL6cAkL6zWqoRNyA | `n1`    |    64 |       1027.7 |            22.2 |      59.4 |       2748.7 |                46.29x |
-Y1toJ__JWP-1QSmP4vVItQ | `n1`    |   512 |       3280.6 |            33.6 |     148.8 |      14521.1 |                97.55x |
-OdFCRx6E8istkBmkG3GJTA | `n1`    |  1400 |       3704.2 |            33.3 |     360.4 |      40135.1 |               111.34x |
-ZDGHI1gKNVmZ9s-paXhAkw | `s1`    |    64 |       1048.5 |           287.2 |      58.2 |        212.5 |                 3.65x |
-OYMUedFNoX6w0yIaf0jWow | `s1`    |   512 |       4880.0 |           517.2 |     100.1 |        944.0 |                 9.43x |
-YsSSIZJsNVFFynAfKq7Yhg | `s1`    |  1400 |       6099.6 |           539.7 |     218.9 |       2473.9 |                11.30x |
-Pm91TVHPvv8FskJciEOPkQ | `sea`   |    64 |       1109.5 |           270.7 |      55.0 |        225.4 |                 4.10x |
-KRvr_U7CvNQujlkfiVKlCw | `sea`   |   512 |       3282.4 |           394.2 |     148.8 |       1238.7 |                 8.33x |
-0xgy6664hDY2S4UF0kQlow | `sea`   |  1400 |       3882.7 |           402.0 |     343.9 |       3320.9 |                 9.66x |
-Nh-6GefgYfHJkop4xnCu9Q | `warm`  |    64 |       1271.0 |            24.2 |      48.0 |       2522.3 |                52.52x |
-pVK55-1RTIuHO2iZ0XECTA | `warm`  |   512 |       3158.7 |            13.0 |     154.6 |      37492.5 |               242.60x |
-y4W95emZp0s1214-oOjxNw | `warm`  |  1400 |        713.2 |            12.8 |    1872.1 |     104221.7 |                55.67x |
-kTaa2mdv0mSa_rsbiNHe8Q # Detalle del renderizado de la máquina de estados del terminal
-TgoV4BEeLJ5JbUDdB5eGwQ Unidad: throughput de análisis VT `MiB/s`, latencia de análisis/diferencia/renderizado `us`, predicción de pulsación de teclas locales `ns`.
-nztAZEHDalbc3tBnVHFCSg | Host    | Análisis VT (MiB/s) | Análisis VT (us) | Diferencia (us) | Renderizado ANSI (us) | Predicción (ns) |
-zusOzQ1eO4RCS_pv2ISL9g | `c1`    |               139.0 |           2031.1 |           64.27 |                 53.41 |            11.6 |
-zr9KJKKgRYeOrxLXUOk33A | `c2`    |               111.0 |           2543.1 |           82.42 |                 73.25 |            14.1 |
-ffFRZ7Ztq7ZVAT4e_GhWog | `c3`    |               117.8 |           2395.4 |           64.86 |                 54.45 |            10.8 |
-YQNB60oeGbZtybkq27Y55g | `local` |               467.9 |            603.3 |           23.96 |                 24.77 |             3.8 |
-MVNXTq_HjV_eQ0ULhX_Jwg | `m2`    |               338.3 |            834.3 |           38.29 |                 35.81 |             5.3 |
-bss2Kt3pfN1DbHgxpeZr6g | `n1`    |               166.9 |           1690.8 |           64.26 |                 68.22 |            11.7 |
-2UEuaVvkiz1h8WzOKa_ffw | `s1`    |               142.7 |           1978.4 |          136.88 |                 51.81 |            10.6 |
-JIGyHozuEpyCrv8jAtzG7A | `sea`   |               115.9 |           2436.3 |          242.15 |                 79.90 |            14.1 |
-EcaAztwr40R8BlcBPOaOWw | `warm`  |                34.4 |           8199.2 |          422.23 |                297.11 |            61.1 |
-8JEp6t-TS6uhwmmFZ3IoBQ # Detalle del reutilización de puerto compartido y migración por loopback
-jO_IQ1TcL5RcAQFhy5ODKg Unidades: tasa de reenvío reutilizado `Kpps`, coste por paquete `us/pkt`, RTT de tecla y coste de migración de cambio de puerto `us`.
-iHC7wouKV4o-XzXmSfWkGQ | Host    | Reenvío 4 sesiones (Kpps) | Coste por paquete (us) | RTT P50 (us) | RTT P95 (us) | Cambio de migración (us) |
-nuExYGpHUgyKw2lpTL3S5A | `c1`    |                      43.2 |                  23.15 |         23.3 |         48.3 |                    244.5 |
--hxfYJ672bsM-OfcYMNAOg | `c2`    |                      28.3 |                  35.36 |         38.8 |         65.2 |                    333.8 |
-1xTvoutuaD5ri-0HjCLQYw | `c3`    |                      44.8 |                  22.33 |         23.1 |         35.1 |                    263.3 |
-IGJdoyhmKoQ6OsEIU7rOjQ | `local` |                      87.7 |                  11.40 |          8.3 |          9.3 |                     79.5 |
-xjm77pcAE7ckFC2FEp9lEg | `m2`    |                      47.1 |                  21.24 |         28.3 |         42.0 |                    201.7 |
-UGxOXUHfFHVEo-IeT8ILVA | `n1`    |                      29.6 |                  33.79 |         29.6 |         51.7 |                    238.5 |
-qPu1c6E4MKy6BUHClXbBTQ | `s1`    |                      49.0 |                  20.41 |         22.1 |         36.0 |                    151.5 |
-L-1MtkoTq-fs7GeDYMowxA | `sea`   |                      19.1 |                  52.36 |         35.1 |       1309.3 |                    208.8 |
-SUmv5nMQWDDIQtbzbysEIw | `warm`  |                       4.8 |                 208.50 |        245.4 |        264.2 |                   2157.4 |
-bYSX_St8j-ngVsmqOfFvUg # Reproducción y datos brutos
-IvYB-8GN3Em4pXgppeN0-w ```sh
-qI0AruCypua9Ldab2VrhAQ bun bbb/bench/bench.js --all
-j9puHgaNvpb1sY_XsgqlVw ```
-2pJc-9gJI6dGUDQxsqjpLw Datos brutos: [bbb/bench/data](https://atomgit.com/net3/mpath/tree/main/bbb/bench/data).
-@bench/overview.md/si/R9erLc6uakJgJDq6vpxrBQ
-1OD8b7dU9Gs4QcsEiIjYbA අසමාන භෞතික මැෂින 9 ක් (එකම මැෂින්, එකම ආසුහාර සංඛ්‍යාතය, නිර්ණායක `parity` පරීක්ෂණය සාර්ථක) පදනම් කරගත් ජ්‍යාමිතික මධ්‍යන්‍ය සසඳාම ප්‍රතිඵල:
-eI0k1UZ7_dngBa8jL1VdNw ![bbb obfuscation ත්වරණය සහ බහු-මැෂින් භෞතික කාර්යදර්ශන සසඳාම](https://x-0.kdns.fr/gS_lxeA4VqI5Ux4KB9oZQOgKp_P6Y_Ar1jmzUvPc5pk)
-X9VgFlf5nfOdCohWRBLmBw throughput ඒකකය `MiB/s`, round-trip encode/decode delay ඒකකය `ns/op`:
-zwjo6FxUWpkbvVKBBgjCOw | payload bytes | mpath-obfs (MiB/s) | AES-128-GCM (MiB/s) | mpath-obfs (ns) | AES-128-GCM (ns) | ත්වරණ අනුපාතය |
-VQY8DVqbFKW-C847jbJKIQ | 64            |             1454.0 |               146.8 |            42.0 |            415.7 |         9.90x |
-vwgRQgn357OJlfbfl8Zk5g | 512           |             4663.7 |               199.9 |           104.7 |           2442.4 |        23.33x |
-gp2wVAvJf1p4S-Q7zVtVTg | 1400          |             5030.4 |               203.2 |           265.4 |           6569.1 |        24.75x |
-JSxQbVbI32Gfd4bEsIR6MQ terminal state machine සහ shared port multiplexing සාරාංශය (ජ්‍යාමිතික මධ්‍යන්‍ය):
-Q9eVTeYO8E7kj89p7IPfLQ | සූචිය                                       |        මිනුම් මධ්‍යන්‍යය |
-sunJ3qRXBL0xIRp9bi02dg | `bbb-term` VT විශ්ලේෂණය (200x60)            |              144.4 MiB/s |
-Hyu_I0zXibPOmuzzzkOesw | `bbb-term` තිර වෙනස / ANSI rendering        |        86.9 us / 63.1 us |
-e6Rixtpa2_sNA91kmoWojA | `bbb-term` චිප්පු අනුමාන ප්‍රතිචාර         |               11.6 ns/op |
-tSF_2ggRxUN00zZUqilueQ | `HioMpMux` සැසි 4 සහජ පෝර්ට් ආරෝපණය   | 31.4 Kpps (31.81 us/pkt) |
-ZFKjN3wE-mVKJHmlYFYZ6A | loopback key RTT (P50 / P95)                |           31.2 / 67.2 us |
-DbRPii35lRRRfdKGf1LeoA | UDP පෝර්ට් පෙරදැමුම් මාරුව අපේක්ෂා ප්‍රමාද          |                 260.9 us |
-@bench/overview.md/my/R9erLc6uakJgJDq6vpxrBQ
-1OD8b7dU9Gs4QcsEiIjYbA 9 ကွန်ယက်ကွဲလဲသော စစ်တကယ်စက်များပေါ်မူတည် (တစ်လုံးတည်း စက်၊ တစ်လုံးတည်း အမြန်နှုန်း၊ သေချာသော `parity` စစ်ဆေးမှု ဖြတ်သန်းပြီး) geometric mean နှိုင်းယှဉ် ရလဒ်:
-eI0k1UZ7_dngBa8jL1VdNw ![bbb obfuscation မြန်ဆန်မှုနှင့် မကြီးစက်များ စစ်တကယ်စက် လုပ်ဆောင်ချက် နှိုင်းယှဉ်](https://x-0.kdns.fr/gS_lxeA4VqI5Ux4KB9oZQOgKp_P6Y_Ar1jmzUvPc5pk)
-X9VgFlf5nfOdCohWRBLmBw throughput ယူနစ်မှာ `MiB/s` ဖြစ်ပြီး၊ round-trip encode/decode latency ယူနစ်မှာ `ns/op` ဖြစ်သည်:
-zwjo6FxUWpkbvVKBBgjCOw | ပayload bytes | mpath-obfs (MiB/s) | AES-128-GCM (MiB/s) | mpath-obfs (ns) | AES-128-GCM (ns) | အမြန်နှုန်း |
-VQY8DVqbFKW-C847jbJKIQ | 64         |             1454.0 |               146.8 |            42.0 |            415.7 |         9.90x |
-vwgRQgn357OJlfbfl8Zk5g | 512        |             4663.7 |               199.9 |           104.7 |           2442.4 |        23.33x |
-gp2wVAvJf1p4S-Q7zVtVTg | 1400       |             5030.4 |               203.2 |           265.4 |           6569.1 |        24.75x |
-JSxQbVbI32Gfd4bEsIR6MQ terminal state machine နှင့် shared port multiplexing ပေါင်းစုံ (geometric mean):
-Q9eVTeYO8E7kj89p7IPfLQ | metric                                      |     တိုင်းတာသော ပျမ်းမျှ |
-sunJ3qRXBL0xIRp9bi02dg | `bbb-term` VT parse (200x60)                |              144.4 MiB/s |
-Hyu_I0zXibPOmuzzzkOesw | `bbb-term` စက်ရံ ကွဲပြားမှု / ANSI ပြသခြင်း |        86.9 us / 63.1 us |
-e6Rixtpa2_sNA91kmoWojA | `bbb-term` ကီး ခန့်မှန်း တုံ့ပြန်မှု         |               11.6 ns/op |
-tSF_2ggRxUN00zZUqilueQ | `HioMpMux` 4 ဆီးရှင် မျှဝေ port forwarding   | 31.4 Kpps (31.81 us/pkt) |
-ZFKjN3wE-mVKJHmlYFYZ6A | loopback key RTT (P50 / P95)                |           31.2 / 67.2 us |
-DbRPii35lRRRfdKGf1LeoA | UDP port ပြောင်းလဲ handover နောက်ကျမှု          |                 260.9 us |
-@bench/overview.md/as/R9erLc6uakJgJDq6vpxrBQ
-1OD8b7dU9Gs4QcsEiIjYbA ৯ টি বৈষম্যপূৰ্ণ প্ৰকৃত যন্ত্ৰৰ (একেই যন্ত্ৰ, একেই ফ্ৰিকোৱেন্সি; নিৰ্ণয়তমক `parity` পৰীক্ষা প্ৰাপ্ত) ভিত্তিত জ্যামিতিক গড়ৰ তুলনামূলক ফলাফল:
-eI0k1UZ7_dngBa8jL1VdNw ![bbb obfuscation speedup আৰু বহু-হ'ষ্ট প্ৰকৃত যন্ত্ৰৰ পৰিৱৰ্তন তুলনা](https://x-0.kdns.fr/gS_lxeA4VqI5Ux4KB9oZQOgKp_P6Y_Ar1jmzUvPc5pk)
-X9VgFlf5nfOdCohWRBLmBw throughput ৰ একক `MiB/s`, round-trip codec latency ৰ একক `ns/op`:
-zwjo6FxUWpkbvVKBBgjCOw | লোড বাইট | mpath-obfs (MiB/s) | AES-128-GCM (MiB/s) | mpath-obfs (ns) | AES-128-GCM (ns) | ত্বৰণ অনুপাত |
-VQY8DVqbFKW-C847jbJKIQ | 64         |             1454.0 |               146.8 |            42.0 |            415.7 |         9.90x |
-vwgRQgn357OJlfbfl8Zk5g | 512        |             4663.7 |               199.9 |           104.7 |           2442.4 |        23.33x |
-gp2wVAvJf1p4S-Q7zVtVTg | 1400       |             5030.4 |               203.2 |           265.4 |           6569.1 |        24.75x |
-JSxQbVbI32Gfd4bEsIR6MQ terminal state machine আৰু shared port multiplexing ৰ summary (জ্যামিতিক গড়):
-Q9eVTeYO8E7kj89p7IPfLQ | সূচক                            |                 পৰীক্ষামূলক গড় মান |
-sunJ3qRXBL0xIRp9bi02dg | `bbb-term` VT parsing (200x60)              |              144.4 MiB/s |
-Hyu_I0zXibPOmuzzzkOesw | `bbb-term` স্ক্ৰীণ পাৰ্থক্য / ANSI ৰেণ্ডাৰিং |        86.9 us / 63.1 us |
-e6Rixtpa2_sNA91kmoWojA | `bbb-term` কী-প্ৰেছ পূৰ্বানুমান প্ৰতিক্ৰিয়া         |               11.6 ns/op |
-tSF_2ggRxUN00zZUqilueQ | `HioMpMux` 4 ছেশ্যনৰ শ্বেয়াৰ্ড প'ৰ্ট ফ'ৱাৰ্ডিং   | 31.4 Kpps (31.81 us/pkt) |
-ZFKjN3wE-mVKJHmlYFYZ6A | loopback key RTT (P50 / P95)                |           31.2 / 67.2 us |
-DbRPii35lRRRfdKGf1LeoA | UDP প'ৰ্ট সলনি ৰোমিং সুইচিং বিলম্ব          |                 260.9 us |
-@bench/detail.md/my/Qx7mmyjjzZ-SM7xUjGTm7g
-DW9iwpBW6h2aTYuEAtFpzQ စမ်းသပ်ချိန်: 2026-11-27T14:40:36.140Z; Host အားလုံးသည် deterministic result fingerprint `parity` verify ကို ဖြတ်ကျော်ခဲ့သည်။
-OUsCAXGAq98i_QUFdiQmlA # Physical host environment နှင့် verify fingerprint
-crz2YuN_rIuMOPjXphbItg | Host    | စနစ်အသွင်        | ပရောဆက်ဆာ                                                                    | Obfs Parity        | Term Parity        |
-QGtKxMvsHH-3CRD8dR924g | `c1`    | linux/x86_64        | AMD EPYC Processor (with IBPB)                                            | `8149652f7cd0a744` | `40b048265b95bb14` |
-yhlSJVGLt3C6hq96Olp6xQ | `c2`    | linux/x86_64        | AMD EPYC Processor (with IBPB)                                            | `8149652f7cd0a744` | `40b048265b95bb14` |
-K8jDeQpr9eYcuHrUxJE0rg | `c3`    | linux/x86_64        | AMD EPYC Processor (with IBPB)                                            | `8149652f7cd0a744` | `40b048265b95bb14` |
-Ex05l-WBp_OrOLqIjL5oTA | `local` | linux/x86_64        | AMD RYZEN AI MAX+ 395 w/ Radeon 8060S                                     | `8149652f7cd0a744` | `40b048265b95bb14` |
-TjIw-rrD_mu43BbheiRf0g | `m2`    | macos/aarch64       | Apple M2 Max                                                              | `8149652f7cd0a744` | `40b048265b95bb14` |
-yVHs-ynC-oXq26CwwlTLGQ | `n1`    | linux/aarch64       | linux-aarch64                                                             | `8149652f7cd0a744` | `40b048265b95bb14` |
-uT1Og8A3a8BKH612nkR7zg | `s1`    | linux/x86_64        | AMD EPYC 7452 32-Core Processor                                           | `8149652f7cd0a744` | `40b048265b95bb14` |
-BtLCIj4oA2rElTSHU-_3Rg | `sea`   | linux/x86_64        | Intel(R) Xeon(R) Platinum 8269CY CPU @ 2.50GHz                            | `8149652f7cd0a744` | `40b048265b95bb14` |
-OlY_By1KczrNTQ8p1KAfow | `warm`  | windows/aarch64     | ARMv8 (64-bit) Family 8 Model 805 Revision D0E, Qualcomm Technologies Inc | `8149652f7cd0a744` | `40b048265b95bb14` |
-_g6K8fZlE9nkkGZTbWHyTg # Obfs send/receive နှင့် AES-128-GCM compare detail
-CP3cpdBtXpLjjkK3YTZCaw ယူနစ် - Throughput `MiB/s`၊ တစ်ပက်ကတ်ဖွဲ့+ခွဲ ကြာမြင့်ချိန် `ns`။
-xxrZUmGJum9MsE18Lp3Bpg | Host    | ဘိုင်နစ်ကိန်းလုံး | Obfs (MiB/s) | AES-GCM (MiB/s) | Obfs (ns) | AES-GCM (ns) |  အမြန်နှုန်းချိန် |
-W81Yjpckd6h8v3ZnHt0Eiw | `c1`    |         64 |       1417.5 |           341.5 |      43.1 |        178.7 |         4.15x |
-TBOBD9ZMNsALzDykoNgXAw | `c1`    |        512 |       4132.8 |           492.3 |     118.2 |        991.8 |         8.39x |
-w4ZKsAoDj35tc1eislH72Q | `c1`    |       1400 |       5525.6 |           513.0 |     241.6 |       2602.5 |        10.77x |
-9Evwja3vnFRl5F1frScc0Q | `c2`    |         64 |        965.8 |           244.5 |      63.2 |        249.7 |         3.95x |
-KTBWlICuL-OJ2nHE7tlUsg | `c2`    |        512 |       3132.1 |           355.7 |     155.9 |       1372.8 |         8.81x |
-gh1e5lFET_0UgIpk1mMRww | `c2`    |       1400 |       3888.0 |           376.5 |     343.4 |       3546.4 |        10.33x |
-exJjdNn0vfzQFtQmarWznQ | `c3`    |         64 |       1371.6 |           303.3 |      44.5 |        201.2 |         4.52x |
-7XgopNgIYeAGZRtVxv6Twg | `c3`    |        512 |       4301.1 |           485.9 |     113.5 |       1005.0 |         8.85x |
-ZSHKOJo3rHawFd4yoX8c0w | `c3`    |       1400 |       5757.2 |           502.4 |     231.9 |       2657.5 |        11.46x |
-rCNXheYWgmCPRXMndkZBdg | `local` |         64 |       2991.9 |           592.1 |      20.4 |        103.1 |         5.05x |
-cKR81IOvTysxckyJforFRw | `local` |        512 |      11484.1 |           796.3 |      42.5 |        613.2 |        14.42x |
-CuPxgX7aMUSWAiyAdxYQKA | `local` |       1400 |      21765.2 |           809.6 |      61.3 |       1649.2 |        26.88x |
-PIGJgMq3j-9yPw1NKSZC2Q | `m2`    |         64 |       3401.6 |            50.7 |      17.9 |       1204.8 |        67.14x |
-1Y86zuu1LxjXfKgyIPufUA | `m2`    |        512 |       9834.1 |            84.3 |      49.6 |       5789.2 |       116.60x |
-NsWkYjXlJcZ6QUiPnxaKNw | `m2`    |       1400 |      12246.7 |            81.5 |     109.0 |      16386.8 |       150.30x |
-nBtHPziL6cAkL6zWqoRNyA | `n1`    |         64 |       1027.7 |            22.2 |      59.4 |       2748.7 |        46.29x |
-Y1toJ__JWP-1QSmP4vVItQ | `n1`    |        512 |       3280.6 |            33.6 |     148.8 |      14521.1 |        97.55x |
-OdFCRx6E8istkBmkG3GJTA | `n1`    |       1400 |       3704.2 |            33.3 |     360.4 |      40135.1 |       111.34x |
-ZDGHI1gKNVmZ9s-paXhAkw | `s1`    |         64 |       1048.5 |           287.2 |      58.2 |        212.5 |         3.65x |
-OYMUedFNoX6w0yIaf0jWow | `s1`    |        512 |       4880.0 |           517.2 |     100.1 |        944.0 |         9.43x |
-YsSSIZJsNVFFynAfKq7Yhg | `s1`    |       1400 |       6099.6 |           539.7 |     218.9 |       2473.9 |        11.30x |
-Pm91TVHPvv8FskJciEOPkQ | `sea`   |         64 |       1109.5 |           270.7 |      55.0 |        225.4 |         4.10x |
-KRvr_U7CvNQujlkfiVKlCw | `sea`   |        512 |       3282.4 |           394.2 |     148.8 |       1238.7 |         8.33x |
-0xgy6664hDY2S4UF0kQlow | `sea`   |       1400 |       3882.7 |           402.0 |     343.9 |       3320.9 |         9.66x |
-Nh-6GefgYfHJkop4xnCu9Q | `warm`  |         64 |       1271.0 |            24.2 |      48.0 |       2522.3 |        52.52x |
-pVK55-1RTIuHO2iZ0XECTA | `warm`  |        512 |       3158.7 |            13.0 |     154.6 |      37492.5 |       242.60x |
-y4W95emZp0s1214-oOjxNw | `warm`  |       1400 |        713.2 |            12.8 |    1872.1 |     104221.7 |        55.67x |
-kTaa2mdv0mSa_rsbiNHe8Q # Terminal အခြေအနေစက် ပြသမှုအသေးစိတ်
-TgoV4BEeLJ5JbUDdB5eGwQ ယူနစ် - VT ဖတ်ရှု Throughput `MiB/s`၊ ဖတ်ရှု/ခြားနား/ပြသ ကြာမြင့်ချိန် `us`၊ နေရာခံ ကီးနှိပ် ခန့်မှန်း `ns`။
-nztAZEHDalbc3tBnVHFCSg | Host    | VT ဖတ်ရှု (MiB/s) | VT ဖတ်ရှု (us) | Diff (us) | ANSI ပြသ (us) | ခန့်မှန်း (ns) |
-zusOzQ1eO4RCS_pv2ISL9g | `c1`    |            139.0 |        2031.1 |     64.27 |            53.41 |            11.6 |
-zr9KJKKgRYeOrxLXUOk33A | `c2`    |            111.0 |        2543.1 |     82.42 |            73.25 |            14.1 |
-ffFRZ7Ztq7ZVAT4e_GhWog | `c3`    |            117.8 |        2395.4 |     64.86 |            54.45 |            10.8 |
-YQNB60oeGbZtybkq27Y55g | `local` |            467.9 |         603.3 |     23.96 |            24.77 |             3.8 |
-MVNXTq_HjV_eQ0ULhX_Jwg | `m2`    |            338.3 |         834.3 |     38.29 |            35.81 |             5.3 |
-bss2Kt3pfN1DbHgxpeZr6g | `n1`    |            166.9 |        1690.8 |     64.26 |            68.22 |            11.7 |
-2UEuaVvkiz1h8WzOKa_ffw | `s1`    |            142.7 |        1978.4 |    136.88 |            51.81 |            10.6 |
-JIGyHozuEpyCrv8jAtzG7A | `sea`   |            115.9 |        2436.3 |    242.15 |            79.90 |            14.1 |
-EcaAztwr40R8BlcBPOaOWw | `warm`  |             34.4 |        8199.2 |    422.23 |           297.11 |            61.1 |
-8JEp6t-TS6uhwmmFZ3IoBQ # Shared port reuse နှင့် loopback roam detail
-jO_IQ1TcL5RcAQFhy5ODKg Unit: reuse forward rate `Kpps`, single packet time `us/pkt`, key RTT နှင့် port switch roam time `us`။
-iHC7wouKV4o-XzXmSfWkGQ | Host    | အစောင့် ၄ တိုက်ရိုက်ပို့ (Kpps) | တစ်ပက်ကတ် ယူချိန် (us) | RTT P50 (us) | RTT P95 (us) | ရိုအင်းလှန် (us) |
-nuExYGpHUgyKw2lpTL3S5A | `c1`    |                     43.2 |                   23.15 |         23.3 |         48.3 |            244.5 |
--hxfYJ672bsM-OfcYMNAOg | `c2`    |                     28.3 |                   35.36 |         38.8 |         65.2 |            333.8 |
-1xTvoutuaD5ri-0HjCLQYw | `c3`    |                     44.8 |                   22.33 |         23.1 |         35.1 |            263.3 |
-IGJdoyhmKoQ6OsEIU7rOjQ | `local` |                     87.7 |                   11.40 |          8.3 |          9.3 |             79.5 |
-xjm77pcAE7ckFC2FEp9lEg | `m2`    |                     47.1 |                   21.24 |         28.3 |         42.0 |            201.7 |
-UGxOXUHfFHVEo-IeT8ILVA | `n1`    |                     29.6 |                   33.79 |         29.6 |         51.7 |            238.5 |
-qPu1c6E4MKy6BUHClXbBTQ | `s1`    |                     49.0 |                   20.41 |         22.1 |         36.0 |            151.5 |
-L-1MtkoTq-fs7GeDYMowxA | `sea`   |                     19.1 |                   52.36 |         35.1 |       1309.3 |            208.8 |
-SUmv5nMQWDDIQtbzbysEIw | `warm`  |                      4.8 |                  208.50 |        245.4 |        264.2 |           2157.4 |
-bYSX_St8j-ngVsmqOfFvUg # Reproduce နှင့် raw data
-IvYB-8GN3Em4pXgppeN0-w ```sh
-qI0AruCypua9Ldab2VrhAQ bun bbb/bench/bench.js --all
-j9puHgaNvpb1sY_XsgqlVw ```
-2pJc-9gJI6dGUDQxsqjpLw Raw data: [bbb/bench/data](https://atomgit.com/net3/mpath/tree/main/bbb/bench/data)။
-@README.md/ml/EtwLyd3DZPinsY0zlewNuQ
-0I36pY8NPQI5iRYpXBfFhg # ക്രോസ്-പ്ലാറ്റ്ഫോം മൾട്ടി-പാത്ത് ദുർബ്ബല-നെറ്റ്വർക്ക് ടെർമിനൽ
-fyvzTngmNRoXC4veGVXRKQ `bbb` ഒരു ക്രോസ്-പ്ലാറ്റ്ഫോം ദുർബ്ബല-നെറ്റ്വർക്ക് ഇന്ററാക്ടീവ് ടെർമിനലും സിംഗിൾ-ലൈൻ കമാൻഡ് ഏക്സികുതിപ്പ് ടൂളുമാണ്. [mpath-ssh](https://atomgit.com/net3/mpath/tree/main/mpath-ssh) ഉപയോഗിച്ച് SSH കൺട്രോൾ-പ്ലെയ്ൻ ബൂട്ട്‌സ്ട്രാപ്പ് പൂർത്തിയാക്കി റിമോട്ട് സെഷൻ ഓട്ടോമാറ്റിക്കായി ആരംഭിക്കുന്നു; [mpath-boot](https://atomgit.com/net3/mpath/tree/main/mpath-boot) വഴി പബ്ലിക് IPv4 / IPv6, ഓവർലേയും LAN എന്ന നാല്-ചാനൽ UDP ഹോൾ-പഞ്ചിംഗും ഷെയർഡ് TCP അഗ്രഗേഷനും ഒരേസമയം ശ്രമിക്കുന്നു; [bbb-term](https://atomgit.com/net3/mpath/tree/main/bbb-term) സ്ടേറ്റ്-സിങ്ക്രോണൈസേഷൻ, ക്സേഴ്സ്-സ്റ്റൈൽ പാസ്‌ത്വറും ലോക്കൽ കീ-പ്രിഡിക്ഷനും നൽകുന്നു.
-abddvo6sNZW6fSBNwAjOFA എല്ലാ സെഷനുകളും ഒരേ ബാക്ക്ഗ്രൗണ്ട് ഡീമൺ പോർട്ട്-പൂൾ പങ്കിടുന്നു. Wi-Fi യും സെല്ലുലാർ നെറ്റ്വർക്കും അലട്ടോമോ താൽക്കാലിക വിച്ഛേദനയോ ശേഷം ഓട്ടോമാറ്റിക്കായി പുനഃ ഹോൾ-പഞ്ചിംഗ് നടത്തി ആദ്യ സെഷൻ പുനഃസ്ഥാപിക്കുന്നു; റിമോട്ട് ടെർമിനൽ നിന്ന് പുറത്തുകടക്കാനോ `tmux` റിലോഡ് ചെയ്യാനോ ആവശ്യമില്ല.
-rJDqMkA9i-JbCmQwE4q1yg # പ്രെഫോമൻസ് താരതമ്യം
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-4hZR5xh1i1rh15f-AfF42A # ഇൻസ്റ്റോളേഷൻ
-MlBsMm39iwPrcq08PgX37A രണ്ട് അഗങ്ങളിലും ഒരേസമയം `bbb` റൺ ചെയ്യുക. ഈ റെപ്പോയിൽ ബിൽഡ് ചെയ്ത ശേഷം `~/.config/action` ക്രമീകരണപ്രകാരം ഡിസ്ട്രിബ്യൂഷൻ ചെയ്യാം, അല്ലെങ്കിൽ നേരിട്ട് ലോക്കലായി കംപൈൽ ചെയ്യാം:
-84MNbPqybBXcVFq6tDEmOA ```bash
-KvVHKhZZvhy62S4LBNfZdg cargo build --release -p bbb
-wq9ef-Ln-Ho3tcbFtTQn5A ./bbb/deploy.js
-j9puHgaNvpb1sY_XsgqlVw ```
-BToVobQvOJ2eIicmbQg8UA # ഉപയോഗം
-PQeD9XFQBnUgThbT-2-_NA ഇന്ററാക്ടീവ് ലോഗിനും സിംഗിൾ-ലൈൻ കമാൻഡുകളും `ssh`-ന്റെ സിന്റാക്സാണ്; TTY യും റിമോട്ട് കമാൻഡുകളും കണ്ടുമുട്ടുമ്പോൾ SSH കരാണപ്രകാരം ഓട്ടോമാറ്റിക്കായി PTY ഏലോക്കാം അല്ലെങ്കിൽ skip ചെയ്യാം.
-84MNbPqybBXcVFq6tDEmOA ```bash
-CJWVzPrXFcpNRpJKqH6qgw # റിമോട്ട് ടെർമിനലിലേക്ക് ഇന്ററാക്ടീവ് ലോഗിൻ
-xkfSyigyfSNM3WgnyISkKw bbb user@host
-MD1d6N6sIsc1oKY2yuhnOg # റിമോട്ട് സിംഗിൾ-ലൈൻ കമാൻഡ് ഏക്സികുതിപ്പ് (PTY ഏലോക്കില്ല)
-5FPTaksfUWfZdN1kMr7thw bbb user@host ls -la
-0c_AJsNxzoXBw2ig2GjT2A # റിമോട്ട് ഇന്ററാക്ടീവ് പ്രോഗ്രാമിൽ പ്രവേശിക്കാൻ PTY ഏലോക്കുക
-Mu3FuHH2GJPUtJLM7MzH_w bbb -t user@host tmux attach
-TESdZiASHwAMuNRmiv58Bg # SSH-യ്ക്ക് പുറത്താക്കി, അറിയാവുന്ന ഡീമൺ പോർട്ടും സെഷൻ UUID-യുമായി നേരിട്ട് കണക്റ്റ്
-NRcbhCH0Y0em3JHskUiKHg bbb --direct 203.0.113.10:60000 --uuid 0123456789abcdef0123456789abcdef
-7iqMeqDh-KadFDqNmZrzHw # റിമോട്ട് ഡീമൺ റീസ്റ്റാർട്ട് (റിമോട്ട് bbb അപ്പഗ്രേഡ് ചെയ്ത ശേഷം ഏക്സികൂതുക)
-VA51LPfQHptfINf3hC6FVg bbb --restart user@host
-ju0-F5IYSRimnxj0NrSSlA # ലോക്കൽ ഡീമൺ മാത്രം റീസ്റ്റാർട്ട്
-WH5i2OtdL3Lh-d-B1OEOog bbb --restart
-pXXIvbhyhFW_Efwc8WcokQ # ലോക്കൽ bbb പ്രോസസ്, കണക്ഷനും ഹോൾ-പഞ്ചിംഗ് സ്റ്റേറ്റസ് കാണുക
-CHpB4yajeAdtgZIrezcDMQ bbb --status
-KeZcqEINqSYz4ApJJ6P88g # റിമോട്ട് ഹോസ്റ്റ് സ്റ്റേറ്റസ് ഒരേസമയം കാണുക (SSH വഴി ഒരു snapshot വലിക്കുക)
-R_MFc3NeH5RynUPRK5aJ6w bbb --status user@host
-EpaqZWtJKt1m1TovcoxbEA # മെഷിൻ-റിഡബിൾ ഔട്ട്പുട്
-YIIpkKRS1ox8W4afn8H1jg bbb --status --json
-j9puHgaNvpb1sY_XsgqlVw ```
-m85DdSlF6beqnm-eM6WW4A ക്ലയന്റും റിമോട്ട് `bbb`-ന്റെ ബൂട്ട്‌സ്ട്രാപ്പ് പ്രോട്ടോകോൾ അനുരൂപമല്ലെങ്കിൽ, ബൂട്ട്‌സ്ട്രാപ്പ് ഘട്ടത്തിൽ വേർപെടൽ നേരിട്ട് റിപ്പോർട്ട് ചെയ്യും; സൈലന്റ് ഡീഗ്രേഡേഷൻ സംഭവിക്കില്ല. രണ്ട് അഗങ്ങളിലെയും ബൈനറി അപ്പഗ്രേഡ് ചെയ്ത ശേഷം, `bbb --restart user@host` ഉപയോഗിച്ച് റിമോട്ട് ഡീമൺ പുതിയ ബൈനറിയിലേക്ക് മാറ്റുക; റീസ്റ്റാർട്ട് ആ ഡീമൺ മുകളിൽ നടക്കുന്ന സെഷനുകൾ അവസാനിപ്പിക്കും.
-85w3nHWVsuIW9sanIqthRg # കമാൻഡ്-ലൈൻ റ്യാരമേറ്ററുകൾ
-b-0-Ogp67rBMUuHStGak3A `-t`, `--tty`: റിമോട്ട് കമാൻഡ് സൂചിപ്പിച്ചിട്ടും പ്സീഡോ-ടെർമിനൽ ഏലോക്കുക.
-L7dGp7NZev0ca9AKrlsvTQ `-T`, `--no-tty`: പ്സീഡോ-ടെർമിനൽ ഏലോക്കിംഗ് നിർത്തുക; `-t`-യുമൊത്തുപയോഗിക്കാൻ സാധിക്കില്ല.
-RcP2BSDqvUllyvvAL0_MMA `-p`, `--port <PORT>`: റിമോട്ട് SSH പോർട്ട് ഓവറൈഡ് ചെയ്യുക.
-3_xzOvFaHq3v0MIzWVywaw `-i`, `--identity <PATH>`: SSH പ്രൈവറ്റ് കീ പാത്ത് സൂചിപ്പിക്കുക.
-rn5RHOHiR2HuExGk1ZIC3w `--ssh-host-key <POLICY>`: SSH ഹോസ്റ്റ്-കീ പോളിസി; ഓപ്ഷനുകൾ `strict`, `accept-new` (ഡിഫോൾട്ട്), `no`.
-KyX0eFebZjY7Fpyt-4bVMA `--remote-bin <BIN>`: റിമോട്ട് SSH വഴി ആരംഭിക്കുന്ന `bbb` എക്സിക്യൂട്ടബിൾ ഫയൽ-പേര്; ഡിഫോൾട്ട് `bbb`.
-4XCmUWPrXDvy2moE6tidoA `--predict <MODE>`: ലോക്കൽ ഇക്കോ പ്രിഡിക്ഷൻ; ഓപ്ഷനുകൾ `always` (ഡിഫോൾട്ട്), `adaptive`, `never`, `experimental`.
-qMnxdZV59Se9Adbp4gUOsQ `--ports <N>`: ഓരോ അഡ്രസ്-ഫാമിലിയിലും സമാന്തരമായി ബൈൻഡ് ചെയ്യുന്ന UDP പോർട്ടുകളുടെ എണ്ണം; വ്യാപ്തം `1..=8`, ഡിഫോൾട്ട് `4`.
-bYpCbjOchOOPZfCrEiUAiw `--tcp-only`: UDP ഹോൾ-പഞ്ചിംഗ് നിർത്തുക; നേരിട്ട് ഷെയർഡ് TCP ചാനൽ ഉപയോഗിക്കുക.
--e1ey9PkhaQdnR97Uzk_GQ `--timeout <SEC>`: ഹാർട്ട്ബീട്ടും ഡാറ്റാ-പാക്കറ്റുകളും ഏകാലിതമാകുന്നതിന് ശേഷം റിമോട്ട് സെഷൻ PTY റീകോം ചെയ്യാൻ വേണ്ട സെക്കൻഡുകൾ; ഡിഫോൾട്ട് `86400`, `0` = റീകോം ചെയ്യില്ല.
-qL90cG8k-Nw1VcgSwpVIfg `--daemon-idle <SEC>`: സെഷൻ എണ്ണം ഷൂന്നായി മാറിയ ശേഷം ഡീമൺ തീർത്തുകളിച്ച് സോക്കറ്റ് നീക്കം ചെയ്യാൻ വേണ്ട സെക്കൻഡുകൾ; ഡിഫോൾട്ട് `60`, `0` = സ്ഥിരം തുടരുക.
-fLS9aa6tqxh1q_nbQGTIiA `--sock <PATH>`: ലോക്കൽ യൂസർ-ലെവൽ ഡീമൺ Unix സോക്കറ്റ് പാത്ത് ഓവറൈഡ് ചെയ്യുക.
-2hiANNs9eznSB-QOJ3eL7Q `--restart`: യൂസർ-ലെവൽ ഡീമൺ റീസ്റ്റാർട്ട്; `[user@]host` ചേർത്താൽ SSH വഴി ആ ഹോസ്റ്റ് റീസ്റ്റാർട്ട്, ചേർത്തില്ലെങ്കിൽ ലോക്കൽ റീസ്റ്റാർട്ട്.
--rkFbaeASNhuCzHvdu5Jcw `--direct <ADDR>`: SSH ഇല്ലാതെ, റൺ ചെയ്യുന്ന ഡീമൺ UDP/TCP എൻഡ്‌പോയിന്റിന് നേരിട്ട് കണക്റ്റ് ചെയ്യുക.
-zMo_zpraWM9U0SJwr_i8Lg `--uuid <HEX>`: `--direct`-യോടൊപ്പം ഉപയോഗിക്കുന്ന 32-ബിറ്റ് ഹെക്സഡെസിമൽ സെഷൻ-കീ.
-6STzub4ph48j00T1yap_3g `--status`: ലോക്കൽ ഡീമൺ-സെഷൻ സ്റ്റേറ്റസ് ഔട്ട്പുട്; `[user@]host` ചേർത്താൽ റിമോട്ട് സ്റ്റേറ്റസും കൂടി.
-8LHqZamQ9XeKWutfdW94qA `--json`: `--status` അല്ലെങ്കിൽ `--ls` ഫലം JSON-ൽ ഔട്ട്പുട് ചെയ്യുക.
-7iAlkZ_YZ92tqYWf3X18RQ `--daemon`: ബാക്ക്ഗ്രൗണ്ട് ഷെയർഡ്-പോർട്ട് ഡീമൺ മോഡിൽ വ്യക്തമായി ആരംഭിക്കുക.
-7olRN7U19d8dXHmJEBxuVg `--serve-session`: സ്റ്റാൻഡേർഡ് ഇൻപുട്ട്/ഔട്ട്പുട്ട് വഴി `MPCTL1` ഫ്രെയിം ബൂട്ട്‌സ്ട്രാപ്പ്; ഒരു സെഷൻ യൂസർ-ലെവൽ ഡീമൺ-ലേക്ക് ഹോസ്റ്റ് ചെയ്യുക.
-iops0YTiLwsdB2KZgnW3Sg `--ls`: ലോക്കൽ യൂസർ-ലെവൽ ഡീമൺ-ലെ ജീവിക്കുന്ന സെഷനുകൾ ലിസ്റ്റ് ചെയ്യുക.
-gx6IW2WMyCgvs74KRn5pUw `--attach <ID>`: ലോക്കൽ ജീവിക്കുന്ന സെഷന്റെ PTY-യിലേക്ക് വീണ്ടും അറ്റാച്ച് ചെയ്യുക, ഫ്രെയിം 0 മുതൽ ഫുൾ-സ്ക്രീൻ സിങ്ക്; TTY-യിൽ `Ctrl-^ d` ഉപയോഗിച്ച് റിമോട്ട് സെഷൻ നിലനിർത്തി ഡിറ്റാച്ച് ചെയ്യാം, `Ctrl-^ .` ഉപയോഗിച്ച് ഡിസ്കണക്റ്റ് ചെയ്യാം.
-HUNRf4JXNgoyte65gZrqcA `--kill <ID>`: സൂചിപ്പിച്ച 32-ബിറ്റ് ഹെക്സഡെസിമൽ സെഷൻ ID-യുള്ള ജീവിക്കുന്ന സെഷൻ അവസാനിപ്പിക്കുക.
-KsCLIOu8NxmDfkQa1K5uAg # സ്റ്റേറ്റസ് പരിശോധന
-letDH0odTNYu-92pIWF2NA `bbb --status` ഓരോ പ്രോസസ്സും റൺടൈം ഡയറക്ടറിയിലേക്ക് എഴുതുന്ന വേർഷൻഡ് സന്പാപ്പ്‌ഷോട്ടുകൾ വായിക്കുന്നു; ഡിഫോൾട്ട് `<socket 目录>/bbb-stat/<pid>.stat`, ഓരോ സെക്കൻഡിലും റഫ്രഷ് ചെയ്യുന്നു; പ്രോസസ് അവസാനിച്ചാലോ 30 സെക്കൻഡ് വിച്ഛേദനയോ ശേഷം ക്ലീൻ-അപ്പ് ചെയ്യുന്നു. അതിനാൽ:
-i0dA2W109gSoIJHvP2ZWYA `--status`-നും ഡീമൺ-നും ഇടയിൽ പുതിയ IPC സന്ദേശങ്ങൾ ഇല്ല, അതിനാൽ പ്രോട്ടോകോൾ-വേർഷൻ കപ്ലിംഗും ഇല്ല;
-Y8cK6iKGoVJRtQ-rXC3HPA ഡീമൺ ഫേക്ക്-ഡെത്ത് സ്ഥിതിയിലോ നെറ്റ്വർക്ക് പുനഃസ്ഥാപനത്തിനുമുമ്പോെയും സ്റ്റേറ്റസ് വായിക്കാം;
-53JO_KDPnLGIb8q4AGeLxQ സന്പ്ഷോട്ടിന്റെ വലിപ്പത്തിന് ഫിക്സ്ഡ് മേൽക്കിടെയുണ്ട്; പാത്ത്-ടേബിളിൽ പരമാവധി 32 എന്ട്രികൾ, പാത്ത് എണ്ണത്തിനനുസരിച്ച് ലീനിയർമായി വളരുന്നില്ല.
-B8iGFPbPxmvNXwB7h__o4w ഔട്ട്പുട്ട് മൂന്ന് ഭാഗങ്ങളായി വിഭജിതം: `daemon` - ലിസ്ണിംഗ് പോർട്ടുകൾ, സെഷൻ എണ്ണം, ഐഡിൾ-എക്സിറ്റ് പോളിസി; `client` - കൺടർ-പാർട്ടി, സെഷൻ ദൈർഘ്യം, ഘട്ടം, rtt/പാക്കറ്റ്-ലോസ്, കൂടിച്ചേർന്ന TX/RX, പാത്ത് എണ്ണം; `paths` - slot-വാരം lane ടൈപ്പ്, സ്റ്റേറ്റസ്, rtt, ലോസ്, വിൻഡോ, ഇൻ-ഫ്ലൈറ്റ്, കൂടിച്ചേർന്ന TX/RX, ലോക്കൽ/റിമോട്ട് അഡ്രസുകൾ. ടെർമിനലിൽ സ്റ്റേറ്റസ് അടിസ്ഥാനമാക്കി കളർ-കോഡ് ചെയ്യുന്നു; നോൺ-ടെർമിനലോ `--json` ആണെങ്കിൽ പ്ലെയിൻ ടെക്സ്റ്റ് അല്ലെങ്കിൽ JSON ഔട്ട്പുട്.
-HBGTH55QCrwVlxY1H65xKQ # ദുർബ്ബല-നെറ്റ്വർക്ക് പുനഃസ്ഥാപനം
-X86VUzVRO5BbY0SnULqW_g പുനഃസ്ഥാപനം ഡിഫോൾട്ടിൽ ഓണാണ്, ക്രമീകരണം വേണ്ട. ക്ലയന്റ് 600 ms തല്ലിക്കേൾക്കുന്നു എന്ന് വിധിക്കുമ്പോൾ, താഴെക്കൊണ്ടുള്ള ക്രമത്തിൽ പുനഃസ്ഥാപിക്കുന്നു:
-eIGufYYNgHOHPk2RYMVrJQ കഴിഞ്ഞ തവണ അറിഞ്ഞ ഏറ്റവും പുതിയ കാൻഡിഡേറ്റ് അഡ്രസ് ഉപയോഗിച്ച് പുനഃ ഹോൾ-പഞ്ചിംഗ് (UDP, 2.5 സെക്കൻഡ് ബഡ്ജറ്റ്);
-n6Lec0BuL0AHezHeBS7m7g ഒരേസമയം കൺടർ-പാർട്ടിയുടെ ഷെയർഡ് TCP പോർട്ടിന് നേരിട്ട് കണക്റ്റ് ചെയ്യുക; ആദ്യം വിജയിച്ചത് ജയിക്കും;
-0RVTVWxGH65Kr_EMAnhV3w രണ്ടും തോറ്റാൽ SSH വഴി പുനഃ ബൂട്ട്‌സ്ട്രാപ്പ്: റിമോട്ട് `--serve-session` ആരംഭിക്കുക, രണ്ട് പക്ഷങ്ങളുടെയും ഏറ്റവും പുതിയ ഹോൾ-പഞ്ചിംഗ് പ്രൊഫൈലുകൾ കൈമാറുക, സെർവർ ക്ലയന്റിന്റെ പുതിയ അഡ്രസിന് പുനഃ ഹോൾ-പഞ്ചിംഗ് ചെയ്യുക, പുതിയ ലിംക്ക് അതേ mpath സെഷനിൽ ഹോട്ട്-ആഡ് ചെയ്യുക (uuid മാറ്റമില്ല, റിമോട്ട് PTY യും സ്‌ട്രീം-സ്റ്റേറ്റസും സംരക്ഷിക്കപ്പെടുന്നു).
-D1NmWkXJ2bzlkwB5CNGBjQ അബന്ധം സംഭവിച്ചതായി കണക്കാക്കാനുള്ള അടിസ്ഥാനം ക്ലയന്റ് ഏറ്റുവാങ്ങിയ പാക്കറ്റുകളാണ്. ഖരമുള്ള സെഷനുകൾ തെറ്റായി കണക്കാക്കുന്നത് തടയാൻ, ഡെമൺ ഖരമുള്ളപ്പോൾ ഓരോ സെക്കൻഡിലും ഒരു സാന്നിധ്യ-സമാന്തരണം (PTY) അല്ലെങ്കിൽ 2 ബൈറ്റ് ഹാർട്ട്ബീറ്റ് (exec) പ്രേരിതമായി അയയ്ക്കുകയും ക്ലയന്റിന്റെ ഓരോ ഹാർട്ട്ബീറ്റിനും ഉടൻ മറുപടി നൽകുകയും ചെയ്യുന്നു; യഥാർത്ഥത്തിൽ രണ്ടിടത്തുനിന്നും നിശ്ശബ്ദത ഉള്ളപ്പോൾ മാത്രമേ പുനരുജ്ഞാപന ഘട്ടത്തിലേക്ക് നീങ്ങൂ. 3-ാം ഘട്ടം സാധാരണ പുറംപോക്ക് TCP-ലൂടെ SSH-ൽ സ്ഥാനാർത്ഥി വിലാസങ്ങൾ പുനർസംവദനം ചെയ്യുന്നതിനെ ആശ്രയിക്കുന്നു; സെർവർ ഒരേ uuid-യുള്ള `CreateSession`-ന് ഐഡിംപോട്ടന്റ് ആണ് — വെറും ഹോൾ-പഞ്ചിംഗ് മാത്രം, സെഷൻ പുനർനിർമ്മണം ഇല്ല. ഒറ്റ പുനരുജ്ഞാപനത്തിന് ആകെ ബജറ്റ് 60 സെക്കൻഡ്; പരാജയപ്പെട്ടാൽ 2/3/5/8/10 സെക്കൻഡ് ബാക്ക്ഓഫ് ഇടവേളകളിൽ പുനർശ്രമിക്കുന്നു.
-3PsVMD5KiGVlXmozycOQ3Q സെർവർ-സൈഡ് സെഷൻ ഇല്ലാത്ത അവസ്ഥയിൽ (ഉദാ., റിമോട്ട് `--timeout` കാലാവധി അല്ലെങ്കിൽ ഡീമൺ റീസ്റ്റാർട്ട്), പുനഃ ബൂട്ട്‌സ്ട്രാപ്പ് പുതിയ സെഷൻ സൃഷ്ടിക്കും, പഴയ ലിങ്കിന്റെ `conv_id` ഇനി പൊരുത്തപ്പെടില്ല, പുനഃസ്ഥാപനം തോൽക്കും; `bbb --restart user@host` ഉപയോഗിച്ച് ക്ലീൻ-അപ്പ് ചെയ്ത് വീണ്ടും കണക്റ്റ് ചെയ്യുക.
-h0efW32zRo0MMB1jcnmKLg ഡൈഗ്നോസ്റ്റിക് സ്വിച്ചുകൾ (സാധാരണ ഉപയോഗത്തിൽ സെറ്റ് ചെയ്യില്ല): `BBB_ROAM_TEST_SEC=<സെക്കൻഡ്>` സെഷൻ ആ സെക്കൻഡിൽ എത്തുമ്പോൾ ഒരു പുനഃസ്ഥാപനം നിർബന്ധിതം; `BBB_ROAM_TEST_SSH_ONLY=1` ആദ്യത്തെ രണ്ട് ഘട്ടങ്ങൾ skip ചെയ്ത് SSH പുനഃ ബൂട്ട്‌സ്ട്രാപ്പ് മാത്രം.
-Khx8YE9G4FalBGRHW73W9w # ഡീമൺ ഉം സിക്യൂരിറ്റി ഉം
-enbdV38gCA-4QpI_mo7Z2g സോക്കറ്റ്-ഡയറക്ടറി നോർമലൈസേഷൻ ശേഷം ഉടമസ്ഥതയും `0700` പെർമിഷനും പരിശോധിക്കുന്നു; സോക്കറ്റ് തന്നെ `0600` ആണ്.
-8QKWymjd2hXkO2SCE6olpg ആദ്യ പാക്കറ്റിനുമുമ്പ് `SO_PEERCRED` (Linux) / `getpeereid` (macOS) വഴി വ്യത്യസ്ത UID ക്ലയന്റുകൾ ബ്ലോക്ക് ചെയ്യുന്നു.
-aHAxLdFliKAVR8tI6Egp2A ഡീമൺ കമാൻഡ്-ലൈൻ `--sock`-ഉം സ്വന്തം പാത്ത് കൃത്യമായി മത്സിക്കുന്ന, കൺടർ-പാർട്ടി തീർത്തുകൊണ്ടോ പ്രതികരിക്കാത്തോ പഴയ സോക്കറ്റുകൾ മാത്രം ഏറ്റെടുക്കുന്നു.
-t_KmRSkNU1R4qFL0XtKgoQ Linux-ൽ `pidfd_open` + `pidfd_send_signal` ഉപയോഗിക്കുന്നു; മറ്റുള്ള Unix-ൽ ബാക്ക്ഗ്രൗണ്ടിൽ ഐഡന്റിറ്റി പുനഃ പരിശോധിക്കുന്നു, PID മതിപ്പുറവ്-കാരാണുള്ള TOCTOU ഒഴിവാക്കുന്നു.
-pcC5WisDcxUxr-MbKS3wQQ PTY ഇൻപുട്ട്, exec stdin (Unix), ഡീമൺ ഔട്ട്പുട്ട് ക്യൂ എന്നിവയ്ക്കും 4 MiB ബാക്ക്പ്രഷർ പരിധി വെക്കുന്നു; ബ്ലോക്കിംഗ് അല്ലെങ്കിൽ മുഴുവൻ സിസ്റ്റം തകർക്കൽ ഒഴിവാക്കുന്നു.
-GNakZMKWONZNsIWmoFjxLQ # പ്രെഫോമൻസ് ബെഞ്ച്മാർക്ക് വിശദാംശങ്ങൾ
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@README.md/ka/EtwLyd3DZPinsY0zlewNuQ
-0I36pY8NPQI5iRYpXBfFhg # მრავალპლათფორმული, მრავალქადროვანი სუსტი ქსელის ტერმინალი
-fyvzTngmNRoXC4veGVXRKQ `bbb` არის მრავალპლათფორმული, სუსტი ქსელის პირობებში მუშა ინტერაქტიული ტერმინალი და ერთსტრიკიანი მრავალშუქის შესრულების ინსტრუმენტი. [mpath-ssh](https://atomgit.com/net3/mpath/tree/main/mpath-ssh)-ის მეშვეობით ახერხებს SSH კონტროლის სიბრტყის ჩასახმას და მცველი სესიის ავტომატურ დასატვირთს; [mpath-boot](https://atomgit.com/net3/mpath/tree/main/mpath-boot)-ით ერთდროულად ცდილობს ღია ქსელის IPv4 / IPv6, overlay ქსელისა და LAN-ის 4-ქანალური UDP ხვრელის გასვლას და გაზიარებული TCP აგრეგაციას; [bbb-term](https://atomgit.com/net3/mpath/tree/main/bbb-term) უზრუნველყოფს მდგომარეობის სინქრონიზაციას, კურსორის სტილის გამტარებას და ლოკალური გასწვრის პროგნოზირებას.
-abddvo6sNZW6fSBNwAjOFA ყველა სესია იხმარებს ერთსა და იმავე ფონური მცველი პროცესის პორტების ქსელს. Wi-Fi-ისა და ოპერატორული ქსელის გადართვის ან ქსელის ჩამოშლის შემდეგ ხვრელი ავტომატურად ხელახლა იხსნება და თავდაპირველი სესია აღდგა, მცველი ტერმინალის დატოვების ან `tmux`-ის ხელახლა დატვირთვის გარეშე.
-rJDqMkA9i-JbCmQwE4q1yg # წარმადობის შედარება
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-4hZR5xh1i1rh15f-AfF42A # ინსტალაცია
-MlBsMm39iwPrcq08PgX37A ორივე ბოლოში `bbb` ერთდროულად უნდა იმუშოს. ამ რეპოზიტორიდან შექმნის შემდეგ `~/.config/action` კონფიგურაციაზე დაფუძნებული განაწილება შესაძლებელია, ან ლოკალურად კომპირება:
-84MNbPqybBXcVFq6tDEmOA ```bash
-KvVHKhZZvhy62S4LBNfZdg cargo build --release -p bbb
-wq9ef-Ln-Ho3tcbFtTQn5A ./bbb/deploy.js
-j9puHgaNvpb1sY_XsgqlVw ```
-BToVobQvOJ2eIicmbQg8UA # გამოყენება
-PQeD9XFQBnUgThbT-2-_NA ინტერაქტიული შესვლისა და ერთსტრიკიანი მრავალშუქის სინტაქსი `ssh`-ისთან ერთი და იგივეა; TTY-სა და მცველი მრავალშუქის შემთხვევაში, SSH კონვენციის თანახმად, PTY ავტომატურად ინიშნება ან გვერდში დევს.
-84MNbPqybBXcVFq6tDEmOA ```bash
-CJWVzPrXFcpNRpJKqH6qgw # მცველი ტერმინალის ინტერაქტიული შესვლა
-xkfSyigyfSNM3WgnyISkKw bbb user@host
-MD1d6N6sIsc1oKY2yuhnOg # მცველი ერთსტრიკიანი მრავალშუქის შესრულება (PTY მინიშნების გარეშე)
-5FPTaksfUWfZdN1kMr7thw bbb user@host ls -la
-0c_AJsNxzoXBw2ig2GjT2A # PTY-ის იძულებითი მინიშვნა მცველი ინტერაქტიული პროგრამის შესასვლელად
-Mu3FuHH2GJPUtJLM7MzH_w bbb -t user@host tmux attach
-TESdZiASHwAMuNRmiv58Bg # ცნობილი მცველის პორტთან და სესიის UUID-თან პირდაპირი შეერთება SSH-ის გარეშე
-NRcbhCH0Y0em3JHskUiKHg bbb --direct 203.0.113.10:60000 --uuid 0123456789abcdef0123456789abcdef
-7iqMeqDh-KadFDqNmZrzHw # მცველი მცველის პროცესის ხელახლა გაშვება (მცველი bbb განახლების შემდეგ)
-VA51LPfQHptfINf3hC6FVg bbb --restart user@host
-ju0-F5IYSRimnxj0NrSSlA # მხოლოდ ლოკალური მცველის პროცესის ხელახლა გაშვება
-WH5i2OtdL3Lh-d-B1OEOog bbb --restart
-pXXIvbhyhFW_Efwc8WcokQ # ლოკალური bbb პროცესის, კავშირისა და ხვრელის მდგომარეობის ნახვა
-CHpB4yajeAdtgZIrezcDMQ bbb --status
-KeZcqEINqSYz4ApJJ6P88g # მცველი მასპინძლის მდგომარეობის ერთდროული ნახვა (SSH-ით ერთი სნაპშოტის მიღება)
-R_MFc3NeH5RynUPRK5aJ6w bbb --status user@host
-EpaqZWtJKt1m1TovcoxbEA # მანქანათა სიმბოლოვანი გამოსვლა
-YIIpkKRS1ox8W4afn8H1jg bbb --status --json
-j9puHgaNvpb1sY_XsgqlVw ```
-m85DdSlF6beqnm-eM6WW4A კლიენტისა და მცველი `bbb`-ს ჩასახმის პროტოკოლის შეუხებლობის შემთხვევაში, ჩასახმის ეტაპზე პირდაპირ გამოჩნდება ვერსიის შეუხებლობა — მავალური დეგრადაცია არ მოხდება. ორივე ბოლოს ბინარული ვერსიების განახლების შემდეგ, `bbb --restart user@host`-ით მცველი მცველის პროცესი ახალ ბინარზე გადართვით იქნება; ხელახლა გაშვება ამ მცველის პროცესზე მუშაობის სესიას შეწყვეტს.
-85w3nHWVsuIW9sanIqthRg # მრავალშუქის პარამეტრები
-b-0-Ogp67rBMUuHStGak3A `-t`, `--tty`: მცველი მრავალშუქის მინიშვნის შემთხვევაშიც ფარული ტერმინალის მინიშვნას ახდენს.
-L7dGp7NZev0ca9AKrlsvTQ `-T`, `--no-tty`: ფარული ტერმინალის მინიშვნის გამორთვა; `-t`-თან ერთად გამოყენება შეუძლებელია.
-RcP2BSDqvUllyvvAL0_MMA `-p`, `--port <PORT>`: მცველი SSH პორტის გადაწერა.
-3_xzOvFaHq3v0MIzWVywaw `-i`, `--identity <PATH>`: SSH სპიკის კვალის მინიშვნა.
-rn5RHOHiR2HuExGk1ZIC3w `--ssh-host-key <POLICY>`: SSH მასპინძლის გასწვრის პოლიტიკა; ოფცია: `strict`, `accept-new` (ნადაგუფარი), `no`.
-KyX0eFebZjY7Fpyt-4bVMA `--remote-bin <BIN>`: მცველი გვერდზე SSH-ით დასატვირთი `bbb` შესრულებადი ფაილის სახელი; ნადაგუფარი `bbb`.
-4XCmUWPrXDvy2moE6tidoA `--predict <MODE>`: ლოკალური ექო პროგნოზირება; ოფცია: `always` (ნადაგუფარი), `adaptive`, `never`, `experimental`.
-qMnxdZV59Se9Adbp4gUOsQ `--ports <N>`: თითოეული მისამართის ოჯახისთვის პარალელურად მიბმული UDP პორტების რაოდენობა; დიაპაზონი `1..=8`, ნადაგუფარი `4`.
-bYpCbjOchOOPZfCrEiUAiw `--tcp-only`: UDP ხვრელის გამორთვა, პირდაპირი გაზიარებული TCP არხის გამოყენება.
--e1ey9PkhaQdnR97Uzk_GQ `--timeout <SEC>`: წამების რაოდენობა, რომლის შემდეგც გულისკვირვებისა და მარტის აბსენციის შემთხვევაში მცველი სესიის PTY გამოიყენება; ნადაგუფარი `86400`, `0` — გამოყენების გარეშე.
-qL90cG8k-Nw1VcgSwpVIfg `--daemon-idle <SEC>`: წამების რაოდენობა, სესიების რაოდენობის ნულის შესვლის შემდეგ მცველი პროცესის დასრულებისა და სოქეტის წარმოქმნისთვის; ნადაგუფარი `60`, `0` — მუდმივი.
-fLS9aa6tqxh1q_nbQGTIiA `--sock <PATH>`: ლოკალური, მყვანო დონის მცველი პროცესის Unix სოქეტის კვალის გადაწერა.
-2hiANNs9eznSB-QOJ3eL7Q `--restart`: მყვანო დონის მცველი პროცესის ხელახლა გაშვება; `[user@]host`-თან ერთად — ამ მასპინძის SSH-ით ხელახლა გაშვება, მის გარეშე — ლოკალური მასპინძის ხელახლა გაშვება.
--rkFbaeASNhuCzHvdu5Jcw `--direct <ADDR>`: მუშა მცველი პროცესის UDP/TCP ბოლოსთან პირდაპირი შეერთება SSH-ის გარეშე.
-zMo_zpraWM9U0SJwr_i8Lg `--uuid <HEX>`: 32-ბიტიანი, არათეშრასი სესიის გასწვრი, `--direct`-თან ერთად გამოყენებული.
-6STzub4ph48j00T1yap_3g `--status`: ლოკალური მცველი პროცესისა და სესიის მდგომარეობის გამოსვლა; `[user@]host`-თან ერთად — მცველი მდგომარეობის ერთდროული გამოსვლა.
-8LHqZamQ9XeKWutfdW94qA `--json`: `--status`-ის ან `--ls`-ის შედეგები JSON ფორმატით გამოსვლა.
-7iAlkZ_YZ92tqYWf3X18RQ `--daemon`: ფონურ, გაზიარებულ პორტ მცველი პროცესის რეჟიმში გამორკვეული გაშვება.
-7olRN7U19d8dXHmJEBxuVg `--serve-session`: სტანდარტული შესვლა-გამოსვლის მეშვეობით `MPCTL1` ჩარჩოს ჩასახმის შესრულება, ერთჯერადი სესიის მყვანო დონის მცველი პროცესის მართვაში გადაცემა.
-iops0YTiLwsdB2KZgnW3Sg `--ls`: ლოკალური, მყვანო დონის მცველი პროცესში ცოცხალი სესიების ჩამოთვლა.
-gx6IW2WMyCgvs74KRn5pUw `--attach <ID>`: ლოკალური ცოცხალი სესიის PTY-ზე ხელახლა შესრნა და ჩარჩო 0-დან სრულეკრანი სინქრონიზაცია; TTY-ში `Ctrl-^ d` — მცველი სესიის შენარჩუნება და გაშლვა, `Ctrl-^ .` — გაწყვეტა.
-HUNRf4JXNgoyte65gZrqcA `--kill <ID>`: მინიშნებული 32-ბიტიანი, არათეშრასი სესიის ID-ით ცოცხალი სესიის შეწყვეტა.
-KsCLIOu8NxmDfkQa1K5uAg # მდგომარეობის ნახვა
-letDH0odTNYu-92pIWF2NA `bbb --status` იკითხავს თითოეული პროცესის მიერ მუშაობის კატალოგში ჩაწერილ ვერსიულირებულ სნაპშოტს; ნადაგუფარი `<socket 目录>/bbb-stat/<pid>.stat`, ყოველ წამზე განახლდება, პროცესის დასრულების ან 30 წამიანი შეუღეროვანობის შემდეგ გაწმენდილად. ამიტომ:
-i0dA2W109gSoIJHvP2ZWYA `--status`-სა და მცველი პროცესს შორის ახალი IPC წერილები არ არის, შესაბამისად, პროტოკოლის ვერსიის შეკრებიანი ზეკვლივებიც არ არსებობს;
-Y8cK6iKGoVJRtQ-rXC3HPA მცველი პროცესის მკვლევრობის ან ქსელის აღდგენის წინაც მდგომარეობის კითხვა შესაძლებელია;
-53JO_KDPnLGIb8q4AGeLxQ სნაპშოტის მოცულობა ფიქსირებული ზღვრით არის შემოღებული; კვალის ცხრილი მაქსიმუმ 32 ჩანაწერს შეიცავს და არ იზრდება კვალთა რაოდენობასთან პროპორციულად.
-B8iGFPbPxmvNXwB7h__o4w გამოსვლა სამ ნაწილად იყოფა: `daemon` — სმენადი პორტები, სესიების რაოდენობა და უქმეობის დასრულების სტრატეგია; `client` — მხარე, სესიის ხანგრძლივობა, ეტაპი, rtt/დაკარგული მარტები, დაგროვებული შემოწბულ-გამოხდილი და კვალთა რაოდენობა; `paths` — სლოტის მიხედვით, ლანის ტიპი, მდგომარეობა, rtt, დაკარგული მარტები, სარფი, ბორტზე მყოფი, დაგროვებული შემოწბულ-გამოხდილი და მხარე/მხარის მისამართები. ტერმინალში მდგომარეობის მიხედვით შეღწობა ხდება; არა-ტერმინალში ან `--json`-თან ერთად — მწმინდა ტექსტად ან JSON-ით.
-HBGTH55QCrwVlxY1H65xKQ # სუსტი ქსელის აღდგენა
-X86VUzVRO5BbY0SnULqW_g აღდგენა ნადაგუფარად ჩართულია, კონფიგურაცია არ საჭიროებს. კლიენტი 600 მს წუწილის შემდეგ შეუღეროვანობას განსაზღვრავს და შემდეგი თანმიმდევრობით აღდგენას ახდენს:
-eIGufYYNgHOHPk2RYMVrJQ ბოლო ცნობილ კანდიდატურ მისამართით ხვრელის ხელახლა გახსნა (UDP, 2.5 წამის ბიუჯეტი);
-n6Lec0BuL0AHezHeBS7m7g ერთდროულად პირდაპირი შეერთება მხარის გაზიარებულ TCP პორტთან; პირველი წარმატებულნი იმარჯვებს;
-0RVTVWxGH65Kr_EMAnhV3w ორივე გათვრის შემთხვევაში SSH-ით ხელახლა ჩასახმა: მცველი `--serve-session`-ის დასატვირთვა, ორივე მხარის ბოლო ხვრელის არქივის შეცვლა, სერვერის მიერ კლიენტის ახალ მისამართზე ხვრელის ხელახლა გახსნა და ახალი ხაზის ცხელი მიმატება იმავე mpath სესიაში (uuid უცვლელია, მცველი PTY და ნაკადის მდგომარეობა შენარჩუნებულია).
-D1NmWkXJ2bzlkwB5CNGBjQ დაკარგული კავშირის დაადგენის საფუძველია კლიენტის მიღებული პაკეტები. არააქტიური სესიის არასწორი კლასიფიკაციის თავიდან ასაცილებლად, დემონი არააქტიურობის დროს ყოველ წამს იძულებით გასატყენს სტატუსის სინქრონიზაციას (PTY) ან 2-ბაიტიან ჰარტბეტს (exec) და მყისიერად პასუხობს კლიენტის თითოეულ ჰარტბეტს; აღდგენაში გადასვლა ხდება მხოლოდ იმ შემთხვევაში, თუ ორივე მხარეს წარმოიქმნება სრული დუმილი. 3-ე ნაბიჯი ეყრდნობა SSH-ის ჩვეულებრივ გადამოსავალ TCP-კავშირს კანდიდატური მისამართების ხელახლა დასაბბილად; სერვერი იმავე uuid-სთვის `CreateSession` იდემპენტურია და მხოლოდ ხვრელს ხელახლა გააშლის, სესიას არ შექმნის. ერთი აღდგენის ჯამური ბიუჯეტი 60 წამია, წარუმატებლობის შემდეგ განმეორება ხდება 2/3/5/8/10 წამიანი ბეკოფით.
-3PsVMD5KiGVlXmozycOQ3Q როცა სერვერის სესია უკვე არსებობს (მაგალითად, მცველი `--timeout` ვადა გასულა ან მცველი პროცესი ხელახლა დატვირთულია), ხელახლა ჩასახმა ახალი სესიას შექმნის; ძველი ხაზის `conv_id` უკვე არ ემთხვევა, აღდგენა წარუმატებელია; ამ დროს `bbb --restart user@host`-ით გაწმენდის შემდეგ ხელახლა შეერთება.
-h0efW32zRo0MMB1jcnmKLg დიაგნოსტიკური გასრული (ნორმალური გამოყენებისას დაყენებული არ უნდა იყოს): `BBB_ROAM_TEST_SEC=<წამი>` — სესიის მუშაობის მითხმულ წამზე ერთი აღდგენის იძულებითი შესრულება; `BBB_ROAM_TEST_SSH_ONLY=1` — პირველ ორ ნაბიჯს გამოტოვება, მხოლოდ SSH-ით ხელახლა ჩასახმა.
-Khx8YE9G4FalBGRHW73W9w # მცველი პროცესი და უსაფრთხოება
-enbdV38gCA-4QpI_mo7Z2g სოქეტის კატალოგის ნორმალიზების შემდეგ, მფლობლისა და `0700` უფლებების შემოწმება ხდება; სოქეტს თავად `0600` უფლებები აქვს.
-8QKWymjd2hXkO2SCE6olpg პირველი მარტის წინ `SO_PEERCRED` (Linux) / `getpeereid` (macOS) მიხედვით, სხვა UID-ის კლიენტები ბლოკირდება.
-aHAxLdFliKAVR8tI6Egp2A მცველი პროცესი მხოლოდ იმ ძველ სოქეტებს იღებს ხელში, რომლებიც მრავალშუქის `--sock`-თან და საკონვერსიო გზასთან ზუსტად ემთხვევა და რომელთა მხარე უკვე გამოსული ან უპასუხოა.
-t_KmRSkNU1R4qFL0XtKgoQ Linux-ზე `pidfd_open` + `pidfd_send_signal` გამოიყენება; სხვა Unix-ზე, ფონურად იდენტობის ხელახლა შემოწმება ხდება, რაც PID-ის ხელახლა გამოყენებით გამოწვეულ TOCTOU-ს აფუშავს.
-pcC5WisDcxUxr-MbKS3wQQ PTY შესვლა, exec stdin (Unix) და მცველი პროცესის გამოსვლის რიგი — ყველასაც 4 MiB-იანი backpressure ზღვარი აქვს, რაც ბლოკირების ან მთლიანი სისტემის გაუფასურების თავიდან აცილებას უზრუნველყოფს.
-GNakZMKWONZNsIWmoFjxLQ # წარმადობის შეფასების დეტალი
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@README.md/th/EtwLyd3DZPinsY0zlewNuQ
-0I36pY8NPQI5iRYpXBfFhg # เทอมินัลข้ามแพลตฟอร์มหลายเส้นทางสำหรับสภาพเครือข่ายอ่อนแอ
-fyvzTngmNRoXC4veGVXRKQ `bbb` เป็นเทอมินัลอินเทอร์แอกทีฟสภาพเครือข่ายอ่อนแอข้ามแพลตฟอร์มและเครื่องมือรันคำสั่งแถวเดียว ใช้ [mpath-ssh](https://atomgit.com/net3/mpath/tree/main/mpath-ssh) สำหรับบูตสตร้าปพื้่นฐาน SSH และเปิดเซสชันระยะไกลอัตโนมัติ ผ่าน [mpath-boot](https://atomgit.com/net3/mpath/tree/main/mpath-boot) พยายามเจาะอุโมงค์ UDP สี่ช่องทาง (IPv4/IPv6 สาธารณะ、ครอบคลุม、LAN) พร้อมรวมช่องทาง TCP แบบแบ่งปัน โดย [bbb-term](https://atomgit.com/net3/mpath/tree/main/bbb-term) ให้การซิงค์สถานะ、ส่งผ่านสไตล์เคอร์เซอร์、และการเดาการกดแป้นพิมพ์ท้องถิ่น
-abddvo6sNZW6fSBNwAjOFA ทุกเซสชันใช้พูลพอร์ตของเดaมอนเบื้องหลังร่วมกัน เมื่อสลับ Wi-Fi กับเครือข่ายมือถือหรือเน็ตหลุดชั่วครู่ จะเจาะอุโมงค์ใหม่และกู้คืนเซสชันเดิมอัตโนมัติ ไม่ต้องออกเทอมินัลระยะไกลหรือโหลด `tmux` ใหม่
-rJDqMkA9i-JbCmQwE4q1yg # เปรียบเทียบสมรรถนะ
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-4hZR5xh1i1rh15f-AfF42A # การติดตั้ง
-MlBsMm39iwPrcq08PgX37A รัน `bbb` ทั้งสองฝั่งพร้อมกัน หลัง build จาก repository นี้ สามารถแจกจ่ายผ่าน `~/.config/action` หรือคอมไพล์บนเครื่องโดยตรง:
-84MNbPqybBXcVFq6tDEmOA ```bash
-KvVHKhZZvhy62S4LBNfZdg cargo build --release -p bbb
-wq9ef-Ln-Ho3tcbFtTQn5A ./bbb/deploy.js
-j9puHgaNvpb1sY_XsgqlVw ```
-BToVobQvOJ2eIicmbQg8UA # วิธีใช้
-PQeD9XFQBnUgThbT-2-_NA ซินแทกซ์การเข้าสู่ระบบแบบอินเทอร์แอกทีฟและคำสั่งแถวเดียวเหมือนกับ `ssh`; เมื่อเจอ TTY กับคำสั่งระยะไกล จะจัดสรรหรือข้าม PTY อัตโนมัติตามข้อตกลง SSH
-84MNbPqybBXcVFq6tDEmOA ```bash
-CJWVzPrXFcpNRpJKqH6qgw # เข้าสู่ระบบเทอมินัลระยะไกลแบบอินเทอร์แอกทีฟ
-xkfSyigyfSNM3WgnyISkKw bbb user@host
-MD1d6N6sIsc1oKY2yuhnOg # รันคำสั่งแถวเดียวระยะไกล (ไม่จัดสรร PTY)
-5FPTaksfUWfZdN1kMr7thw bbb user@host ls -la
-0c_AJsNxzoXBw2ig2GjT2A # บังคับจัดสรร PTY เพื่อเข้าสู่โปรแกรมอินเทอร์แอกทีฟระยะไกล
-Mu3FuHH2GJPUtJLM7MzH_w bbb -t user@host tmux attach
-TESdZiASHwAMuNRmiv58Bg # เชื่อมตรงถึงพอร์ตเดaมอนและ UUID เซสชันที่รู้จักโดยไม่ต้องผ่าน SSH
-NRcbhCH0Y0em3JHskUiKHg bbb --direct 203.0.113.10:60000 --uuid 0123456789abcdef0123456789abcdef
-7iqMeqDh-KadFDqNmZrzHw # รีสตาร์ทเดaมอนระยะไกล (รันหลังอัปเกรด bbb ฝั่งไกล)
-VA51LPfQHptfINf3hC6FVg bbb --restart user@host
-ju0-F5IYSRimnxj0NrSSlA # รีสตาร์ทเดaมอนเครื่องนี้เท่านั้น
-WH5i2OtdL3Lh-d-B1OEOog bbb --restart
-pXXIvbhyhFW_Efwc8WcokQ # ดูสถานะกระบวนการ bbb、การเชื่อมต่อ、และการเจาะอุโมงค์บนเครื่องนี้
-CHpB4yajeAdtgZIrezcDMQ bbb --status
-KeZcqEINqSYz4ApJJ6P88g # ดูสถานะโฮสต์ระยะไกลพร้อมกัน (ดึงสแนปชอตผ่าน SSH ครั้งเดียว)
-R_MFc3NeH5RynUPRK5aJ6w bbb --status user@host
-EpaqZWtJKt1m1TovcoxbEA # ผลลัพธ์แบบอ่านได้ด้วยเครื่อง
-YIIpkKRS1ox8W4afn8H1jg bbb --status --json
-j9puHgaNvpb1sY_XsgqlVw ```
-m85DdSlF6beqnm-eM6WW4A เมื่อโปรโตคอลบูตสตร้าปของไคลเอนต์กับ `bbb` ฝั่งไกลไม่ตรงกัน จะแจ้งความไม่เข้ากันของเวอร์ชันโดยตรงในเฟสบูต ไม่ลงเกรดเงียบ ๆ หลังอัปเกรด binary ทั้งสองฝั่ง ใช้ `bbb --restart user@host` ให้เดaมอนฝั่งไกลสลับไปใช้ binary ใหม่ การรีสตาร์ทจะหยุดเซสชันที่กำลังทำงานบนเดaมอนนั้น
-85w3nHWVsuIW9sanIqthRg # พารามิเตอร์บรรทัดคำสั่ง
-b-0-Ogp67rBMUuHStGak3A `-t`、`--tty`：บังคับจัดสรรเทอมินัลจำลองแม้ระบุคำสั่งระยะไกลแล้วก็ตาม
-L7dGp7NZev0ca9AKrlsvTQ `-T`、`--no-tty`：ปิดการจัดสรรเทอมินัลจำลอง ใช้ร่วมกับ `-t` ไม่ได้
-RcP2BSDqvUllyvvAL0_MMA `-p`、`--port <PORT>`：แทนที่พอร์ต SSH ฝั่งไกล
-3_xzOvFaHq3v0MIzWVywaw `-i`、`--identity <PATH>`：ระบุพาทคีย์ SSH ส่วนตัว
-rn5RHOHiR2HuExGk1ZIC3w `--ssh-host-key <POLICY>`：นโยบายคีย์โฮสต์ SSH ตัวเลือก `strict`、`accept-new` (ค่าเริ่มต้น)、`no`
-KyX0eFebZjY7Fpyt-4bVMA `--remote-bin <BIN>`：ชื่อไฟล์ executable ของ `bbb` ที่ดึงผ่าน SSH ฝั่งไกล ค่าเริ่มต้น `bbb`
-4XCmUWPrXDvy2moE6tidoA `--predict <MODE>`：การเดาการแสดงผลล่วงหน้า (echo) ฝั่งท้องถิ่น ตัวเลือก `always` (ค่าเริ่มต้น)、`adaptive`、`never`、`experimental`
-qMnxdZV59Se9Adbp4gUOsQ `--ports <N>`：จำนวนพอร์ต UDP ที่ bind พร้อมกันต่อแฟมิลีที่อยู่ ช่วง `1..=8` ค่าเริ่มต้น `4`
-bYpCbjOchOOPZfCrEiUAiw `--tcp-only`：ปิดการเจาะอุโมงค์ UDP ใช้ช่องทาง TCP แบบแบ่งปันโดยตรง
--e1ey9PkhaQdnR97Uzk_GQ `--timeout <SEC>`：จำนวนวินาทีที่เรียกคืน PTY ของเซสชันระยะไกลหลังไม่มีฮาร์ทบีทและไม่มีแพ็กเก็ตข้อมูล ค่าเริ่มต้น `86400`、`0` ไม่เรียกคืน
-qL90cG8k-Nw1VcgSwpVIfg `--daemon-idle <SEC>`：จำนวนวินาทีที่เดaมอนจะออกและลบซ็อกเก็ตหลังจำนวนเซสชันเป็นศูนย์ ค่าเริ่มต้น `60`、`0` อยู่ถาวร
-fLS9aa6tqxh1q_nbQGTIiA `--sock <PATH>`：แทนที่พาทซ็อกเก็ต Unix ของเดaมอนระดับ user บนเครื่องนี้
-2hiANNs9eznSB-QOJ3eL7Q `--restart`：รีสตาร์ทเดaมอนระดับ user; ระบุ `[user@]host` จะรีสตาร์ทโฮสต์นั้นผ่าน SSH ไม่ระบุจะรีสตาร์ทเครื่องนี้
--rkFbaeASNhuCzHvdu5Jcw `--direct <ADDR>`：เชื่อมตรงถึง endpoint UDP/TCP ของเดaมอนที่ทำงานอยู่โดยไม่ต้องผ่าน SSH
-zMo_zpraWM9U0SJwr_i8Lg `--uuid <HEX>`：คีย์เซสชัน 16 ตัว hex (32 บิต) ใช้คู่กับ `--direct`
-6STzub4ph48j00T1yap_3g `--status`：แสดงสถานะเดaมอนและเซสชันบนเครื่องนี้; ระบุ `[user@]host` จะแสดงสถานะฝั่งไกลด้วย
-8LHqZamQ9XeKWutfdW94qA `--json`：แสดงผลของ `--status` หรือ `--ls` เป็น JSON
-7iAlkZ_YZ92tqYWf3X18RQ `--daemon`：เปิดในโหมดเดaมอนพอร์ตแบ่งปันเบื้องหลังแบบชัดเจน
-7olRN7U19d8dXHmJEBxuVg `--serve-session`：รันบูตสตร้าปเฟรม `MPCTL1` ผ่าน stdin/stdout ส่งมอบเซสชันเดียวให้เดaมอนระดับ user ดูแล
-iops0YTiLwsdB2KZgnW3Sg `--ls`：แสดงรายการเซสชันที่ยังทำงานอยู่ในเดaมอนระดับ user บนเครื่องนี้
-gx6IW2WMyCgvs74KRn5pUw `--attach <ID>`：เชื่อมต่อกลับ PTY ของเซสชันที่ยังทำงานอยู่บนเครื่องนี้ ซิงค์จอเต็มจากเฟรม 0; ใน TTY ใช้ `Ctrl-^ d` เพื่อเก็บเซสชันระยะไกลไว้แล้วแยกตัว、`Ctrl-^ .` เพื่อตัดการเชื่อมต่อ
-HUNRf4JXNgoyte65gZrqcA `--kill <ID>`：หยุดเซสชันที่ระบุด้วย ID 16 ตัว hex (32 บิต)
-KsCLIOu8NxmDfkQa1K5uAg # การดูสถานะ
-letDH0odTNYu-92pIWF2NA `bbb --status` อ่านสแนปชอตแบบระบุเวอร์ชันที่แต่ละกระบวนการเขียนไว้ในไดเรกทอรีทำงาน ค่าเริ่มต้น `<socket 目录>/bbb-stat/<pid>.stat` รีเฟรชทุกวินาที และถูกล้างเมื่อกระบวนการออกหรือขาดการเชื่อมต่อ 30 วินาที ดังนั้น:
-i0dA2W109gSoIJHvP2ZWYA `--status` ไม่มีข้อความ IPC ใหม่กับเดaมอน จึงไม่มีความผูกขาดเวอร์ชันโปรโตคอล;
-Y8cK6iKGoVJRtQ-rXC3HPA ยังอ่านสถานะได้แม้เดaมอนค้างหรือก่อนเน็ตจะฟื้น;
-53JO_KDPnLGIb8q4AGeLxQ ขนาดสแนปชอตรวมมีเพดานจำกัด ตารางพาทมากสุด 32 รายการ ไม่พองตัวตามจำนวนเส้นทาง
-B8iGFPbPxmvNXwB7h__o4w ผลลัพธ์แบ่งสามส่วน: `daemon` แสดงพอร์ตที่รับฟัง、จำนวนเซสชัน และนโยบายออกเมื่อว่าง; `client` แสดงคู่เทียบ、ระยะเวลาเซสชัน、เฟส、rtt/อัตราแพ็กเก็ตหาย、ปริมาณส่ง/รับสะสม และจำนวนเส้นทาง; `paths` แสดงตาม slot ประเภท lane、สถานะ、rtt、อัตราแพ็กเก็ตหาย、window、in-flight、ปริมาณส่ง/รับสะสม และที่อยู่ฝั่งตน/คู่เทียบ บนเทอมินัลจะขึ้นสีตามสถานะ บนหน้าจอที่ไม่ใช่เทอมินัลหรือใช้ `--json` จะแสดงเป็นข้อความล้วนหรือ JSON
-HBGTH55QCrwVlxY1H65xKQ # การกู้คืนสภาพเครือข่ายอ่อนแอ
-X86VUzVRO5BbY0SnULqW_g เปิดใช้การกู้คืนโดยค่าเริ่มต้น ไม่ต้องตั้งค่า ไคลเอนต์เงียบ 600 ms จะถูกตัดสินว่าขาดการเชื่อมต่อ กู้คืนตามลำดับดังนี้:
-eIGufYYNgHOHPk2RYMVrJQ เจาะอุโมงค์ใหม่โดยใช้ที่อยู่ผู้สมัครล่าสุดที่เคยทราบ (UDP งบ 2.5 วินาที);
-n6Lec0BuL0AHezHeBS7m7g เชื่อมตรงถึงพอร์ต TCP แบบแบ่งปันของคู่เทียบพร้อมกัน ใครสำเร็จก่อนชนะ;
-0RVTVWxGH65Kr_EMAnhV3w ถ้าทั้งสองล้มเหลว บูตสตร้าปใหม่ผ่าน SSH: เปิด `--serve-session` ฝั่งไกล、แลกเปลี่ยนโปรไฟล์เจาะอุโมงค์ล่าสุดของทั้งสองฝั่ง、เซิร์ฟเวอร์เจาะอุโมงค์ใหม่ถึงที่อยู่ใหม่ของไคลเอนต์、และรวมลิงก์ใหม่เข้าเซสชัน mpath เดิม (uuid ไม่เปลี่ยน PTY ฝั่งไกลและสถานะสตรีมยังคงอยู่)
-D1NmWkXJ2bzlkwB5CNGBjQ เกณฑ์ตัดสินการหลุดคอนเนกชันคือแพ็กเก็ตที่ไคลเอนต์ได้รับ เพื่อป้องกันเซสชันว่างถูกตัดสินผิดพลาด เดมอนจะบังคับส่งซิงค์สถานะ (PTY) หรือฮาร์ทบีต 2 ไบต์ (exec) ทุกวินาทีเมื่ออยู่ในสถานะว่าง และตอบฮาร์ทบีตจากไคลเอนต์ทุกครั้งทันที จะเข้าโหมดกู้คืนก็ต่อเมื่อทั้งสองฝ่ายเงียบจริง ๆ เท่านั้น ขั้นตอนที่ 3 ใช้ช่องทาง SSH (TCP ออกจากเครื่อง) ทั่วไปเจรจาที่อยู่สำรองใหม่ ฝั่งเซิร์ฟเวอร์จัดการ `CreateSession` uuid เดิมแบบ idempotent เพียงเจาะ tunnel ใหม่ ไม่สร้างเซสชันใหม่ งบเวลารวมต่อการกู้คืนหนึ่งครั้ง 60 วินาที ล้มเหลวให้ลองใหม่ด้วย backoff 2/3/5/8/10 วินาที
-3PsVMD5KiGVlXmozycOQ3Q เมื่อเซสชันฝั่งเซิร์ฟเวอร์ไม่อยู่แล้ว (เช่น `--timeout` ฝั่งไกลครบกำหนดหรือเดมอนรีสตาร์ท) การบูตใหม่จะสร้างเซสชันใหม่ ทำให้ `conv_id` ของลิงก์เดิมไม่ตรงกัน และการกู้คืนจึงล้มเหลว ในกรณีนี้ให้ใช้ `bbb --restart user@host` ล้างแล้วเชื่อมต่อใหม่
-h0efW32zRo0MMB1jcnmKLg สวิตช์วินิจฉัย (อย่าตั้งค่าในการใช้งานปกติ): `BBB_ROAM_TEST_SEC=<วินาที>` บังคับกู้คืนครั้งหนึ่งเมื่อเซสชันถึงวินาทีดังกล่าว; `BBB_ROAM_TEST_SSH_ONLY=1` ข้ามสองขั้นแรก ใช้เฉพาะ SSH บูตสตร้าปใหม่
-Khx8YE9G4FalBGRHW73W9w # เดaมอนและความปลอดภัย
-enbdV38gCA-4QpI_mo7Z2g ไดเรกทอรีซ็อกเก็ตหลัง normalize แล้วตรวจสอบเจ้าของและสิทธิ์ `0700` ตัวซ็อกเก็ตเองเป็น `0600`
-8QKWymjd2hXkO2SCE6olpg ก่อนแพ็กเก็ตแรก ปัดตกไคลเอนต์ข้าม UID ด้วย `SO_PEERCRED` (Linux) / `getpeereid` (macOS)
-aHAxLdFliKAVR8tI6Egp2A เดaมอนรับมอบซ็อกเก็ตค้างเฉพาะกรณีที่ `--sock` ในบรรทัดคำสั่งตรงกับพาทตัวเองพอดี และคู่เทียบออกแล้วหรือไม่ตอบสนอง
-t_KmRSkNU1R4qFL0XtKgoQ Linux ใช้ `pidfd_open` + `pidfd_send_signal` Unix อื่นยืนยันตัวตนซ้ำในเบื้องหลัง ล้างปัญหา TOCTOU จากการ reuse PID
-pcC5WisDcxUxr-MbKS3wQQ อินพุต PTY、stdin ของ exec (Unix) และคิวเอาต์พุตของเดaมอน ทั้งหมดตั้งเพดาน backpressure 4 MiB กันบล็อกหรือดึงเครื่องทั้งเครื่องล่ม
-GNakZMKWONZNsIWmoFjxLQ # รายละเอียดการทดสอบสมรรถนะ
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }

@@ -1869,7 +1869,7 @@ GNakZMKWONZNsIWmoFjxLQ # Errendimendu-ebaluazioaren xehetasunak
 CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
 @README.md/fa/0pvHVydc4yR7QIQKWpyYfA
 rIUUvCsE-PwprlngtyFl1Q # پروتکل انتقال قابل‌اعتماد چندمسیره
-WHv4WyaK6uoltY_nWCfJ1g `MpSession` یک حالت‌یاب انتقال قابل‌اعتماد چندمسیره بدون ورودی/خروجی است: فراخوان داده‌گرم‌های دریافتی و `Instant` را وارد می‌کند و داده‌گرم‌های待发 را استخراج می‌کند. دست‌یابی، فضای شمارهٔ بستهٔ مستقل برای هر مسیر، ارسال مجدد انتخابی بین مسیری، زمان‌بندی جریان و کنترل ازدحام همگی درون حالت‌یاب انجام می‌شوند.
+WHv4WyaK6uoltY_nWCfJ1g `MpSession` ماشینِ حالتِ انتقالِ قابل‌اعتمادِ چندمسیره بدون I/O است: فراخوان، داده‌بازهای دریافت‌شده و `Instant` را به آن می‌سپارد و داده‌بازهای آمادهٔ ارسال را از آن خارج می‌کند. دست‌زدن، فضای شمارهٔ بستهٔ مستقلِ هر مسیر، بازفراخوانی انتخابی میان‌مسیری، زمان‌بندی جریان و کنترل احتقان، همگی درونِ ماشینِ حالت انجام می‌شوند.
 2W6vHhNiKbgHybGPJIByHA در یک نشست، می‌توان برای هر جریان یکی از کانال‌های ارسال `Control` / `Highspeed` / `Smooth` را انتخاب کرد؛ هر مسیر دو کانال کنترل ازدحام پرسرعت و روان را در نظر نگه می‌دارد. مسیرها قابل افزودن، بازنشستگی، تصاحب درجا و اتصال مجدد هستند؛ کاربرد در چند کارت شبکه، گشت‌وگذار و سوییچ شکست.
 Hntpa3m9bYV1HpkbkG6UAg هسته وابستگی به حلقهٔ زمان‌بندیِ ناهمزمان ندارد. قالب سیم از [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) استفاده می‌شود، الگوریتم ازدحام از [mpath-cc](https://atomgit.com/net3/mpath/tree/main/mpath-cc) و رانندهٔ ناهمزمان را در [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) و [hio](https://atomgit.com/net3/hio) ببینید.
 XO14nspkvckXjRzk6JJDJw # عملکرد
@@ -1884,7 +1884,7 @@ SmqpFy6w_9armQLTSlMIZQ use bytes::Bytes;
 BzPi18atLFEuiiDN_Dzjmg use mpath_core::{MpConfig, MpSession, Role, SessionState, StreamClass, wire::CloseReason};
 0HfYTZ46ecqAx_E2E4egoA use mpath_link::{LinkAddr, LinkCaps};
 PLR3D5lZEfsw8xmxgUBXBg fn pump(src: &mut MpSession, dst: &mut MpSession, src_addr: LinkAddr, now: Instant) {
-_OR5ZXGjAzIrgb3p4djbRA // استخراج داده‌گرم‌های待发 این دور و سپردن تک‌تک بسته‌ها به طرف مقابل
+_OR5ZXGjAzIrgb3p4djbRA // داده‌بازهای آمادهٔ ارسالِ این دور را بردارید و بسته‌بسته به طرف مقابل بسپارید
 PbK8za_GQf0NfAIikkSCaw let mut q = VecDeque::new();
 BFAgFZKspxGXn00Yg1wBZg src.poll_transmit(now, &mut |_, buf| {
 W8wO-nScmpAYLa7qEoAqLg q.push_back(buf.to_vec());
@@ -2054,7 +2054,7 @@ XO14nspkvckXjRzk6JJDJw # Performances
 U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
 BXoO_HU2cZBOVow1rNM8zA # Utilisation et interface
 tcViWnnpe7GAcwOmm6dJ8g ```rust
-eFPbBtGOIVE2gbniQVF2jA // ! Démonstration de l'établissement de deux pairs `MpSession` sans runtime sur une file en boucle mémoire, avec échange de données.
+eFPbBtGOIVE2gbniQVF2jA //! ! Démonstration de l'établissement de deux pairs `MpSession` sans runtime sur une file en boucle mémoire, avec échange de données.
 nSw0a2_7JpcPIFsYnAIvMg use std::{
 3EfgamS5L1S4rWdASp8MVA collections::VecDeque,
 KRfXsZXlazM9HqM0HlzXiA time::{Duration, Instant},
@@ -4633,7 +4633,7 @@ WHv4WyaK6uoltY_nWCfJ1g `MpSession` သည် I/O မပါသော မulti-path
 Hntpa3m9bYV1HpkbkG6UAg core သည် async runtime အပေါ် မမူတည်ပါ။ wire format ကို [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) ဖြင့် ပြန်သုံးစွဲပြီး၊ congestion algorithm ကို [mpath-cc](https://atomgit.com/net3/mpath/tree/main/mpath-cc) ဖြင့် ပြန်သုံးစွဲသည်၊ async driver ကို [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) နှင့် [hio](https://atomgit.com/net3/hio) တွင် ကြည့်ပါ။
 XO14nspkvckXjRzk6JJDJw # Performance
 U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-BXoO_HU2cZBOVow1rNM8zA # Usage and API
+BXoO_HU2cZBOVow1rNM8zA # အသုံးပြုမှုနှင့် အင်တာဖေ့စ်
 tcViWnnpe7GAcwOmm6dJ8g ```rust
 eFPbBtGOIVE2gbniQVF2jA //! memory loopback queue အပေါ်တွင် runtime မပါသော `MpSession` peer (၂) ခုကို တည်ဆောက်ပြီး data များကို exchange လုပ်ရန် ဟောပြပါ။
 nSw0a2_7JpcPIFsYnAIvMg use std::{
@@ -4705,15 +4705,15 @@ sO-YaZbfWMOb1PetQNGrSA `path_stat_into(&mut Vec<PathStat>)` သည် path တ�
 42EugzwdXTBVqoVS4Rtlrw `wire` module သည် byte (၁၁) packet header၊ composable frames၊ `AckFrame` / `SackRange`၊ `Hello` / `HelloAck`၊ `CloseReason` နှင့် `PacketKind` စသော type များကို export လုပ်ပြီး၊ session မှ independent packet construction သို့မဟုတ် validation လုပ်နိုင်သည်။
 aEfupN256EdmGs9Xl5WpWw `fec` module သည် `FecEncoder`၊ `FecDecoder` နှင့် `FecParityFrame` များကို export လုပ်ပြီး၊ session အပြင် group-based forward error correction ပေးစွက်သည်။ `MpConfig` တွင် `fec_group_len` နှင့် `fec_parity_cnt` များသည် session အတွင်း default ratio ကို control လုပ်သည်။
 vyjSnSC8i1xdfdFCjG8LtA # Configuration
-zg-g3BCox9zOhMZLHTT_tg | Field                              | Default value  | Meaning                                  |
+zg-g3BCox9zOhMZLHTT_tg | ဖီးလ်                               | ပုံမှန်တန်ဖိုး     | အဓိပ္ပာယ်           |
 J4MNaaOSKkumXlmOki5Jyw | `mtu_base` / `mtu_max`             | 1340 / 1472    | Initial နှင့် upper-limit MTU            |
 _2vEiwjKaP_oyQO15DHjsA | `init_wnd` / `max_wnd`             | 4 MiB / 64 MiB | Session window                           |
 gGF_L7kP4uBgA032hXohqg | `path_max`                         | 32             | Path upper limit                         |
 jrLzcP1y1Lp-jtDEvkwxyg | `ack_delay` / `ack_every_pkt`      | 4 ms / 16      | Delayed နှင့် rate-limited ACK           |
 Q9DFAtd7O3kNdu3TGU-lyw | `keepalive` / `idle_timeout`       | 15 s / 60 s    | Keep-alive နှင့် idle timeout            |
 BgWUjKQ8AYa40uIcANI6uQ | `fec_group_len` / `fec_parity_cnt` | 8 / 0          | FEC group size နှင့် parity packet count |
-1SfwRvx5Lkn0OeoJk92H7w | `cc`                               | Default        | Path congestion control configuration    |
-GNakZMKWONZNsIWmoFjxLQ # Performance benchmark details
+1SfwRvx5Lkn0OeoJk92H7w | `cc`                               | ပုံမှန်         | လမ်းကြောပိတ်ဆို့မှု ထိန်းချုပ်မှု ပုံသေန့် |
+GNakZMKWONZNsIWmoFjxLQ # စွမ်းဆောင်ရည် အကဲဖြတ်မှု အသေးစိတ်အချက်အလက်
 CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
 @README.md/ne/0pvHVydc4yR7QIQKWpyYfA
 rIUUvCsE-PwprlngtyFl1Q # बहु-मार्ग भरोसयोग्य डेटा अन्तरण प्रोटोकल
@@ -5080,7 +5080,7 @@ XO14nspkvckXjRzk6JJDJw # ପ୍ରଦର୍ଶନ
 U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
 BXoO_HU2cZBOVow1rNM8zA # ବ୍ୟବହାର ଓ ଆଇପି
 tcViWnnpe7GAcwOmm6dJ8g ```rust
-eFPbBtGOIVE2gbniQVF2jA ////! ମେମୋରୀ ଲୁପବ୍ୟାକ୍ ଉପରେ ଦୁଇଟି ରନଟାଇମ୍-ମୂକ୍ତ `MpSession` ବିପକ୍ଷ ପାର୍ଟି ସ୍ଥାପନ କରି, ତଥା ଡାଟା ବଦଳା ପ୍ରଦର୍ଶନ।
+eFPbBtGOIVE2gbniQVF2jA //! ମେମୋରୀ ଲୁପବ୍ୟାକ୍ ଉପରେ ଦୁଇଟି ରନଟାଇମ୍-ମୂକ୍ତ `MpSession` ବିପକ୍ଷ ପାର୍ଟି ସ୍ଥାପନ କରି, ତଥା ଡାଟା ବଦଳା ପ୍ରଦର୍ଶନ।
 nSw0a2_7JpcPIFsYnAIvMg use std::{
 3EfgamS5L1S4rWdASp8MVA collections::VecDeque,
 KRfXsZXlazM9HqM0HlzXiA time::{Duration, Instant},
@@ -9764,7 +9764,7 @@ Ve6u6wDv-5wTiKUPbb4pAQ | Penyusunan semula luar tertib 1 MiB pada empat laluan |
 PTmi8W097n_GfxcUgLCo6A Operasi tunggal: pengekodan dan penyahkodan pengepala bingkai 60.8 ns, pengekodan dan penyahkodan ACK 104.0 ns; gelung balik 1k paket 1.07 ms (1.07 µs/paket).
 @bench/overview.md/my/RC8gWHciqoLm9cZOmtbW0w
 lBm60qG-XBWZX7gO2tYeww စက်တစ်လုံးတည်း Criterion microbenchmark (Apple M2 Max (core 12, 64 GiB), macOS arm64, `rustc 1.102.0-nightly`)။ Data plane throughput:
-RKWmyD_8xcj23oR76wMoLg ![mpath-core data plane hot path throughput](https://x-0.kdns.fr/G-rgqcejc-5XKwTs5fJg4t6G2HHV-ksXrOOA3lrN8fU)
+RKWmyD_8xcj23oR76wMoLg ![mpath-core ဒေတာပလိန်း ဟော့ပတ်လမ်း ဖြတ်သန်းနှုန်း](https://x-0.kdns.fr/G-rgqcejc-5XKwTs5fJg4t6G2HHV-ksXrOOA3lrN8fU)
 mU7IDE9LsAMQ_njaRPz7gA ဇယားအတွင်း ယူနစ်မှာ `GiB/s` ဖြစ်ပြီး၊ များလေလေ ကောင်းလေလေဖြစ်သည်:
 qqaN51m2rBBfxBlXqlGTaw | Workload                                                      | Throughput |
 ufhnnGXXz-9CiWwY3evMvg | ဒေတာဖရိမ်ခေါင်း encode/decode                                 |      19.93 |
@@ -10041,368 +10041,3 @@ ufhnnGXXz-9CiWwY3evMvg | 資料幀標頭編解碼             |  19.93 |
 Ve6u6wDv-5wTiKUPbb4pAQ | 1 MiB 四路亂序重組           |   6.99 |
 5M2kQN7TzYy7_lFRG-QdiA | 4 路徑 5% 封包遺失 SACK 復原 |   0.75 |
 PTmi8W097n_GfxcUgLCo6A 單次操作：幀標頭編解碼 60.8 ns，ACK 編解碼 104.0 ns；1k 封包迴環 1.07 ms（1.07 µs/封包）。
-@README.md/fr/0pvHVydc4yR7QIQKWpyYfA
-rIUUvCsE-PwprlngtyFl1Q # Protocole de transmission fiable multi-chemins
-WHv4WyaK6uoltY_nWCfJ1g `MpSession` est une machine à états de transmission fiable multi-chemins, sans I/O : l'appelant y soumet les datagrammes reçus et un `Instant`, et en extrait les datagrammes à envoyer. La poignée de main, les espaces de numéros de paquets indépendants par chemin, la retransmission sélective entre chemins, l'orchestration des flux et le contrôle de congestion sont gérés au sein de la machine à états.
-2W6vHhNiKbgHybGPJIByHA Au sein d'une même session, le canal d'envoi `Control` / `Highspeed` / `Smooth` peut être sélectionné par flux ; chaque chemin maintient deux canaux de contrôle de congestion, l'un haute vitesse et l'autre lisse. Les chemins peuvent être ajoutés, retirés, repris sur place et réassociés, afin de prendre en charge le multi-cartes réseau, le roaming et le basculement de secours.
-Hntpa3m9bYV1HpkbkG6UAg Le noyau ne dépend d'aucun runtime asynchrone. Le format filaire réutilise [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec), les algorithmes de congestion réutilisent [mpath-cc](https://atomgit.com/net3/mpath/tree/main/mpath-cc), et les pilotes asynchrones sont disponibles dans [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) et [hio](https://atomgit.com/net3/hio).
-XO14nspkvckXjRzk6JJDJw # Performances
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-BXoO_HU2cZBOVow1rNM8zA # Utilisation et interface
-tcViWnnpe7GAcwOmm6dJ8g ```rust
-eFPbBtGOIVE2gbniQVF2jA //! ! Démonstration de l'établissement de deux pairs `MpSession` sans runtime sur une file en boucle mémoire, avec échange de données.
-nSw0a2_7JpcPIFsYnAIvMg use std::{
-3EfgamS5L1S4rWdASp8MVA collections::VecDeque,
-KRfXsZXlazM9HqM0HlzXiA time::{Duration, Instant},
-SmqpFy6w_9armQLTSlMIZQ use bytes::Bytes;
-BzPi18atLFEuiiDN_Dzjmg use mpath_core::{MpConfig, MpSession, Role, SessionState, StreamClass, wire::CloseReason};
-0HfYTZ46ecqAx_E2E4egoA use mpath_link::{LinkAddr, LinkCaps};
-PLR3D5lZEfsw8xmxgUBXBg fn pump(src: &mut MpSession, dst: &mut MpSession, src_addr: LinkAddr, now: Instant) {
-_OR5ZXGjAzIrgb3p4djbRA // Extraire les datagrammes à envoyer du tour courant et les transmettre un par un au pair
-PbK8za_GQf0NfAIikkSCaw let mut q = VecDeque::new();
-BFAgFZKspxGXn00Yg1wBZg src.poll_transmit(now, &mut |_, buf| {
-W8wO-nScmpAYLa7qEoAqLg q.push_back(buf.to_vec());
-ICOmzdAuBxV4QOgOGNfTvg buf.len()
-M50sTskxUmzb6QxXliMVsg while let Some(pkt) = q.pop_front() {
-DIrQJUUU7QAtozUssed9Cg if dst.path_cnt() == 0 && (dst.role() == Role::Server || dst.is_known_peer(src_addr)) {
-x2l3ejIFaGWYprFypW8Bxw let _ = dst.add_path_with_caps(0, src_addr, LinkCaps::NONE, now);
-hzCt7dcZNB72-PhiNuOEsg let _ = dst.on_datagram(0, &pkt, now);
-Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
-HBUhrR5CPFYp2j2Dxr10_w let mut now = Instant::now();
-ZEeX01t_dp8dWSfWpftiNg let cli_addr = LinkAddr::loopback_v4(40001);
-c7jAsycTCu_79eUf1iHFqw let srv_addr = LinkAddr::loopback_v4(40002);
-daOR8j7D4vguxGUYClpacQ // Le serveur prédéfinit son port local, le client ajoute activement le chemin du serveur
-D-4M0_ghw6VUCbZrjjBM9A let mut server = MpSession::new(Role::Server, MpConfig::default(), vec![40002], now)?;
-2duDVgwXFPR3HxX0UhQw7w let mut client = MpSession::new(Role::Client, MpConfig::default(), vec![40001], now)?;
--B9HY4oP5ZsF9zQaJpCcgw client.add_path_with_caps(0, srv_addr, LinkCaps::NONE, now)?;
-6yhAe7KZF_4lvW_-Bv8zdw // Aller-retour de poignée de main jusqu'à ce que les deux parties passent en `Active`
-H126oc6-tKKXJ_EGVXoTTw for _ in 0..10 {
-7I5r8w_CFURyHUiEXA5iqQ pump(&mut client, &mut server, cli_addr, now);
-iLT3r10wHjGKWg4DVqzlow pump(&mut server, &mut client, srv_addr, now);
-rAQ6zJI_Hv9XjE2ZrYKTag if client.state() == SessionState::Active && server.state() == SessionState::Active {
-RD4wEnhGzN0pEaRLziPG7w break;
-1FmeDeaQEcrC37oCFChhXA now += Duration::from_millis(2);
-1jYfHXzdRdFcB4mAEa5p8w // Ouvrir un flux ordonné haute vitesse, y écrire puis le terminer
-Tzp0xV6naZr1JVCpkLUsIA let stream_id = client.open_stream(StreamClass::Highspeed, true);
-lOeqroS6HaT9wgeswtwbNQ client.queue_send(stream_id, Bytes::from_static(b"hello mp"))?;
-zdlCil06J6EptCBug7kAog client.finish_stream(stream_id)?;
-0WSaPyAdXsnTrVocsqN6rA // Piloter le réassemblage côté pair et extraire le bloc complet
-H126oc6-tKKXJ_EGVXoTTw for _ in 0..10 {
-7I5r8w_CFURyHUiEXA5iqQ pump(&mut client, &mut server, cli_addr, now);
-iLT3r10wHjGKWg4DVqzlow pump(&mut server, &mut client, srv_addr, now);
-vtzy3IN13zU7PuekhGSz_A if let Some(chunk) = server.poll_chunk() {
-fvkRfwC2VpgGrZyWV0NNlQ assert_eq!(chunk.data.as_ref(), b"hello mp");
-RD4wEnhGzN0pEaRLziPG7w break;
-1FmeDeaQEcrC37oCFChhXA now += Duration::from_millis(2);
-oWBOJEAi1TBAWLmaOjBsmw client.close(CloseReason::Normal, now);
-7I5r8w_CFURyHUiEXA5iqQ pump(&mut client, &mut server, cli_addr, now);
-IiaUsE3iirBwE11e74ZaEA Ok(())
-j9puHgaNvpb1sY_XsgqlVw ```
-JpQn7MtawhPhyWtScnaZTQ # `MpSession`
-Slvda_F9VQ0sm2qk7wtaNA `new(role, cfg, local_port_li, now)` crée une session ; `state`, `role`, `conv`, `is_active`, `is_closed`, `peer_caps`, `peer_mtu` interrogent l'état de la connexion.
-M5nylv2BTJL3CmfaHFqZuQ L'entrée des données est `on_datagram(path_id, &[u8], now)` et `on_datagram_bytes(path_id, Bytes, now)` en zéro copie ; la valeur renvoyée est le nombre d'octets consommés. La sortie des données est `poll_transmit(now, &mut FnMut(path_id, &[u8]) -> usize)`, ou `poll_transmit_into` avec `TxSink` pour écrire sur place dans le pool de tampons de l'appelant. `next_timer(now)` renvoie l'instant du prochain pilotage requis.
-9ZDwGwiE9pzDCVtGj3i8mw Interface de flux : `open_stream(class, ordered)` crée un flux, `queue_send` / `queue_send_or_return` y écrit, `finish_stream` termine l'envoi, `poll_chunk` extrait un `Chunk { stream, data, fin }`, et `set_stream_class` permet de commuter le canal en place sur un flux actif.
-yai6a5CKZJ0VhpFBYk-OuA Les datagrammes non fiables au niveau session sont gérés par `max_datagram_payload`, `queue_datagram` et `poll_datagram`.
-7izZ1hx6o4K5brrWuW21FA # Gestion des chemins
-ucu-c_eFGPB3gJDWP79eMw `add_path` / `add_path_with_caps` / `add_path_with_meta` ajoutent un chemin et renvoient son numéro. `add_path_with_meta` sélectionne le MTU initial et le plafond de sonde selon la famille d'adresses : IPv4 démarre à 1340 octets, plafond 1472 ; IPv6 démarre à 1200 octets, plafond 1452 ; l'indice de trame géante peut atteindre 8972. En présence de `MAY_FRAGMENT`, la sonde ascendante est ignorée ; si la fragmentation n'est pas prise en charge, `on_path_emsgsize` rétrécit le plafond en zéro RTT, puis explore vers le haut par paliers avec pas d'arrêt anticipé. Si les petits paquets transitent normalement mais que les gros sont perdus de manière consécutive, un trou noir est détecté : le MTU redescend à 1200, puis la resonde se fait avec une reculation de 3, 8, 15 et 30 secondes.
-QJ-RMcc1ME9GmCD4F1YF5Q `add_path_at` reprend sur place un slot retiré avec un nouveau lien, en conservant l'état des numéros de paquets de la ligne.
-HUrjHuMpXSO85cGaDyYW6w `retire_path` / `retire_stale_path` retire un chemin donné ou un chemin sans réponse depuis longtemps ; `free_path_slot_cnt` interroge le nombre de slots récupérables.
-hbDI-iYZONB_fjatshS_AQ `rebind_path` réassocie le pair après un changement d'adresse ; `find_rebind_path` recherche les chemins réassociables.
-3RitWEXIpFmLEW-peiOOMQ `on_path_lost` marque le chemin comme perdu ; `drain_path` le ferme après avoir drainé les paquets en transit.
-ze33JMFYsFtn8qmf-h1uyQ `register_peer_addr` / `is_known_peer` entretiennent les adresses de pair acceptables ; `observed_addr` / `announce_observed_addr` traitent l'adresse NAT observée.
-UySLK11GhXwQVOjyJ3G_Xg # Flux, congestion et datagrammes
-3ytDlGZ2nPQ_8nwiZKndcg `StreamClass` distingue `Control` (signalisation et annuaire), `Highspeed` (lots en premier plan) et `Smooth` (arrière-plan et faible latence) ; l'ordre de planification est `Control > Highspeed > Smooth`, `Smooth` bénéficiant d'un plancher anti-étoilage. `set_congestion_mode(mode, now)` commute le mode `mpath-cc` sur l'ensemble des chemins non fiables.
-NxBmDv36fJKg1Hu-W3MASg `PathState` prend les valeurs `Probe`, `Active`, `Standby`, `Draining`, `Closed` ; `is_live` détermine si le chemin peut encore porter du trafic. `CloseReason` distingue fermeture normale, expiration du délai, occupé, erreur de protocole, refus, incompatibilité de version et incohérence de session.
-U5yEk6_fdrB5FDzyjhD2mg # Supervision
-VDxNqqrmS64iEOov80IhUw `stats()` renvoie `SessionStats`, comprenant l'état, le numéro de session, le nombre de chemins, le nombre de chemins actifs, la fenêtre et les octets en transit, le débit de livraison et le débit de pacing, le `srtt` minimal, le délai d'attente maximal, le taux de perte maximal, le nombre de paquets retransmis, le tampon de réception et la file d'envoi.
-sO-YaZbfWMOb1PetQNGrSA `path_stat_into(&mut Vec<PathStat>)` remplit un instantané par chemin ; les champs comprennent `link_idx`, `slot`, `state`, `reliable`, `ipv6`, `remote`, `srtt_us`, `loss_ppm`, `cwnd`, `inflight`, `delivered`, `rx_byte`, `mtu`. `path_bind`, `path_mtu`, `path_srtt`, `path_delivered`, `path_rx_byte` fournissent des requêtes unitaires.
-7nVLTMrh0nrd-3nj1Lqktg # Format filaire et FEC
-42EugzwdXTBVqoVS4Rtlrw Le module `wire` exporte l'en-tête de 11 octets, les frames composables, `AckFrame` / `SackRange`, `Hello` / `HelloAck`, `CloseReason` et `PacketKind`, permettant de construire ou d'inspecter des paquets en dehors d'une session.
-aEfupN256EdmGs9Xl5WpWw Le module `fec` exporte `FecEncoder`, `FecDecoder` et `FecParityFrame`, offrant un codage correcteur d'erreurs avant (FEC) en dehors de la session ; `fec_group_len` et `fec_parity_cnt` de `MpConfig` contrôlent les ratios par défaut au sein de la session.
-vyjSnSC8i1xdfdFCjG8LtA # Configuration
-zg-g3BCox9zOhMZLHTT_tg | Champ                              | Valeur par défaut | Signification                                       |
-J4MNaaOSKkumXlmOki5Jyw | `mtu_base` / `mtu_max`             | 1340 / 1472       | MTU initial et plafond                              |
-_2vEiwjKaP_oyQO15DHjsA | `init_wnd` / `max_wnd`             | 4 MiB / 64 MiB    | Fenêtre de session                                  |
-gGF_L7kP4uBgA032hXohqg | `path_max`                         | 32                | Nombre maximal de chemins                           |
-jrLzcP1y1Lp-jtDEvkwxyg | `ack_delay` / `ack_every_pkt`      | 4 ms / 16         | ACC différé et à fréquence réduite                  |
-Q9DFAtd7O3kNdu3TGU-lyw | `keepalive` / `idle_timeout`       | 15 s / 60 s       | Maintien de connexion et délai d'inactivité         |
-BgWUjKQ8AYa40uIcANI6uQ | `fec_group_len` / `fec_parity_cnt` | 8 / 0             | Taille du groupe FEC et nombre de paquets de parité |
-1SfwRvx5Lkn0OeoJk92H7w | `cc`                               | Par défaut        | Configuration du contrôle de congestion par chemin  |
-GNakZMKWONZNsIWmoFjxLQ # Détails des benchmarks de performance
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@README.md/or/0pvHVydc4yR7QIQKWpyYfA
-rIUUvCsE-PwprlngtyFl1Q # ବହୁ-ପଥ ବିଶ୍ୱସନୀୟ ସ୍ଥାନାନ୍ତରଣ ପ୍ରୋଟୋକଲ୍
-WHv4WyaK6uoltY_nWCfJ1g `MpSession` ହେଉଛି I/O-ମୂକ୍ତ ବହୁ-ପଥ ବିଶ୍ୱସନୀୟ ସ୍ଥାନାନ୍ତରଣ ଅବସ୍ଥା-ଯନ୍ତ୍ର: ଡକର୍ ପ୍ରାପ୍ତ ଡାଟାଗ୍ରାମ୍ ଓ `Instant` ପ୍ରଦାନ କରେ, ତାଠାରୁ ପ୍ରେରଣାନ୍ତର୍ଭୂକ୍ତ ଡାଟାଗ୍ରାମ୍ ବାହାର କରେ। ହ୍ୟାନ୍ଡସେକ୍, ପ୍ରତି-ପଥ ସ୍ୱାଧୀନ ପାକେଟ୍-ନମ୍ବର ଅବସ୍ଥା-ମାନ, ପଥ-ପାର ବାଛିକରି ପୁନର୍ବହନ, ସ୍ଟ୍ରିମ୍ ସ୍କେଡୁଲିଂ ଓ ଚେପ୍ ଉପରୋକ୍ଷଣ ନିୟନ୍ତ୍ରଣ — ସମସ୍ତ ଅବସ୍ଥା-ଯନ୍ତ୍ର ମଧ୍ୟରେ ସମ୍ପୂର୍ଣ୍ଣ ହୁଏ।
-2W6vHhNiKbgHybGPJIByHA ଏକାଗର ସେସନ୍ ପ୍ରତି-ସ୍ଟ୍ରିମ୍ ଭାବେ `Control` / `Highspeed` / `Smooth` ପ୍ରେରଣ ଚାନେଲ୍ ବାଛିପାରେ; ପ୍ରତି-ପଥ ଅଧିକ-ବେଗ ଓ ନୃଗୁଣ — ଦୁଇଟି ଚେପ୍ ଉପରୋକ୍ଷଣ ନିୟନ୍ତ୍ରଣ ଚାନେଲ୍ ଚାଳନାରେ ରଖେ; ପଥ ଯୋଡ଼ି, ଅବସର, ସ୍ଥାନୀୟ ଦଖଲ ଓ ପୁନର୍ଯୋଗ କରାଯାଇପାରେ, ବହୁ-ନେଟୱାର୍କ କାର୍ଡ, ରୋମିଂ ଓ ଫୋଲ୍ଟଅଭର ପାଇଁ।
-Hntpa3m9bYV1HpkbkG6UAg ମୂଳ ଅବସ୍ଥା-ଯନ୍ତ୍ର ଆସିଙ୍କସ୍ ରନଟାଇମ୍‌ରେ ନିର୍ଭରଶୀଳ ନୁହେଁ। ରାଇନ୍ ଫର୍ମାଟ୍ [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) ରୁ ପୁନର୍ବ୍ୟବହୂତ, ଚେପ୍ ଆଲଗୋରିଦମ [mpath-cc](https://atomgit.com/net3/mpath/tree/main/mpath-cc) ରୁ ପୁନର୍ବ୍ୟବହୂତ, ଆସିଙ୍କସ୍ ଡ୍ରାଇଭିଂ ପାଇଁ [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) ଓ [hio](https://atomgit.com/net3/hio) ଦେଖନ୍ତୁ।
-XO14nspkvckXjRzk6JJDJw # ପ୍ରଦର୍ଶନ
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-BXoO_HU2cZBOVow1rNM8zA # ବ୍ୟବହାର ଓ ଆଇପି
-tcViWnnpe7GAcwOmm6dJ8g ```rust
-eFPbBtGOIVE2gbniQVF2jA //! ମେମୋରୀ ଲୁପବ୍ୟାକ୍ ଉପରେ ଦୁଇଟି ରନଟାଇମ୍-ମୂକ୍ତ `MpSession` ବିପକ୍ଷ ପାର୍ଟି ସ୍ଥାପନ କରି, ତଥା ଡାଟା ବଦଳା ପ୍ରଦର୍ଶନ।
-nSw0a2_7JpcPIFsYnAIvMg use std::{
-3EfgamS5L1S4rWdASp8MVA collections::VecDeque,
-KRfXsZXlazM9HqM0HlzXiA time::{Duration, Instant},
-SmqpFy6w_9armQLTSlMIZQ use bytes::Bytes;
-BzPi18atLFEuiiDN_Dzjmg use mpath_core::{MpConfig, MpSession, Role, SessionState, StreamClass, wire::CloseReason};
-0HfYTZ46ecqAx_E2E4egoA use mpath_link::{LinkAddr, LinkCaps};
-PLR3D5lZEfsw8xmxgUBXBg fn pump(src: &mut MpSession, dst: &mut MpSession, src_addr: LinkAddr, now: Instant) {
-_OR5ZXGjAzIrgb3p4djbRA // ଏହି ଚକ୍ରରେ ପ୍ରେରଣାନ୍ତର୍ଭୂକ୍ତ ଡାଟାଗ୍ରାମ୍ ବାହାର କରି, ପାକେଟ୍-ଦ୍ୱାରା-ପାକେଟ୍ ବିପକ୍ଷ ପାର୍ଟିକୁ ପ୍ରଦାନ
-PbK8za_GQf0NfAIikkSCaw let mut q = VecDeque::new();
-BFAgFZKspxGXn00Yg1wBZg src.poll_transmit(now, &mut |_, buf| {
-W8wO-nScmpAYLa7qEoAqLg q.push_back(buf.to_vec());
-ICOmzdAuBxV4QOgOGNfTvg buf.len()
-M50sTskxUmzb6QxXliMVsg while let Some(pkt) = q.pop_front() {
-DIrQJUUU7QAtozUssed9Cg if dst.path_cnt() == 0 && (dst.role() == Role::Server || dst.is_known_peer(src_addr)) {
-x2l3ejIFaGWYprFypW8Bxw let _ = dst.add_path_with_caps(0, src_addr, LinkCaps::NONE, now);
-hzCt7dcZNB72-PhiNuOEsg let _ = dst.on_datagram(0, &pkt, now);
-Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
-HBUhrR5CPFYp2j2Dxr10_w let mut now = Instant::now();
-ZEeX01t_dp8dWSfWpftiNg let cli_addr = LinkAddr::loopback_v4(40001);
-c7jAsycTCu_79eUf1iHFqw let srv_addr = LinkAddr::loopback_v4(40002);
-daOR8j7D4vguxGUYClpacQ // ସର୍ଭର ପାର୍ଟି ପୂର୍ବରୁ ସ୍ଥାନୀୟ ପୋର୍ଟ ସେଟ୍ କରେ, କ୍ଲାଏଣ୍ଟ ପାର୍ଟି ସକ୍ରିୟ ଭାବେ ସର୍ଭର ପାର୍ଟି ପଥ ଯୋଡ଼େ
-D-4M0_ghw6VUCbZrjjBM9A let mut server = MpSession::new(Role::Server, MpConfig::default(), vec![40002], now)?;
-2duDVgwXFPR3HxX0UhQw7w let mut client = MpSession::new(Role::Client, MpConfig::default(), vec![40001], now)?;
--B9HY4oP5ZsF9zQaJpCcgw client.add_path_with_caps(0, srv_addr, LinkCaps::NONE, now)?;
-6yhAe7KZF_4lvW_-Bv8zdw // ଆଗ-ପଛ ହ୍ୟାନ୍ଡସେକ୍, ଯାଏସେ ଉଭୟ ପାର୍ଟି Active ହୁଅନ୍ତି
-H126oc6-tKKXJ_EGVXoTTw for _ in 0..10 {
-7I5r8w_CFURyHUiEXA5iqQ pump(&mut client, &mut server, cli_addr, now);
-iLT3r10wHjGKWg4DVqzlow pump(&mut server, &mut client, srv_addr, now);
-rAQ6zJI_Hv9XjE2ZrYKTag if client.state() == SessionState::Active && server.state() == SessionState::Active {
-RD4wEnhGzN0pEaRLziPG7w break;
-1FmeDeaQEcrC37oCFChhXA now += Duration::from_millis(2);
-1jYfHXzdRdFcB4mAEa5p8w // ଅଧିକ-ବେଗ କ୍ରମ-ସଂଯୁକ୍ତ ସ୍ଟ୍ରିମ୍ ଖୋଲି, ଲେଖି ଓ ସମାପ୍ତ
-Tzp0xV6naZr1JVCpkLUsIA let stream_id = client.open_stream(StreamClass::Highspeed, true);
-lOeqroS6HaT9wgeswtwbNQ client.queue_send(stream_id, Bytes::from_static(b"hello mp"))?;
-zdlCil06J6EptCBug7kAog client.finish_stream(stream_id)?;
-0WSaPyAdXsnTrVocsqN6rA // ବିପକ୍ଷ ପାର୍ଟି ପୁନର୍ଯୋଜନା ଡ୍ରାଇଭ୍ କରି, ପୂର୍ଣ୍ଣ ଚଙ୍କ ବାହାର
-H126oc6-tKKXJ_EGVXoTTw for _ in 0..10 {
-7I5r8w_CFURyHUiEXA5iqQ pump(&mut client, &mut server, cli_addr, now);
-iLT3r10wHjGKWg4DVqzlow pump(&mut server, &mut client, srv_addr, now);
-vtzy3IN13zU7PuekhGSz_A if let Some(chunk) = server.poll_chunk() {
-fvkRfwC2VpgGrZyWV0NNlQ assert_eq!(chunk.data.as_ref(), b"hello mp");
-RD4wEnhGzN0pEaRLziPG7w break;
-1FmeDeaQEcrC37oCFChhXA now += Duration::from_millis(2);
-oWBOJEAi1TBAWLmaOjBsmw client.close(CloseReason::Normal, now);
-7I5r8w_CFURyHUiEXA5iqQ pump(&mut client, &mut server, cli_addr, now);
-IiaUsE3iirBwE11e74ZaEA Ok(())
-j9puHgaNvpb1sY_XsgqlVw ```
-JpQn7MtawhPhyWtScnaZTQ # `MpSession`
-Slvda_F9VQ0sm2qk7wtaNA `new(role, cfg, local_port_li, now)` ଦ୍ୱାରା ସେସନ୍ ତିଆରି; `state`, `role`, `conv`, `is_active`, `is_closed`, `peer_caps`, `peer_mtu` ଦ୍ୱାରା ସଂଯୋଗ ଅବସ୍ଥା ପ୍ରଶ୍ନ କରାଯାଏ।
-M5nylv2BTJL3CmfaHFqZuQ ଡାଟା ଇନପୁଟ୍ ହେଉଛି `on_datagram(path_id, &[u8], now)` ଓ ଜିରୋ-କପି `on_datagram_bytes(path_id, Bytes, now)`, ରିଟର୍ନ୍ ମୂଲ୍ୟ ହେଉଛି ଖର୍ଚ୍ଚିତ ବାଇଟ୍ ସଂଖ୍ୟା। ଡାଟା ଆଉଟପୁଟ୍ ହେଉଛି `poll_transmit(now, &mut FnMut(path_id, &[u8]) -> usize)`, କିମ୍ବା `TxSink` ର `poll_transmit_into` ଦ୍ୱାରା ଡକର୍ ବଫର ପୋଲ୍‌ରେ ସ୍ଥାନୀୟ ଲେଖିବା। `next_timer(now)` ପରବର୍ତ୍ତୀ ଡ୍ରାଇଭ୍ ସମୟ ପ୍ରଦାନ କରେ।
-9ZDwGwiE9pzDCVtGj3i8mw ସ୍ଟ୍ରିମ୍ ଆଇପି: `open_stream(class, ordered)` ଦ୍ୱାରା ସ୍ଟ୍ରିମ୍ ତିଆରି, `queue_send` / `queue_send_or_return` ଦ୍ୱାରା ଲେଖିବା, `finish_stream` ଦ୍ୱାରା ପ୍ରେରଣ ସମାପ୍ତ, `poll_chunk` ଦ୍ୱାରା `Chunk { stream, data, fin }` ବାହାର କରିବା, `set_stream_class` ଦ୍ୱାରା ସକ୍ରିୟ ସ୍ଟ୍ରିମ୍‌ରେ ସ୍ଥାନୀୟ ଚାନେଲ୍ ପରିବର୍ତ୍ତନ।
-yai6a5CKZJ0VhpFBYk-OuA ସେସନ୍-ତାହା ଅବିଶ୍ୱସନୀୟ ଡାଟାଗ୍ରାମ୍ `max_datagram_payload`, `queue_datagram` ଓ `poll_datagram` ଦ୍ୱାରା ପ୍ରକ୍ରିୟା ହୁଏ।
-7izZ1hx6o4K5brrWuW21FA # ପଥ ପ୍ରଶାସନ
-ucu-c_eFGPB3gJDWP79eMw `add_path` / `add_path_with_caps` / `add_path_with_meta` ପଥ ଯୋଡ଼େ ଏବଂ ପଥ ନମ୍ବର ପ୍ରଦାନ କରେ। `add_path_with_meta` ଟ୍ରାଫିକ୍ ଫାମିଲୀ ଅନୁଯାୟୀ ପ୍ରାରମ୍ଭିକ MTU ଓ ପ୍ରୋବ୍ ଉପର ସୀମା ବାଛି: IPv4 1340 ବାଇଟ୍‌ରୁ ଆରମ୍ଭ, ସୀମା 1472, IPv6 1200 ବାଇଟ୍‌ରୁ ଆରମ୍ଭ, ସୀମା 1452, ଜାୟଣ୍ଟ ଫ୍ରେମ୍ ସୂଚନା 8972 ପର୍ଯ୍ୟନ୍ତ। `MAY_FRAGMENT` ସହିତ ଉପମୁଖୀ ପ୍ରୋବ୍ ଛାଡ଼ି ଦିଆଯାଏ; ଅ-ଫ୍ରାଗ୍ମେଣ୍ଟେସନ୍ ସମର୍ଥନ ଥିଲେ `on_path_emsgsize` ଜିରୋ RTT ଟିପାଂଶରେ ଉପର ସୀମା ସଂକୋଚନ କରେ, ତା'ପରେ ପ୍ଲାଟୋ ଓ ଏଆର୍ଲୀ-ଷ୍ଟପ ପଦ ଦୈର୍ଘ୍ୟ ଦ୍ୱାରା ଉପମୁଖୀ ପ୍ରୋବ୍ କରେ। ଛୋଟ ପାକେଟ୍ ସାଧାରଣ ଥିଲେ ବଡ଼ ପାକେଟ୍ ଲଗାଳଗି ହରଣ ହେଲେ କଳା ରାମ୍ ନିର୍ଦ୍ଧାରଣ କରାଯାଏ, 1200 ପର୍ଯ୍ୟନ୍ତ ହ୍ରାସ କରି 3, 8, 15, 30 ସେକେଣ୍ଡ ବିଡ୍-ବ୍ୟାକ୍ ଦ୍ୱାରା ପୁନଃ-ପ୍ରୋବ୍ କରାଯାଏ।
-QJ-RMcc1ME9GmCD4F1YF5Q `add_path_at` ନୂତନ ଲିଙ୍କ୍‌ରେ ଅବସର ସ୍ଲଟ୍‌ରେ ସ୍ଥାନୀୟ ଦଖଲ କରେ, ଲିଙ୍କ୍ ପାକେଟ୍-ନମ୍ବର ଅବସ୍ଥା ରଖି।
-HUrjHuMpXSO85cGaDyYW6w `retire_path` / `retire_stale_path` ନିର୍ଦ୍ଦିଷ୍ଟ କିମ୍ବା ଦୀର୍ଘ ସମୟ ନିଷ୍କ୍ରିୟ ପଥ ଅବସର କରେ, `free_path_slot_cnt` ପୁନଃ-ପ୍ରୟୋଗଯୋଗ୍ୟ ସ୍ଲଟ୍ ପ୍ରଶ୍ନ କରେ।
-hbDI-iYZONB_fjatshS_AQ `rebind_path` ଠିକାଣ ପରିବର୍ତ୍ତନ ପରେ ବିପକ୍ଷ ପାର୍ଟିକୁ ପୁନର୍ଯୋଗ କରେ, `find_rebind_path` ପୁନର୍ଯୋଗ-ଯୋଗ୍ୟ ପଥ ଖୋଜେ।
-3RitWEXIpFmLEW-peiOOMQ `on_path_lost` ପଥ ହରଣ ନିର୍ଦ୍ଦେଶ କରେ, `drain_path` ଚାଳନାରେ ଥିବା ପାକେଟ୍ ଖାଲି କରିବା ପରେ ବନ୍ଦ କରେ।
-ze33JMFYsFtn8qmf-h1uyQ `register_peer_addr` / `is_known_peer` ଗ୍ରହଣୀୟ ବିପକ୍ଷ ପାର୍ଟି ଠିକାଣ ଚାଳନାରେ ରଖେ, `observed_addr` / `announce_observed_addr` NAT ପର୍ଯ୍ୟବେକ୍ଷଣ ଠିକାଣ ପ୍ରକ୍ରିୟା କରେ।
-UySLK11GhXwQVOjyJ3G_Xg # ସ୍ଟ୍ରିମ୍, ଚେପ୍ ଉପରୋକ୍ଷଣ ଓ ଡାଟାଗ୍ରାମ୍
-3ytDlGZ2nPQ_8nwiZKndcg `StreamClass` ରେ `Control` (ସିଗ୍ନାଲିଂ ଓ କ୍ୟାଟାଲଗ୍), `Highspeed` (ଫ୍ରଣ୍ଟ-ଏଣ୍ଡ ବ୍ୟାଚ୍) ଓ `Smooth` (ବ୍ୟାକ୍ଗ୍ରାଉଣ୍ଡ ଓ କମ୍-ଡେଲେ) ଅଛି; ସ୍କେଡୁଲିଂ କ୍ରମ ହେଉଛି `Control > Highspeed > Smooth`, `Smooth` ରେ ସ୍ଥାର୍ଭେସନ୍-ପ୍ରତିରୋଧ ନିମ୍ନ ସୀମା ରଖାଯାଏ। `set_congestion_mode(mode, now)` ସମସ୍ତ ଅବିଶ୍ୱସନୀୟ ପଥ ପାଇଁ `mpath-cc` ମୋଡ୍ ପରିବର୍ତ୍ତନ କରେ।
-NxBmDv36fJKg1Hu-W3MASg `PathState` ହେଉଛି `Probe`, `Active`, `Standby`, `Draining`, `Closed`, `is_live` ଦ୍ୱାରା ନିର୍ଦ୍ଧାରଣ କରାଯାଏ କି ଅଧିକ ଟ୍ରାଫିକ୍ ବୁହାଇ ପାରିବ। `CloseReason` ସାଧାରଣ ବନ୍ଦ, ସମୟ-ଅତିକ୍ରମ, ବିଶୃଙ୍ଖଳିତ, ପ୍ରୋଟୋକଲ୍ ତ୍ରୁଟି, ଅସ୍ୱୀକାର, ଭର୍ସନ ଅମେଳେଇ ଓ ସେସନ୍ ଅମେଳେଇ ପୃଥକ କରେ।
-U5yEk6_fdrB5FDzyjhD2mg # ପର୍ଯ୍ୟବେକ୍ଷଣ
-VDxNqqrmS64iEOov80IhUw `stats()` `SessionStats` ପ୍ରଦାନ କରେ, ଅନ୍ତର୍ଭୁକ୍ତ: ଅବସ୍ଥା, ସେସନ୍ ନମ୍ବର, ପଥ ସଂଖ୍ୟା, ସକ୍ରିୟ ପଥ ସଂଖ୍ୟା, ଓଣ୍ଡୋ ଓ ଚାଳନାରେ ଥିବା ବାଇଟ୍, ଡେଲିଭେରି ହାର୍ ଓ ପେସିଂ ହାର୍, ନ୍ୟୂନତମ `srtt`, ସର୍ବାଧିକ କ୍ୟୁ ରିତା, ସର୍ବନିମ୍ନ୍ ପାକେଟ୍-ଲସ୍ ହାର୍, ପୁନର୍ବହନ ପାକେଟ୍ ସଂଖ୍ୟା, ରିସିଭ୍ ବଫର ଓ ଟ୍ରାନ୍ସମିସନ୍ କ୍ୟୁ।
-sO-YaZbfWMOb1PetQNGrSA `path_stat_into(&mut Vec<PathStat>)` ପ୍ରତି-ପଥ ସ୍ନାପସହୋଟ୍ ପୂରଣ କରେ, କ୍ଷେତ୍ର ଅନ୍ତର୍ଭୁକ୍ତ: `link_idx`, `slot`, `state`, `reliable`, `ipv6`, `remote`, `srtt_us`, `loss_ppm`, `cwnd`, `inflight`, `delivered`, `rx_byte`, `mtu`। `path_bind`, `path_mtu`, `path_srtt`, `path_delivered`, `path_rx_byte` ଏକକ-ଆଇଟେମ୍ ପ୍ରଶ୍ନ ପ୍ରଦାନ କରେ।
-7nVLTMrh0nrd-3nj1Lqktg # ରାଇନ୍ ଫର୍ମାଟ୍ ଓ FEC
-42EugzwdXTBVqoVS4Rtlrw `wire` ମଡ୍ୟୁଲ୍ 11-ବାଇଟ୍ ପାକେଟ୍ ହେଡର, ସମ୍ଭାବ୍ୟ ଫ୍ରେମ୍, `AckFrame` / `SackRange`, `Hello` / `HelloAck`, `CloseReason` ଓ `PacketKind` ପ୍ରକାର ନିର୍ଗତ କରେ, ସେସନ୍ ନିର୍ଭର-ମୂକ୍ତ ଭାବେ ପାକେଟ୍ ସୃଷ୍ଟି କିମ୍ବା ପରୀକ୍ଷା କରାଯାଇପାରେ।
-aEfupN256EdmGs9Xl5WpWw `fec` ମଡ୍ୟୁଲ୍ `FecEncoder`, `FecDecoder` ଓ `FecParityFrame` ନିର୍ଗତ କରେ, ସେସନ୍ ବାହାରେ ଗ୍ରୁପ୍ ଫର୍ୱାର୍ଡ ଏରର୍ କରେକ୍ସନ୍ ପ୍ରଦାନ କରେ; `MpConfig` ର `fec_group_len` ଓ `fec_parity_cnt` ସେସନ୍ ମଧ୍ୟରେ ନିର୍ଦ୍ଧାରିତ ଅନୁପାତ ନିୟନ୍ତ୍ରଣ କରେ।
-vyjSnSC8i1xdfdFCjG8LtA # କନଫିଗ
-zg-g3BCox9zOhMZLHTT_tg | କ୍ଷେତ୍ର                            | ନିର୍ଦ୍ଧାରିତ ମୂଲ୍ୟ | ଅର୍ଥ                                |
-J4MNaaOSKkumXlmOki5Jyw | `mtu_base` / `mtu_max`             | 1340 / 1472       | ପ୍ରାରମ୍ଭିକ ଓ ଉପର MTU                |
-_2vEiwjKaP_oyQO15DHjsA | `init_wnd` / `max_wnd`             | 4 MiB / 64 MiB    | ସେସନ୍ ଓଣ୍ଡୋ                         |
-gGF_L7kP4uBgA032hXohqg | `path_max`                         | 32                | ପଥ ଉପର ସୀମା                         |
-jrLzcP1y1Lp-jtDEvkwxyg | `ack_delay` / `ack_every_pkt`      | 4 ms / 16         | ଡେଲେ ଓ ଫ୍ରିକ୍ୱେନ୍ସି-ହ୍ରାସ ଆକ୍ନୋ     |
-Q9DFAtd7O3kNdu3TGU-lyw | `keepalive` / `idle_timeout`       | 15 s / 60 s       | କିପ-ଆଲାଇଭ୍ ଓ ଆଇଡଲ୍ ସମୟ-ଅତିକ୍ରମ      |
-BgWUjKQ8AYa40uIcANI6uQ | `fec_group_len` / `fec_parity_cnt` | 8 / 0             | FEC ଗ୍ରୁପ୍ ଓ ପ୍ୟାରିଟି ପାକେଟ୍ ସଂଖ୍ୟା |
-1SfwRvx5Lkn0OeoJk92H7w | `cc`                               | ନିର୍ଦ୍ଧାରିତ       | ପଥ ଚେପ୍ ଉପରୋକ୍ଷଣ ନିୟନ୍ତ୍ରଣ କନଫିଗ    |
-GNakZMKWONZNsIWmoFjxLQ # ପ୍ରଦର୍ଶନ ମୂଲ୍ୟାୟନ ବିବରଣୀ
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@README.md/fa/0pvHVydc4yR7QIQKWpyYfA
-rIUUvCsE-PwprlngtyFl1Q # پروتکل انتقال قابل‌اعتماد چندمسیره
-WHv4WyaK6uoltY_nWCfJ1g `MpSession` ماشینِ حالتِ انتقالِ قابل‌اعتمادِ چندمسیره بدون I/O است: فراخوان، داده‌بازهای دریافت‌شده و `Instant` را به آن می‌سپارد و داده‌بازهای آمادهٔ ارسال را از آن خارج می‌کند. دست‌زدن، فضای شمارهٔ بستهٔ مستقلِ هر مسیر، بازفراخوانی انتخابی میان‌مسیری، زمان‌بندی جریان و کنترل احتقان، همگی درونِ ماشینِ حالت انجام می‌شوند.
-2W6vHhNiKbgHybGPJIByHA در یک نشست، می‌توان برای هر جریان یکی از کانال‌های ارسال `Control` / `Highspeed` / `Smooth` را انتخاب کرد؛ هر مسیر دو کانال کنترل ازدحام پرسرعت و روان را در نظر نگه می‌دارد. مسیرها قابل افزودن، بازنشستگی، تصاحب درجا و اتصال مجدد هستند؛ کاربرد در چند کارت شبکه، گشت‌وگذار و سوییچ شکست.
-Hntpa3m9bYV1HpkbkG6UAg هسته وابستگی به حلقهٔ زمان‌بندیِ ناهمزمان ندارد. قالب سیم از [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) استفاده می‌شود، الگوریتم ازدحام از [mpath-cc](https://atomgit.com/net3/mpath/tree/main/mpath-cc) و رانندهٔ ناهمزمان را در [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) و [hio](https://atomgit.com/net3/hio) ببینید.
-XO14nspkvckXjRzk6JJDJw # عملکرد
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-BXoO_HU2cZBOVow1rNM8zA # استفاده و رابط
-tcViWnnpe7GAcwOmm6dJ8g ```rust
-eFPbBtGOIVE2gbniQVF2jA //! نمایش ایجاد دو طرفهٔ `MpSession` بدون حلقهٔ زمان‌بندی روی صف حلقهٔ درونیِ حافظه و تبادل داده.
-nSw0a2_7JpcPIFsYnAIvMg use std::{
-3EfgamS5L1S4rWdASp8MVA collections::VecDeque,
-KRfXsZXlazM9HqM0HlzXiA time::{Duration, Instant},
-SmqpFy6w_9armQLTSlMIZQ use bytes::Bytes;
-BzPi18atLFEuiiDN_Dzjmg use mpath_core::{MpConfig, MpSession, Role, SessionState, StreamClass, wire::CloseReason};
-0HfYTZ46ecqAx_E2E4egoA use mpath_link::{LinkAddr, LinkCaps};
-PLR3D5lZEfsw8xmxgUBXBg fn pump(src: &mut MpSession, dst: &mut MpSession, src_addr: LinkAddr, now: Instant) {
-_OR5ZXGjAzIrgb3p4djbRA // داده‌بازهای آمادهٔ ارسالِ این دور را بردارید و بسته‌بسته به طرف مقابل بسپارید
-PbK8za_GQf0NfAIikkSCaw let mut q = VecDeque::new();
-BFAgFZKspxGXn00Yg1wBZg src.poll_transmit(now, &mut |_, buf| {
-W8wO-nScmpAYLa7qEoAqLg q.push_back(buf.to_vec());
-ICOmzdAuBxV4QOgOGNfTvg buf.len()
-M50sTskxUmzb6QxXliMVsg while let Some(pkt) = q.pop_front() {
-DIrQJUUU7QAtozUssed9Cg if dst.path_cnt() == 0 && (dst.role() == Role::Server || dst.is_known_peer(src_addr)) {
-x2l3ejIFaGWYprFypW8Bxw let _ = dst.add_path_with_caps(0, src_addr, LinkCaps::NONE, now);
-hzCt7dcZNB72-PhiNuOEsg let _ = dst.on_datagram(0, &pkt, now);
-Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
-HBUhrR5CPFYp2j2Dxr10_w let mut now = Instant::now();
-ZEeX01t_dp8dWSfWpftiNg let cli_addr = LinkAddr::loopback_v4(40001);
-c7jAsycTCu_79eUf1iHFqw let srv_addr = LinkAddr::loopback_v4(40002);
-daOR8j7D4vguxGUYClpacQ // سرور پورت محلی را پیش‌تعیین می‌کند، کلاینت مسیر سرور را فعالانهٔ اضافه می‌کند
-D-4M0_ghw6VUCbZrjjBM9A let mut server = MpSession::new(Role::Server, MpConfig::default(), vec![40002], now)?;
-2duDVgwXFPR3HxX0UhQw7w let mut client = MpSession::new(Role::Client, MpConfig::default(), vec![40001], now)?;
--B9HY4oP5ZsF9zQaJpCcgw client.add_path_with_caps(0, srv_addr, LinkCaps::NONE, now)?;
-6yhAe7KZF_4lvW_-Bv8zdw // دست‌یابی رفت‌وبرگشتی تا هر دو طرف به حالت Active برسند
-H126oc6-tKKXJ_EGVXoTTw for _ in 0..10 {
-7I5r8w_CFURyHUiEXA5iqQ pump(&mut client, &mut server, cli_addr, now);
-iLT3r10wHjGKWg4DVqzlow pump(&mut server, &mut client, srv_addr, now);
-rAQ6zJI_Hv9XjE2ZrYKTag if client.state() == SessionState::Active && server.state() == SessionState::Active {
-RD4wEnhGzN0pEaRLziPG7w break;
-1FmeDeaQEcrC37oCFChhXA now += Duration::from_millis(2);
-1jYfHXzdRdFcB4mAEa5p8w // باز کردن یک جریان مرتب پرسرعت، نوشتن و پایان دادن
-Tzp0xV6naZr1JVCpkLUsIA let stream_id = client.open_stream(StreamClass::Highspeed, true);
-lOeqroS6HaT9wgeswtwbNQ client.queue_send(stream_id, Bytes::from_static(b"hello mp"))?;
-zdlCil06J6EptCBug7kAog client.finish_stream(stream_id)?;
-0WSaPyAdXsnTrVocsqN6rA // تحریک بازسازیِ طرف مقابل و استخراج بلوک کامل
-H126oc6-tKKXJ_EGVXoTTw for _ in 0..10 {
-7I5r8w_CFURyHUiEXA5iqQ pump(&mut client, &mut server, cli_addr, now);
-iLT3r10wHjGKWg4DVqzlow pump(&mut server, &mut client, srv_addr, now);
-vtzy3IN13zU7PuekhGSz_A if let Some(chunk) = server.poll_chunk() {
-fvkRfwC2VpgGrZyWV0NNlQ assert_eq!(chunk.data.as_ref(), b"hello mp");
-RD4wEnhGzN0pEaRLziPG7w break;
-1FmeDeaQEcrC37oCFChhXA now += Duration::from_millis(2);
-oWBOJEAi1TBAWLmaOjBsmw client.close(CloseReason::Normal, now);
-7I5r8w_CFURyHUiEXA5iqQ pump(&mut client, &mut server, cli_addr, now);
-IiaUsE3iirBwE11e74ZaEA Ok(())
-j9puHgaNvpb1sY_XsgqlVw ```
-JpQn7MtawhPhyWtScnaZTQ # `MpSession`
-Slvda_F9VQ0sm2qk7wtaNA `new(role, cfg, local_port_li, now)` نشست می‌سازد؛ `state`، `role`، `conv`، `is_active`، `is_closed`، `peer_caps` و `peer_mtu` حالت اتصال را می‌پرسند.
-M5nylv2BTJL3CmfaHFqZuQ ورودی داده `on_datagram(path_id, &[u8], now)` و بدون-کپی `on_datagram_bytes(path_id, Bytes, now)` است که مقدار بازگشتی تعداد بایت مصرف‌شده است. خروجی داده `poll_transmit(now, &mut FnMut(path_id, &[u8]) -> usize)` است، یا با `poll_transmit_into` روی `TxSink` مستقیم در استخر بافر فراخوان نوشته می‌شود. `next_timer(now)` لحظهٔ بعدیِ لازم برای تحریک را برمی‌گرداند.
-9ZDwGwiE9pzDCVtGj3i8mw رابط جریان: `open_stream(class, ordered)` جریان می‌سازد، `queue_send` / `queue_send_or_return` می‌نویسد، `finish_stream` ارسال را پایان می‌دهد، `poll_chunk` یک `Chunk { stream, data, fin }` استخراج می‌کند و `set_stream_class` می‌تواند کانالِ جریان فعال را درجا تغییر دهد.
-yai6a5CKZJ0VhpFBYk-OuA داده‌گرم‌های غیرقابل‌اعتماد سطح نشست با `max_datagram_payload`، `queue_datagram` و `poll_datagram` مدیریت می‌شوند.
-7izZ1hx6o4K5brrWuW21FA # مدیریت مسیر
-ucu-c_eFGPB3gJDWP79eMw `add_path` / `add_path_with_caps` / `add_path_with_meta` مسیر اضافه می‌کند و شمارهٔ مسیر را برمی‌گرداند. `add_path_with_meta` بر اساس خانوادهٔ آدرس، MTU اولیه و سقف کاوش را انتخاب می‌کند: IPv4 از 1340 بایت آغاز و سقف 1472، IPv6 از 1200 بایت آغاز و سقف 1452، و حدسِ چارچوبِ بزرگ تا 8972. با `MAY_FRAGMENT` کاوش به بالا رد می‌شود؛ اگر پاره‌سازی پشتیبانی نشود، `on_path_emsgsize` سقف را بدون RTT تنگ می‌کند، سپس با گام محلی و توقف زودهنگام به بالا کاوش می‌کند. اگر بسته‌های کوچک نرمال باشند ولی بسته‌های بزرگ به‌توالی گم شوند، به چالهٔ سیاه تفسیر شده، به 1200 برمی‌گردد و با عقب‌نشینی ۳، ۸، ۱۵، ۳۰ ثانیه‌ای دوباره کاوش می‌کند.
-QJ-RMcc1ME9GmCD4F1YF5Q `add_path_at` با لینکِ جدید، اسلات بازنشسته را درجا تصاحب می‌کند و وضعیت شمارهٔ بستهٔ خط را حفظ می‌سازد.
-HUrjHuMpXSO85cGaDyYW6w `retire_path` / `retire_stale_path` مسیرِ مشخص‌شده یا بی‌پاسخِ طولانی‌مدت را بازنشسته می‌کند و `free_path_slot_cnt` اسلات‌های قابل بازیابی را می‌پرسد.
-hbDI-iYZONB_fjatshS_AQ `rebind_path` پس از تغییر آدرس، طرف مقابل را دوباره متصل می‌کند و `find_rebind_path` مسیرهای قابل اتصال مجدد را یافت می‌کند.
-3RitWEXIpFmLEW-peiOOMQ `on_path_lost` مسیر را از دست‌رفته علامت می‌زند و `drain_path` پس از تخلیهٔ بسته‌های در جریان، مسیر را می‌بندد.
-ze33JMFYsFtn8qmf-h1uyQ `register_peer_addr` / `is_known_peer` آدرس‌های قابل‌قبولِ طرف مقابل را نگه می‌دارند و `observed_addr` / `announce_observed_addr` با آدرس مشاهده‌شدهٔ NAT سروکار دارند.
-UySLK11GhXwQVOjyJ3G_Xg # جریان، ازدحام و داده‌گرم
-3ytDlGZ2nPQ_8nwiZKndcg `StreamClass` شامل `Control` (سیگنالینگ و کاتالوگ)، `Highspeed` (تودهٔ پیش‌زمینه) و `Smooth` (پشت‌زمینه و کم‌تأخیر) است؛ ترتیب زمان‌بندی `Control > Highspeed > Smooth`، `Smooth` حدحداقلِ ضدگرسنگی را رزرو می‌کند. `set_congestion_mode(mode, now)` حالت `mpath-cc` را برای تمام مسیرهای غیرقابل‌اعتماد تغییر می‌دهد.
-NxBmDv36fJKg1Hu-W3MASg `PathState` شامل `Probe`، `Active`، `Standby`، `Draining` و `Closed` است و `is_live` مشخص می‌کند آیا هنوز می‌تواند ترافیک را ببارد. `CloseReason` بستن عادی، مهلت‌گذرانی، مشغول، خطای پروتکل، رد، عدم انطباق نسخه و عدم انطباق نشست را تمایز می‌دهد.
-U5yEk6_fdrB5FDzyjhD2mg # پایش
-VDxNqqrmS64iEOov80IhUw `stats()` یک `SessionStats` برمی‌گرداند، شامل حالت، شمارهٔ نشست، تعداد مسیر، تعداد مسیر فعال، پنجره و بایت‌های در جریان، نرخ تحویل و نرخ pacing، کمینهٔ `srtt`، بیشینهٔ تأخیر صف، بدترین نرخ گم‌شدگی بسته، تعداد بسته‌های ارسالی مجدد، بافر دریافت و صف ارسال.
-sO-YaZbfWMOb1PetQNGrSA `path_stat_into(&mut Vec<PathStat>)` لحظه‌شماریِ تک‌تک مسیرها را پر می‌کند؛ فیلدها شامل `link_idx`، `slot`، `state`، `reliable`، `ipv6`، `remote`، `srtt_us`، `loss_ppm`، `cwnd`، `inflight`، `delivered`، `rx_byte` و `mtu` هستند. `path_bind`، `path_mtu`، `path_srtt`، `path_delivered` و `path_rx_byte` پرسش تک‌مقدار فراهم می‌کنند.
-7nVLTMrh0nrd-3nj1Lqktg # قالب سیم و FEC
-42EugzwdXTBVqoVS4Rtlrw ماژول `wire` سربرگ ۱۱ بایتی، فریم‌های ترکیب‌پذیر، `AckFrame` / `SackRange`، `Hello` / `HelloAck`، `CloseReason` و `PacketKind` را صادرات می‌کند و امکان ساخت یا بازرسی بسته خارج از نشست را می‌دهد.
-aEfupN256EdmGs9Xl5WpWw ماژول `fec`، `FecEncoder`، `FecDecoder` و `FecParityFrame` را صادرات می‌کند و تصحیح خطای پیشروِ توده‌ای را خارج از نشست فراهم می‌آورد؛ `fec_group_len` و `fec_parity_cnt` در `MpConfig` نسبت پیش‌فرض داخل نشست را کنترل می‌کنند.
-vyjSnSC8i1xdfdFCjG8LtA # پیکربندی
-zg-g3BCox9zOhMZLHTT_tg | فیلد                               | مقدار پیش‌فرض  | معنی                             |
-J4MNaaOSKkumXlmOki5Jyw | `mtu_base` / `mtu_max`             | 1340 / 1472    | MTU اولیه و سقف                  |
-_2vEiwjKaP_oyQO15DHjsA | `init_wnd` / `max_wnd`             | 4 MiB / 64 MiB | پنجرهٔ نشست                      |
-gGF_L7kP4uBgA032hXohqg | `path_max`                         | 32             | سقف مسیر                         |
-jrLzcP1y1Lp-jtDEvkwxyg | `ack_delay` / `ack_every_pkt`      | 4 ms / 16      | تأخیر و کاهش فرکانس تأیید        |
-Q9DFAtd7O3kNdu3TGU-lyw | `keepalive` / `idle_timeout`       | 15 s / 60 s    | حفظ زنده و مهلت بی‌کاری          |
-BgWUjKQ8AYa40uIcANI6uQ | `fec_group_len` / `fec_parity_cnt` | 8 / 0          | طول توده و تعداد بستهٔ کنترل FEC |
-1SfwRvx5Lkn0OeoJk92H7w | `cc`                               | پیش‌فرض        | پیکربندی کنترل ازدحام مسیر       |
-GNakZMKWONZNsIWmoFjxLQ # جزئیات ارزیابی عملکرد
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@README.md/my/0pvHVydc4yR7QIQKWpyYfA
-rIUUvCsE-PwprlngtyFl1Q # မulti-path reliable transmission protocol
-WHv4WyaK6uoltY_nWCfJ1g `MpSession` သည် I/O မပါသော မulti-path reliable transmission state machine ဖြစ်သည်။ caller က လက်ခံရသော datagram နှင့် `Instant` ကို input ပေးပြီး တင်ပြရမည့် datagram များကို output ထုတ်ယူသည်။ handshake၊ path တစ်ခုချင်းစီ၏ independent packet number space၊ cross-path selective retransmission၊ flow scheduling နှင့် congestion control များအားလုံး state machine အတွင်းတွင် ဖြစ်ပေါ်ကြီးသည်။
-2W6vHhNiKbgHybGPJIByHA session တစ်ခုအတွင်း flow အလိုအလျောက် `Control` / `Highspeed` / `Smooth` transmission channel များကို ရွေးချယ်နိုင်သည်၊ path တစ်ခုချင်းစီအတွက် high-speed နှင့် smooth congestion control channel (၂) ခုကို ထိန်းသိမ်းထားသည်။ path များကို ထပ်ထည့်၊ retire၊ in-place takeover နှင့် rebind လုပ်နိုင်ပြီး multi-NIC၊ roaming နှင့် failover အတွက် အသုံးပြုသည်။
-Hntpa3m9bYV1HpkbkG6UAg core သည် async runtime အပေါ် မမူတည်ပါ။ wire format ကို [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) ဖြင့် ပြန်သုံးစွဲပြီး၊ congestion algorithm ကို [mpath-cc](https://atomgit.com/net3/mpath/tree/main/mpath-cc) ဖြင့် ပြန်သုံးစွဲသည်၊ async driver ကို [mpath-hio](https://atomgit.com/net3/mpath/tree/main/mpath-hio) နှင့် [hio](https://atomgit.com/net3/hio) တွင် ကြည့်ပါ။
-XO14nspkvckXjRzk6JJDJw # Performance
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-BXoO_HU2cZBOVow1rNM8zA # အသုံးပြုမှုနှင့် အင်တာဖေ့စ်
-tcViWnnpe7GAcwOmm6dJ8g ```rust
-eFPbBtGOIVE2gbniQVF2jA //! memory loopback queue အပေါ်တွင် runtime မပါသော `MpSession` peer (၂) ခုကို တည်ဆောက်ပြီး data များကို exchange လုပ်ရန် ဟောပြပါ။
-nSw0a2_7JpcPIFsYnAIvMg use std::{
-3EfgamS5L1S4rWdASp8MVA collections::VecDeque,
-KRfXsZXlazM9HqM0HlzXiA time::{Duration, Instant},
-SmqpFy6w_9armQLTSlMIZQ use bytes::Bytes;
-BzPi18atLFEuiiDN_Dzjmg use mpath_core::{MpConfig, MpSession, Role, SessionState, StreamClass, wire::CloseReason};
-0HfYTZ46ecqAx_E2E4egoA use mpath_link::{LinkAddr, LinkCaps};
-PLR3D5lZEfsw8xmxgUBXBg fn pump(src: &mut MpSession, dst: &mut MpSession, src_addr: LinkAddr, now: Instant) {
-_OR5ZXGjAzIrgb3p4djbRA // လက်ရှိ round တွင် တင်ပြရမည့် datagram များကို ထုတ်ယူပြီး packet တစ်ခုချင်းစီကို peer ထံသို့ ပေးစွက်သည်
-PbK8za_GQf0NfAIikkSCaw let mut q = VecDeque::new();
-BFAgFZKspxGXn00Yg1wBZg src.poll_transmit(now, &mut |_, buf| {
-W8wO-nScmpAYLa7qEoAqLg q.push_back(buf.to_vec());
-ICOmzdAuBxV4QOgOGNfTvg buf.len()
-M50sTskxUmzb6QxXliMVsg while let Some(pkt) = q.pop_front() {
-DIrQJUUU7QAtozUssed9Cg if dst.path_cnt() == 0 && (dst.role() == Role::Server || dst.is_known_peer(src_addr)) {
-x2l3ejIFaGWYprFypW8Bxw let _ = dst.add_path_with_caps(0, src_addr, LinkCaps::NONE, now);
-hzCt7dcZNB72-PhiNuOEsg let _ = dst.on_datagram(0, &pkt, now);
-Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
-HBUhrR5CPFYp2j2Dxr10_w let mut now = Instant::now();
-ZEeX01t_dp8dWSfWpftiNg let cli_addr = LinkAddr::loopback_v4(40001);
-c7jAsycTCu_79eUf1iHFqw let srv_addr = LinkAddr::loopback_v4(40002);
-daOR8j7D4vguxGUYClpacQ // server ဘက်တွင် local port ကို ကြိုတင် setup လုပ်ပြီး၊ client ဘက်က server path ကို တိကျစွာ ထည့်သည်
-D-4M0_ghw6VUCbZrjjBM9A let mut server = MpSession::new(Role::Server, MpConfig::default(), vec![40002], now)?;
-2duDVgwXFPR3HxX0UhQw7w let mut client = MpSession::new(Role::Client, MpConfig::default(), vec![40001], now)?;
--B9HY4oP5ZsF9zQaJpCcgw client.add_path_with_caps(0, srv_addr, LinkCaps::NONE, now)?;
-6yhAe7KZF_4lvW_-Bv8zdw // handshake ကို တစ်သွားပြန်လာ လုပ်ဆောင်ပြီး အဘက်ဘက်လုံး Active state သို့ ရောက်သွားသည့်အထိ ဆက်လုပ်သည်
-H126oc6-tKKXJ_EGVXoTTw for _ in 0..10 {
-7I5r8w_CFURyHUiEXA5iqQ pump(&mut client, &mut server, cli_addr, now);
-iLT3r10wHjGKWg4DVqzlow pump(&mut server, &mut client, srv_addr, now);
-rAQ6zJI_Hv9XjE2ZrYKTag if client.state() == SessionState::Active && server.state() == SessionState::Active {
-RD4wEnhGzN0pEaRLziPG7w break;
-1FmeDeaQEcrC37oCFChhXA now += Duration::from_millis(2);
-1jYfHXzdRdFcB4mAEa5p8w // high-speed ordered flow ကို ဖွင့်ပြီး ဖော်ပြကာ ပြီးဆုံးစေသည်
-Tzp0xV6naZr1JVCpkLUsIA let stream_id = client.open_stream(StreamClass::Highspeed, true);
-lOeqroS6HaT9wgeswtwbNQ client.queue_send(stream_id, Bytes::from_static(b"hello mp"))?;
-zdlCil06J6EptCBug7kAog client.finish_stream(stream_id)?;
-0WSaPyAdXsnTrVocsqN6rA // peer ကို reassembly ဖြစ်စေပြီး complete chunk များကို ထုတ်ယူသည်
-H126oc6-tKKXJ_EGVXoTTw for _ in 0..10 {
-7I5r8w_CFURyHUiEXA5iqQ pump(&mut client, &mut server, cli_addr, now);
-iLT3r10wHjGKWg4DVqzlow pump(&mut server, &mut client, srv_addr, now);
-vtzy3IN13zU7PuekhGSz_A if let Some(chunk) = server.poll_chunk() {
-fvkRfwC2VpgGrZyWV0NNlQ assert_eq!(chunk.data.as_ref(), b"hello mp");
-RD4wEnhGzN0pEaRLziPG7w break;
-1FmeDeaQEcrC37oCFChhXA now += Duration::from_millis(2);
-oWBOJEAi1TBAWLmaOjBsmw client.close(CloseReason::Normal, now);
-7I5r8w_CFURyHUiEXA5iqQ pump(&mut client, &mut server, cli_addr, now);
-IiaUsE3iirBwE11e74ZaEA Ok(())
-j9puHgaNvpb1sY_XsgqlVw ```
-JpQn7MtawhPhyWtScnaZTQ # `MpSession`
-Slvda_F9VQ0sm2qk7wtaNA `new(role, cfg, local_port_li, now)` သည် session ကို ဖန်တီးသည်။ `state`၊ `role`၊ `conv`၊ `is_active`၊ `is_closed`၊ `peer_caps`၊ `peer_mtu` များသည် connection state ကို query လုပ်သည်။
-M5nylv2BTJL3CmfaHFqZuQ data input သည် `on_datagram(path_id, &[u8], now)` နှင့် zero-copy `on_datagram_bytes(path_id, Bytes, now)` များဖြစ်ပြီး၊ return value သည် consume လုပ်သော byte အရေအတွက်ဖြစ်သည်။ data output သည် `poll_transmit(now, &mut FnMut(path_id, &[u8]) -> usize)` ဖြစ်ပြီး၊ သို့မဟုတ် `TxSink` ကိုယ်စား၍ `poll_transmit_into` ဖြင့် caller buffer pool တွင် in-place write လုပ်သည်။ `next_timer(now)` သည် နောက်ထပ် drive လုပ်ရန် လိုအပ်သော time ကို return လုပ်သည်။
-9ZDwGwiE9pzDCVtGj3i8mw Flow API: `open_stream(class, ordered)` သည် flow ကို ဖန်တီးသည်၊ `queue_send` / `queue_send_or_return` ဖြင့် ဖော်ပြသည်၊ `finish_stream` ဖြင့် send ကို ပြီးဆုံးစေသည်၊ `poll_chunk` ဖြင့် `Chunk { stream, data, fin }` ကို ထုတ်ယူသည်၊ `set_stream_class` ဖင့် active flow အတွက် in-place channel switch လုပ်နိုင်သည်။
-yai6a5CKZJ0VhpFBYk-OuA session-level unreliable datagram များကို `max_datagram_payload`၊ `queue_datagram` နှင့် `poll_datagram` များဖြင့် handle လုပ်သည်။
-7izZ1hx6o4K5brrWuW21FA # Path management
-ucu-c_eFGPB3gJDWP79eMw `add_path` / `add_path_with_caps` / `add_path_with_meta` သည် path များကို ထပ်ထည့်ပြီး path ID ကို return လုပ်သည်။ `add_path_with_meta` သည် address family အလိုအလျောက် initial MTU နှင့် probe upper limit ကို ရွေးချယ်သည်။ IPv4 သည် byte 1340 မှ စပြီး upper limit 1472၊ IPv6 သည် byte 1200 မှ စပြီး upper limit 1452၊ jumbo frame hint သည် 8972 အထိ ရောက်နိုင်သည်။ `MAY_FRAGMENT` ပါဝင်ပါက upward probe ကို skip လုပ်သည်။ fragmentation မလုပ်နိုင်ပါက `on_path_emsgsize` ဖင့် zero RTT upper-bound narrow လုပ်ပြီး၊ zone-specific နှင့် early-stop step size ဖင့် upward probe ဆက်လုပ်သည်။ small packets normal ဖြစ်ပြီး large packets တစ်ဆက်တည်း drop ဖြစ်နေပါက blackhole ဟု ခွဲခြားပြီး 1200 သို့ လျှော့ချကာ 3၊ 8၊ 15၊ 30 စက္ကန့် backoff ဖင့် re-probe လုပ်သည်။
-QJ-RMcc1ME9GmCD4F1YF5Q `add_path_at` သည် new link ဖင့် retired slot ကို in-place takeover လုပ်ပြီး line packet number state ကို ထိန်းသိမ်းထားသည်။
-HUrjHuMpXSO85cGaDyYW6w `retire_path` / `retire_stale_path` သည် specific path သို့မဟုတ် extended period တစ်လျှောက် response မရှိသော path များကို retire လုပ်သည်၊ `free_path_slot_cnt` ဖင့် reclaimable slot အရေအတွက်ကို query လုပ်နိုင်သည်။
-hbDI-iYZONB_fjatshS_AQ `rebind_path` သည် address ပြောင်းလဲပြီးနောက် peer ကို rebind လုပ်သည်၊ `find_rebind_path` ဖင့် rebind လုပ်နိုင်သော path များကို ရှာဖွေသည်။
-3RitWEXIpFmLEW-peiOOMQ `on_path_lost` သည် path မျက်ရောက်သည်ဟု mark လုပ်သည်၊ `drain_path` သည် in-transit packets များကို drain ပြီးမှ close လုပ်သည်။
-ze33JMFYsFtn8qmf-h1uyQ `register_peer_addr` / `is_known_peer` သည် acceptable peer address များကို ထိန်းသိမ်းသည်၊ `observed_addr` / `announce_observed_addr` သည် NAT observed address များကို handle လုပ်သည်။
-UySLK11GhXwQVOjyJ3G_Xg # Flow, congestion နှင့် datagram
-3ytDlGZ2nPQ_8nwiZKndcg `StreamClass` သည် `Control` (signaling နှင့် directory)၊ `Highspeed` (foreground batch) နှင့် `Smooth` (background နှင့် low-latency) အဖြစ် ခွဲထားသည်။ scheduling priority သည် `Control > Highspeed > Smooth` ဖစ်ပြီး၊ `Smooth` အတွက် starvation-prevention minimum ကို reserve လုပ်ထားသည်။ `set_congestion_mode(mode, now)` ဖင့် reliable မဟုတ်သော path အားလုံးအတွက် `mpath-cc` ပုံစံကို switch လုပ်သည်။
-NxBmDv36fJKg1Hu-W3MASg `PathState` သည် `Probe`၊ `Active`၊ `Standby`၊ `Draining`၊ `Closed` များဖြစ်ပြီး၊ `is_live` ဖင့် ယခု traffic carry ဆက်လုပ်နိုင်/မလုပ်နိုင် ကို ခွဲခြားသည်။ `CloseReason` သည် normal close၊ timeout၊ busy၊ protocol error၊ reject၊ version mismatch နှင့် session mismatch များကို ခွဲခြားသည်။
-U5yEk6_fdrB5FDzyjhD2mg # Observability
-VDxNqqrmS64iEOov80IhUw `stats()` သည် `SessionStats` ကို return လုပ်ပြီး၊ state၊ session ID၊ path အရေအတွက်၊ active path အရေအတွက်၊ window နှင့် in-transit bytes၊ delivery rate နှင့် pacing rate၊ minimum `srtt`၊ maximum queuing delay၊ worst packet loss rate၊ retransmitted packet count၊ receive buffer နှင့် send queue များ ပါဝင်သည်။
-sO-YaZbfWMOb1PetQNGrSA `path_stat_into(&mut Vec<PathStat>)` သည် path တစ်ခုချင်းစီ၏ snapshot ကို fill လုပ်ပြီး၊ fields များတွင် `link_idx`၊ `slot`၊ `state`၊ `reliable`၊ `ipv6`၊ `remote`၊ `srtt_us`၊ `loss_ppm`၊ `cwnd`၊ `inflight`၊ `delivered`၊ `rx_byte`၊ `mtu` ပါဝင်သည်။ `path_bind`၊ `path_mtu`၊ `path_srtt`၊ `path_delivered`၊ `path_rx_byte` များသည် single-item query များကို ပေးစွက်သည်။
-7nVLTMrh0nrd-3nj1Lqktg # Wire format နှင့် FEC
-42EugzwdXTBVqoVS4Rtlrw `wire` module သည် byte (၁၁) packet header၊ composable frames၊ `AckFrame` / `SackRange`၊ `Hello` / `HelloAck`၊ `CloseReason` နှင့် `PacketKind` စသော type များကို export လုပ်ပြီး၊ session မှ independent packet construction သို့မဟုတ် validation လုပ်နိုင်သည်။
-aEfupN256EdmGs9Xl5WpWw `fec` module သည် `FecEncoder`၊ `FecDecoder` နှင့် `FecParityFrame` များကို export လုပ်ပြီး၊ session အပြင် group-based forward error correction ပေးစွက်သည်။ `MpConfig` တွင် `fec_group_len` နှင့် `fec_parity_cnt` များသည် session အတွင်း default ratio ကို control လုပ်သည်။
-vyjSnSC8i1xdfdFCjG8LtA # Configuration
-zg-g3BCox9zOhMZLHTT_tg | ဖီးလ်                               | ပုံမှန်တန်ဖိုး     | အဓိပ္ပာယ်           |
-J4MNaaOSKkumXlmOki5Jyw | `mtu_base` / `mtu_max`             | 1340 / 1472    | Initial နှင့် upper-limit MTU            |
-_2vEiwjKaP_oyQO15DHjsA | `init_wnd` / `max_wnd`             | 4 MiB / 64 MiB | Session window                           |
-gGF_L7kP4uBgA032hXohqg | `path_max`                         | 32             | Path upper limit                         |
-jrLzcP1y1Lp-jtDEvkwxyg | `ack_delay` / `ack_every_pkt`      | 4 ms / 16      | Delayed နှင့် rate-limited ACK           |
-Q9DFAtd7O3kNdu3TGU-lyw | `keepalive` / `idle_timeout`       | 15 s / 60 s    | Keep-alive နှင့် idle timeout            |
-BgWUjKQ8AYa40uIcANI6uQ | `fec_group_len` / `fec_parity_cnt` | 8 / 0          | FEC group size နှင့် parity packet count |
-1SfwRvx5Lkn0OeoJk92H7w | `cc`                               | ပုံမှန်         | လမ်းကြောပိတ်ဆို့မှု ထိန်းချုပ်မှု ပုံသေန့် |
-GNakZMKWONZNsIWmoFjxLQ # စွမ်းဆောင်ရည် အကဲဖြတ်မှု အသေးစိတ်အချက်အလက်
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@bench/overview.md/my/RC8gWHciqoLm9cZOmtbW0w
-lBm60qG-XBWZX7gO2tYeww စက်တစ်လုံးတည်း Criterion microbenchmark (Apple M2 Max (core 12, 64 GiB), macOS arm64, `rustc 1.102.0-nightly`)။ Data plane throughput:
-RKWmyD_8xcj23oR76wMoLg ![mpath-core ဒေတာပလိန်း ဟော့ပတ်လမ်း ဖြတ်သန်းနှုန်း](https://x-0.kdns.fr/G-rgqcejc-5XKwTs5fJg4t6G2HHV-ksXrOOA3lrN8fU)
-mU7IDE9LsAMQ_njaRPz7gA ဇယားအတွင်း ယူနစ်မှာ `GiB/s` ဖြစ်ပြီး၊ များလေလေ ကောင်းလေလေဖြစ်သည်:
-qqaN51m2rBBfxBlXqlGTaw | Workload                                                      | Throughput |
-ufhnnGXXz-9CiWwY3evMvg | ဒေတာဖရိမ်ခေါင်း encode/decode                                 |      19.93 |
-Ve6u6wDv-5wTiKUPbb4pAQ | 1 MiB လမ်းကြောင်း ၄ ခု out-of-order ပြန်စည်းခြင်း             |       6.99 |
-5M2kQN7TzYy7_lFRG-QdiA | လမ်းကြောင်း ၄ ခု၊ ပက်ကက် 5% ဆုံးရှုံးမှု SACK ပြန်လည်ရယူခြင်း |       0.75 |
-PTmi8W097n_GfxcUgLCo6A လုပ်ဆောင်ချက်တစ်ခုလျှင် - ဖရိမ်ခေါင်း encode/decode 60.8 ns၊ ACK encode/decode 104.0 ns; ပက်ကက် 1k loopback 1.07 ms (1.07 µs/ပက်ကက်)။

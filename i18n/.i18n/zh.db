@@ -1615,10 +1615,10 @@ lcjoWc9dQyYexZpPZa1_Qg # Συντονισμός Στρώματος Ελέγχο�
 dIfQWjTc2xzMYSb2ukHYVA Το `mpath-ctl` εξαρτάται μόνο από `mpath-codec` και `thiserror`, χωρίς coupling με NAT classification, punch-through strategy ή data plane. Κάθε τύπος signaling μέσω unified message envelope `ControlMsg { kind: u16, req_id: u32, payload: Vec<u8> }` απομονώνει τον routing space:
 dU9HkifZtMwXTY0QgNbUWA `0x0000..=0x00FF`: session initialization και multi-path metadata negotiation
 w1HCLjqdjqyeV01TICIHDw `0x0100..=0x01FF`: punch-through capability profile exchange και dual-end anti-collision coordination
-YgFCHhyOxfjhiLfAQUTOig `0x0200..=0x02FF`: Cone UDP multi-port collaborative punch-through signaling
+YgFCHhyOxfjhiLfAQUTOig `0x0200..=0x02FF`：Συντονισμένη σήμανση πολλαπλών θυρών UDP για διάτρηση Cone NAT
 _ZcyvFqYob085mQ9SwoJEA `0x0300..=0x03FF`: symmetric NAT port prediction και sweep punch-through signaling
--Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`: TCP simultaneous open coordination signaling
-pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`: upper-layer business custom control extensions
+-Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`：Συντονισμένη σήμανση ταυτόχρονης ενεργοποίησης TCP
+pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`：Προσαρμόσιμες επεκτάσεις ελέγχου για υπηρεσίες ανώτερου επιπέδου
 qSgNMgTPze_VvJqZlMzrpA ```mermaid
 gSl23EozSms4lNoIvzDuxg sequenceDiagram
 sSbQvQIXgdov0bPUoYkZqA participant A as Κόμβος A (mpath-hio / simulation)
@@ -1632,12 +1632,12 @@ uEUy-4pdrlU8SwXNt8B5jA A->>B: PunchProfile (NatType, candidate addresses, local_
 1fdCsKKcDyUJUpWsoYE7zw B->>A: PunchProfile (NatType, candidate addresses, remote_nonce)
 rpfE0KLNyXrnsBzeGhcCaA end
 QHcFosfheOrPP2aFWLw7xA Note over A,B: Όταν και οι δύο εκκινούν punch-through ταυτόχρονα, stateless breaking of anti-collision deadlock via local_nonce > remote_nonce
-b47giSzQrMYkkRllBUmiqA alt Direct connection conditions met
-eVKR5TicB26GIKZvhMJNKQ Note over A,B: Strategy selection via 9x9 NAT matrix (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate collaborative timing signaling
+b47giSzQrMYkkRllBUmiqA alt Συντρέχουν οι προϋποθέσεις άμεσης σύνδεσης
+eVKR5TicB26GIKZvhMJNKQ Note over A,B: Επιλογή στρατηγικής βάσει πίνακα NAT 9x9 (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
+VIvx4gGEV4BMERNzPyUWAA A->>B: Συντονισμένη χρονισμένη σήμανση PunchStrategy::initiate
 oXIj-XOUPXcAKiSCa-y4qg B-->>A: PunchStrategy::respond response και binding τοπικού socket
 sMFAztcr2_8pLMpJD4Y3fw A<-->B: Concurrent probing same handle και PunchPacket validation
-ccAmngjidWiB8M1xn4rHUg Note over A,B: Zero fd switch, transfer Vec<PunchedPath> to mpath-core multi-path aggregation
+ccAmngjidWiB8M1xn4rHUg Note over A,B: Μετάβαση με μηδενικό fd· παράδοση του Vec<PunchedPath> στην πολυδιαδρομική συσσώρευση mpath-core
 ASKV3I8kowKCRS42-xkJqQ else Symmetric wall blocking ή path timeout backoff
 qpPtAJAUhL00uJ1nVtEDQQ Note over A,B: Entry into backoff και blacklist protection, retention of RelayLink fallback path
 rpfE0KLNyXrnsBzeGhcCaA end
@@ -1677,7 +1677,7 @@ vDE9XalpQg4MNFC6aBCHUg # Application Terminal, Sync Engine και Simulation Pac
 k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term): Runtime-dependency-free terminal state machine (VT parser, Screen grid diff computation, ANSI incremental rendering και local speculative echo engine).
 EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb): Cross-platform multi-path weak-network interactive terminal και single-line command execution tool, συνδυάζει `mpath-boot` full-channel punch-through, `bbb-term` predictive echo και seamless auto-reconnect.
 ENiHay0OLLRpUeu4ugrNxQ [msync](./msync): FastCDC chunking-based, range-digest comparison, zero-RTT incremental direct-push, `Rc<[ChunkMeta]>` και per-core SPSC `ComputePool`, adaptive `zstd` passthrough, SSH control bootstrap, OS-randomized fixed multi-port pool και decoupled UDP/TCP concurrent multi-path high-speed incremental sync engine.
-eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim): Deterministic discrete-event network simulation, ISP token-bucket rate limiting, `ChannelData` reusable relay `RelayLink`, 9-state virtual NAT και end-to-end fault injection及 NAT punch-through test package (`publish = false`).
+eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim)：Ντετερμινιστική προσομοίωση δικτύου διακριτών συμβάντων, περιορισμός ρυθμού με κουβά διακριτών συμβάντων ISP, επαναχρησιμοποίηση `ChannelData` μέσω `RelayLink`, εικονικό NAT 9 καταστάσεων, έγχυση σφαλμάτων από άκρο σε άκρο και πακέτα δοκιμής διάτρησης NAT (`publish = false`).
 @README.md/en/XCIgwAecx6pghDOKpsWCcw
 aAZ0pMAAALfjmRPRXz3I8g # Multi-Path, Multi-Carrier Transport Architecture
 9W0oSzalnWHVu8eihI4tCw `mpath` is a standalone multi-path transport protocol stack for high-latency, high-packet-loss, and resource-constrained cross-platform nodes. It adopts `hio`'s unified completion-based/ready-based async driver and zero-copy buffer pool, decoupling control-plane bootstrap, NAT hole punching, multi-carrier I/O, and per-stream congestion control into a pluggable crate family.
@@ -1863,7 +1863,7 @@ kgJzjeutpCY3_1nDWqLcqQ | Solvo                    | Funkcia mekanismo           
 S3dRbMJYo809KAEJgdtUWA | `bach`                   | Determina virtuala horloĝo kaj kombineblaj vicoj                          | UDP / QUIC protokola stako                  | Plej proksima koncipo, sed ne nature adaptas `AsyncLink<OwnedBuf>` kaj multipatan NAT-matricon                                                  |
 idaUnB_V7mrmNpacBalkFw | `turmoil`                | Interceptas `tokio::net` por enmeti latencon kaj perdadon                 | Tokio distribuitaj servoj                   | Ligita al `tokio`, ne taŭga por sans-I/O kaj `hio`                                                                                              |
 2kIShhjfgpZfi6Esq3Crxg | `madsim`                 | Anstataŭas Tokio-runtajmon kaj peras horloĝon kaj hazardan fonton         | Tokio klustra determinado                   | Fortan ligo al `tokio`, enportante pezan runda-tempan kupleksadon                                                                               |
-1BkpWBGEzSoSgDpYBfaLLg | `Linkem`                 | Linux `netns` kaj kerna `netem` virtuala retkarto                         | Linux reela binara nigrakutaj premtestoj    | Dependas de Linux-root-permesoj, ne eblas lokale再现 en macOS je milisegunda skalo                                                              |
+1BkpWBGEzSoSgDpYBfaLLg | `Linkem`                 | Linux `netns` kaj nuklea `netem`-virtuala retkarto | Vera binara nigra-kesta streĉtesto sub Linux | Dependas de root-rajtoj sub Linux, ne eblas loka milisekunda reproduktado sur macOS |
 IzbbgC9-Z0S8BCTaV1T5UA | [mpath-sim](./mpath-sim) | Determina diskreta evento-horloĝo, `LinkProfile` kaj 9-stata virtuala NAT | Protokola kerno, forpikilo kaj `hio`-ŝovilo | Nulaj eksteraj runda-tempaj dependoj, subtenas milisegrandan reproducton de VVAn perdon, ISP token-bucket limiton kaj NAT-forpikadon ene de 10s |
 GROGqJjzme9D3rJcYyjFmA La simulada pako estas konfigita per `publish = false` en `Cargo.toml`; problemoj unue reprodukiĝas kaj resanatiĝas ofline en [mpath-sim](./mpath-sim), poste faras multnudan publikan retestadon.
 qYQ2LwJD4drAggj-MPb_0w # Modula Listo
@@ -4194,7 +4194,7 @@ AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio)៖ អាងស៊ុបក្�
 PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot)៖ ឆានែល NAT punching dual-stack 4 ឆានែលដែលអាចប្រើប្រាស់វិញ, UDP ប្រកួត, TCP បើកពេលតែមួយ, hot ប្រមូលផ្ដុំ និង roaming ដំណើរការ bootstrap សម្រាប់ `msync` និង `bbb` កម្មវិធីជាន់លើភ្ជាប់ផ្ទាល់។
 BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh)៖ ឆានែលផ្ទៃបញ្ជា អសំណាញ់ SSHv2 ដើមតម្រូវការផ្អែក `hio` មិនចាំបាច់បង្កើត external `ssh` process អាចផ្ទាត់ `ControlMsg` តាម standard stream។
 vDE9XalpQg4MNFC6aBCHUg # ឯកសារចុង, ម៉ាស៊ីនសំយូត និង package សេមុលយ៉ាស
-k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term)៖ កម្មវិធីស្ថានភាពឯកសារចុងដែលគ្មាន runtime dependency (VT ក្បួនបកស្រាយ, Screen grid ការគណនាភាពខុសគ្នា, ANSI 增量 rendering និង កម្មវិធី local prediction echo engine)។
+k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term)៖ ម៉ាស៊ីនស្ថានភាពសម្អែងដែលមិនពឹងផ្អែកលើកម្មវិធីដំណើរការ (ម៉ាស៊ីនវិភាគ VT, ការគណនាភាពខុសគ្នានៃក្រឡា Screen, ការវាយសកម្មភាព ANSI បន្ត និងម៉ាស៊ីន echo ប៉ាន់ប្រមាណក្នុងមកយុត្តិធម៌)។
 EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb)៖ ឯកសារចុង អន្តរកម្ម បណ្ដាញខ្សោយច្រើនផ្លូវឆ្លងទ្វារទ្វារ និង ឧបករណ៍អនុវត្ត command line មួយរៀង រួមជាមួយ `mpath-boot` ពេញឆានែល NAT punching, `bbb-term` ការទស្សន៍ទាញ echo និង ការភ្ជាប់ឡើងវិញដោយស្វ័យប្រវែងរលូន។
 ENiHay0OLLRpUeu4ugrNxQ [msync](./msync)៖ ម៉ាស៊ីនសំយូតច្រើនផ្លូវលឿនខ្ពស់ បំបែកជាដំណាក់កាល ផ្អែក FastCDC កាត់, ការប្រៀងធៀប range ការរុំ, zero RTT ដំណាក់កាល straight push, `Rc<[ChunkMeta]>` និង cross-core SPSC `ComputePool`, កែសម្រួល `zstd` បញ្ជូនតាម, SSH ការដំណើរការ bootstrap បញ្ជា, OS random fixed ច្រើន port pool និង ការដកចេញ UDP/TCP concurrent ម៉ាស៊ីនសំយូតច្រើនផ្លូវលឿនខ្ពស់។
 eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim)៖ សេមុលយ៉ាសបណ្ដាញ discrete event ពិតប្រាកដ, ISP token bucket កំណត់អត្រា, `ChannelData` relay `RelayLink` ប្រើប្រាស់វិញ, 9-state virtual NAT និង end-to-end failure ចូល និង NAT punching ក្នុងតេសា package (`publish = false`)។
@@ -4398,7 +4398,7 @@ h_hn3d5ig68Hak1b8iKeog [mpath-pubip](./mpath-pubip): 듀얼스택 공용 IPv4 / 
 2ZTsnav_wnNzyLSwRdFKSQ [mpath-obfs](./mpath-obfs): 초고속 `ihash` 오블프리케이션 헤더 (20바이트) 및 단일패스 하드웨어 `AES-128/256-GCM` / `AEGIS-128L` AEAD (32바이트) 지원, `O(1)` 세션 디멀티플렉싱 및 `2048` 비트 슬라이딩 윈도우 리플레이 방지 결합.
 oPhaiuIDDkStgydVUWVLpA # 혼잡 제어, 코어, 펀칭 및 런타임 레이어
 2OlpcHwTu4Ed4Bk0l0yNkw [mpath-cc](./mpath-cc): 멀티스트래티지 정적 열거형 혼잡 제어 엔진 (`Congestion` 이 공유 `CoreState` 를 승격, `Highspeed`, `Smooth`, `Balanced`, `Fixed` 전략 및 핫스위치 포함).
-EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core): 순수 sans-I/O 멀티패스 ARQ 상태머신, 독립 패킷 번호 공간, `FlightRing` 고정 길이 링 인플라이트 추적, 슬라이딩 비트맵 `RecvBitmap`, 크로스패스 64-bit `SNACK`, `ACK_FREQUENCY` 주파수 감소, `SkipSeq` 리타이어, `RELIABLE_STREAM` 바이패스, 초미세 레dundancy尾页 클론 및 `on_datagram_bytes` 제로카피 수신 경로 제공.
+EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core): 순수 sans-I/O 멀티패스 ARQ 상태 머신으로, 독립적인 패킷 번호 공간, `FlightRing` 고정 길이 링 인플라이트 추적, 슬라이딩 비트맵 `RecvBitmap`, 경로 간 64-bit `SNACK`, `ACK_FREQUENCY` 주파수 감소, `SkipSeq` 리타이어, `RELIABLE_STREAM` 바이패스, 마이크로 중복 테일 패킷 클로닝 및 `on_datagram_bytes` 제로 카피 수신 경로를 제공합니다.
 b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch): 듀얼스택 동시 펀칭 오케스트레이션 및 멀티스트래티지 구현, 내장 `DualStackProfile`, `PunchCoordinator` 및 Cone UDP (`0x0200`), 대칭 NAT 예측 스윕 (`0x0300`), TCP 동시 열기 (`0x0400`) 전략.
 AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio): `hio` 기반 싱글코어 제로카피 비동기 런타임 및 전송 캐리어, `SlabPage`, `LocalSlabPool`, 일괄 수신통신 및 `UDP_SEGMENT` / `ECN_ECT0` 오프로드, 4단계 비트맵 `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` 동적 핫패스 추가 및 죽은 경로 슬롯 회수, `MpShardHandle` 제공.
 PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot): 재사용 가능한 듀얼스택 4채널 펀칭, UDP 레이스, TCP 동시 열기, 핫 어그리게이션 및 로밍 부트스트랩 레이어, `msync` 및 `bbb` 등 상위 도구 직접 접속 지원.
@@ -4662,7 +4662,7 @@ dU9HkifZtMwXTY0QgNbUWA `0x0000..=0x00FF`: ການປະຕິບັດ session
 w1HCLjqdjqyeV01TICIHDw `0x0100..=0x01FF`: ການແບ່ງປັນ punch capability profile ແລະ dual-end anti-collision coordination
 YgFCHhyOxfjhiLfAQUTOig `0x0200..=0x02FF`: Cone UDP ຫຼາຍ port coordinated punch signaling
 _ZcyvFqYob085mQ9SwoJEA `0x0300..=0x03FF`: Symmetric NAT port prediction ແລະ sweep punch signaling
--Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`: TCP simultaneous open coordination signaling
+-Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`：ສັນຍານປະສານງານການເປີດຮ່ວມກັນຂອງ TCP
 pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`: ຄວາມປະຕິບັດຂອງ app layer ທີ່ຢາກຈະຕັ້ງ control extension ດຽວ
 qSgNMgTPze_VvJqZlMzrpA ```mermaid
 gSl23EozSms4lNoIvzDuxg sequenceDiagram
@@ -4677,9 +4677,9 @@ uEUy-4pdrlU8SwXNt8B5jA A->>B: PunchProfile (NatType, ບົດຖານ address,
 1fdCsKKcDyUJUpWsoYE7zw B->>A: PunchProfile (NatType, ບົດຖານ address, remote_nonce)
 rpfE0KLNyXrnsBzeGhcCaA end
 QHcFosfheOrPP2aFWLw7xA Note over A,B: ທັງສອງຂ້າງກະດານດ້ານເທື່ອດຽວກັນ ໃຊ້ local_nonce > remote_nonce stateless ເພື່ອ ເຮັດໃຫ້ anti-collision ມີແຖບ
-b47giSzQrMYkkRllBUmiqA alt direct connection conditions met
+b47giSzQrMYkkRllBUmiqA alt ເງື່ອນໄຂການເຊື່ອມຕໍ່ໂດຍກົງເປັນຈິງ
 eVKR5TicB26GIKZvhMJNKQ Note over A,B: ເລືອກ ສະເທັດ ຕາມ 9x9 NAT matrix (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate collaborative timing signaling
+VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate ສັນຍານຕາມເວລາປະສານງານກັນ
 oXIj-XOUPXcAKiSCa-y4qg B-->>A: PunchStrategy::respond ຕອບໂຕ້ ແລະ bind ທ້ອງຖິ່ນ socket
 sMFAztcr2_8pLMpJD4Y3fw A<-->B: ສາມາດ parallel probe ແລະ PunchPacket verification
 ccAmngjidWiB8M1xn4rHUg Note over A,B: zero fd switch ຄ້ານເລີ່ມ Vec<PunchedPath> ໄປ mpath-core ຫຼາຍເສັ້ນທາງ aggregation
@@ -5414,7 +5414,7 @@ rpfE0KLNyXrnsBzeGhcCaA end
 QHcFosfheOrPP2aFWLw7xA Note over A,B: Apabila kedua-dua pihak memulakan penembusan serentak, kemacetan anti-perlanggaran dipecahkan secara stateless mengikut local_nonce > remote_nonce
 b47giSzQrMYkkRllBUmiqA alt Syarat sambungan terus dipenuhi
 eVKR5TicB26GIKZvhMJNKQ Note over A,B: Pilih strategi mengikut matriks NAT 9x9 (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: Isyarat定时 koperatif PunchStrategy::initiate
+VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate koordinasi pensinyalan berjadual
 oXIj-XOUPXcAKiSCa-y4qg B-->>A: Respons PunchStrategy::respond dan ikat soket tempatan
 sMFAztcr2_8pLMpJD4Y3fw A<-->B: Sonda serentak pada pemegang yang sama dan pengesahan PunchPacket
 ccAmngjidWiB8M1xn4rHUg Note over A,B: Serah Vec<PunchedPath> ke pengagregatan pelbagai laluan mpath-core tanpa tukar fd
@@ -5502,8 +5502,8 @@ dU9HkifZtMwXTY0QgNbUWA `0x0000..=0x00FF`။ session initialize နှင့် �
 w1HCLjqdjqyeV01TICIHDw `0x0100..=0x01FF`။ ပေါက်ဖောက်ခြင်း ability profile exchange နှင့် နှစ်ဖက် head-on collision ကာကွယ် coordination
 YgFCHhyOxfjhiLfAQUTOig `0x0200..=0x02FF`။ Cone UDP မိုလို port coordinated punch-through signaling
 _ZcyvFqYob085mQ9SwoJEA `0x0300..=0x03FF`။ symmetric NAT port prediction နှင့် frequency-sweep punch-through signaling
--Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`။ TCP simultaneous open coordination signaling
-pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`။ upper-layer application custom control extension
+-Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`：TCP တစ်ပြိုင်နက်တည်း ဖွင့်ခြင်း ညှိနှိုင်းရေး အချက်ပြ
+pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`- အပေါ်လွှာ လုပ်ငန်း စိတ်ကြိုက် ထိန်းချုပ်မှု တိုးချဲ့မှု
 qSgNMgTPze_VvJqZlMzrpA ```mermaid
 gSl23EozSms4lNoIvzDuxg sequenceDiagram
 sSbQvQIXgdov0bPUoYkZqA participant A as node A (mpath-hio / simulation)
@@ -5519,7 +5519,7 @@ rpfE0KLNyXrnsBzeGhcCaA end
 QHcFosfheOrPP2aFWLw7xA Note over A,B: နှစ်ဖက် တစ်ပြိုင်နက် punch-through ဖြစ်စေပါက local_nonce > remote_nonce အရ stateless ဖြင့် head-on collision deadlock ကို ဖြေလျှော့သည်
 b47giSzQrMYkkRllBUmiqA alt direct connection condition ဖြည့်ဝပါက
 eVKR5TicB26GIKZvhMJNKQ Note over A,B: 9x9 NAT matrix အရ strategy ရွေးချယ်ခြင်း (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate coordinated timing signaling
+VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate ပူးပေါင်းဆောင်ရွက်မှု အချိန်သတ်မှတ် အချက်ပြစနစ်
 oXIj-XOUPXcAKiSCa-y4qg B-->>A: PunchStrategy::respond ပြန်ကြားပြီး local socket ချိတ်ဆက်ခြင်း
 sMFAztcr2_8pLMpJD4Y3fw A<-->B: တစ်လုံးတည်း handle ဖြင့် concurrent probe နှင့် PunchPacket verify
 ccAmngjidWiB8M1xn4rHUg Note over A,B: သုည fd switch ဖြင့် Vec<PunchedPath> ကို mpath-core မိုလိုအက်ပ်သွက် aggregation သို့ handover
@@ -5844,7 +5844,7 @@ rpfE0KLNyXrnsBzeGhcCaA end
 j9puHgaNvpb1sY_XsgqlVw ```
 p45A5NsLCEyvvyFYOw3L9A # Asynkron og kopifri design
 6UtisLA2i4AGNjSieVRztA Fullføringsbasert eigedomsöverføring: `AsyncLink<B: OwnedBuf>` gjenopptek bufer eigedom via `send_to(dst, buf)` og `recv_from(buf)`, saman med `SlabPage` og `LocalSlabPool` for å oppnå null-hoggaing i stabile tilstand, automatisk aktiverer `UDP_SEGMENT` bulkforsending på Linux, og køyrer sømlaust på Windows og macOS.
-CQReiadkaT76VlFa4fIlvg Styreplan og dataplan er avkoppla: `ControlBootstrap` og `ControlChannel` tek berre hand om initial signaleringstilkobling og avkoppa meldingsfordeling, og tilpassar seg SSH stdio, rele, eige transport eller direkte引导.
+CQReiadkaT76VlFa4fIlvg Avkopleing av kontrollplanet og dataplanet: `ControlBootstrap` og `ControlChannel` er berre ansvarleg for initial signal-etablering og uavhengig meldingsdistribusjon, og tilpassar seg SSH stdio, relay, eiga transport eller direkte oppstart.
 Vd-ZHyDbwEhZ6SQ1tVEQ4w Symmetrisk utbytbar holing: `PunchStrategy<B, H>` kapslar samla aktiv ende `initiate` og passiv ende `respond`. Cone, Sym (inkludert EasyTier 84/25 sokkelarray og heil syklus LCG portskotting) og samtidige TCP-åpningstrategi er alle samanrekna i `mpath-punch`. `DualStackProfile` konkurrerer samstundes over fire uavhengige kanalar: offentleg IPv4, offentleg IPv6, dekte/indre IPv4 (Tailscale / LAN) og dekte IPv6. Første treff etablerer sessjonen, øvrig kanalar blir samla online via `HioMpPathAdder` varmt aggregering. Vegen MTU brukar IPv4 `1340->1472 B` og IPv6/dekte `1200->1452 B` familie-skilte utforsking, saman med `dont_frag_ok` vern, `EMSGSIZE` null RTT innsnauving av øvre grense og blanda strømsvart hol deteksjon for å nedsenkje og utforske på ny om nødvendig.
 R36waeG-HxvJWmHWzBR_mA Asynkron, blokkaudflengd flergate- og strømbasert tetteleggingsskedulering: Kvard blokkert veg blir tomt ut asynkront av eigne TX-oppgåver, som eliminerer langsomt vegen sin køhodblokkering. `StreamClass` tilordnar `Highspeed` (forseinkinggradient og tilfeldig pakketap er avkoppla, trTCM hastheitsgrens-adaptivt låses opp for ny utforsking) til høgstrøymings- og on-demand-strømar, og `Smooth` til bakgrunnssynkroniseringsstrømar, saman med ECF/BLEST heterogen RTT-skedulering for å unngå at offentleg nettverk og låg-forseinkingstuneller blandar seg og utløser omleggingsblokkering. TCP-underveg som er erklærde med `RELIABLE_STREAM` hoppa over pakkenivågjentak og sekundær tetteleggingskontroll.
 SPKLfbWKptZAmTGAXM5V2A # Val av nettverkssimulering og innebygd rammeverk
@@ -5871,12 +5871,12 @@ oPhaiuIDDkStgydVUWVLpA # Tetteleggingskontroll, kjarn, holing og køyringsmiljø
 EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core): Rent sans-I/O flergate ARQ statisk maskin, gir uavhengig pakkenumereringsrom, `FlightRing` fastlengd ringvorm inngåande sporing, glidande bitmapp `RecvBitmap`, tverrveg 64-bit `SNACK`, `ACK_FREQUENCY` frekvensreduksjon, `SkipSeq` pensjonering, `RELIABLE_STREAM` omgåing, mikrorundantale sluttpakkeklonering og `on_datagram_bytes` kopifri mottaksveg.
 b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch): Dobbeltstack samtidhollingkoordinering og flerstrategiimplementasjon, innebygd `DualStackProfile`, `PunchCoordinator` samt Cone UDP (`0x0200`), symmetrisk NAT forutsigingsfrekvensskanning (`0x0300`) og samtidige TCP-åpning (`0x0400`) strategiar.
 AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio): `hio`-basert enkjernar kopifri asynkront køyringsmiljø og transportsmiddel, gir `SlabPage`, `LocalSlabPool`, bulkforsending og -mottak med `UDP_SEGMENT` / `ECN_ECT0` offloading, 4-nivå bitmapp `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` dynamisk varmt vegtillegging og død vegs plassgjenvinning med `MpShardHandle`.
-PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot): Gjenbrukbar dobbeltstack 4-kanal holing, UDP-kapling, samtidige TCP-åpning, varm aggerering og vandring引导slager, som `msync` og `bbb` og andre øvringre verktøy kan kople til direkte.
+PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot): Gjenbruksdyktig dual-stakk, 4-kanals punch-through, UDP-kappløying, TCP-samtidig opning, varm aggregasjon og roaming-oppstartslåg, for direkte tilkopling av overordna verktøy som `msync` og `bbb`.
 BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh): `hio`-basert nativ implementasjon av asynkron SSHv2 styringskanal, som kan forsende `ControlMsg` via standardstraum utan å avleie eksterne `ssh`-prosessar.
 vDE9XalpQg4MNFC6aBCHUg # Aplikasjonsterminal, synkroniseringsmotor og simuleringspakke
 k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term): Køyringsmiljøuavhengig terminalstatisk maskin (VT-parsarar, Screen-rasterdifferanseutrekning, ANSI inkremental rendering og lokal spekulasjonstilkjenningsemotor).
 EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb): Plattformtversflergate-svakt nettverk interaktiv terminal og enkellinja kommandoutføringar, som kombinerer `mpath-boot` full-kanal holing, `bbb-term` forutsigingsvising og sømlaus automatisk gjenkopling.
-ENiHay0OLLRpUeu4ugrNxQ [msync](./msync): FastCDC-basert deling, omgrepsum samanlikning, null RTT inkremental direkteforsending, `Rc<[ChunkMeta]>` og per-kjerne SPSC `ComputePool`, adaptiv `zstd` gjennomsynning, SSH styring引导, operativsystem tilfeldig fastsett flerportspool og avkoppa UDP/TCP samtidhøg flergatet høginkrementalsynkroniseringsmotor.
+ENiHay0OLLRpUeu4ugrNxQ [msync](./msync): Fleirvogs høgastads inkrementell synkroniseringsmotor basert på FastCDC-blokkering, rike-oppsummeringsjammføring, null-RTT inkrementell direkte overføring, `Rc<[ChunkMeta]>` og per-kjerne SPSC `ComputePool`, adaptiv `zstd`-pasjande, SSH-kontroll-oppstart, OS-tilfeldig fastsett mangeportsbasseng og avkopla UDP/TCP-konkurranse.
 eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim): Deterministisk diskret hendingar nettverkssimulering, ISP tokenbucket-hastheitsgrense, `ChannelData` gjenbruksrele `RelayLink`, 9-tilstandar virtuelt NAT og ende-til-ende feilinjeksjon og NAT-holings testepakk (`publish = false`).
 @README.md/no/XCIgwAecx6pghDOKpsWCcw
 aAZ0pMAAALfjmRPRXz3I8g # Flerveis og flerbærersending i overføringsarkitekturen
@@ -6896,7 +6896,7 @@ p45A5NsLCEyvvyFYOw3L9A # Asinhrono in brezkopirno načrtovanje
 6UtisLA2i4AGNjSieVRztA Prenos lastništva na podlagi dokončanosti: `AsyncLink<B: OwnedBuf>` s pomočjo `send_to(dst, buf)` in `recv_from(buf)` vrne lastništvo blazine po isti poti, kar skupaj s `SlabPage` in `LocalSlabPool` doseže stabilno stanje brez alokacije na kopu; na Linuxu samodejno omogoči `UDP_SEGMENT` v prtljagah, na Windowsu in macOS pa teče brez zaporedja.
 CQReiadkaT76VlFa4fIlvg Ločenost kontrolne in podatkovne plasti: `ControlBootstrap` in `ControlChannel` sta odgovorna le za začetno signalno vzpostavljanje in nezvezano porazdeljevanje porok, prilagojena SSH stdio, relaju, privzeti prenos ali neposrednemu zagonu.
 Vd-ZHyDbwEhZ6SQ1tVEQ4w Simetrično vgrajljivo proboj: `PunchStrategy<B, H>` enotno obdela aktivno stran `initiate` in pasivno stran `respond`; strategije Cone, Sym (vključno z EasyTier 84/25 vezniško napovedjo in popolnoma cikličnim LCG portnim pršilom) ter hkratno odpiranje TCP so združene v `mpath-punch`; `DualStackProfile` hkrati konkurenčno tekmuje po štirih ločenih kanalih: javni IPv4, javni IPv6, overlay/lan IPv4 (Tailscale / LAN) in overlay IPv6 – prva uspešna zadetka vzpostavi sesijo, preostali kanali pa se online topo agregirajo prek `HioMpPathAdder`; MTU poti se ločeno zaznava s skupino IPv4 `1340->1472 B` in IPv6/overlay `1200->1452 B`, v kombinaciji z zaščito `dont_frag_ok`, `EMSGSIZE` zero-RTT omejitvijo zgornje meje ter zaznavo črnih lukenj mešanih tokov za po potrebi znižano ponovno zaznavo.
-R36waeG-HxvJWmHWzBR_mA Asinhrono brez blokiranja večpotno in kongestijsko razporejanje po tokovih: vsaka blokirana pot se asinhrono izprazni s samostojnim TX nalogom, kar odpravi队头 blokiranje počasne poti; `StreamClass` dodeli `Highspeed` (odvezanost zamika in naključne izgube, trTCM omejevanje s samodejno odklepno ponovno zaznavo) za visokopreznosilne in po-potrebi tokove ter `Smooth` za ozadno sinhronizacijske tokove, s kar se v kombinaciji s ECF/BLEST neenakomernim RTT razporejanjem izogiba mešanemu teku javnega omrežja in nizkozamikovih tunelov, ki sprožijo znova urejanje blokade; TCP podpoti s deklaracijo `RELIABLE_STREAM` preskočijo paketno ponovno pošiljanje in drugo krogovno kongestijsko regulacijo.
+R36waeG-HxvJWmHWzBR_mA Asinhrono, neblokirajoče večpote in po-tečajsko zastojsko urnarjenje: vsako blokirajočo pot asinhrono izprazni ločen TX nalog, s čimer se odprvi blokiranje glave vrste počasne poti; `StreamClass` za pretok visoke pretočnosti in po-zahtevo dodeli `Highspeed` (odklapanje zamudnega gradienča od naključnega izpusta paketa, adaptivno odklepanje ponovnega raziskovanja s trTCM omejitvijo pretoka), za ozadno sinhronizacijsko pretok pa `Smooth`, v kombinaciji z ECF/BLEST heterogenim RTT urnarjenjem za preprečevanje zastojev zaradi prerasporejanja pri mešanem delovanju javnega omrežja in nizko-zamudnega tunela; TCP podpote, ki opredbujejo `RELIABLE_STREAM`, preskokejo ponovni prenos na ravni paketa in sekundarno zastojsko kontrolo.
 SPKLfbWKptZAmTGAXM5V2A # Izbor omrežne simulacije in vgrajeni okvir
 eVWrLpDp2NovhyUMYoSkGw Primerjava pogostih omrežnih simulacijskih rešitev v Rustu:
 kgJzjeutpCY3_1nDWqLcqQ | \| Rešitev                  | Mehanizem delovanja                                                                 | Uporabna plast                                    | Usklajenost s `hio` in prenosnim končnim avtomatom                                                                                  |
@@ -6920,7 +6920,7 @@ oPhaiuIDDkStgydVUWVLpA # Kontrola kongestije, jedro, proboj in gonilna plast
 2OlpcHwTu4Ed4Bk0l0yNkw [mpath-cc](./mpath-cc): Večstrategijski statično enumirani kongestijski kontrolni pogon (`Congestion` dvigne skupni `CoreState`, obsega strategije `Highspeed`, `Smooth`, `Balanced`, `Fixed` in termostalni preklap).
 EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core): Čisti sans-I/O večpotni ARQ končni avtomat, zagotavlja samostojni prostorski paketni oštevilčenje, `FlightRing` stalne dolžine krožno sledenje v-teku, drselni bitni zemljevid `RecvBitmap`, preklopotni 64-bit `SNACK`, `ACK_FREQUENCY` zmanjšanje frekvence, `SkipSeq` upokojitev, `RELIABLE_STREAM` obhodna pot, mikro-redundantno kloniranje repnega paketa in `on_datagram_bytes` brezkopirni prejemni pot.
 b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch): Dvojni stev konkurenčno usklajevanje proboja in večstrategijska implementacija, vgrajeni `DualStackProfile`, `PunchCoordinator` ter strategije Cone UDP (`0x0200`), simetrični NAT predikcijsko frekvenčno proboj (`0x0300`) in hkratno odpiranje TCP (`0x0400`).
-AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio): Na podlagi `hio` jedro enojedrske brezkopirne asinhrono gonilo in prenosni nosilec, zagotavlja `SlabPage`, `LocalSlabPool`, prtljaško pošiljanje in prejemanje ter `UDP_SEGMENT` / `ECN_ECT0` skladev, 4-stopenjski bitni zemljevid `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` dinamično toplotno dodajanje poti ter回收 mrtvih poti in `MpShardHandle`.
+AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio): enojedrno jedro brez kopiranja, asinhrono izvedbeno okolje in prenosni nosilec na osnovi `hio`; ponuja `SlabPage`, `LocalSlabPool`, skupno pošiljanje in prejem, odsluženje `UDP_SEGMENT` / `ECN_ECT0`, 4-ravenski bitmapni `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, dinamično toplotno dodajanje poti s `HioMpPathAdder` ter povrnitev slotov mrtvih poti in `MpShardHandle`.
 PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot): Ponovno uporabljiv dvojni stev 4-kanalni proboj, UDP tekmovanje, hkratno odpiranje TCP, toplotno zbiranje in roving zagon plast, namenjena neposredni priključitvi zgornje ravni orodij kot `msync` in `bbb`.
 BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh): Na podlagi `hio` natively implementiran asinhroni SSHv2 kontrolni kanal, omogoča prenos `ControlMsg` prek standardnih tokov brez sproščanja zunanje `ssh` procesa.
 vDE9XalpQg4MNFC6aBCHUg # Aplikativni terminali, sinhronizacijski pogoni in simulacijski paketi
@@ -7724,7 +7724,7 @@ rpfE0KLNyXrnsBzeGhcCaA end
 QHcFosfheOrPP2aFWLw7xA Note over A,B: เมื่อทั้งสองฝั่งเจาะทะลุพร้อมกัน ใช้ local_nonce > remote_nonce stateless เพื่อทำลาย deadlock กันชน
 b47giSzQrMYkkRllBUmiqA alt เงื่อนไข direct connect เป็นไปตาม
 eVKR5TicB26GIKZvhMJNKQ Note over A,B: เลือก strategy ตาม NAT matrix 9x9 (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate coordinated timing signaling
+VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate สัญญาณประสานเวลา
 oXIj-XOUPXcAKiSCa-y4qg B-->>A: PunchStrategy::respond ตอบกลับและ bind local socket
 sMFAztcr2_8pLMpJD4Y3fw A<-->B: concurrent probe บน handle เดียวกันและ validation ของ PunchPacket
 ccAmngjidWiB8M1xn4rHUg Note over A,B: handover Vec<PunchedPath> ไปยัง mpath-core แบบ zero-fd-switch สำหรับ aggregation มัลติพาท
@@ -7761,7 +7761,7 @@ oPhaiuIDDkStgydVUWVLpA # เลเยอร์ congestion control, kernel, punch
 EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core): state machine มัลติพาท ARQ แบบ pure sans-I/O ให้ independent packet number space, `FlightRing` แบบ fixed-length ring สำหรับ in-flight tracking, sliding bitmap `RecvBitmap`, cross-path 64-bit `SNACK`, `ACK_FREQUENCY` frequency reduction, `SkipSeq` retirement, `RELIABLE_STREAM` bypass, micro-redundancy tail packet cloning และ zero-copy reception path ของ `on_datagram_bytes`
 b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch): การประสานเจาะทะลุแบบ concurrent dual-stack และการ implement หลาย policy ฝัง `DualStackProfile`, `PunchCoordinator` และ strategies Cone UDP (`0x0200`), symmetric NAT predictive sweep (`0x0300`), TCP simultaneous open (`0x0400`)
 AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio): runtime อสังโครนแบบ zero-copy single-core บน `hio` พร้อมพาเยอร์การส่งข้อมูล ให้ `SlabPage`, `LocalSlabPool`, batch send/receive พร้อม `UDP_SEGMENT` / `ECN_ECT0` offload, 4-level bitmap `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` dynamic hot-add path และ dead path slot recycling พร้อม `MpShardHandle`
-PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot): เลเยอร์ bootstrap แบบ reusable สำหรับเจาะทะลุ dual-stack 4 ช่อง, UDP racing, TCP simultaneous open, hot aggregation และ roaming สำหรับให้ `msync` และ `bbb` รวมถึงเครื่องมือระดับบนอื่น接入ตรงได้
+PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot)：เลเยอร์ที่นำกลับมาใช้ใหม่ได้สำหรับเจาะรู 4 ช่องแบบสแต็กคู่ การแข่งความเร็ว UDP การเปิด TCP พร้อมกัน การรวมกลุ่มแบบร้อน และการนำทาง roaming ให้เครื่องมือระดับบน เช่น `msync` และ `bbb` สามารถเชื่อมต่อได้โดยตรง。
 BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh): ช่องทางควบคุมระนาบ SSHv2 อสังโครน implement แบบ native บน `hio` ไม่ต้อง spawn `ssh` process ภายนอก ส่ง `ControlMsg` ได้ผ่าน standard stream
 vDE9XalpQg4MNFC6aBCHUg # เทอร์มินัลแอปพลิเคชัน เอนจินซิงค์_INCREMENTAL และแพ็กเก็ต simulation
 k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term): state machine ของเทอร์มินัลแบบ zero runtime dependency (VT parser, Screen grid diff calculation, ANSI incremental rendering และ speculative echo engine ระดับโลคอล)
@@ -7972,7 +7972,7 @@ EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core): Saf sans-I/O çok yönlü ARQ
 b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch): Çift yığın eşzamanlı delme koordinasyonu ve çok stratejili uygulama; `DualStackProfile`, `PunchCoordinator` ve Cone UDP (`0x0200`), simetrik NAT tahminli tarama (`0x0300`), TCP eşzamanlı açma (`0x0400`) stratejileri dahildir.
 AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio): `hio` tabanlı çekirdek başına sıfır kopya asenkron çalışma zamanı ve aktarım taşıyıcısı; `SlabPage`, `LocalSlabPool`, toplu alım-verim ve `UDP_SEGMENT` / `ECN_ECT0` dışa aktarma, 4 kademeli bit haritası `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` dinamik sıcak yol ekleme ve ölü yol yuvası geri kazanımı ile `MpShardHandle` sağlar.
 PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot): Yeniden kullanılabilir çift yığın 4 kanal delme, UDP yarışması, TCP eşzamanlı açma, sıcak birleştirme ve gezinme başlatma katmanı; `msync` ve `bbb` gibi üst düzey araçların doğrudan erişimine sunulur.
-BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh): `hio` üzerinde yerel olarak实现的 asenkron SSHv2 kontrol düzlem kanalı; dış `ssh` süreci türetmeden standart akış üzerinden `ControlMsg` iletimi sağlar.
+BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh): `hio` üzerinde yerel olarak uygulanan asenkron bir SSHv2 kontrol düzlemi kanalı; harici bir `ssh` süreci başlatmaya gerek kalmadan standart akışlar üzerinden `ControlMsg` taşır.
 vDE9XalpQg4MNFC6aBCHUg # Uygulama Ucu, Senkronizasyon Motoru ve Simülasyon Paketi
 k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term): Çalışma zamanı bağımlılıksız uç durum makinesi (VT ayrıştırıcı, Screen ızgara farklılık hesaplama, ANSI artımlı görüntüleme ve yerel varsayımlı yankılama motoru).
 EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb): Platformlar arası çok yönlü zayıf ağ etkileşimli uç ve satır başına komut yürütme aracı; `mpath-boot` tüm kanal delme, `bbb-term` tahmine dayalı yankılama ve kesintisiz otomatik yeniden bağlanmayı birleştirir.
@@ -8713,1158 +8713,3 @@ k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term)：無運行時相依的終端狀�
 EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb)：跨平台多路徑弱網互動終端與單行指令執行工具，結合 `mpath-boot` 全通道打洞、`bbb-term` 預測回顯與無縫自動重連。
 ENiHay0OLLRpUeu4ugrNxQ [msync](./msync)：基於 FastCDC 分塊、範圍摘要比對、零 RTT 增量直推、`Rc<[ChunkMeta]>` 與每核心 SPSC `ComputePool`、自適應 `zstd` 透傳、SSH 控制引導、作業系統隨機固定多埠池與解耦 UDP/TCP 並行的多路徑高速增量同步引擎。
 eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim)：確定性離散事件網路仿真、ISP 令牌桶限速、`ChannelData` 複用中繼 `RelayLink`、9 態虛擬 NAT 與端對端故障注入及 NAT 打洞測試包（`publish = false`）。
-@README.md/ms/XCIgwAecx6pghDOKpsWCcw
-aAZ0pMAAALfjmRPRXz3I8g # Seni Bina Penghantaran Pelbagai Laluan dan Pelbagai Pembawa
-9W0oSzalnWHVu8eihI4tCw `mpath` ialah tumpukan protokol penghantaran pelbagai laluan bebas yang diorientasikan untuk nod rentas platform berkelewatan tinggi, kadar kehilangan pakej tinggi dan keupayaan pemprosesan lemah, menggunakan pemacu seragam gaya selesai/bersedia `hio` dan kolam penimbal salin sifar, mengasingkan penubuhan satah kawalan, penembusan NAT, penghantaran-penerimaan pelbagai pembawa dan kawalan kemacaman mengikut aliran menjadi keluarga krate boleh pertukar.
-8pZwamfKSDQX0QAT8znf0w # Sempadan Modul dan Topologi Ketergantungan
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-KBwBBzLz1r32BFB3xt6p-w flowchart TD
-zArkjtx-3INc9SxOHhe2pw App["Aplikasi atasan atau rangkaian maya"] --> Boot["mpath-boot (penembusan 4 saluran dwi-cangkuk, STUN, pembukaan serentak TCP dan panduan semula guna)"]
-ZwjVQuUt_njak3a_dA-eHw Msync["msync (enjin sinkronisasi inkremental pelbagai laluan dan baris perintah)"] --> Boot
-AVzMfPib2ZR0tI1siCcwHA Bbb["bbb (terminal rangkaian lemah pelbagai laluan rentas platform, ramalan tempatan dan sambungan semula tanpa sedar)"] --> Boot
-3jS4MPQ5Lo4kWxyiTUMNGA Bbb --> BbbTerm["bbb-term (penyelesai VT mesin keadaan tulen, sinkronisasi perbezaan dan ramalan tempatan)"]
-7ExItPrfH9ntZPVa-rrhPw Boot --> Hio["mpath-hio (masa laksana salin sifar hio, pembawa UDP/TCP dan lapisan pemasangan)"]
-zobNKkIbvUuXWHGR-qVHvw Boot --> Obfs["mpath-obfs (kekeliruan aliran berasaskan ihash dan nyeraian sesi O(1))"]
-STs8B63-QCcK1wTcELQo4Q Boot --> Punch["mpath-punch (strategi penembusan dwi-cangkuk, DualStackProfile dan penyeleras)"]
-s3KiALHw82If-VNqzoRStg Boot --> PubIp["mpath-pubip (sonda alamat awam dwi-cangkuk, DHT IPv6 BT dan perhentian rangkaian)"]
-5oL3KNX-PbnXqXrMF4MZHQ Boot --> Ssh["mpath-ssh (saluran kawalan SSHv2 hio tulen)"]
-AIg9_g8FaKHxnIf8awww2A Msync --> Hio
-_kQVP7zmQkfiUGi2VURvMQ Msync --> Ssh
-lijsOZqGhfQSetyZLYBaFw Bbb --> Ssh
-E1mrGxjhOTVGu9kvP5OjUg PubIp --> Doh["mpath-doh (penyelesaian DoH pelbagai sumber dan penapisan anti-peracunan)"]
-dbuN4Wz6LEINdM0nRV3Kjg PubIp --> Nat["mpath-nat (NatType / STUN / NAT-PMP / PCP)"]
-0N9ZB3UUDA-xo56r3ceV5w Hio --> Core["mpath-core (mesin keadaan pelbagai laluan sans-I/O)"]
-EivFi-muNXblJ1jj5UnZTg Hio --> Ctl["mpath-ctl (panduan kawalan dan isyarat seragam)"]
-KKBUPi1Wr9QbHsVvhx3-sQ Hio --> Punch
-5GszZ3xjSAX4XMPF8fAe3g Hio --> Link["mpath-link (alamat pautan dan AsyncLink)"]
-L8aGsnPFn2nlg1fQiXnH8A Ssh --> Ctl
-c3XKe7ciSJKni-26CH4nkg Ssh --> Codec["mpath-codec"]
-xi4gI7dnFYdKXUMmtqatwQ Punch --> Ctl
-jgO4eEUWbleQHOdO0cnP3w Punch --> Nat
-BPjAgBuKHe6u_xAAYKl7kQ Punch --> Link
-5yEg0q-eWilbwwLwNKQOJA Nat --> Link
-ZPH2tgCPy09Wv6eZVy_DRg Core --> Link
-CDSLHlkWnNwRT1X_GQLQFQ Core --> Cc["mpath-cc (Congestion dan enum statik pelbagai strategi)"]
-uii7XLA3OvFMYrwpZWHCeA Sim["mpath-sim (simulasi rangkaian diskrit publish=false dan relai semula guna)"] --> Core
-IaK6WRRc5jO13RRDWXGksg Sim --> Punch
-mGxKA52JhhmlLjsocVze0w Sim --> Nat
-0Hr2cF9ghVh9Prf-kgCHHg Sim --> Link
-bj7GkUIiQMYKzbEupjZjmA Sim --> Ctl
-j9puHgaNvpb1sY_XsgqlVw ```
-lcjoWc9dQyYexZpPZa1_Qg # Penyelarasan Lapis Kawalan dan Alur Penembusan
-dIfQWjTc2xzMYSb2ukHYVA `mpath-ctl` bergantung hanya kepada `mpath-codec` dan `thiserror`, tidak dikaitkan dengan pengelasan NAT, strategi penembusan atau satah data. Pelbagai isyarat diasingkan ruang laluan melalui sampul mesej seragam `ControlMsg { kind: u16, req_id: u32, payload: Vec<u8> }`:
-dU9HkifZtMwXTY0QgNbUWA `0x0000..=0x00FF`: inisialisasi sesi dan rundingan maklumat meta pelbagai laluan
-w1HCLjqdjqyeV01TICIHDw `0x0100..=0x01FF`: pertukaran profil keupayaan penembusan dan penyelarasan anti-perlanggaran hujung dwi
-YgFCHhyOxfjhiLfAQUTOig `0x0200..=0x02FF`: isyarat penembusan koperatif pelbagai port Cone UDP
-_ZcyvFqYob085mQ9SwoJEA `0x0300..=0x03FF`: isyarat penembusan ramalan port NAT simetri dan sapuan frekuensi
--Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`: isyarat penyelarasan pembukaan serentak TCP
-pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`: peluasan kawalan ditetapkan sendiri oleh perniagaan atasan
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-gSl23EozSms4lNoIvzDuxg sequenceDiagram
-sSbQvQIXgdov0bPUoYkZqA participant A as Nod A (mpath-hio / simulasi)
-spvBt-B3cLHW74JMtQoxhA participant Ctl as ControlBootstrap / ControlChannel (mpath-ctl)
-B7dIWZmrpO7pOAZpNG9ZoQ participant B as Nod B
-IoB-UxajIGqUmw7sDPTnHw A->>Ctl: Tubuh saluran kawalan (SSH stdio / relai / sambungan terus)
-aBhL94OkcikD6NY-SctCag Ctl-->>B: Tegak saluran kawalan dua hala yang boleh dipercayai
-smk3zA7Mz8TjM2_V-Ft8Uw Note over A,B: Laluan teras sedia, boleh menubuh sesi melalui RelayLink tanpa menunggu
-kezfOPYR1Bh1PZ4OxtlfJQ par Fasa 1: Pertukaran profil dan penghakiman peranan (0x0100)
-uEUy-4pdrlU8SwXNt8B5jA A->>B: PunchProfile (NatType, alamat calon, local_nonce)
-1fdCsKKcDyUJUpWsoYE7zw B->>A: PunchProfile (NatType, alamat calon, remote_nonce)
-rpfE0KLNyXrnsBzeGhcCaA end
-QHcFosfheOrPP2aFWLw7xA Note over A,B: Apabila kedua-dua pihak memulakan penembusan serentak, kemacetan anti-perlanggaran dipecahkan secara stateless mengikut local_nonce > remote_nonce
-b47giSzQrMYkkRllBUmiqA alt Syarat sambungan terus dipenuhi
-eVKR5TicB26GIKZvhMJNKQ Note over A,B: Pilih strategi mengikut matriks NAT 9x9 (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate koordinasi pensinyalan berjadual
-oXIj-XOUPXcAKiSCa-y4qg B-->>A: Respons PunchStrategy::respond dan ikat soket tempatan
-sMFAztcr2_8pLMpJD4Y3fw A<-->B: Sonda serentak pada pemegang yang sama dan pengesahan PunchPacket
-ccAmngjidWiB8M1xn4rHUg Note over A,B: Serah Vec<PunchedPath> ke pengagregatan pelbagai laluan mpath-core tanpa tukar fd
-ASKV3I8kowKCRS42-xkJqQ else Dinding simetri disekat atau laluan luput masa kemunduran
-qpPtAJAUhL00uJ1nVtEDQQ Note over A,B: Masuk kemunduran dan perlindungan senarai hitam, kekalkan laluan teras RelayLink
-rpfE0KLNyXrnsBzeGhcCaA end
-j9puHgaNvpb1sY_XsgqlVw ```
-p45A5NsLCEyvvyFYOw3L9A # Reka Bentuk Serentak dan Salin Sifar
-6UtisLA2i4AGNjSieVRztA Pemilikan gaya selesai: `AsyncLink<B: OwnedBuf>` memulangkan pemilikan penimbal melalui laluan asal dengan `send_to(dst, buf)` dan `recv_from(buf)`, digandingkan dengan `SlabPage` dan `LocalSlabPool` untuk mencapai alokasi heap sifar dalam keadaan mantap, dengan `UDP_SEGMENT` borong diaktifkan secara automatik pada Linux dan beroperasi tanpa cela pada Windows dan macOS.
-CQReiadkaT76VlFa4fIlvg Satah kawalan dan satah data diasingkan: `ControlBootstrap` dan `ControlChannel` hanya bertanggungjawab untuk penubuhan isyarat awal dan pengedaran mesej tanpa pengikatan, sesuai dengan panduan SSH stdio, relai, penghantaran ditetapkan sendiri atau sambungan terus.
-Vd-ZHyDbwEhZ6SQ1tVEQ4w Penembusan boleh pertukar simetri: `PunchStrategy<B, H>` membungkus seragam hujung aktif `initiate` dan hujung pasif `respond`; strategi Cone, Sym (termasuk susunan soket EasyTier 84/25 dan injeksi port LCG kitaran penuh) dan pembukaan serentak TCP semua digabungkan ke `mpath-punch`; `DualStackProfile` bersaing secara serentak dan berserta pada empat saluran bebas: alamat awam IPv4, alamat awam IPv6, IPv4 rangkaian lipatan/jaringan dalaman (Tailscale / LAN) dan IPv6 rangkaian lipatan; laluan pertama yang berjaya terus menubuh sesi, saluran selebihnya diagregasikan secara langsung dan panas melalui `HioMpPathAdder`; MTU laluan menggunakan penerokaan berasingan keluarga IPv4 `1340->1472 B` dan IPv6/rangkaian lipatan `1200->1452 B`, digabungkan dengan perlindungan `dont_frag_ok`, pengurangan had atas RTT sifar `EMSGSIZE` dan pengesanan lokek aliran campur untuk menurunkan tahap dan meneroka semula mengikut keperluan.
-R36waeG-HxvJWmHWzBR_mA Pengagihan pelbagai laluan tanpa halangan serentak dan kawalan kemacaman mengikut aliran: setiap laluan tersekat dikosongkan secara serentak oleh tugas TX bebas, menghapuskan halangan hujung barisan laluan perlahan; `StreamClass` mengagihkan `Highspeed` untuk aliran throughput tinggi dan permintaan (pengasingan gradien kelewatan dan kehilangan pakej rawak, pembongkaran semula penerokaan penyesuai had laju trTCM), mengagihkan `Smooth` untuk aliran sinkronisasi latar, dan digandingkan dengan pengagihan RTT heterogen ECF/BLEST untuk mengelakkan pencampuran aliran awam dan terowong kelewatan rendah yang mencetuskan halangan susun semula; sub-laluan TCP yang menyatakan `RELIABLE_STREAM` melangkau penghantaran semula peringkat pakej dan kawalan kemacaman sekunder.
-SPKLfbWKptZAmTGAXM5V2A # Pilihan Simulasi Rangkaian dan Rangka Kerja Bawaan
-eVWrLpDp2NovhyUMYoSkGw Perbandingan cadangan simulasi rangkaian lazim dalam Rust adalah seperti berikut:
-kgJzjeutpCY3_1nDWqLcqQ | Cadangan                 | Mekanisme operasi                                                     | Lapisan boleh guna                                | Kecocokan dengan `hio` dan mesin keadaan penghantaran                                                                                                                     |
-S3dRbMJYo809KAEJgdtUWA | `bach`                   | Jam maya deterministik dan barisan boleh ganding                      | Tumpukan protokol UDP / QUIC                      | Pendekatan paling hampir, tetapi tidak serasi tulen dengan `AsyncLink<OwnedBuf>` dan matriks NAT pelbagai laluan                                                          |
-idaUnB_V7mrmNpacBalkFw | `turmoil`                | Tangkap `tokio::net` dan suntik kelewatan serta kehilangan pakej      | Perkhidmatan tabur Tokio                          | Terikat pada `tokio`, tidak sesuai untuk sans-I/O dan `hio`                                                                                                               |
-2kIShhjfgpZfi6Esq3Crxg | `madsim`                 | Ganti masa laksana Tokio dan rampas jam serta sumber rawak            | Ujian deterministik kluster Tokio                 | Terikat kuat pada `tokio`, memperkenalkan pengikatan masa laksana berat                                                                                                   |
-1BkpWBGEzSoSgDpYBfaLLg | `Linkem`                 | `netns` Linux dan kad rangkaian maya teras `netem`                    | Ujian beban kotak hitam binari sebenar Linux      | Bergantung pada kebenaran root Linux, tidak boleh direplikasi pada peringkat milisaat tempatan macOS                                                                      |
-IzbbgC9-Z0S8BCTaV1T5UA | [mpath-sim](./mpath-sim) | Jam acara diskrit deterministik, `LinkProfile` dan NAT maya 9 keadaan | Teras protokol, mesin penembusan dan pemacu `hio` | Sifar ketergantungan masa laksana luaran, menyokong replikasi milisaat dalam 10s bagi kehilangan pakej rangkaian luas, penghadhan laju baldi token ISP dan penembusan NAT |
-GROGqJjzme9D3rJcYyjFmA Pakej simulasi menetapkan `publish = false` dalam `Cargo.toml`; masalah didahulukan untuk direplikasi dan diperbaiki secara luar talian dalam [mpath-sim](./mpath-sim), kemudian ujian sebenar alamat awam pelbagai mesin dilakukan.
-qYQ2LwJD4drAggj-MPb_0w # Senarai Modul
-VuXK5WaxegRuRtT6yeU5tQ Ruang kerja mengandungi 17 pakej berkepadatan tinggi, dengan sifar `Arc` / `Mutex` / pemboleh ubah atomi dan pintu statik penuh `ihash` diaktifkan:
-iKNw0YYuzhBuUHwoRTuKhA # Antaramuka Asas dan Lapis Protokol
-kzdBuuQkqHWAe6KpNDNOsQ [mpath-codec](./mpath-codec): Penodekod binari, mendefinisikan `Reader`, `Writer`, `Encode` dan `Decode`.
-U9x7r_yEREXJEvaj7ht_hg [mpath-link](./mpath-link): Model alamat pautan dan bit keupayaan tanpa pengikatan masa laksana, mendefinisikan `AsyncLink<B: OwnedBuf>` serentak salin sifar.
-d4eMmQAQMQ2Cxq7MG_90KQ [mpath-ctl](./mpath-ctl): Abstrak penubuhan satah kawalan dan saluran isyarat yang diasingkan, mendefinisikan `ControlBootstrap`, `ControlChannel`, `PeerEndpoint` dan `ControlMsg` berdomain.
-bbqcMWGzXLBwTvb2oc9vKg [mpath-doh](./mpath-doh): Penyelesai DoH RFC 8484 pelbagai sumber berasaskan `hio`, dengan senarai putih IP panduan dalam dan luar negara, perlumbaan lindung dan penapisan peracunan terbina dalam.
-jadk80uB8YfJlnx0nDEV8A [mpath-nat](./mpath-nat): Model `NatType` 9 keadaan, penodekod STUN RFC 5389, `NatClassifier` dan penodekod stateless NAT-PMP (RFC 6886) / PCP (RFC 6887).
-h_hn3d5ig68Hak1b8iKeog [mpath-pubip](./mpath-pubip): Sonda IPv4 / IPv6 alamat awam dwi-cangkuk, pengesanan berjejak alamat rangkaian lipatan (Tailscale/WireGuard), DHT Mainline IPv6 BT (BEP 32 / BEP 42) dan permulaan sejuk cermin universiti, perhentian acara putus talian rentas platform dan kekangan SPSC rentas teras.
-2ZTsnav_wnNzyLSwRdFKSQ [mpath-obfs](./mpath-obfs): Menyokong kepala kekeliruan `ihash` berkelajuan tinggi (20 byte) dan AEAD perisian tunggal `AES-128/256-GCM` / `AEGIS-128L` (32 byte), digabungkan dengan nyeraian sesi `O(1)` dan tetingkap gelongsor `2048` bit anti-ulang putar.
-oPhaiuIDDkStgydVUWVLpA # Kawalan Kemacaman, Teras, Penembusan dan Lapis Masa Laksana
-2OlpcHwTu4Ed4Bk0l0yNkw [mpath-cc](./mpath-cc): Enjin kawalan kemacaman enum statik pelbagai strategi (`Congestion` mengesahkan `CoreState` bersama, meliputi strategi `Highspeed`, `Smooth`, `Balanced`, `Fixed` dan pertukaran panas).
-EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core): Mesin keadaan ARQ pelbagai laluan tulen sans-I/O, menyediakan ruang nombor pakej bebas, pengesanan dalam peredaran `FlightRing` gelung berpanjang tetap, petak gelung `RecvBitmap`, `SNACK` 64-bit rentas laluan, penurunan kekerapan `ACK_FREQUENCY`, persaraan `SkipSeq`, jalur sisi `RELIABLE_STREAM`, klon pakej hujung mikro-rundusan dan laluan penerimaan salin sifar `on_datagram_bytes`.
-b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch): Penyelarasan penembusan serentak dwi-cangkuk dan pelaksanaan pelbagai strategi, dengan `DualStackProfile` dan `PunchCoordinator` terbina dalam serta strategi Cone UDP (`0x0200`), ramalan sapuan frekuensi NAT simetri (`0x0300`) dan pembukaan serentak TCP (`0x0400`).
-AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio): Masa laksana serentak salin sifar teras tunggal dan pembawa penghantaran berasaskan `hio`, menyediakan `SlabPage`, `LocalSlabPool`, penghantaran-penerimaan borong dan muat turun `UDP_SEGMENT` / `ECN_ECT0`, `MuxTimerWheel` petak gelung 4 tahap, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, penambahan laluan dinamik panas `HioMpPathAdder` serta pemulihan slot laluan mati dan `MpShardHandle`.
-PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot): Lapis panduan boleh semula guna untuk penembusan 4 saluran dwi-cangkuk, perlumbaan UDP, pembukaan serentak TCP, pengagregatan panas dan penjelmaan, untuk sambungan terus oleh alat atasan seperti `msync` dan `bbb`.
-BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh): Saluran satah kawalan SSHv2 serentak dilaksanakan secara tulen berasaskan `hio`, membolehkan penghantaran `ControlMsg` melalui aliran piawai tanpa perlu menghasilkan proses `ssh` luaran.
-vDE9XalpQg4MNFC6aBCHUg # Terminal Aplikasi, Enjin Sinkronisasi dan Pakej Simulasi
-k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term): Mesin keadaan terminal tanpa ketergantungan masa laksana (penyelesai VT, pengiraan perbezaan grid Skrin, litar semula inkremental ANSI dan enjin gema ramalan tempatan).
-EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb): Terminal interaksi pelbagai laluan rangkaian lemah rentas platform dan alat laksana perintah baris tunggal, menggabungkan penembusan semua saluran `mpath-boot`, gema ramalan `bbb-term` dan sambungan semula automatik tanpa cela.
-ENiHay0OLLRpUeu4ugrNxQ [msync](./msync): Enjin sinkronisasi inkremental berkelajuan tinggi pelbagai laluan berasaskan pembahagian blok FastCDC, perbandingan ringkasan julat, dorongan inkremental RTT sifar, `Rc<[ChunkMeta]>` dan `ComputePool` SPSC setiap teras, pengaliran `zstd` penyuai, panduan kawalan SSH, kolam pelbagai port tetap rawak sistem operasi dan pengagihan UDP/TCP serentak yang diasingkan.
-eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim): Pakej ujian simulasi rangkaian acara diskrit deterministik, penghadhan laju baldi token ISP, relai semula guna `RelayLink` `ChannelData`, NAT maya 9 keadaan dan penyuntikan kerosakan hujung-ke-hujung serta ujian penembusan NAT (`publish = false`).
-@README.md/th/XCIgwAecx6pghDOKpsWCcw
-aAZ0pMAAALfjmRPRXz3I8g # สถาปัตยกรรมส่งข้อมูลมัลติพาทมัลติพาเยอร์
-9W0oSzalnWHVu8eihI4tCw `mpath` เป็นโปรโตคอลสแต็กการส่งข้อมูลมัลติพาทอิสระ ออกแบบสำหรับโหนดข้ามแพลตฟอร์มที่มี latency สูง packet loss สูง และ computational power จำกัด โดยใช้ `hio` เป็น unified async driver แบบ completion-based/readiness-based พร้อม zero-copy buffer pool แยกส่วนการ bootstrap ระนาบควบคุม การเจาะทะลุ NAT การส่ง/รับแบบมัลติพาเยอร์ และการควบคุม congestion ต่อสตรีมออกเป็นตระกูล crate ปลั๊กอินได้
-8pZwamfKSDQX0QAT8znf0w # ขอบเขตโมดูลและโทโพโลยีการพึ่งพา
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-KBwBBzLz1r32BFB3xt6p-w flowchart TD
-zArkjtx-3INc9SxOHhe2pw App["แอปพลิเคชันระดับบนหรือเครือข่ายเสมือน"] --> Boot["mpath-boot (เจาะทะลุ 4 ช่อง dual-stack, STUN, เปิด TCP พร้อมกันและการ bootstrap แบบ multiplex)"]
-ZwjVQuUt_njak3a_dA-eHw Msync["msync (เอนจินซิงค์_INCREMENTAL มัลติพาทและ command line)"] --> Boot
-AVzMfPib2ZR0tI1siCcwHA Bbb["bbb (เทอร์มินัลเครือข่ายประสิทธิภาพต่ำข้ามแพลตฟอร์มพร้อม predicted state และการเชื่อมต่อใหม่แบบ seamless)"] --> Boot
-3jS4MPQ5Lo4kWxyiTUMNGA Bbb --> BbbTerm["bbb-term (state machine  순수สำหรับ VT parsing, ซิงค์_INCREMENTAL และ local prediction)"]
-7ExItPrfH9ntZPVa-rrhPw Boot --> Hio["mpath-hio (hio zero-copy runtime, พาเยอร์ UDP/TCP และเลเยอร์ประกอบ)"]
-zobNKkIbvUuXWHGR-qVHvw Boot --> Obfs["mpath-obfs (stream obfuscation บน ihash และ session demultiplexing O(1))"]
-STs8B63-QCcK1wTcELQo4Q Boot --> Punch["mpath-punch (strategies เจาะทะลุ dual-stack, DualStackProfile และ coordinator)"]
-s3KiALHw82If-VNqzoRStg Boot --> PubIp["mpath-pubip (การตรวจหา IP ภายนอก dual-stack, BT IPv6 DHT และการ监听เหตุการณ์เครือข่าย)"]
-5oL3KNX-PbnXqXrMF4MZHQ Boot --> Ssh["mpath-ssh (ช่องทางควบคุม SSHv2 บน hio นาทิศ)"]
-AIg9_g8FaKHxnIf8awww2A Msync --> Hio
-_kQVP7zmQkfiUGi2VURvMQ Msync --> Ssh
-lijsOZqGhfQSetyZLYBaFw Bbb --> Ssh
-E1mrGxjhOTVGu9kvP5OjUg PubIp --> Doh["mpath-doh (DoH resolution แบบ multi-source และการกรอง poisoning)"]
-dbuN4Wz6LEINdM0nRV3Kjg PubIp --> Nat["mpath-nat (NatType / STUN / NAT-PMP / PCP)"]
-0N9ZB3UUDA-xo56r3ceV5w Hio --> Core["mpath-core (state machine มัลติพาทแบบ sans-I/O)"]
-EivFi-muNXblJ1jj5UnZTg Hio --> Ctl["mpath-ctl (การ bootstrap ควบคุมและ signaling แบบรวม)"]
-KKBUPi1Wr9QbHsVvhx3-sQ Hio --> Punch
-5GszZ3xjSAX4XMPF8fAe3g Hio --> Link["mpath-link (ที่อยู่ลิงก์และ AsyncLink)"]
-L8aGsnPFn2nlg1fQiXnH8A Ssh --> Ctl
-c3XKe7ciSJKni-26CH4nkg Ssh --> Codec["mpath-codec"]
-xi4gI7dnFYdKXUMmtqatwQ Punch --> Ctl
-jgO4eEUWbleQHOdO0cnP3w Punch --> Nat
-BPjAgBuKHe6u_xAAYKl7kQ Punch --> Link
-5yEg0q-eWilbwwLwNKQOJA Nat --> Link
-ZPH2tgCPy09Wv6eZVy_DRg Core --> Link
-CDSLHlkWnNwRT1X_GQLQFQ Core --> Cc["mpath-cc (Congestion และ static enum หลาย policy)"]
-uii7XLA3OvFMYrwpZWHCeA Sim["mpath-sim (publish=false discrete network simulation และ relay แบบ multiplex)"] --> Core
-IaK6WRRc5jO13RRDWXGksg Sim --> Punch
-mGxKA52JhhmlLjsocVze0w Sim --> Nat
-0Hr2cF9ghVh9Prf-kgCHHg Sim --> Link
-bj7GkUIiQMYKzbEupjZjmA Sim --> Ctl
-j9puHgaNvpb1sY_XsgqlVw ```
-lcjoWc9dQyYexZpPZa1_Qg # การประสานระนาบควบคุมและกระบวนการเจาะทะลุ
-dIfQWjTc2xzMYSb2ukHYVA `mpath-ctl` พึ่งพาสภาพ `mpath-codec` และ `thiserror` เท่านั้น ไม่ couple กับ NAT classification, เจาะทะลุ strategy หรือ data plane. สัญญาณควบคุมทุกประเภทถูกรีดาร์ทรูมผ่าน unified message envelope `ControlMsg { kind: u16, req_id: u32, payload: Vec<u8> }`:
-dU9HkifZtMwXTY0QgNbUWA `0x0000..=0x00FF`: การ initialize เซสชันและ negotiation metadata มัลติพาท
-w1HCLjqdjqyeV01TICIHDw `0x0100..=0x01FF`: การแลกเปลี่ยน punch profile และ collision avoidance ทั้งสองฝั่ง
-YgFCHhyOxfjhiLfAQUTOig `0x0200..=0x02FF`: สัญญาณเจาะทะลุ Cone UDP หลายพортแบบประสาน
-_ZcyvFqYob085mQ9SwoJEA `0x0300..=0x03FF`: การคาดการณ์พорт symmetric NAT และ sweep punch signaling
--Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`: การประสาน simultaneous open ของ TCP
-pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`: การขยายควบคุมแบบ custom สำหรับงานระดับบน
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-gSl23EozSms4lNoIvzDuxg sequenceDiagram
-sSbQvQIXgdov0bPUoYkZqA participant A as โหนด A (mpath-hio / simulation)
-spvBt-B3cLHW74JMtQoxhA participant Ctl as ControlBootstrap / ControlChannel (mpath-ctl)
-B7dIWZmrpO7pOAZpNG9ZoQ participant B as โหนด B
-IoB-UxajIGqUmw7sDPTnHw A->>Ctl: สร้างลิงก์ช่องทางควบคุม (SSH stdio / relay / direct)
-aBhL94OkcikD6NY-SctCag Ctl-->>B: สร้างช่องทางควบคุม bidirectional แบบ reliable
-smk3zA7Mz8TjM2_V-Ft8Uw Note over A,B: fallback path พร้อมแล้ว สามารถสร้างเซสชันผ่าน RelayLink ได้แบบ zero-wait
-kezfOPYR1Bh1PZ4OxtlfJQ par ระยะที่ 1: การแลกเปลี่ยน profile และการตัดสินบทบาท (0x0100)
-uEUy-4pdrlU8SwXNt8B5jA A->>B: PunchProfile (NatType, candidate address, local_nonce)
-1fdCsKKcDyUJUpWsoYE7zw B->>A: PunchProfile (NatType, candidate address, remote_nonce)
-rpfE0KLNyXrnsBzeGhcCaA end
-QHcFosfheOrPP2aFWLw7xA Note over A,B: เมื่อทั้งสองฝั่งเจาะทะลุพร้อมกัน ใช้ local_nonce > remote_nonce stateless เพื่อทำลาย deadlock กันชน
-b47giSzQrMYkkRllBUmiqA alt เงื่อนไข direct connect เป็นไปตาม
-eVKR5TicB26GIKZvhMJNKQ Note over A,B: เลือก strategy ตาม NAT matrix 9x9 (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate สัญญาณประสานเวลา
-oXIj-XOUPXcAKiSCa-y4qg B-->>A: PunchStrategy::respond ตอบกลับและ bind local socket
-sMFAztcr2_8pLMpJD4Y3fw A<-->B: concurrent probe บน handle เดียวกันและ validation ของ PunchPacket
-ccAmngjidWiB8M1xn4rHUg Note over A,B: handover Vec<PunchedPath> ไปยัง mpath-core แบบ zero-fd-switch สำหรับ aggregation มัลติพาท
-ASKV3I8kowKCRS42-xkJqQ else ถูกบล็อกโดย symmetric wall หรือ path timeout backoff
-qpPtAJAUhL00uJ1nVtEDQQ Note over A,B: เข้า backoff พร้อม blacklist protection ปล่อย RelayLink เป็น fallback
-rpfE0KLNyXrnsBzeGhcCaA end
-j9puHgaNvpb1sY_XsgqlVw ```
-p45A5NsLCEyvvyFYOw3L9A # การออกแบบอสังโครนและซีโร่ค็อปปี้
-6UtisLA2i4AGNjSieVRztA การส่งมอบ ownership แบบ completion: `AsyncLink<B: OwnedBuf>` คืน ownership ของบัฟเฟอร์กลับทางเดิมผ่าน `send_to(dst, buf)` และ `recv_from(buf)` ทำงานร่วมกับ `SlabPage` และ `LocalSlabPool` ให้ zero-heap-allocation ในสภาวะ steady-state บน Linux จะ enable `UDP_SEGMENT` batch อัตโนมัติ ส่วน Windows และ macOS ทำงานได้แบบ seamless
-CQReiadkaT76VlFa4fIlvg การแยกส่วนระนาบควบคุมและระนาบข้อมูล: `ControlBootstrap` และ `ControlChannel` รับผิดชอบเฉพาะ initial signaling bootstrap และการกระจายข้อความแบบไม่ couple รองรับ SSH stdio, relay, custom transport หรือ direct bootstrap
-Vd-ZHyDbwEhZ6SQ1tVEQ4w เจาะทะลุแบบสมมาตรและปลั๊กอินได้: `PunchStrategy<B, H>` รวม ฝั่ง active `initiate` และ ฝั่ง passive `respond` ไว้ในที่เดียว policies ของ Cone, Sym (รวม EasyTier 84/25 socket array และ full-cycle LCG port spray) และ TCP simultaneous open ถูก integrate เข้า `mpath-punch` ทั้งหมด; `DualStackProfile` แข่งขันพร้อมกันบน 4 ช่องอิสระ ได้แก่ public IPv4, public IPv6, overlay/LAN IPv4 (Tailscale / LAN) และ overlay IPv6 ช่องแรกที่มาถึงสร้างเซสชันทันที ช่องที่เหลือถูก hot-aggregate แบบ online ผ่าน `HioMpPathAdder`; path MTU ใช้ IPv4 `1340->1472 B` และ IPv6/overlay `1200->1452 B` เป็นครอบครัวแยก probe ผสาน `dont_frag_ok` protection, `EMSGSIZE` zero-RTT upper-bound narrowing และการตรวจ black hole แบบ mixed-flow เพื่อลดระดับแล้ว re-probe ตามความจำเป็น
-R36waeG-HxvJWmHWzBR_mA มัลติพาทอสังโครนแบบไม่ block และ scheduling congestion ต่อสตรีม: แต่ละ path ที่ block จะถูก drain โดย TX task แยกแบบอสังโครน กำจัด head-of-line blocking ของ slow path; `StreamClass` มอบ `Highspeed` (แยกส่วน delay gradient กับ random loss, trTCM rate limit adaptive unlock เพื่อ re-probe) ให้สตรีม throughput สูงและ on-demand มอบ `Smooth` ให้ background sync stream พร้อม ECF/BLEST heterogeneous RTT scheduling เพื่อหลีกเลี่ยง mixed public กับ low-latency tunnel ที่ทำให้เกิด reordering block; TCP sub-path ที่ declare `RELIABLE_STREAM` จะ skip packet-level retransmit และ secondary congestion control
-SPKLfbWKptZAmTGAXM5V2A # การเลือกใช้ network simulation และเฟรมเวิร์กฝังใน
-eVWrLpDp2NovhyUMYoSkGw เปรียบเทียบโซลูชัน network simulation ที่พบบ่อยใน Rust:
-kgJzjeutpCY3_1nDWqLcqQ | โซลูชัน                  | กลไกการดำเนินงาน                                                              | ระดับที่ใช้                                    | ความเข้ากันได้กับ `hio` และ state machine การส่ง                                                                                                |
-S3dRbMJYo809KAEJgdtUWA | `bach`                   | virtual clock แบบ deterministic และ composable queue                          | UDP / QUIC protocol stack                      | แนวคิดใกล้เคียงที่สุด แต่ไม่ได้ native-adapt `AsyncLink<OwnedBuf>` และมัลติพาท NAT matrix                                                       |
-idaUnB_V7mrmNpacBalkFw | `turmoil`                | intercept `tokio::net` แล้ว inject delay และ packet loss                      | บริการ distributed บน Tokio                    | bind กับ `tokio` ไม่เหมาะกับ sans-I/O และ `hio`                                                                                                 |
-2kIShhjfgpZfi6Esq3Crxg | `madsim`                 | แทนที่ Tokio runtime และ hijack clock กับ random source                       | การทดสอบ cluster แบบ deterministic บน Tokio    | bind `tokio` แข็งแรง นำ runtime coupling สูงเข้ามา                                                                                              |
-1BkpWBGEzSoSgDpYBfaLLg | `Linkem`                 | Linux `netns` และ virtual NIC แบบ `netem` ใน kernel                           | stress test black-box ด้วย binary จริงบน Linux | ต้อง root privilege บน Linux ไม่สามารถ reproduce แบบ millisecond ได้บน macOS locally                                                            |
-IzbbgC9-Z0S8BCTaV1T5UA | [mpath-sim](./mpath-sim) | discrete event clock แบบ deterministic, `LinkProfile` และ virtual NAT 9 สถานะ | protocol core, punch engine และ `hio` driver   | zero external runtime dependency รองรับ millisecond-level reproduction ของ WAN packet loss, ISP token bucket rate limit และ NAT punch ภายใน 10s |
-GROGqJjzme9D3rJcYyjFmA แพ็กเก็ต simulation ตั้ง `publish = false` ใน `Cargo.toml` ประเด็นควร reproduce และ fix แบบ offline ใน [mpath-sim](./mpath-sim) ก่อน แล้วจึงทำ public-network testing แบบ multi-node
-qYQ2LwJD4drAggj-MPb_0w # รายชื่อโมดูล
-VuXK5WaxegRuRtT6yeU5tQ Workspace ประกอบด้วย 17 แพ็กเก็ต high-cohesion เปิด zero `Arc` / `Mutex` / atomic variable แบบเต็มและ static gate แบบ `ihash` ทั้งหมด:
-iKNw0YYuzhBuUHwoRTuKhA # เลเยอร์ interface พื้นฐานและ protocol
-kzdBuuQkqHWAe6KpNDNOsQ [mpath-codec](./mpath-codec): เอนโคดเดอร์/ดีโค้ดเดอร์แบบ binary กำหนด `Reader`, `Writer`, `Encode` และ `Decode`
-U9x7r_yEREXJEvaj7ht_hg [mpath-link](./mpath-link): โมเดลที่อยู่ลิงก์และ capability bits แบบไม่ couple กับ runtime กำหนด `AsyncLink<B: OwnedBuf>` แบบ zero-copy อสังโครน
-d4eMmQAQMQ2Cxq7MG_90KQ [mpath-ctl](./mpath-ctl): abstractions ของการ bootstrap ระนาบควบคุมและช่องทาง signaling แบบ decoupled กำหนด `ControlBootstrap`, `ControlChannel`, `PeerEndpoint` และ `ControlMsg` แบบ domain-separated
-bbqcMWGzXLBwTvb2oc9vKg [mpath-doh](./mpath-doh): DoH resolver แบบ multi-source RFC 8484 บน `hio` ฝัง whitelist IP bootstrap ทั้งในและต่างประเทศ, hedging race และ poisoning filter
-jadk80uB8YfJlnx0nDEV8A [mpath-nat](./mpath-nat): โมเดล `NatType` 9 สถานะ, STUN encoding/decoding RFC 5389, `NatClassifier` และ stateless codec ของ NAT-PMP (RFC 6886) / PCP (RFC 6887)
-h_hn3d5ig68Hak1b8iKeog [mpath-pubip](./mpath-pubip): การตรวจหา public IPv4 / IPv6 แบบ dual-stack, การแยก track ที่อยู่ overlay (Tailscale/WireGuard), BT IPv6 Mainline DHT (BEP 32 / BEP 42) พร้อม university mirror cold start, cross-platform disconnection event listening และ cross-core SPSC cache
-2ZTsnav_wnNzyLSwRdFKSQ [mpath-obfs](./mpath-obfs): รองรับ `ihash` obfuscation header แบบเร็วสูง (20 bytes) และ single-pass hardware `AES-128/256-GCM` / `AEGIS-128L` AEAD (32 bytes) ผสาน session demultiplexing `O(1)` กับ 2048-bit sliding window replay protection
-oPhaiuIDDkStgydVUWVLpA # เลเยอร์ congestion control, kernel, punch และ runtime
-2OlpcHwTu4Ed4Bk0l0yNkw [mpath-cc](./mpath-cc): เอนจิน congestion control แบบ static enum หลาย policy (`Congestion` promote shared `CoreState` ครอบคลุม policy `Highspeed`, `Smooth`, `Balanced`, `Fixed` พร้อม hot switch)
-EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core): state machine มัลติพาท ARQ แบบ pure sans-I/O ให้ independent packet number space, `FlightRing` แบบ fixed-length ring สำหรับ in-flight tracking, sliding bitmap `RecvBitmap`, cross-path 64-bit `SNACK`, `ACK_FREQUENCY` frequency reduction, `SkipSeq` retirement, `RELIABLE_STREAM` bypass, micro-redundancy tail packet cloning และ zero-copy reception path ของ `on_datagram_bytes`
-b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch): การประสานเจาะทะลุแบบ concurrent dual-stack และการ implement หลาย policy ฝัง `DualStackProfile`, `PunchCoordinator` และ strategies Cone UDP (`0x0200`), symmetric NAT predictive sweep (`0x0300`), TCP simultaneous open (`0x0400`)
-AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio): runtime อสังโครนแบบ zero-copy single-core บน `hio` พร้อมพาเยอร์การส่งข้อมูล ให้ `SlabPage`, `LocalSlabPool`, batch send/receive พร้อม `UDP_SEGMENT` / `ECN_ECT0` offload, 4-level bitmap `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` dynamic hot-add path และ dead path slot recycling พร้อม `MpShardHandle`
-PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot)：เลเยอร์ที่นำกลับมาใช้ใหม่ได้สำหรับเจาะรู 4 ช่องแบบสแต็กคู่ การแข่งความเร็ว UDP การเปิด TCP พร้อมกัน การรวมกลุ่มแบบร้อน และการนำทาง roaming ให้เครื่องมือระดับบน เช่น `msync` และ `bbb` สามารถเชื่อมต่อได้โดยตรง。
-BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh): ช่องทางควบคุมระนาบ SSHv2 อสังโครน implement แบบ native บน `hio` ไม่ต้อง spawn `ssh` process ภายนอก ส่ง `ControlMsg` ได้ผ่าน standard stream
-vDE9XalpQg4MNFC6aBCHUg # เทอร์มินัลแอปพลิเคชัน เอนจินซิงค์_INCREMENTAL และแพ็กเก็ต simulation
-k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term): state machine ของเทอร์มินัลแบบ zero runtime dependency (VT parser, Screen grid diff calculation, ANSI incremental rendering และ speculative echo engine ระดับโลคอล)
-EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb): เทอร์มินัล interactive มัลติพาทข้ามแพลตฟอร์มสำหรับเครือข่ายประสิทธิภาพต่ำพร้อมเครื่องมือ execute คำสั่งแบบ single-line ผสาน `mpath-boot` เจาะทะลุทุกช่อง, `bbb-term` predicted echo และการ auto-reconnect แบบ seamless
-ENiHay0OLLRpUeu4ugrNxQ [msync](./msync): เอนจินซิงค์_INCREMENTAL มัลติพาทความเร็วสูงบน FastCDC chunking, range digest comparison, zero-RTT incremental direct push, `Rc&lt;[ChunkMeta]&gt;` และ per-core SPSC `ComputePool`, adaptive `zstd` pass-through, SSH control bootstrap, OS random-fixed multi-port pool และ decoupled concurrent UDP/TCP
-eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim): discrete event network simulation แบบ deterministic, ISP token bucket rate limiting, `ChannelData` multiplexed relay `RelayLink`, virtual NAT 9 สถานะ และ end-to-end fault injection พร้อมแพ็กเก็ตทดสอบ NAT punch (`publish = false`)
-@README.md/km/XCIgwAecx6pghDOKpsWCcw
-aAZ0pMAAALfjmRPRXz3I8g # ស្ថាបត្យកម្មដឹកជញ្ជូនច្រើនផ្លូវច្រើនសារមឺត
-9W0oSzalnWHVu8eihI4tCw `mpath` ជាជួរកម្មវិធីស្តង់ប្រតិបត្តិការដឹកជញ្ជូនច្រើនផ្លូវឯករាជ្យ សម្រាប់គោលដ្ឋានឆ្លងទ្វារទ្វារដែលមានពេលយឺតខ្ពស់ ការបាត់បង់ហ្វ្រេមខ្ពស់ និងថាមពលគណនាទាប ប្រើប្រាស់ `hio` ជាមេកានិចអសំណាញ់សម្របសម្រួលរួមបញ្ចូលក្នុងរបៀប finish/ready និងអាងស៊ុបក្តាលសូន្យក្លូប ដើម្បីបំបែកការភ្ជាប់ផ្ទៃបញ្ជា ការបំបែក NAT ការបញ្ចេញច្បាប់បញ្ជាទទួលច្រើនសារមឺត និងការគ្រប់គ្រងការរាំងស្ទះតាមស្ត្រីម ទៅជាក្រុម crate ដែលអាចដកចេញបាន។
-8pZwamfKSDQX0QAT8znf0w # ព្រំដែនម៉ូឌុល និង topology របស់ការពឹងផ្អែក
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-KBwBBzLz1r32BFB3xt6p-w flowchart TD
-zArkjtx-3INc9SxOHhe2pw App["កម្មវិធីជាន់លើ ឬបណ្ដាញបិទសិប្បកម្ម"] --> Boot["mpath-boot (Dual-stack 4 ឆានែលបំបែក NAT, STUN, TCP បើកពេលតែមួយ និងដំណើរការ bootstrap)"]
-ZwjVQuUt_njak3a_dA-eHw Msync["msync (ម៉ាស៊ីនសំយូតច្រើនផ្លូវបំបែកជាដំណាក់កាល និង command line)"] --> Boot
-AVzMfPib2ZR0tI1siCcwHA Bbb["bbb (ឯកសារចុង បណ្ដាញខ្សោយច្រើនផ្លូវឆ្លងទ្វារទ្វារ, ការទស្សន៍ទាញក្នុងកន្លែង និងការភ្ជាប់ឡើងវិញដោយមិនដឹង)"] --> Boot
-3jS4MPQ5Lo4kWxyiTUMNGA Bbb --> BbbTerm["bbb-term (កម្មវិធីស្ថានភាពសុទ្ធសាធ VT ការបកស្រាយ, ការសំយូតភាពខុសគ្នា និងការទស្សន៍ទាញក្នុងកន្លែង)"]
-7ExItPrfH9ntZPVa-rrhPw Boot --> Hio["mpath-hio (hio អាងស៊ុបក្តាលសូន្យក្លូប, ពេលប្រតិបត្តិការ UDP/TCP ឆានែល និងស្រទាប់ប្រមូលផ្ដុំ)"]
-zobNKkIbvUuXWHGR-qVHvw Boot --> Obfs["mpath-obfs (ការលាយឡំស្ត្រីមផ្អែក ihash និងការដកចេញ session O(1))"]
-STs8B63-QCcK1wTcELQo4Q Boot --> Punch["mpath-punch (យុទ្សាសាយបំបែក NAT dual-stack, DualStackProfile និងក្រុមបញ្ជាសម្របសម្រួល)"]
-s3KiALHw82If-VNqzoRStg Boot --> PubIp["mpath-pubip (ការរកឃើញ public network dual-stack, BT IPv6 DHT និងការស្ដាប់បណ្ដាញ)"]
-5oL3KNX-PbnXqXrMF4MZHQ Boot --> Ssh["mpath-ssh (ឆានែលបញ្ជា hio ដើមតម្រូវការ SSHv2)"]
-AIg9_g8FaKHxnIf8awww2A Msync --> Hio
-_kQVP7zmQkfiUGi2VURvMQ Msync --> Ssh
-lijsOZqGhfQSetyZLYBaFw Bbb --> Ssh
-E1mrGxjhOTVGu9kvP5OjUg PubIp --> Doh["mpath-doh (ការបកស្រាយ DoH ច្រើនប្រភព និងតម្រងការឧបត្ថម្ភពុិល)"]
-dbuN4Wz6LEINdM0nRV3Kjg PubIp --> Nat["mpath-nat (NatType / STUN / NAT-PMP / PCP)"]
-0N9ZB3UUDA-xo56r3ceV5w Hio --> Core["mpath-core (កម្មវិធីស្ថានភាពច្រើនផ្លូវ sans-I/O)"]
-EivFi-muNXblJ1jj5UnZTg Hio --> Ctl["mpath-ctl (ការដំណើរការ bootstrap បញ្ជា និងសញ្ញាសម្របសម្រួល)"]
-KKBUPi1Wr9QbHsVvhx3-sQ Hio --> Punch
-5GszZ3xjSAX4XMPF8fAe3g Hio --> Link["mpath-link (អាសយដ្ឋានឆានែល និង AsyncLink)"]
-L8aGsnPFn2nlg1fQiXnH8A Ssh --> Ctl
-c3XKe7ciSJKni-26CH4nkg Ssh --> Codec["mpath-codec"]
-xi4gI7dnFYdKXUMmtqatwQ Punch --> Ctl
-jgO4eEUWbleQHOdO0cnP3w Punch --> Nat
-BPjAgBuKHe6u_xAAYKl7kQ Punch --> Link
-5yEg0q-eWilbwwLwNKQOJA Nat --> Link
-ZPH2tgCPy09Wv6eZVy_DRg Core --> Link
-CDSLHlkWnNwRT1X_GQLQFQ Core --> Cc["mpath-cc (Congestion និង static enum ច្រើនយុទ្សាសាយ)"]
-uii7XLA3OvFMYrwpZWHCeA Sim["mpath-sim (publish=false សេមុលយ៉ាសបណ្ដាញពពូរ និង relay ប្រើប្រាស់វិញ)"] --> Core
-IaK6WRRc5jO13RRDWXGksg Sim --> Punch
-mGxKA52JhhmlLjsocVze0w Sim --> Nat
-0Hr2cF9ghVh9Prf-kgCHHg Sim --> Link
-bj7GkUIiQMYKzbEupjZjmA Sim --> Ctl
-j9puHgaNvpb1sY_XsgqlVw ```
-lcjoWc9dQyYexZpPZa1_Qg # ការសម្របសម្រួលស្រទាប់បញ្ជា និងដំណើរការបំបែក NAT
-dIfQWjTc2xzMYSb2ukHYVA `mpath-ctl` ពឹងផ្អែកតែលើ `mpath-codec` និង `thiserror` មិនភ្ជាប់ជាមួយ NAT ការរក្សាទុកប្រភេទ យុទ្សាសាយបំបែក NAT ឬ data plane។ សញ្ញាទាំងអស់ត្រូវបានដកចេញតាមរយៈកញ្ចប់សារសម្របសម្រួល `ControlMsg { kind: u16, req_id: u32, payload: Vec<u8> }` ដើម្បីបំបែកលំហ routing៖
-dU9HkifZtMwXTY0QgNbUWA `0x0000..=0x00FF`៖ ការចាប់ផ្ដើម session និងការប្រកាសព័ត៌មាន meta ច្រើនផ្លូវ
-w1HCLjqdjqyeV01TICIHDw `0x0100..=0x01FF`៖ ការផ្លាស់ប្ដូរ profile សមត្ថភាពបំបែក NAT និងការសម្របសម្រួលការជៀសវាងប៉ះទង្គិចពីសងខ្លែង
-YgFCHhyOxfjhiLfAQUTOig `0x0200..=0x02FF`៖ សញ្ញាបំបែក NAT Cone UDP ច្រើន port សហការ
-_ZcyvFqYob085mQ9SwoJEA `0x0300..=0x03FF`៖ សញ្ញាទស្សន៍ទាញ port NAT ស៊ីមេទ្រី និងបំបែក NAT ដោយការ scan រេកម៉ែន
--Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`៖ សញ្ញាសម្របសម្រួល TCP បើកពេលតែមួយ
-pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`៖ ការពង្រីកបញ្ជាតាមការកំណត់និរន្តរសេវាជាន់លើ
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-gSl23EozSms4lNoIvzDuxg sequenceDiagram
-sSbQvQIXgdov0bPUoYkZqA participant A as គោលដ្ឋាន A (mpath-hio / សេមុលយ៉ាស)
-spvBt-B3cLHW74JMtQoxhA participant Ctl as ControlBootstrap / ControlChannel (mpath-ctl)
-B7dIWZmrpO7pOAZpNG9ZoQ participant B as គោលដ្ឋាន B
-IoB-UxajIGqUmw7sDPTnHw A->>Ctl: បង្កើតឆានែលបញ្ជា (SSH stdio / relay / ភ្ជាប់ផ្ទាល់)
-aBhL94OkcikD6NY-SctCag Ctl-->>B: បង្កើតឆានែលបញ្ជាដែលអាចទុកចិត្តបានទ្វេវិទ្យុ
-smk3zA7Mz8TjM2_V-Ft8Uw Note over A,B: ផ្លូវជម្រៀងត្រៀមរួច អាចបង្កើត session តាម RelayLink ដោយមិនពេលរង់
-kezfOPYR1Bh1PZ4OxtlfJQ par ដំណាក់កាលទី១៖ ការផ្លាស់ប្ដូរ profile និងការកំណត់តួ (0x0100)
-uEUy-4pdrlU8SwXNt8B5jA A->>B: PunchProfile (NatType, អាសយដ្ឋានជ្រើសរើស, local_nonce)
-1fdCsKKcDyUJUpWsoYE7zw B->>A: PunchProfile (NatType, អាសយដ្ឋានជ្រើសរើស, remote_nonce)
-rpfE0KLNyXrnsBzeGhcCaA end
-QHcFosfheOrPP2aFWLw7xA Note over A,B: នៅពេលទ្វេភាគីចាប់ផ្ដើមបំបែក NAT ពេលតែមួយ ប្រើ local_nonce > remote_nonce ដើម្បីដោះស្រាយភាពជាប់ដោយគ្មាន state
-b47giSzQrMYkkRllBUmiqA alt លក្ខខណ្ឌភ្ជាប់ផ្ទាល់ពេញលេញ
-eVKR5TicB26GIKZvhMJNKQ Note over A,B: ជ្រើសយុទ្សាសាយតាម 9x9 NAT matrix (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate សញ្ញាសម្របសម្រួលតាមពេលវេលា
-oXIj-XOUPXcAKiSCa-y4qg B-->>A: PunchStrategy::respond ឆ្លើយតប និង bind socket ក្នុងកន្លែង
-sMFAztcr2_8pLMpJD4Y3fw A<-->B: ការរកឃើញពេលតែមួយស៊ាន់ឌល និងការពិនិត្យ PunchPacket
-ccAmngjidWiB8M1xn4rHUg Note over A,B: ប្តូរ fd សូន្យ បញ្ជូន Vec<PunchedPath> ទៅ mpath-core សម្រាប់ការប្រមូលផ្ដុំច្រើនផ្លូវ
-ASKV3I8kowKCRS42-xkJqQ else ជញ្ជាំងស៊ីមេទ្រីទប់ស្កាត់ ឬ timeout ផ្លូវកន្លងទុក
-qpPtAJAUhL00uJ1nVtEDQQ Note over A,B: ចូលដំណើរការកន្លងទុក និងការការពារ blacklist រក្សា RelayLink ជាផ្លូវជម្រៀង
-rpfE0KLNyXrnsBzeGhcCaA end
-j9puHgaNvpb1sY_XsgqlVw ```
-p45A5NsLCEyvvyFYOw3L9A # រចនាបែបអសំណាញ់ និងសូន្យក្លូប
-6UtisLA2i4AGNjSieVRztA ការបញ្ជូនកម្មវិធី finish ទទួលខុសត្រូវ៖ `AsyncLink<B: OwnedBuf>` តាមរយៈ `send_to(dst, buf)` និង `recv_from(buf)` ត្រឡប់វិញទៅដំណាក់កាលទទួលខុសត្រូវ ជាមួយ `SlabPage` និង `LocalSlabPool` ដើម្បីជំរុញការចែកបង្កើតស៊ុបក្តាលសូន្យក្នុងស្ថានភាពស្ថិរភាព លើ Linux បើកប្រើ `UDP_SEGMENT` ដោយស្វ័យប្រវែង លើ Windows និង macOS ប្រតិបត្តិការរលូន។
-CQReiadkaT76VlFa4fIlvg ការបំបែកផ្ទៃបញ្ជា និងផ្ទៃទិន្នន័យ៖ `ControlBootstrap` និង `ControlChannel` មានតែការត្រៀមសញ្ញាដំបូង និងការចែកចាយសារដោយមិនភ្ជាប់ ដែលស្របនឹង SSH stdio, relay, ដឹកជញ្ជូនកំណត់តាមខ្លួន ឬដំណើរការ bootstrap ភ្ជាប់ផ្ទាល់។
-Vd-ZHyDbwEhZ6SQ1tVEQ4w បំបែក NAT ដោយអាចដកចេញបានស៊ីមេទ្រី៖ `PunchStrategy<B, H>` រួមបញ្ចូលសកម្មភាព `initiate` ផ្នែកសកម្ម និង `respond` ផ្នែកធ្វើសកម្ម ដែល Cone, Sym (រួមទាំង EasyTier 84/25 socket array និង LCG port កំហុរពេញវដ្ត) និង TCP បើកពេលតែមួយ យុទ្សាសាយទាំងអស់ត្រូវបានរួមបញ្ចូលក្នុង `mpath-punch`៖ `DualStackProfile` ប្រកួតក្នុងពេលតែមួយ public IPv4, public IPv6, បណ្ដាញ cover/LAN IPv4 (Tailscale / LAN) និង cover IPv6 ច្រើនឆានែលឯករាជ្យ ផ្លូវដំបូងដែលរកឃើញភ្លាមបង្កើត session ឆានែលផ្សេងតាមរយៈ `HioMpPathAdder` បង្កើតផ្លូវពេលពិត MTU ផ្លូវប្រើ IPv4 `1340->1472 B` និង IPv6/cover `1200->1452 B` family ការសាកល្បង ប្រើ `dont_frag_ok` ការការពារ ការបង្រួបបង្រួមសរីដូន `EMSGSIZE` ពេលរង់សូន្យ RTT និងការរកឃើញការខូចប្រមាណបញ្ចូល ត្រូវបានគេចាត់ទុកដោយសកម្មកម្ម និងការសាកល្បងឡើងវិញ។
-R36waeG-HxvJWmHWzBR_mA ច្រើនផ្លូវអសំណាញ់មិនជ្រាប និងការកត់ត្រា congestion តាមស្ត្រីម៖ ផ្លូវជ្រាប foreach ត្រូវបាន TX កិច្ចការអសំណាញ់ឯករាជ្យ ដើម្បីលុបការជ្រាបបង្វែរនៅក្នុង head of line៖ `StreamClass` ចែក `Highspeed` (gradient ពេលយឺត និង random loss ដកចេញ, trTCM ការកំណត់ស្រទាប់ ដោះសោការសាកល្បងឡើងវិញ) សម្រាប់ high throughput និង on-demand ស្ត្រីម និង `Smooth` សម្រាប់ background sync ស្ត្រីម ជាមួយ ECF/BLEST heterogeneous RTT scheduling ដើម្បីជៀសវាងការជ្រាបបង្វែរពី public និង low latency tunnel ប្រមាណបញ្ចូល៖ TCP ក្រឡាផ្លូវដែលចុះបញ្ជា `RELIABLE_STREAM` កុំបង់ការបញ្ជូនឡើងវិញ និងការគ្រប់គ្រងការរាំងស្ទះជួរបួស។
-SPKLfbWKptZAmTGAXM5V2A # ការជ្រើសរើសសេមុលយ៉ាសបណ្ដាញ និង framework ក្នុងខ្លួន
-eVWrLpDp2NovhyUMYoSkGw ការប្រៀងធៀបដំណោះស្រាយសេមុលយ៉ាសបណ្ដាញធម្មតាក្នុង Rust ដូចខាងក្រោម៖
-kgJzjeutpCY3_1nDWqLcqQ | ដំណោះស្រាយ               | របៀបដំណើរការ                                                          | ស្រទាប់ប្រើប្រាស់                               | ភាពសមហារមូរនឹង `hio` និង state machine ដឹកជញ្ជូន                                                                                                 |
-S3dRbMJYo809KAEJgdtUWA | `bach`                   | virtual clock ពិតប្រាកដ និង queue ដែលអាចរៀបចំ                         | UDP / QUIC ជួរកម្មវិធីស្តង់ប្រតិបត្តិការ        | គំនិតជិតជាងគេ ប៉ុន្តែមិនសមហារមូរដោយដើមតម្រូវការនឹង `AsyncLink<OwnedBuf>` និង NAT matrix ច្រើនផ្លូវ                                               |
-idaUnB_V7mrmNpacBalkFw | `turmoil`                | បាំង `tokio::net` ក្នុងការចូលពេលយឺត និងការបាត់បង់                     | Tokio distributed service                       | ភ្ជាប់នឹង `tokio` មិនសមស្របសម្រាប់ sans-I/O និង `hio`                                                                                            |
-2kIShhjfgpZfi6Esq3Crxg | `madsim`                 | ផ្ដាសវាយ Tokio runtime និងរំលោភ clock និង random source               | Tokio ក្លើត់ការតេសាពិតប្រាកដ                    | ភ្ជាប់ខ្លាំងនឹង `tokio` ធ្វើឱ្យ coupling ខ្លាំងនៅ runtime                                                                                        |
-1BkpWBGEzSoSgDpYBfaLLg | `Linkem`                 | Linux `netns` និង kernel `netem` virtual NIC                          | Linux ការតេសា black box ពិត                     | ពឹងផ្អែក root permission Linux មិនអាចក្តារឡើងវិញ millisecond level លើ macOS ក្នុងកន្លែង                                                          |
-IzbbgC9-Z0S8BCTaV1T5UA | [mpath-sim](./mpath-sim) | discrete event clock ពិតប្រាកដ, `LinkProfile` និង 9-state virtual NAT | កម្លាំង protocol, NAT punching និង `hio` driver | ការពឹងផ្អែក runtime ខាងក្រៅសូន្យ គាំទ្រការក្តារឡើងវិញ millisecond level ក្នុង 10s សម្រាប់ WAN loss, ISP token bucket កំណត់អត្រា និង NAT punching |
-GROGqJjzme9D3rJcYyjFmA Package សេមុលយ៉ាសកំណត់ `publish = false` ក្នុង `Cargo.toml` បញ្ហាអាចក្តារឡើងវិញ និងដាក់កែឡើងវិញ offline ក្នុង [mpath-sim](./mpath-sim) ជាដំបូង មុនពេលធ្វើការតេសា public network ពិតលើម៉ាស៊ីនច្រើន។
-qYQ2LwJD4drAggj-MPb_0w # បញ្ជីម៉ូឌុល
-VuXK5WaxegRuRtT6yeU5tQ Workspace មាន 17 packages ដែលមាន cohesion ខ្ពស់ បើកប្រើសូន្យ `Arc` / `Mutex` / អថេរ atomic និង `ihash` ពេញលេញ static gate៖
-iKNw0YYuzhBuUHwoRTuKhA # ស្រទាប់ interface មូលដ្ឋាន និង protocol
-kzdBuuQkqHWAe6KpNDNOsQ [mpath-codec](./mpath-codec)៖ ក្បួនបកប្រែ binary កំណត់ `Reader`, `Writer`, `Encode` និង `Decode`។
-U9x7r_yEREXJEvaj7ht_hg [mpath-link](./mpath-link)៖ ម៉ូឌែលអាសយដ្ឋានឆានែល និង capability bit ដោយគ្មាន coupling runtime កំណត់ zero-copy អសំណាញ់ `AsyncLink<B: OwnedBuf>`។
-d4eMmQAQMQ2Cxq7MG_90KQ [mpath-ctl](./mpath-ctl)៖ ការដកចេញផ្ទៃបញ្ជា ការភ្ជាប់ និង abstract ឆានែលសញ្ញា កំណត់ `ControlBootstrap`, `ControlChannel`, `PeerEndpoint` និង domain-based `ControlMsg`។
-bbqcMWGzXLBwTvb2oc9vKg [mpath-doh](./mpath-doh)៖ ក្បួនបកស្រាយ RFC 8484 DoH ច្រើនប្រភពផ្អែក `hio` មាន whitelist bootstrap IP ក្នុង និងខាងក្រៅ, hedge race និងការតម្រងការឧបត្ថម្ភពុិល។
-jadk80uB8YfJlnx0nDEV8A [mpath-nat](./mpath-nat)៖ ម៉ូឌែល `NatType` 9-state, RFC 5389 STUN codec, `NatClassifier` និង NAT-PMP (RFC 6886) / PCP (RFC 6887) stateless codec។
-h_hn3d5ig68Hak1b8iKeog [mpath-pubip](./mpath-pubip)៖ ការរកឃើញ public IPv4 / IPv6 dual-stack, ការដកចេញ address បណ្ដាញ cover (Tailscale/WireGuard), BT IPv6 Mainline DHT (BEP 32 / BEP 42) និង cold start ការតំណាង mirror ក្រសួង, cross-platform ការចាប់សកម្មភាព offline event និង cross-core SPSC cache។
-2ZTsnav_wnNzyLSwRdFKSQ [mpath-obfs](./mpath-obfs)៖ គាំទ្រ ultra-fast `ihash` obfuscation header (20 បៃ) និង single-pass hardware `AES-128/256-GCM` / `AEGIS-128L` AEAD (32 បៃ) រួមជាមួយ `O(1)` session demultiplexing និង `2048`-bit sliding window replay protection។
-oPhaiuIDDkStgydVUWVLpA # ស្រទាប់ការគ្រប់គ្រងការរាំងស្ទះ, kernel, NAT punching និង runtime
-2OlpcHwTu4Ed4Bk0l0yNkw [mpath-cc](./mpath-cc)៖ ម៉ាស៊ីនការគ្រប់គ្រងការរាំងស្ទះ static enum ច្រើនយុទ្សាសាយ (`Congestion` ចែកចាយ `CoreState` រួមគ្នា រួមបញ្ចូល `Highspeed`, `Smooth`, `Balanced`, `Fixed` យុទ្សាសាយ និង hot switching)។
-EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core)៖ កម្មវិធីស្ថានភាពច្រើនផ្លូវ ARQ sans-I/O សុទ្ធសាធ ផ្ដល់ឱ្យ space លេខ package ឯករាជ្យ, `FlightRing` fixed-length ring in-flight tracking, រង្វង់ bit រត់ `RecvBitmap`, កាត់ផ្លូវ 64-bit `SNACK`, `ACK_FREQUENCY` ការកាត់បន្ថយពេលរត់, `SkipSeq` ចេញ, `RELIABLE_STREAM` bypass, micro-redundancy tail ក្លូប និង `on_datagram_bytes` zero-copy ទទួលផ្លូវ។
-b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch)៖ ការសម្របសម្រួល NAT punching dual-stack ក្នុងពេលតែមួយ និង ការអនុវត្តច្រើនយុទ្សាសាយ មាន `DualStackProfile`, `PunchCoordinator` និង Cone UDP (`0x0200`), ស៊ីមេទ្រី NAT ការទស្សន៍ទាញ scan ផ្ទុក (`0x0300`), TCP បើកពេលតែមួយ (`0x0400`) យុទ្សាសាយ។
-AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio)៖ អាងស៊ុបក្តាលសូន្យក្លូប single-core អសំណាញ់ runtime និង ឆានែលដឹកជញ្ជូនផ្អែក `hio` ផ្ដល់ `SlabPage`, `LocalSlabPool`, ការបញ្ចេញច្បាប់បញ្ជាទទួលដំណក់ និង `UDP_SEGMENT` / `ECN_ECT0` offload, 4-level bit `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` dynamic បង្កើតផ្លូវពេលពិត និង dead path slot រើសរើស និង `MpShardHandle`។
-PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot)៖ ឆានែល NAT punching dual-stack 4 ឆានែលដែលអាចប្រើប្រាស់វិញ, UDP ប្រកួត, TCP បើកពេលតែមួយ, hot ប្រមូលផ្ដុំ និង roaming ដំណើរការ bootstrap សម្រាប់ `msync` និង `bbb` កម្មវិធីជាន់លើភ្ជាប់ផ្ទាល់។
-BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh)៖ ឆានែលផ្ទៃបញ្ជា អសំណាញ់ SSHv2 ដើមតម្រូវការផ្អែក `hio` មិនចាំបាច់បង្កើត external `ssh` process អាចផ្ទាត់ `ControlMsg` តាម standard stream។
-vDE9XalpQg4MNFC6aBCHUg # ឯកសារចុង, ម៉ាស៊ីនសំយូត និង package សេមុលយ៉ាស
-k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term)៖ ម៉ាស៊ីនស្ថានភាពសម្អែងដែលមិនពឹងផ្អែកលើកម្មវិធីដំណើរការ (ម៉ាស៊ីនវិភាគ VT, ការគណនាភាពខុសគ្នានៃក្រឡា Screen, ការវាយសកម្មភាព ANSI បន្ត និងម៉ាស៊ីន echo ប៉ាន់ប្រមាណក្នុងមកយុត្តិធម៌)។
-EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb)៖ ឯកសារចុង អន្តរកម្ម បណ្ដាញខ្សោយច្រើនផ្លូវឆ្លងទ្វារទ្វារ និង ឧបករណ៍អនុវត្ត command line មួយរៀង រួមជាមួយ `mpath-boot` ពេញឆានែល NAT punching, `bbb-term` ការទស្សន៍ទាញ echo និង ការភ្ជាប់ឡើងវិញដោយស្វ័យប្រវែងរលូន។
-ENiHay0OLLRpUeu4ugrNxQ [msync](./msync)៖ ម៉ាស៊ីនសំយូតច្រើនផ្លូវលឿនខ្ពស់ បំបែកជាដំណាក់កាល ផ្អែក FastCDC កាត់, ការប្រៀងធៀប range ការរុំ, zero RTT ដំណាក់កាល straight push, `Rc<[ChunkMeta]>` និង cross-core SPSC `ComputePool`, កែសម្រួល `zstd` បញ្ជូនតាម, SSH ការដំណើរការ bootstrap បញ្ជា, OS random fixed ច្រើន port pool និង ការដកចេញ UDP/TCP concurrent ម៉ាស៊ីនសំយូតច្រើនផ្លូវលឿនខ្ពស់។
-eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim)៖ សេមុលយ៉ាសបណ្ដាញ discrete event ពិតប្រាកដ, ISP token bucket កំណត់អត្រា, `ChannelData` relay `RelayLink` ប្រើប្រាស់វិញ, 9-state virtual NAT និង end-to-end failure ចូល និង NAT punching ក្នុងតេសា package (`publish = false`)។
-@README.md/lo/XCIgwAecx6pghDOKpsWCcw
-aAZ0pMAAALfjmRPRXz3I8g # ແບບໂຄງສ້າງການສົ່ງຂໍ້ມູນຫຼາຍເສັ້ນທາງ ແລະ ຫຼາຍຕົວທຳເນາະ
-9W0oSzalnWHVu8eihI4tCw `mpath` ແມ່ນ ສຳຕະນະໂປໂຕຄອນການສົ່ງຂໍ້ມູນຫຼາຍເສັ້ນທາງເອກະອິດ ທີ່ອອກແບບສຳລັບໜ່ວຍງານ cross-platform ທີ່ມີຄ່າ latency ສູງ, ອັດຕາ packet loss ສູງ ແລະ ຄວາມສາມາດຄຳນວນອ່ອນ, ໃຊ້ `hio` ຫຼັກການນຳພາ async ແບບ completion/ready ເປັນໜຶ່ງ ແລະ buffer pool zero-copy, ແຍກ control plane ສ້າງການເຊື່ອມຕໍ່, NAT traversal punching, ຫຼາຍຕົວທຳເນາະ ສົ່ງຮັບ ແລະ ການຄວບຄຸມ congestion ແຕ່ລະໂລຫິດ ເປັນ plug-in crate family ທີ່ແຍກກັນໄດ້.
-8pZwamfKSDQX0QAT8znf0w # ຂອບເຂດໂມດູນ ແລະ ວັດທະນະທຳປະເພ�ຄວາມຕ້ອງການ
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-KBwBBzLz1r32BFB3xt6p-w flowchart TD
-zArkjtx-3INc9SxOHhe2pw App["ແອັບລິເຄຊັນລະດັບເທິ ຫຼື overlay network"] --> Boot["mpath-boot (dual-stack 4 ຊ່ອງ punch, STUN, TCP simultaneous open ແລະ reuse bootstrap)"]
-ZwjVQuUt_njak3a_dA-eHw Msync["msync (ຫຼາຍເສັ້ນທາງ incremental sync engine ແລະ command line)"] --> Boot
-AVzMfPib2ZR0tI1siCcwHA Bbb["bbb (terminal ຫຼາຍເສັ້ນທາງ cross-platform ສຳລັບເຮັດເຊີວອ່ອນ, ຄາດຄະເນທ້ອງຖິ່ນ ແລະ ຕໍ່ຄືນທີ່ບໍ່ມີການປ່ຽນແປງ)"] --> Boot
-3jS4MPQ5Lo4kWxyiTUMNGA Bbb --> BbbTerm["bbb-term (pure state machine VT parser, diff sync ແລະ ຄາດຄະເນທ້ອງຖິ່ນ)"]
-7ExItPrfH9ntZPVa-rrhPw Boot --> Hio["mpath-hio (hio zero-copy runtime, UDP/TCP ຕົວທຳເນາະ ແລະ ຊັ້ນ assembly)"]
-zobNKkIbvUuXWHGR-qVHvw Boot --> Obfs["mpath-obfs (ihash-based flow obfuscation ແລະ O(1) session demultiplexing)"]
-STs8B63-QCcK1wTcELQo4Q Boot --> Punch["mpath-punch (dual-stack punch ສະເທັດ, DualStackProfile ແລະ coordinator)"]
-s3KiALHw82If-VNqzoRStg Boot --> PubIp["mpath-pubip (dual-stack public network probing, BT IPv6 DHT ແລະ ຄິ່ງວັດ ເຮັດເຊີວ)"]
-5oL3KNX-PbnXqXrMF4MZHQ Boot --> Ssh["mpath-ssh (native hio SSHv2 control channel)"]
-AIg9_g8FaKHxnIf8awww2A Msync --> Hio
-_kQVP7zmQkfiUGi2VURvMQ Msync --> Ssh
-lijsOZqGhfQSetyZLYBaFw Bbb --> Ssh
-E1mrGxjhOTVGu9kvP5OjUg PubIp --> Doh["mpath-doh (multi-source DoH resolution ແລະ anti-poisoning filtering)"]
-dbuN4Wz6LEINdM0nRV3Kjg PubIp --> Nat["mpath-nat (NatType / STUN / NAT-PMP / PCP)"]
-0N9ZB3UUDA-xo56r3ceV5w Hio --> Core["mpath-core (sans-I/O ຫຼາຍເສັ້ນທາງ state machine)"]
-EivFi-muNXblJ1jj5UnZTg Hio --> Ctl["mpath-ctl (control bootstrap ແລະ unified signaling)"]
-KKBUPi1Wr9QbHsVvhx3-sQ Hio --> Punch
-5GszZ3xjSAX4XMPF8fAe3g Hio --> Link["mpath-link (link address ແລະ AsyncLink)"]
-L8aGsnPFn2nlg1fQiXnH8A Ssh --> Ctl
-c3XKe7ciSJKni-26CH4nkg Ssh --> Codec["mpath-codec"]
-xi4gI7dnFYdKXUMmtqatwQ Punch --> Ctl
-jgO4eEUWbleQHOdO0cnP3w Punch --> Nat
-BPjAgBuKHe6u_xAAYKl7kQ Punch --> Link
-5yEg0q-eWilbwwLwNKQOJA Nat --> Link
-ZPH2tgCPy09Wv6eZVy_DRg Core --> Link
-CDSLHlkWnNwRT1X_GQLQFQ Core --> Cc["mpath-cc (Congestion ແລະ multi-policy static enum)"]
-uii7XLA3OvFMYrwpZWHCeA Sim["mpath-sim (publish=false discrete network simulation ແລະ reuse relay)"] --> Core
-IaK6WRRc5jO13RRDWXGksg Sim --> Punch
-mGxKA52JhhmlLjsocVze0w Sim --> Nat
-0Hr2cF9ghVh9Prf-kgCHHg Sim --> Link
-bj7GkUIiQMYKzbEupjZjmA Sim --> Ctl
-j9puHgaNvpb1sY_XsgqlVw ```
-lcjoWc9dQyYexZpPZa1_Qg # ການປະກອບເຂົ້າກັນ ທຳ ແລະ ແຕ້ມຂອງການກະດານ ໃນ control layer
-dIfQWjTc2xzMYSb2ukHYVA `mpath-ctl` ອີງໃສ່ `mpath-codec` ແລະ `thiserror` ເທົ່ານັ້ນ, ບໍ່ມີ coupling ກັບ NAT classification, punch ສະເທັດ ຫຼື data plane. ສັນຍານທຸກປະເພດ ເດີນທາງຜ່ານ message envelope ເປັນໜຶ່ງ `ControlMsg { kind: u16, req_id: u32, payload: Vec<u8> }` ເພື່ອແຍກ route space:
-dU9HkifZtMwXTY0QgNbUWA `0x0000..=0x00FF`: ການປະຕິບັດ session ແລະ ຫຼາຍເສັ້ນທາງ meta info negotiation
-w1HCLjqdjqyeV01TICIHDw `0x0100..=0x01FF`: ການແບ່ງປັນ punch capability profile ແລະ dual-end anti-collision coordination
-YgFCHhyOxfjhiLfAQUTOig `0x0200..=0x02FF`: Cone UDP ຫຼາຍ port coordinated punch signaling
-_ZcyvFqYob085mQ9SwoJEA `0x0300..=0x03FF`: Symmetric NAT port prediction ແລະ sweep punch signaling
--Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`：ສັນຍານປະສານງານການເປີດຮ່ວມກັນຂອງ TCP
-pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`: ຄວາມປະຕິບັດຂອງ app layer ທີ່ຢາກຈະຕັ້ງ control extension ດຽວ
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-gSl23EozSms4lNoIvzDuxg sequenceDiagram
-sSbQvQIXgdov0bPUoYkZqA participant A as node A (mpath-hio / simulation)
-spvBt-B3cLHW74JMtQoxhA participant Ctl as ControlBootstrap / ControlChannel (mpath-ctl)
-B7dIWZmrpO7pOAZpNG9ZoQ participant B as node B
-IoB-UxajIGqUmw7sDPTnHw A->>Ctl: ຊື່ງຕໍ່ control channel (SSH stdio / relay / direct connect)
-aBhL94OkcikD6NY-SctCag Ctl-->>B: ສ້າງ two-way reliable control channel
-smk3zA7Mz8TjM2_V-Ft8Uw Note over A,B: fallback path ready, ສາມາດໃຊ້ RelayLink zero-wait ຊື່ງ session
-kezfOPYR1Bh1PZ4OxtlfJQ par ກະບຽດໜຶ່ງ: ແປກ profile ແລະ role arbitration (0x0100)
-uEUy-4pdrlU8SwXNt8B5jA A->>B: PunchProfile (NatType, ບົດຖານ address, local_nonce)
-1fdCsKKcDyUJUpWsoYE7zw B->>A: PunchProfile (NatType, ບົດຖານ address, remote_nonce)
-rpfE0KLNyXrnsBzeGhcCaA end
-QHcFosfheOrPP2aFWLw7xA Note over A,B: ທັງສອງຂ້າງກະດານດ້ານເທື່ອດຽວກັນ ໃຊ້ local_nonce > remote_nonce stateless ເພື່ອ ເຮັດໃຫ້ anti-collision ມີແຖບ
-b47giSzQrMYkkRllBUmiqA alt ເງື່ອນໄຂການເຊື່ອມຕໍ່ໂດຍກົງເປັນຈິງ
-eVKR5TicB26GIKZvhMJNKQ Note over A,B: ເລືອກ ສະເທັດ ຕາມ 9x9 NAT matrix (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate ສັນຍານຕາມເວລາປະສານງານກັນ
-oXIj-XOUPXcAKiSCa-y4qg B-->>A: PunchStrategy::respond ຕອບໂຕ້ ແລະ bind ທ້ອງຖິ່ນ socket
-sMFAztcr2_8pLMpJD4Y3fw A<-->B: ສາມາດ parallel probe ແລະ PunchPacket verification
-ccAmngjidWiB8M1xn4rHUg Note over A,B: zero fd switch ຄ້ານເລີ່ມ Vec<PunchedPath> ໄປ mpath-core ຫຼາຍເສັ້ນທາງ aggregation
-ASKV3I8kowKCRS42-xkJqQ else symmetric wall blocking ຫຼື path timeout backoff
-qpPtAJAUhL00uJ1nVtEDQQ Note over A,B: ເຂົ້າ backoff ແລະ blacklist protection, ຫຼຸດ RelayLink fallback path
-rpfE0KLNyXrnsBzeGhcCaA end
-j9puHgaNvpb1sY_XsgqlVw ```
-p45A5NsLCEyvvyFYOw3L9A # ການອອກແບບ async ແລະ zero-copy
-6UtisLA2i4AGNjSieVRztA ການສົ່ງຕໍ່ ownership ແບບ completion: `AsyncLink<B: OwnedBuf>` ຜ່ານ `send_to(dst, buf)` ແລະ `recv_from(buf)` ບຳລຸມ ownership ຂອງ buffer ກັບຄືນເສັ້ນທາງດຶ່ວ, ພ້ອມ `SlabPage` ແລະ `LocalSlabPool` ເພື່ອເຮັດໃຫ້ zero heap allocation ໃນສະຖິດທິບາວ, ໃນ Linux ຕັ້ງ `UDP_SEGMENT` batch ດ້ວຍອັດຕະໂນມັດ, ໃນ Windows ແລະ macOS ແລ້ມດຳເນີນການໄດ້ໂດຍບໍ່ມີຫຼັກ.
-CQReiadkaT76VlFa4fIlvg ການແຍກ control plane ແລະ data plane: `ControlBootstrap` ແລະ `ControlChannel` ຕາງໜ້າສຳລັບ initial signaling ສ້າງເຊື່ອມຕໍ່ ແລະ ການແຈກຈ່າຍ message ໂດຍບໍ່ມີ coupling ເທົ່ານັ້ນ, ພ້ອມ SSH stdio, relay, transport ທີ່ຕັ້ງເອງ ຫຼື direct connect bootstrap.
-Vd-ZHyDbwEhZ6SQ1tVEQ4w Punch ແບບ symmetric ທີ່ສາມາດປັບແກ້ໄດ້: `PunchStrategy<B, H>` ຝັງຫຼຸກ active side `initiate` ແລະ passive side `respond` ເປັນໜຶ່ງ, Cone, Sym (ເພີ່ມ EasyTier 84/25 socket array ແລະ full-cycle LCG port injection) ແລະ TCP simultaneous open ສະເທັດ ທັງໝົດ ເຂົ້າຮ່າງຖິ່ນ `mpath-punch`; `DualStackProfile` ເຮັດ concurrent race ໃນ public IPv4, public IPv6, overlay/LAN IPv4 (Tailscale / LAN) ແລະ overlay IPv6 ທັງ 4 ຈອງ ທີ່ເອກະໂຕ, ຈອງທຳອິດທີ່ເຮັດໃຫ້ສຳເລັດ ຈະສ້າງ session, ຈອງອື່ນໆ ໃຊ້ `HioMpPathAdder` ເຮັດ online hot aggregation; path MTU ໃຊ້ IPv4 `1340->1472 B` ແລະ IPv6/overlay `1200->1452 B` ເພື່ອ probe ແຍກກັນ, ພ້ອມ `dont_frag_ok` protection, `EMSGSIZE` zero RTT shrink upper bound ແລະ mixed flow blackhole detection ເພື່ອ downshift re-probe ຕາມຄວາມຕ້ອງການ.
-R36waeG-HxvJWmHWzBR_mA ຫຼາຍເສັ້ນທາງ async ທີ່ບໍ່ block ແລະ ການຄວບຄຸມ congestion ແຕ່ລະໂລຫິດ: ເສັ້ນທາງ blocking ແຕ່ລະເສັ້ນ ໂດຍ independent TX task ເຮັດ async drain, ຕັດ head-of-line blocking ຂອງເສັ້ນທາງຊ້າ; `StreamClass` ສະໝ່ຽກ high-throughput ແລະ on-demand flow ໃຫ້ `Highspeed` (latency gradient ແລະ random loss ແຍກກັນ, trTCM rate-limiting adaptive unlock re-probe), ສະໝ່ຽກ background sync flow ໃຫ້ `Smooth`, ແລະ ໃຊ້ ECF/BLEST heterogeneous RTT scheduling ເພື່ອລ່າງ public ແລະ low-latency tunnel ຮ່ວມໃຊ້ ເຮັດໃຫ້ reordering blocking; TCP sub-path ທີ່ declare `RELIABLE_STREAM` ຢ່າງ packet-level retransmission ແລະ secondary congestion control.
-SPKLfbWKptZAmTGAXM5V2A # ການເລືອກ network simulation ແລະ built-in framework
-eVWrLpDp2NovhyUMYoSkGw ການປຽບທຽບ network simulation ທີ່ມັກໃຊ້ໃນ Rust ດັ່ງນີ້:
-kgJzjeutpCY3_1nDWqLcqQ | ລາຍການ                   | ແບບປະຕິບັດ                                                                | ເຊັ້ນທີ່ໃຊ້                                   | ຄວາມພ້ອມກັບ `hio` ແລະ transmission state machine                                                                                            |
-S3dRbMJYo809KAEJgdtUWA | `bach`                   | deterministic virtual clock ແລະ composable queues                         | UDP / QUIC protocol stack                     | ສິນຄວາມເຂົ້າໃຈໃກ້ທີ່ສຸດ, ແຕ່ບໍ່ native ພ້ອມ `AsyncLink<OwnedBuf>` ແລະ ຫຼາຍເສັ້ນທາງ NAT matrix                                               |
-idaUnB_V7mrmNpacBalkFw | `turmoil`                | intercept `tokio::net` ເພື່ອ inject latency ແລະ packet loss               | Tokio distributed service                     | binding `tokio`, ບໍ່ໃຊ້ໄດ້ກັບ sans-I/O ແລະ `hio`                                                                                            |
-2kIShhjfgpZfi6Esq3Crxg | `madsim`                 | replace Tokio runtime ແລະ hijack clock ແລະ random source                  | Tokio cluster deterministic testing           | ລັດໃຫມ່ `tokio` ຫຼາຍ, ເຮັດໃຫ້ມີ runtime coupling ຮ້າວ                                                                                       |
-1BkpWBGEzSoSgDpYBfaLLg | `Linkem`                 | Linux `netns` ແລະ kernel `netem` virtual NIC                              | Linux ໂທດ binary black-box stress test        | ຕ້ອງການ Linux root privileges, ບໍ່ສາມາດ reproduce ລະດັບ millisecond ໃນ macOS ໄດ້                                                            |
-IzbbgC9-Z0S8BCTaV1T5UA | [mpath-sim](./mpath-sim) | deterministic discrete event clock, `LinkProfile` ແລະ 9-state virtual NAT | protocol core, punch machine ແລະ `hio` driver | zero external runtime dependency, ສາມາດ reproduce WAN packet loss, ISP token bucket rate limiting ແລະ NAT punching ລະດັບ millisecond ໃນ 10s |
-GROGqJjzme9D3rJcYyjFmA simulation package ໃນ `Cargo.toml` ຕັ້ງ `publish = false`, ສິດຜົນຫມັກໃຫ້ reproduce ແລະ ແກ້ໄຂ offline ທີ່ [mpath-sim](./mpath-sim) ກ່ອນ, ຈາກນັ້ນ ເຮັດ multi-machine public ທຳລາຈິງ.
-qYQ2LwJD4drAggj-MPb_0w # ລາຍຊື່ໂມດູນ
-VuXK5WaxegRuRtT6yeU5tQ workspace ມີ 17 ຂໍ້ມູນ high-cohesion, ຕັ້ງ zero `Arc` / `Mutex` / atomic variables ແລະ full `ihash` static gate ທັງໝົດ:
-iKNw0YYuzhBuUHwoRTuKhA # ຫຼັກສີ່ງ interface ແລະ protocol layer
-kzdBuuQkqHWAe6KpNDNOsQ [mpath-codec](./mpath-codec): binary codec, ນິຍາມ `Reader`, `Writer`, `Encode` ແລະ `Decode`.
-U9x7r_yEREXJEvaj7ht_hg [mpath-link](./mpath-link): link address ແລະ capability bit model ທີ່ບໍ່ມີ runtime coupling, ນິຍາມ zero-copy async `AsyncLink<B: OwnedBuf>`.
-d4eMmQAQMQ2Cxq7MG_90KQ [mpath-ctl](./mpath-ctl): control plane ສ້າງເຊື່ອມຕໍ່ ແລະ signaling channel abstraction ທີ່ແຍກກັນ, ນິຍາມ `ControlBootstrap`, `ControlChannel`, `PeerEndpoint` ແລະ domain-separated `ControlMsg`.
-bbqcMWGzXLBwTvb2oc9vKg [mpath-doh](./mpath-doh): multi-source RFC 8484 DoH resolver ທີ່ອີງໃສ່ `hio`, ມີ bootstrap IP whitelist ຂອງປະເທດ ແລະ ປະເທດໂດຍນອກ, hedging race ແລະ poisoning filter.
-jadk80uB8YfJlnx0nDEV8A [mpath-nat](./mpath-nat): 9-state `NatType` model, RFC 5389 STUN codec, `NatClassifier` ແລະ NAT-PMP (RFC 6886) / PCP (RFC 6887) stateless codec.
-h_hn3d5ig68Hak1b8iKeog [mpath-pubip](./mpath-pubip): dual-stack public IPv4 / IPv6 probing, overlay network (Tailscale/WireGuard) address ແຍກ track extraction, BT IPv6 Mainline DHT (BEP 32 / BEP 42) ແລະ university mirror cold start, cross-platform disconnection event listening ແລະ cross-core SPSC cache.
-2ZTsnav_wnNzyLSwRdFKSQ [mpath-obfs](./mpath-obfs): ສະໜັບສະໜູນ ultra-fast `ihash` obfuscation header (20 bytes) ແລະ single-pass hardware `AES-128/256-GCM` / `AEGIS-128L` AEAD (32 bytes), ພ້ອມ `O(1)` session demultiplexing ແລະ `2048`-bit sliding window anti-replay.
-oPhaiuIDDkStgydVUWVLpA # Congestion control, core, punching ແລະ runtime layer
-2OlpcHwTu4Ed4Bk0l0yNkw [mpath-cc](./mpath-cc): multi-policy static enum congestion control engine (`Congestion` ເພີ່ມ shared `CoreState`, ປົກກຸ້ມ `Highspeed`, `Smooth`, `Balanced`, `Fixed` ສະເທັດ ແລະ hot switch).
-EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core): pure sans-I/O ຫຼາຍເສັ້ນທາງ ARQ state machine, ສະໜັບສະໜູນ independent packet number space, `FlightRing` fixed-length ring in-flight tracking, sliding bitmap `RecvBitmap`, cross-path 64-bit `SNACK`, `ACK_FREQUENCY` frequency reduction, `SkipSeq` retirement, `RELIABLE_STREAM` bypass, micro-redundant tail packet cloning ແລະ `on_datagram_bytes` zero-copy receive path.
-b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch): dual-stack concurrent punching coordination ແລະ multi-policy implementation, ມີ `DualStackProfile`, `PunchCoordinator` ອ້ອມ ແລະ Cone UDP (`0x0200`), Symmetric NAT predictive sweep (`0x0300`), TCP simultaneous open (`0x0400`) ສະເທັດ.
-AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio): `hio`-based single-core zero-copy async runtime ແລະ transport carrier, ສະໜັບສະໜູນ `SlabPage`, `LocalSlabPool`, batch send/receive ແລະ `UDP_SEGMENT` / `ECN_ECT0` offload, 4-level bitmap `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` dynamic hot-add path ແລະ dead path slot reclamation ດ້ວຍ `MpShardHandle`.
-PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot): reusable dual-stack 4-channel punching, UDP racing, TCP simultaneous open, hot aggregation ແລະ roaming bootstrap layer, ສະໜັບສະໜູນໃຫ້ `msync` ແລະ `bbb` ແລະ ເຄື່ອງມື layer ອື່ນໆ ນຳໃຊ້ໄດ້ໂດຍກົງ.
-BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh): `hio`-native async SSHv2 control plane channel, ບໍ່ຕ້ອງ spawn external `ssh` process ກໍ່ສາມາດ transfer `ControlMsg` ຜ່ານ stdio.
-vDE9XalpQg4MNFC6aBCHUg # Application terminal, sync engine ແລະ simulation package
-k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term): terminal state machine ທີ່ບໍ່ມີ runtime dependency (VT parser, Screen grid diff calculation, ANSI incremental rendering ແລະ local speculative echo engine).
-EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb): cross-platform ຫຼາຍເສັ້ນທາງ weak-network interactive terminal ແລະ single-line command execution tool, ພ້ອມ `mpath-boot` all-channel punching, `bbb-term` predictive echo ແລະ seamless auto-reconnect.
-ENiHay0OLLRpUeu4ugrNxQ [msync](./msync): FastCDC-based chunking, range checksum comparison, zero RTT incremental direct push, `Rc<[ChunkMeta]>` ແລະ per-core SPSC `ComputePool`, adaptive `zstd` passthrough, SSH control bootstrap, OS random fixed multi-port pool ແລະ decoupled UDP/TCP concurrent ຫຼາຍເສັ້ນທາງ high-speed incremental sync engine.
-eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim): deterministic discrete event network simulation, ISP token bucket rate limiting, `ChannelData` reuse relay `RelayLink`, 9-state virtual NAT ແລະ end-to-end fault injection ແລະ NAT punching test package (`publish = false`).
-@README.md/eo/XCIgwAecx6pghDOKpsWCcw
-aAZ0pMAAALfjmRPRXz3I8g # Multipatra Multvetura Transdona Arkitekturo
-9W0oSzalnWHVu8eihI4tCw `mpath` estas sendependa multipatra transdona protokola stako celita al altlatencaj, altperdaj kaj malfortkapacitaj transplatformaj nodoj, kiu uzas `hio`-an unuigitan asinhronan ŝovilon (kompletigan/pretaĵan) kaj nulkopiejan bufran poĉon, kaj decoplas kontrolplanan konektadon, NAT-tranperforan forpikadon, multveturan sendon kaj ricevon, kaj po-flu-an trengopresan kontrolon en enplukatan crate-familion.
-8pZwamfKSDQX0QAT8znf0w # Modula Limoj kaj Dependa Topologio
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-KBwBBzLz1r32BFB3xt6p-w flowchart TD
-zArkjtx-3INc9SxOHhe2pw App["Supraj aplikaĵoj aŭ virtuala reto"] --> Boot["mpath-boot (du-staka 4-kanala forpikado, STUN, TCP samtema malfermo kaj reuzgvidado)"]
-ZwjVQuUt_njak3a_dA-eHw Msync["msync (multipatra inkrementa sinkroniga inĝeno kaj komandlinio)"] --> Boot
-AVzMfPib2ZR0tI1siCcwHA Bbb["bbb (transplatforma multipatra malforta-reta terminalo, loĝa antaŭdirado kaj senpercepta rekonekto)"] --> Boot
-3jS4MPQ5Lo4kWxyiTUMNGA Bbb --> BbbTerm["bbb-term (pura ŝtata-maŝina VT-analizo, diferenca sinkronigo kaj loĝa antaŭdirado)"]
-7ExItPrfH9ntZPVa-rrhPw Boot --> Hio["mpath-hio (hio nulkopia funkcistempo, UDP/TCP veturoj kaj ensencaĵa tavolo)"]
-zobNKkIbvUuXWHGR-qVHvw Boot --> Obfs["mpath-obfs (baze ihash flua konfuzo kaj O(1) sesia demultiplexado)"]
-STs8B63-QCcK1wTcELQo4Q Boot --> Punch["mpath-punch (du-staka forpikada strategio, DualStackProfile kaj koordinatoro)"]
-s3KiALHw82If-VNqzoRStg Boot --> PubIp["mpath-pubip (du-staka publika-reta detektado, BT IPv6 DHT kaj reta aŭskultado)"]
-5oL3KNX-PbnXqXrMF4MZHQ Boot --> Ssh["mpath-ssh (nature hio SSHv2 kontrolkanalo)"]
-AIg9_g8FaKHxnIf8awww2A Msync --> Hio
-_kQVP7zmQkfiUGi2VURvMQ Msync --> Ssh
-lijsOZqGhfQSetyZLYBaFw Bbb --> Ssh
-E1mrGxjhOTVGu9kvP5OjUg PubIp --> Doh["mpath-doh (multfonta DoH analizo kaj antiverena filtrado)"]
-dbuN4Wz6LEINdM0nRV3Kjg PubIp --> Nat["mpath-nat (NatType / STUN / NAT-PMP / PCP)"]
-0N9ZB3UUDA-xo56r3ceV5w Hio --> Core["mpath-core (sans-I/O multipatra ŝtata maŝino)"]
-EivFi-muNXblJ1jj5UnZTg Hio --> Ctl["mpath-ctl (kontrola gvidado kaj unuigita signalado)"]
-KKBUPi1Wr9QbHsVvhx3-sQ Hio --> Punch
-5GszZ3xjSAX4XMPF8fAe3g Hio --> Link["mpath-link (ligara adreso kaj AsyncLink)"]
-L8aGsnPFn2nlg1fQiXnH8A Ssh --> Ctl
-c3XKe7ciSJKni-26CH4nkg Ssh --> Codec["mpath-codec"]
-xi4gI7dnFYdKXUMmtqatwQ Punch --> Ctl
-jgO4eEUWbleQHOdO0cnP3w Punch --> Nat
-BPjAgBuKHe6u_xAAYKl7kQ Punch --> Link
-5yEg0q-eWilbwwLwNKQOJA Nat --> Link
-ZPH2tgCPy09Wv6eZVy_DRg Core --> Link
-CDSLHlkWnNwRT1X_GQLQFQ Core --> Cc["mpath-cc (Congestion kaj multstrategia statika enumeracio)"]
-uii7XLA3OvFMYrwpZWHCeA Sim["mpath-sim (publish=false diskreta reta simulado kaj reuzjmezo)"] --> Core
-IaK6WRRc5jO13RRDWXGksg Sim --> Punch
-mGxKA52JhhmlLjsocVze0w Sim --> Nat
-0Hr2cF9ghVh9Prf-kgCHHg Sim --> Link
-bj7GkUIiQMYKzbEupjZjmA Sim --> Ctl
-j9puHgaNvpb1sY_XsgqlVw ```
-lcjoWc9dQyYexZpPZa1_Qg # Kontrola Tavola Koordino kaj Forpikada Proceso
-dIfQWjTc2xzMYSb2ukHYVA `mpath-ctl` dependas nur de `mpath-codec` kaj `thiserror`, ne kupleksas NAT-klasifikadon, forpikadan strategion aŭ datplanon. Diversaj signaloj uzas unuigitan mesaĝan envelopon `ControlMsg { kind: u16, req_id: u32, payload: Vec<u8> }` por izoli la routeradan spacon:
-dU9HkifZtMwXTY0QgNbUWA `0x0000..=0x00FF`: sesia komigo kaj multipatra metainforma intertraktado
-w1HCLjqdjqyeV01TICIHDw `0x0100..=0x01FF`: forpikada kapableca profila interŝanĝo kaj duflanka antiverena koordino
-YgFCHhyOxfjhiLfAQUTOig `0x0200..=0x02FF`: Cone UDP multporta kooperativa forpikada signalado
-_ZcyvFqYob085mQ9SwoJEA `0x0300..=0x03FF`: simetria NAT porta antaŭdirado kaj skana forpikada signalado
--Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`: TCP samtema malferma koordina signalado
-pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`: supraj aplikaj taskoj memdifita kontrola etendo
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-gSl23EozSms4lNoIvzDuxg sequenceDiagram
-sSbQvQIXgdov0bPUoYkZqA participant A as Nodo A (mpath-hio / Simulado)
-spvBt-B3cLHW74JMtQoxhA participant Ctl as ControlBootstrap / ControlChannel (mpath-ctl)
-B7dIWZmrpO7pOAZpNG9ZoQ participant B as Nodo B
-IoB-UxajIGqUmw7sDPTnHw A->>Ctl: Establi kontrolkanalon (SSH stdio / jmezo / rekta)
-aBhL94OkcikD6NY-SctCag Ctl-->>B: Establi duvian fidindan kontrolkanalon
-smk3zA7Mz8TjM2_V-Ft8Uw Note over A,B: Bazvoja vojo preta, eblas sesii per RelayLink sen atendado
-kezfOPYR1Bh1PZ4OxtlfJQ par Fazo 1: Profila interŝanĝo kaj rula juĝo (0x0100)
-uEUy-4pdrlU8SwXNt8B5jA A->>B: PunchProfile (NatType, kandidatadreso, local_nonce)
-1fdCsKKcDyUJUpWsoYE7zw B->>A: PunchProfile (NatType, kandidatadreso, remote_nonce)
-rpfE0KLNyXrnsBzeGhcCaA end
-QHcFosfheOrPP2aFWLw7xA Note over A,B: Ambaŭ samteme forpikante, senŝtate rompi antiveran malsekvon laŭ local_nonce > remote_nonce
-b47giSzQrMYkkRllBUmiqA alt Rekta kondicio plenumita
-eVKR5TicB26GIKZvhMJNKQ Note over A,B: Strategion elektas laŭ 9x9 NAT-matrico (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate kooperativa tempiga signalado
-oXIj-XOUPXcAKiSCa-y4qg B-->>A: PunchStrategy::respond respondas kaj ligas lokan sokelon
-sMFAztcr2_8pLMpJD4Y3fw A<-->B: Sammanĝa konkura detektado kaj PunchPacket-valido
-ccAmngjidWiB8M1xn4rHUg Note over A,B: Nul-fd transigo de Vec<PunchedPath> al mpath-core multipatra agregado
-ASKV3I8kowKCRS42-xkJqQ else Simetria muro blokas aŭ voja tempeto reiras
-qpPtAJAUhL00uJ1nVtEDQQ Note over A,B: Eniras reiroprotektadon kaj nigralistan protekton, RelayLink kiel rezervo
-rpfE0KLNyXrnsBzeGhcCaA end
-j9puHgaNvpb1sY_XsgqlVw ```
-p45A5NsLCEyvvyFYOw3L9A # Asinhra kaj Nulkopia Dezajno
-6UtisLA2i4AGNjSieVRztA Kompletiga poseda transigo: `AsyncLink<B: OwnedBuf>` per `send_to(dst, buf)` kaj `recv_from(buf)` renovas bufran posedon laŭ la sama vojo, kun `SlabPage` kaj `LocalSlabPool` atingante stabilan nul-heapan allokadon, aŭtomate aktivante `UDP_SEGMENT`-an grosan sendon en Linux, kaj senhele funkciantan en Windows kaj macOS.
-CQReiadkaT76VlFa4fIlvg Kontrolplana kaj datplana decoplo: `ControlBootstrap` kaj `ControlChannel` respondu nur por komenca signala konektado kaj nekupleksa mesaĝa disdonado, adaptante SSH stdio, jmezadon, memdifitan transdonon aŭ rektan gvidadon.
-Vd-ZHyDbwEhZ6SQ1tVEQ4w Simetria enplukata forpikado: `PunchStrategy<B, H>` unuige enkapsulas aktivan `initiate` kaj pasivan `respond`; Cone, Sym (kun EasyTier 84/25 sokela arayejo kaj tuta cikla LCG porta pado) kaj TCP samtema malfermo estas ĉiuj integritaj en `mpath-punch`; `DualStackProfile` samteme konkure testas kvar sendependajn kanalojn: publika IPv4, publika IPv6, kovraro/lana IPv4 (Tailscale / LAN) kaj kovrara IPv6 — la unua trefo tuji establas sesion, la ceteraj kanaloj varm-agregiĝas rekte per `HioMpPathAdder`; voja MTU uzas IPv4 `1340->1472 B` kaj IPv6/kovraro `1200->1452 B` klana distingan detektadon, kun `dont_frag_ok` protektado, `EMSGSIZE` nul-RTT mallarĝiga supralimo kaj miksa-flua nigra-trua detektado por laŭpeto malsupriga redetektado.
-R36waeG-HxvJWmHWzBR_mA Asinhra senbloka multipatra kaj po-flua trengopresa ŝatego: ĉiu blokeca vojo elmalpleniĝas asinkrone de nependa TX-tasko, forigante malrapidvoja fronta bloko; `StreamClass` aldonas `Highspeed` al alt-flua kaj po-peta fluej (latenca deklivo kaj hazarda perdado decoplitaj, trTCM limeta adaptiva malsperma redetektado), kaj `Smooth` al fona sinkrona fluejo, kun ECF/BLEST heterogena RTT-ŝatego por eviti publik-rete kaj malaltlatenca tunel-voja miksan funkcion ekigi reordigan blokon; TCP sub-vojoj deklaratante `RELIABLE_STREAM` saltas paka resendadon kaj duan trengopresan kontrolon.
-SPKLfbWKptZAmTGAXM5V2A # Retan Simulaĵan Elekton kaj Enkonstruitan Kadron
-eVWrLpDp2NovhyUMYoSkGw Komparo de kutimaj Rust retaj simulaĵaj soloj:
-kgJzjeutpCY3_1nDWqLcqQ | Solvo                    | Funkcia mekanismo                                                         | Taŭga nivelo                                | Konkordo kun `hio` kaj transdona ŝtata maŝino                                                                                                   |
-S3dRbMJYo809KAEJgdtUWA | `bach`                   | Determina virtuala horloĝo kaj kombineblaj vicoj                          | UDP / QUIC protokola stako                  | Plej proksima koncipo, sed ne nature adaptas `AsyncLink<OwnedBuf>` kaj multipatan NAT-matricon                                                  |
-idaUnB_V7mrmNpacBalkFw | `turmoil`                | Interceptas `tokio::net` por enmeti latencon kaj perdadon                 | Tokio distribuitaj servoj                   | Ligita al `tokio`, ne taŭga por sans-I/O kaj `hio`                                                                                              |
-2kIShhjfgpZfi6Esq3Crxg | `madsim`                 | Anstataŭas Tokio-runtajmon kaj peras horloĝon kaj hazardan fonton         | Tokio klustra determinado                   | Fortan ligo al `tokio`, enportante pezan runda-tempan kupleksadon                                                                               |
-1BkpWBGEzSoSgDpYBfaLLg | `Linkem`                 | Linux `netns` kaj nuklea `netem`-virtuala retkarto | Vera binara nigra-kesta streĉtesto sub Linux | Dependas de root-rajtoj sub Linux, ne eblas loka milisekunda reproduktado sur macOS |
-IzbbgC9-Z0S8BCTaV1T5UA | [mpath-sim](./mpath-sim) | Determina diskreta evento-horloĝo, `LinkProfile` kaj 9-stata virtuala NAT | Protokola kerno, forpikilo kaj `hio`-ŝovilo | Nulaj eksteraj runda-tempaj dependoj, subtenas milisegrandan reproducton de VVAn perdon, ISP token-bucket limiton kaj NAT-forpikadon ene de 10s |
-GROGqJjzme9D3rJcYyjFmA La simulada pako estas konfigita per `publish = false` en `Cargo.toml`; problemoj unue reprodukiĝas kaj resanatiĝas ofline en [mpath-sim](./mpath-sim), poste faras multnudan publikan retestadon.
-qYQ2LwJD4drAggj-MPb_0w # Modula Listo
-VuXK5WaxegRuRtT6yeU5tQ La laborspaco enhavas 17 altkoherecajn pakaĵojn, ĉiujn kun nulaj `Arc` / `Mutex` / atomaŝoj kaj plena `ihash`-statigita pordo:
-iKNw0YYuzhBuUHwoRTuKhA # Bazaj Interfacoj kaj Protokola Tavolo
-kzdBuuQkqHWAe6KpNDNOsQ [mpath-codec](./mpath-codec): binara en- kaj el-kodilo, difinanta `Reader`, `Writer`, `Encode` kaj `Decode`.
-U9x7r_yEREXJEvaj7ht_hg [mpath-link](./mpath-link): runda-tempo-nekupleksa ligara adresa kaj kapableca bita modelo, difinanta nulkopian asinhron `AsyncLink<B: OwnedBuf>`.
-d4eMmQAQMQ2Cxq7MG_90KQ [mpath-ctl](./mpath-ctl): decopla kontrolplana konektado kaj signala kanala abstraho, difinanta `ControlBootstrap`, `ControlChannel`, `PeerEndpoint` kaj domena `ControlMsg`.
-bbqcMWGzXLBwTvb2oc9vKg [mpath-doh](./mpath-doh): `hio`-baza multfonta RFC 8484 DoH-analizilo, kun enkonstruitaj hejma kaj foreigna gvida IP-blanklisto, kontraŭkura kurkompeto kaj antiverena filtrado.
-jadk80uB8YfJlnx0nDEV8A [mpath-nat](./mpath-nat): 9-stata `NatType`-modelo, RFC 5389 STUN en- kaj el-kodado, `NatClassifier` kaj NAT-PMP (RFC 6886) / PCP (RFC 6887) senŝtata en- kaj el-kodado.
-h_hn3d5ig68Hak1b8iKeog [mpath-pubip](./mpath-pubip): du-staka publika IPv4 / IPv6 detektado, kovraro (Tailscale/WireGuard) adresa spura elsendo, BT IPv6 Mainline DHT (BEP 32 / BEP 42) kaj universitata spegula malvarma komenco, transplatforma malkonekta eventa aŭskultado kaj transnuka SPSC-kaŝmemo.
-2ZTsnav_wnNzyLSwRdFKSQ [mpath-obfs](./mpath-obfs): subtenas ultra-rapidan `ihash`-konfuzan kapon (20 bajtoj) kaj unu-pasan harvaran `AES-128/256-GCM` / `AEGIS-128L` AEAD (32 bajtoj), kun `O(1)` sesia demultiplexado kaj `2048`-bita glitanta fenestra antireplayo.
-oPhaiuIDDkStgydVUWVLpA # Trengopresa Kontrolo, Kerno, Forpikado kaj Runda-Tempa Tavolo
-2OlpcHwTu4Ed4Bk0l0yNkw [mpath-cc](./mpath-cc): multstrategia statika enumeracia trengopresa kontrola inĝeno (`Congestion` altas komunan `CoreState`, kovrante `Highspeed`, `Smooth`, `Balanced`, `Fixed` strategiojn kaj varmŝanĝon).
-EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core): pura sans-I/O multipatra ARQ-ŝtata maŝino, provanta sendependan paknumeran spacon, `FlightRing`-fiks-longan cirklan en-vojan spuradon, glitantan bitmapon `RecvBitmap`, inter-vojan 64-bitan `SNACK`, `ACK_FREQUENCY` frekvencmalkrementon, `SkipSeq` forigon, `RELIABLE_STREAM` laŭvojon, mikan redundan voston pakon kopion kaj `on_datagram_bytes` nulkopian ricevvojon.
-b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch): du-staka konkura forpikada koordino kaj multstrategia realigo, kun enkonstruitaj `DualStackProfile`, `PunchCoordinator` kaj Cone UDP (`0x0200`), simetria NAT antaŭdira skana (`0x0300`), TCP samtema malfermo (`0x0400`) strategioj.
-AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio): `hio`-baza ununuka nulkopia asinhra runda tempo kaj transdona veturo, provanta `SlabPage`, `LocalSlabPool`, grosan sendoricevon kaj `UDP_SEGMENT` / `ECN_ECT0` malŝarĝon, 4-nivelan bitmapan `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` dinamikan varm-aldontan vojon, mortintvoja slotan rekuperadon kaj `MpShardHandle`.
-PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot): reuzebla du-staka 4-kanala forpikado, UDP kurkompeto, TCP samtema malfermo, varm-agregado kaj rando gvida tavolo, por rekta konektado de `msync` kaj `bbb` kaj aliaj supraj iloj.
-BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh): `hio`-nature realigita asinhra SSHv2 kontrolplana kanalo, transante `ControlMsg` per normalaj fluoj sen neceso forkigi eksteran `ssh`-procezon.
-vDE9XalpQg4MNFC6aBCHUg # Aplikaj Terminaloj, Sinkroniga Inĝeno kaj Simulada Pako
-k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term): sen runda-tempaj dependecoj terminala ŝtata maŝino (VT-analizilo, Screen-rastera diferenc-kalkulo, ANSI inkrementa rendado kaj loka spekula ekho-inĝeno).
-EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb): transplatforma multipatra malforta-reta interaga terminalo kaj unulinia ordena ekzeka ilo, kun `mpath-boot` tuta-kanala forpikado, `bbb-term` antaŭdira ekho kaj senhele aŭtomata rekonekto.
-ENiHay0OLLRpUeu4ugrNxQ [msync](./msync): FastCDC-bloka, intervala rezuma komparo, nul-RTT inkrementa rekta sendado, `Rc<[ChunkMeta]>` kaj po-nuka SPSC `ComputePool`, adapta `zstd` trala pasigo, SSH kontrola gvidado, operacisistemeca hazarde fiksa multporta poĉo kaj decoplita UDP/TCP konkureca multipatra alt-inkrementa sinkroniga inĝeno.
-eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim): determino diskreta evento-reta simulado, ISP token-bucket limitado, `ChannelData` reuzjmeza `RelayLink`, 9-stata virtuala NAT kaj fin-ĝis-fina difekta enmetado kaj NAT-forpikada testopako (`publish = false`).
-@README.md/ko/XCIgwAecx6pghDOKpsWCcw
-aAZ0pMAAALfjmRPRXz3I8g # 멀티패스 멀티캐리어 전송 아키텍처
-9W0oSzalnWHVu8eihI4tCw `mpath` 는 높은 지연시간, 높은 패킷 손실률, 제한된 컴퓨팅 자원을 갖는 크로스플랫폼 노드를 위한 독립형 멀티패스 전송 프로토콜 스택으로, `hio` 완료형/레디형 통합 비동기 드라이버와 제로카피 버퍼 풀을 채택하여, 제어면 연결, NAT 관통 펀칭, 멀티캐리어 수신/전송, 스트림별 혼잡 제어를 플러그인 가능한 crate군으로 해커플링합니다.
-8pZwamfKSDQX0QAT8znf0w # 모듈 경계 및 의존성 토폴로지
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-KBwBBzLz1r32BFB3xt6p-w flowchart TD
-zArkjtx-3INc9SxOHhe2pw App["상위 애플리케이션 또는 가상 네트워크"] --> Boot["mpath-boot (듀얼스택 4채널 펀칭, STUN, TCP 동시 열기 및 재사용 부트스트랩)"]
-ZwjVQuUt_njak3a_dA-eHw Msync["msync (멀티패스 증분 동기화 엔진 및 커맨드라인)"] --> Boot
-AVzMfPib2ZR0tI1siCcwHA Bbb["bbb (크로스플랫폼 멀티패스 약망 터미널, 로컬 예측 및 무감각 재연결)"] --> Boot
-3jS4MPQ5Lo4kWxyiTUMNGA Bbb --> BbbTerm["bbb-term (순수 상태머신 VT 파싱, 차이 동기화 및 로컬 예측)"]
-7ExItPrfH9ntZPVa-rrhPw Boot --> Hio["mpath-hio (hio 제로카피 런타임, UDP/TCP 캐리어 및 어셈블리 레이어)"]
-zobNKkIbvUuXWHGR-qVHvw Boot --> Obfs["mpath-obfs (ihash 기반 스트림 오블프리케이션 및 O(1) 세션 디멀티플렉싱)"]
-STs8B63-QCcK1wTcELQo4Q Boot --> Punch["mpath-punch (듀얼스택 펀칭 전략, DualStackProfile 및 오케스트레이터)"]
-s3KiALHw82If-VNqzoRStg Boot --> PubIp["mpath-pubip (듀얼스택 공용 IP 탐지, BT IPv6 DHT 및 네트워크 리스닝)"]
-5oL3KNX-PbnXqXrMF4MZHQ Boot --> Ssh["mpath-ssh (네이티브 hio SSHv2 제어 채널)"]
-AIg9_g8FaKHxnIf8awww2A Msync --> Hio
-_kQVP7zmQkfiUGi2VURvMQ Msync --> Ssh
-lijsOZqGhfQSetyZLYBaFw Bbb --> Ssh
-E1mrGxjhOTVGu9kvP5OjUg PubIp --> Doh["mpath-doh (멀티소스 DoH 네임리졸루션 및 포이즈닝 방지 필터링)"]
-dbuN4Wz6LEINdM0nRV3Kjg PubIp --> Nat["mpath-nat (NatType / STUN / NAT-PMP / PCP)"]
-0N9ZB3UUDA-xo56r3ceV5w Hio --> Core["mpath-core (sans-I/O 멀티패스 상태머신)"]
-EivFi-muNXblJ1jj5UnZTg Hio --> Ctl["mpath-ctl (제어 부트스트랩 및 통합 시그널링)"]
-KKBUPi1Wr9QbHsVvhx3-sQ Hio --> Punch
-5GszZ3xjSAX4XMPF8fAe3g Hio --> Link["mpath-link (링크 주소 및 AsyncLink)"]
-L8aGsnPFn2nlg1fQiXnH8A Ssh --> Ctl
-c3XKe7ciSJKni-26CH4nkg Ssh --> Codec["mpath-codec"]
-xi4gI7dnFYdKXUMmtqatwQ Punch --> Ctl
-jgO4eEUWbleQHOdO0cnP3w Punch --> Nat
-BPjAgBuKHe6u_xAAYKl7kQ Punch --> Link
-5yEg0q-eWilbwwLwNKQOJA Nat --> Link
-ZPH2tgCPy09Wv6eZVy_DRg Core --> Link
-CDSLHlkWnNwRT1X_GQLQFQ Core --> Cc["mpath-cc (Congestion 및 멀티스트래티지 정적 열거형)"]
-uii7XLA3OvFMYrwpZWHCeA Sim["mpath-sim (publish=false 이산 네트워크 시뮬레이션 및 재사용 릴레이)"] --> Core
-IaK6WRRc5jO13RRDWXGksg Sim --> Punch
-mGxKA52JhhmlLjsocVze0w Sim --> Nat
-0Hr2cF9ghVh9Prf-kgCHHg Sim --> Link
-bj7GkUIiQMYKzbEupjZjmA Sim --> Ctl
-j9puHgaNvpb1sY_XsgqlVw ```
-lcjoWc9dQyYexZpPZa1_Qg # 제어층 오케스트레이션 및 펀칭 플로우
-dIfQWjTc2xzMYSb2ukHYVA `mpath-ctl` 은 `mpath-codec` 와 `thiserror` 에만 의존하며, NAT 분류, 펀칭 전략 또는 데이터プレーン과 결합되지 않습니다. 다양한 시그널링은 통합 메시지 엔벨로프 `ControlMsg { kind: u16, req_id: u32, payload: Vec<u8> }` 을 통해 라우팅 공간을 격리합니다:
-dU9HkifZtMwXTY0QgNbUWA `0x0000..=0x00FF`: 세션 초기화 및 멀티패스 메타정보 네고시에이션
-w1HCLjqdjqyeV01TICIHDw `0x0100..=0x01FF`: 펀칭 능력 프로파일 교환 및 양쪽 충돌 방지 조율
-YgFCHhyOxfjhiLfAQUTOig `0x0200..=0x02FF`: Cone UDP 멀티포트 협업 펀칭 시그널링
-_ZcyvFqYob085mQ9SwoJEA `0x0300..=0x03FF`: 대칭 NAT 포트 예측 및 스윕 펀칭 시그널링
--Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`: TCP 동시 열기 조율 시그널링
-pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`: 상위 비즈니스 커스텀 제어 확장
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-gSl23EozSms4lNoIvzDuxg sequenceDiagram
-sSbQvQIXgdov0bPUoYkZqA participant A as 노드 A (mpath-hio / 시뮬레이션)
-spvBt-B3cLHW74JMtQoxhA participant Ctl as ControlBootstrap / ControlChannel (mpath-ctl)
-B7dIWZmrpO7pOAZpNG9ZoQ participant B as 노드 B
-IoB-UxajIGqUmw7sDPTnHw A->>Ctl: 제어 채널 연결 (SSH stdio / 릴레이 / 직결)
-aBhL94OkcikD6NY-SctCag Ctl-->>B: 양방향 신뢰 제어 채널 확립
-smk3zA7Mz8TjM2_V-Ft8Uw Note over A,B: 폴백 경로 준비 완료, RelayLink를 통해 제로웨이팅 세션 설정 가능
-kezfOPYR1Bh1PZ4OxtlfJQ par Phase 1: 프로파일 교환 및 역할 판정 (0x0100)
-uEUy-4pdrlU8SwXNt8B5jA A->>B: PunchProfile (NatType, 후보 주소, local_nonce)
-1fdCsKKcDyUJUpWsoYE7zw B->>A: PunchProfile (NatType, 후보 주소, remote_nonce)
-rpfE0KLNyXrnsBzeGhcCaA end
-QHcFosfheOrPP2aFWLw7xA Note over A,B: 양쪽이 동시에 펀칭을 시작하면 local_nonce > remote_nonce 기준으로 상태없이 충돌 방지 교착 해소
-b47giSzQrMYkkRllBUmiqA alt 직결 조건 충족
-eVKR5TicB26GIKZvhMJNKQ Note over A,B: 9x9 NAT 매트릭스에 따라 전략 선택 (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate 협업 타이밍 시그널링
-oXIj-XOUPXcAKiSCa-y4qg B-->>A: PunchStrategy::respond 응답 및 로컬 소켓 바인딩
-sMFAztcr2_8pLMpJD4Y3fw A<-->B: 동일 핸들 동시 탐지 및 PunchPacket 검증
-ccAmngjidWiB8M1xn4rHUg Note over A,B: 제로 fd 전환으로 Vec<PunchedPath>를 mpath-core 멀티패스 집계로 인계
-ASKV3I8kowKCRS42-xkJqQ else 대칭 방화벽 차단 또는 경로 타임아웃 백오프
-qpPtAJAUhL00uJ1nVtEDQQ Note over A,B: 백오프 및 블랙리스트 보호로 전환, RelayLink 폴백 경로 유지
-rpfE0KLNyXrnsBzeGhcCaA end
-j9puHgaNvpb1sY_XsgqlVw ```
-p45A5NsLCEyvvyFYOw3L9A # 비동기 및 제로카피 설계
-6UtisLA2i4AGNjSieVRztA 완료형 소유권 전달: `AsyncLink<B: OwnedBuf>` 는 `send_to(dst, buf)` 와 `recv_from(buf)` 를 통해 버퍼 소유권을 원로로 반환하며, `SlabPage` 와 `LocalSlabPool` 을 결합하여 정상 상태 제로 힙 할당을 구현합니다. Linux에서는 `UDP_SEGMENT` 일괄 전송을 자동 활성화하고, Windows 및 macOS에서 무차단 구동이 가능합니다.
-CQReiadkaT76VlFa4fIlvg 제어면과 데이터プレーン 분리: `ControlBootstrap` 과 `ControlChannel` 은 초기 시그널링 연결과 비결합 메시지 디스패치만 담당하며, SSH stdio, 릴레이, 커스텀 전송 또는 직결 부트스트랩에 적응합니다.
-Vd-ZHyDbwEhZ6SQ1tVEQ4w 대칭형 플러그인 펀칭: `PunchStrategy<B, H>` 는 능동측 `initiate` 와 수동측 `respond` 를 통합 캡슐화하며, Cone, Sym (EasyTier 84/25 소켓 어레이 및 전주기 LCG 포트 스프레이 포함) 및 TCP 동시 열기 전략을 모두 `mpath-punch` 에 통합했습니다. `DualStackProfile` 은 공용 IPv4, 공용 IPv6, 오버레이/내부 IPv4 (Tailscale / LAN), 오버레이 IPv6의 4개 독립 채널을 동시 경쟁하며, 첫 번째 매칭 시 세션을 수립하고 나머지 채널은 `HioMpPathAdder` 를 통해 온라인 핫 어그리게이션합니다. 경로 MTU는 IPv4 `1340->1472 B` 와 IPv6/오버레이 `1200->1452 B` 계열로 구분 탐지하며, `dont_frag_ok` 보호, `EMSGSIZE` 제로 RTT 상한 축소 및 혼합 스트림 블랙홀 감지를 결합하여 필요 시 단계 하향 재탐지를 수행합니다.
-R36waeG-HxvJWmHWzBR_mA 비동기 논블로킹 멀티패스 및 스트림별 혼잡 스케줄링: 각 블로킹 경로는 독립 TX 태스크로 비동기 드레인이며, 느린 경로의 헤드 오브 라인 블로킹을 제거합니다. `StreamClass` 는 고처리량 및 VOD 스트림에 `Highspeed` (지연 기울기와 무작위 패킷 손실 해커플링, trTCM 속도 제한 적응형 언락 재탐지)를 배정하고, 백그라운드 동기화 스트림에는 `Smooth` 를 배정하며, ECF/BLEST 이질적 RTT 스케줄링을 결합하여 공용 IP와 로우레이턴시 터널의 혼합 구동 시 리오더블록 트리거를 방지합니다. `RELIABLE_STREAM` 을 선언한 TCP 서브패스는 패킷 수준 재전송과 이차 혼잡 제어를 스킵합니다.
-SPKLfbWKptZAmTGAXM5V2A # 네트워크 시뮬레이션 스택 선택 및 내장 프레임워크
-eVWrLpDp2NovhyUMYoSkGw Rust에서 일반적인 네트워크 시뮬레이션 스키마 비교는 다음과 같습니다:
-kgJzjeutpCY3_1nDWqLcqQ | 스키마                   | 동작 원리                                                  | 적용 레이어                              | `hio` 및 전송 상태머신과의 적합성                                                                              |
-S3dRbMJYo809KAEJgdtUWA | `bach`                   | 결정론적 가상 시계 및 조합 가능 큐                         | UDP / QUIC 프로토콜 스택                 | 아이디어가 가장 유사하나 `AsyncLink<OwnedBuf>` 및 멀티패스 NAT 매트릭스 원생 미적응                            |
-idaUnB_V7mrmNpacBalkFw | `turmoil`                | `tokio::net` 인터셉트하여 지연 및 패킷 손실 주입           | Tokio 분산 서비스                        | `tokio` 에 바인딩되어 sans-I/O 및 `hio` 에 부적합                                                              |
-2kIShhjfgpZfi6Esq3Crxg | `madsim`                 | Tokio 런타임 교체 및 시계/무작위 소스 하이재킹             | Tokio 클러스터 결정론적 테스트           | `tokio` 에 강바인딩, 중도 런타임 결합도 도입                                                                   |
-1BkpWBGEzSoSgDpYBfaLLg | `Linkem`                 | Linux `netns` 및 커널 `netem` 가상 NIC                     | Linux 실제 바이너리 블랙박스 부하 테스트 | Linux root 권한 의존, macOS 로컬 밀리세컨드 단위 재현 불가                                                     |
-IzbbgC9-Z0S8BCTaV1T5UA | [mpath-sim](./mpath-sim) | 결정론적 이산 이벤트 시계, `LinkProfile` 및 9상태 가상 NAT | 프로토콜 코어, 펀칭기 및 `hio` 드라이버  | 외부 런타임 의존 제로, 10초 내 밀리세컨드 단위 광역망 패킷 손실, ISP 토큰 버킷 속도 제한 및 NAT 펀칭 재현 지원 |
-GROGqJjzme9D3rJcYyjFmA 시뮬레이션 패키지는 `Cargo.toml` 에서 `publish = false` 로 설정되어 있으며, 문제는 우선 [mpath-sim](./mpath-sim)에서 오프라인으로 재현 및 수정한 후, 멀티노드 공용 IP 실측을 수행합니다.
-qYQ2LwJD4drAggj-MPb_0w # 모듈 목록
-VuXK5WaxegRuRtT6yeU5tQ 워크스페이스는 17개의 고결합 패키지를 포함하며, 전체적으로 `Arc` / `Mutex` / 원자 변수 제로 및 전체 `ihash` 정적 게이트를 활성화합니다:
-iKNw0YYuzhBuUHwoRTuKhA # 기본 인터페이스 및 프로토콜 레이어
-kzdBuuQkqHWAe6KpNDNOsQ [mpath-codec](./mpath-codec): 바이너리 인코더/디코더, `Reader`, `Writer`, `Encode` 및 `Decode` 를 정의합니다.
-U9x7r_yEREXJEvaj7ht_hg [mpath-link](./mpath-link): 런타임 결합 없는 링크 주소 및 능력 비트 모델, 제로카피 비동기 `AsyncLink<B: OwnedBuf>` 를 정의합니다.
-d4eMmQAQMQ2Cxq7MG_90KQ [mpath-ctl](./mpath-ctl): 해커플링된 제어면 연결 및 시그널링 채널 추상, `ControlBootstrap`, `ControlChannel`, `PeerEndpoint` 및 분도메인 `ControlMsg` 를 정의합니다.
-bbqcMWGzXLBwTvb2oc9vKg [mpath-doh](./mpath-doh): `hio` 기반 멀티소스 RFC 8484 DoH 리졸버, 국내외 부트스트랩 IP 화이트리스트, 헤지 레이스 및 포이즈닝 필터링 내장.
-jadk80uB8YfJlnx0nDEV8A [mpath-nat](./mpath-nat): 9상태 `NatType` 모델, RFC 5389 STUN 인코딩/디코딩, `NatClassifier` 및 NAT-PMP (RFC 6886) / PCP (RFC 6887) 상태없는 인코딩/디코딩.
-h_hn3d5ig68Hak1b8iKeog [mpath-pubip](./mpath-pubip): 듀얼스택 공용 IPv4 / IPv6 탐지, 오버레이 (Tailscale/WireGuard) 주소 트랙 분리기 추출, BT IPv6 메인라인 DHT (BEP 32 / BEP 42) 및 대학 미러 콜드스타트, 크로스플랫폼 디컨넥트 이벤트 리스닝 및 크로스코어 SPSC 캐시.
-2ZTsnav_wnNzyLSwRdFKSQ [mpath-obfs](./mpath-obfs): 초고속 `ihash` 오블프리케이션 헤더 (20바이트) 및 단일패스 하드웨어 `AES-128/256-GCM` / `AEGIS-128L` AEAD (32바이트) 지원, `O(1)` 세션 디멀티플렉싱 및 `2048` 비트 슬라이딩 윈도우 리플레이 방지 결합.
-oPhaiuIDDkStgydVUWVLpA # 혼잡 제어, 코어, 펀칭 및 런타임 레이어
-2OlpcHwTu4Ed4Bk0l0yNkw [mpath-cc](./mpath-cc): 멀티스트래티지 정적 열거형 혼잡 제어 엔진 (`Congestion` 이 공유 `CoreState` 를 승격, `Highspeed`, `Smooth`, `Balanced`, `Fixed` 전략 및 핫스위치 포함).
-EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core): 순수 sans-I/O 멀티패스 ARQ 상태 머신으로, 독립적인 패킷 번호 공간, `FlightRing` 고정 길이 링 인플라이트 추적, 슬라이딩 비트맵 `RecvBitmap`, 경로 간 64-bit `SNACK`, `ACK_FREQUENCY` 주파수 감소, `SkipSeq` 리타이어, `RELIABLE_STREAM` 바이패스, 마이크로 중복 테일 패킷 클로닝 및 `on_datagram_bytes` 제로 카피 수신 경로를 제공합니다.
-b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch): 듀얼스택 동시 펀칭 오케스트레이션 및 멀티스트래티지 구현, 내장 `DualStackProfile`, `PunchCoordinator` 및 Cone UDP (`0x0200`), 대칭 NAT 예측 스윕 (`0x0300`), TCP 동시 열기 (`0x0400`) 전략.
-AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio): `hio` 기반 싱글코어 제로카피 비동기 런타임 및 전송 캐리어, `SlabPage`, `LocalSlabPool`, 일괄 수신통신 및 `UDP_SEGMENT` / `ECN_ECT0` 오프로드, 4단계 비트맵 `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` 동적 핫패스 추가 및 죽은 경로 슬롯 회수, `MpShardHandle` 제공.
-PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot): 재사용 가능한 듀얼스택 4채널 펀칭, UDP 레이스, TCP 동시 열기, 핫 어그리게이션 및 로밍 부트스트랩 레이어, `msync` 및 `bbb` 등 상위 도구 직접 접속 지원.
-BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh): `hio` 네이티브 구현 비동기 SSHv2 제어プレーン 채널, 외부 `ssh` 프로세스 파생 없이 표준 스트림을 통해 `ControlMsg` 전송.
-vDE9XalpQg4MNFC6aBCHUg # 애플리케이션 터미널, 동기화 엔진 및 시뮬레이션 패키지
-k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term): 런타임 의존 없는 터미널 상태머신 (VT 파서, Screen 그리드 차이 계산, ANSI 증분 렌더링 및 로컬 추측 에코 엔진).
-EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb): 크로스플랫폼 멀티패스 약망 인터랙티브 터미널 및 단일라인 명령 실행 도구, `mpath-boot` 전체 채널 펀칭, `bbb-term` 예측 에코 및 무중단 자동 재연결 결합.
-ENiHay0OLLRpUeu4ugrNxQ [msync](./msync): FastCDC 청킹, 범위 서머리 비교, 제로 RTT 증분 직전, `Rc<[ChunkMeta]>` 및 코어당 SPSC `ComputePool`, 적응형 `zstd` 패스스루, SSH 제어 부트스트랩, OS 무작위 고정 멀티포트 풀 및 해커플링 UDP/TCP 병발 기반 멀티패스 고속 증분 동기화 엔진.
-eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim): 결정론적 이산 이벤트 네트워크 시뮬레이션, ISP 토큰 버킷 속도 제한, `ChannelData` 재사용 릴레이 `RelayLink`, 9상태 가상 NAT 및 엔드투엔드 장애 주입 및 NAT 펀칭 테스트 패키지 (`publish = false`).
-@README.md/nn/XCIgwAecx6pghDOKpsWCcw
-aAZ0pMAAALfjmRPRXz3I8g # Flergate-, flermediums transportsarkitektur
-9W0oSzalnWHVu8eihI4tCw `mpath` er ein uavhengig flergate-, flerdistribusjonsmiddelbasert transportsarkitektur for plattformtversknutar med høg forseinking, høg pakketap og avgrensa reknerekraft, som nyttar `hio`-basert fullførings-/klarbasert samla asynkront driv og kopifri bufer, og løysar styreplanets tilkoblingsoppretting, NAT-holing, flerdistribusjonsmiddelforsending og -mottak samt strømbasert tetteleggingskontroll i ein utbytbar crate-familie.
-8pZwamfKSDQX0QAT8znf0w # Modulgrønsjer og avhengigheitstopologi
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-KBwBBzLz1r32BFB3xt6p-w flowchart TD
-zArkjtx-3INc9SxOHhe2pw App["Øvringre aplikasjon eller virtuelt nettverk"] --> Boot["mpath-boot (dobbeltstack, 4 kanalar for holing, STUN, samtidig TCP-åpning og gjenbruksguide)"]
-ZwjVQuUt_njak3a_dA-eHw Msync["msync (flergateinkrementalsynkroniseringsmotor og kommandolinje)"] --> Boot
-AVzMfPib2ZR0tI1siCcwHA Bbb["bbb (plattformtversflergate-svakt nettverksterminal, lokal forutsiging og usynleg gjenkopling)"] --> Boot
-3jS4MPQ5Lo4kWxyiTUMNGA Bbb --> BbbTerm["bbb-term (rent statisk VT-interpretasjon, differansesynkronisering og lokal forutsiging)"]
-7ExItPrfH9ntZPVa-rrhPw Boot --> Hio["mpath-hio (hio kopifri køyringsmiljø, UDP/TCP distribusjonsmiddel og monteringslager)"]
-zobNKkIbvUuXWHGR-qVHvw Boot --> Obfs["mpath-obfs (ihash-basert strømblanding og O(1) sessjonsdemultiplexing)"]
-STs8B63-QCcK1wTcELQo4Q Boot --> Punch["mpath-punch (dobbeltstack holingstrategi, DualStackProfile og koordinator)"]
-s3KiALHw82If-VNqzoRStg Boot --> PubIp["mpath-pubip (dobbeltstack offentleg nettverksutforsking, BT IPv6 DHT og nettverksovervaking)"]
-5oL3KNX-PbnXqXrMF4MZHQ Boot --> Ssh["mpath-ssh (nativ hio SSHv2 styringskanal)"]
-AIg9_g8FaKHxnIf8awww2A Msync --> Hio
-_kQVP7zmQkfiUGi2VURvMQ Msync --> Ssh
-lijsOZqGhfQSetyZLYBaFw Bbb --> Ssh
-E1mrGxjhOTVGu9kvP5OjUg PubIp --> Doh["mpath-doh (fler kjeldene DoH-parsing og forgiftningsfiltrering)"]
-dbuN4Wz6LEINdM0nRV3Kjg PubIp --> Nat["mpath-nat (NatType / STUN / NAT-PMP / PCP)"]
-0N9ZB3UUDA-xo56r3ceV5w Hio --> Core["mpath-core (sans-I/O flergatet statisk maskin)"]
-EivFi-muNXblJ1jj5UnZTg Hio --> Ctl["mpath-ctl (styreoppretting og samla signalering)"]
-KKBUPi1Wr9QbHsVvhx3-sQ Hio --> Punch
-5GszZ3xjSAX4XMPF8fAe3g Hio --> Link["mpath-link (lankadresse og AsyncLink)"]
-L8aGsnPFn2nlg1fQiXnH8A Ssh --> Ctl
-c3XKe7ciSJKni-26CH4nkg Ssh --> Codec["mpath-codec"]
-xi4gI7dnFYdKXUMmtqatwQ Punch --> Ctl
-jgO4eEUWbleQHOdO0cnP3w Punch --> Nat
-BPjAgBuKHe6u_xAAYKl7kQ Punch --> Link
-5yEg0q-eWilbwwLwNKQOJA Nat --> Link
-ZPH2tgCPy09Wv6eZVy_DRg Core --> Link
-CDSLHlkWnNwRT1X_GQLQFQ Core --> Cc["mpath-cc (Tettelegging og flerstrategistatisk enummering)"]
-uii7XLA3OvFMYrwpZWHCeA Sim["mpath-sim (publish=false diskret nettverkssimulering og gjenbruksrele)"] --> Core
-IaK6WRRc5jO13RRDWXGksg Sim --> Punch
-mGxKA52JhhmlLjsocVze0w Sim --> Nat
-0Hr2cF9ghVh9Prf-kgCHHg Sim --> Link
-bj7GkUIiQMYKzbEupjZjmA Sim --> Ctl
-j9puHgaNvpb1sY_XsgqlVw ```
-lcjoWc9dQyYexZpPZa1_Qg # Koordinering av styringslaget og holingsprosess
-dIfQWjTc2xzMYSb2ukHYVA `mpath-ctl` er berre avhengig av `mpath-codec` og `thiserror`, og er ikkje kopla til NAT-klassifisering, holingstrategi eller dataplanet. Slike signaleringsmeldingar blir isolerte i ein samla meldingskonne `ControlMsg { kind: u16, req_id: u32, payload: Vec<u8> }` som skil rom for rutetabell:
-dU9HkifZtMwXTY0QgNbUWA `0x0000..=0x00FF`: Sessjonsinisialisering og forhandling av flergatet metametadatta
-w1HCLjqdjqyeV01TICIHDw `0x0100..=0x01FF`: Utsending av holingseigenskapar og tosidig kollisjonskoordinering
-YgFCHhyOxfjhiLfAQUTOig `0x0200..=0x02FF`: Cone UDP flerport-samarbeidsholingsignalering
-_ZcyvFqYob085mQ9SwoJEA `0300..=0x03FF`: Symmetrisk NAT portforutsiging og frekvensskannande holingssignalering
--Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`: Samtidig TCP-åpning koordineringssignalering
-pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`: Eigne kontrollutvidingar for øvringre applikasjonar
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-gSl23EozSms4lNoIvzDuxg sequenceDiagram
-sSbQvQIXgdov0bPUoYkZqA participant A as Knut A (mpath-hio / simulering)
-spvBt-B3cLHW74JMtQoxhA participant Ctl as ControlBootstrap / ControlChannel (mpath-ctl)
-B7dIWZmrpO7pOAZpNG9ZoQ participant B as Knut B
-IoB-UxajIGqUmw7sDPTnHw A->>Ctl: Oppretting av styringskanal (SSH stdio / rele / direkte tilkobling)
-aBhL94OkcikD6NY-SctCag Ctl-->>B: Opprette tosidig påliteleg styringskanal
-smk3zA7Mz8TjM2_V-Ft8Uw Note over A,B: Sikkerheitsvegen er klar, sessjon kan oppretast via RelayLink utan ventetid
-kezfOPYR1Bh1PZ4OxtlfJQ par Fase ein: Eigenskapsutveksling og rolluverdom (0x0100)
-uEUy-4pdrlU8SwXNt8B5jA A->>B: PunchProfile (NatType, kandidatadresse, local_nonce)
-1fdCsKKcDyUJUpWsoYE7zw B->>A: PunchProfile (NatType, kandidatadresse, remote_nonce)
-rpfE0KLNyXrnsBzeGhcCaA end
-QHcFosfheOrPP2aFWLw7xA Note over A,B: Når begge initierer holing samstundes, brukar ein local_nonce > remote_nonce statisk for å løyse kollisjonsjamstillstand
-b47giSzQrMYkkRllBUmiqA alt direkte tilkoblingsvilkår oppfylt
-eVKR5TicB26GIKZvhMJNKQ Note over A,B: Vel strategien ut frå 9x9 NAT-matrisa (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate samordna tida signalering
-oXIj-XOUPXcAKiSCa-y4qg B-->>A: PunchStrategy::respond svar og binding av lokal sokkel
-sMFAztcr2_8pLMpJD4Y3fw A<-->B: Samtidig utforsking på same handtak og PunchPacket-verifisering
-ccAmngjidWiB8M1xn4rHUg Note over A,B: Null fd-skifte, overlevering av Vec<PunchedPath> til mpath-core flergateagregering
-ASKV3I8kowKCRS42-xkJqQ else symmetrisk vegg blokkerer eller vegetidsgrense
-qpPtAJAUhL00uJ1nVtEDQQ Note over A,B: Overgang til tilbaketrekking og svartelisteberning, RelayLink blir halde som reservelag
-rpfE0KLNyXrnsBzeGhcCaA end
-j9puHgaNvpb1sY_XsgqlVw ```
-p45A5NsLCEyvvyFYOw3L9A # Asynkron og kopifri design
-6UtisLA2i4AGNjSieVRztA Fullføringsbasert eigedomsöverføring: `AsyncLink<B: OwnedBuf>` gjenopptek bufer eigedom via `send_to(dst, buf)` og `recv_from(buf)`, saman med `SlabPage` og `LocalSlabPool` for å oppnå null-hoggaing i stabile tilstand, automatisk aktiverer `UDP_SEGMENT` bulkforsending på Linux, og køyrer sømlaust på Windows og macOS.
-CQReiadkaT76VlFa4fIlvg Avkopleing av kontrollplanet og dataplanet: `ControlBootstrap` og `ControlChannel` er berre ansvarleg for initial signal-etablering og uavhengig meldingsdistribusjon, og tilpassar seg SSH stdio, relay, eiga transport eller direkte oppstart.
-Vd-ZHyDbwEhZ6SQ1tVEQ4w Symmetrisk utbytbar holing: `PunchStrategy<B, H>` kapslar samla aktiv ende `initiate` og passiv ende `respond`. Cone, Sym (inkludert EasyTier 84/25 sokkelarray og heil syklus LCG portskotting) og samtidige TCP-åpningstrategi er alle samanrekna i `mpath-punch`. `DualStackProfile` konkurrerer samstundes over fire uavhengige kanalar: offentleg IPv4, offentleg IPv6, dekte/indre IPv4 (Tailscale / LAN) og dekte IPv6. Første treff etablerer sessjonen, øvrig kanalar blir samla online via `HioMpPathAdder` varmt aggregering. Vegen MTU brukar IPv4 `1340->1472 B` og IPv6/dekte `1200->1452 B` familie-skilte utforsking, saman med `dont_frag_ok` vern, `EMSGSIZE` null RTT innsnauving av øvre grense og blanda strømsvart hol deteksjon for å nedsenkje og utforske på ny om nødvendig.
-R36waeG-HxvJWmHWzBR_mA Asynkron, blokkaudflengd flergate- og strømbasert tetteleggingsskedulering: Kvard blokkert veg blir tomt ut asynkront av eigne TX-oppgåver, som eliminerer langsomt vegen sin køhodblokkering. `StreamClass` tilordnar `Highspeed` (forseinkinggradient og tilfeldig pakketap er avkoppla, trTCM hastheitsgrens-adaptivt låses opp for ny utforsking) til høgstrøymings- og on-demand-strømar, og `Smooth` til bakgrunnssynkroniseringsstrømar, saman med ECF/BLEST heterogen RTT-skedulering for å unngå at offentleg nettverk og låg-forseinkingstuneller blandar seg og utløser omleggingsblokkering. TCP-underveg som er erklærde med `RELIABLE_STREAM` hoppa over pakkenivågjentak og sekundær tetteleggingskontroll.
-SPKLfbWKptZAmTGAXM5V2A # Val av nettverkssimulering og innebygd rammeverk
-eVWrLpDp2NovhyUMYoSkGw Samanlikning vanlege Rust-nettverkssimuleringsløysingar:
-kgJzjeutpCY3_1nDWqLcqQ | Løysing                  | Verkningsmekanisme                                                                  | Bruksområde                                 | Tilpassing til `hio` og transportsstatisk maskin                                                                                                        |
-S3dRbMJYo809KAEJgdtUWA | `bach`                   | Deterministisk virtuell klokke og kombinerbare køer                                 | UDP / QUIC protokkølstack                   | Tenkjemåten er mest lik, men ikkje native tilpassa `AsyncLink<OwnedBuf>` og flergate NAT-matrise                                                        |
-idaUnB_V7mrmNpacBalkFw | `turmoil`                | Intersepterer `tokio::net` og injiserer forseinking og pakketap                     | Tokio distribuerde tenester                 | Kopla til `tokio`, ikkje tilpassa sans-I/O og `hio`                                                                                                     |
-2kIShhjfgpZfi6Esq3Crxg | `madsim`                 | Byt ut Tokio-køyringsmiljøet og kapar klokke og tilfeldig kjelde                    | Tokio klynge deterministiske testar         | Sterkt kopla til `tokio`, fører til tungt køyringsmiljøkopling                                                                                          |
-1BkpWBGEzSoSgDpYBfaLLg | `Linkem`                 | Linux `netns` og kjarneprosess `netem` virtuelt nettverkskort                       | Linux reelle binære svartboks slitetest     | Avhengig av Linux root-tillat, kan ikkje reproduserast i lokal ms-nivå på macOS                                                                         |
-IzbbgC9-Z0S8BCTaV1T5UA | [mpath-sim](./mpath-sim) | Deterministisk diskret hendingar-klokke, `LinkProfile` og 9-tilstandar virtuelt NAT | Protokkølkjarn, holingsmaskin og `hio`-driv | Null eksterne køyringsmiljøavhengigheiter, støttar ms-nivå reprodusering av bredbåndspakketap, ISP tokenbucket-hastheitsgrense og NAT-holing innan 10 s |
-GROGqJjzme9D3rJcYyjFmA Simuleringspakken har `publish = false` i `Cargo.toml`. Problem blir fyrst reproduserte og retta offline i [mpath-sim](./mpath-sim), før fleirknut offentleg nettverkstest.
-qYQ2LwJD4drAggj-MPb_0w # Modulliste
-VuXK5WaxegRuRtT6yeU5tQ Arbeidsområdet inneheld 17 tettet samdregne pakk med null `Arc` / `Mutex` / atomare variable og full `ihash`-statiske kontrollpunkt:
-iKNw0YYuzhBuUHwoRTuKhA # Grunnleggjande grensesnitt og protokkøllager
-kzdBuuQkqHWAe6KpNDNOsQ [mpath-codec](./mpath-codec): Binær kode- og avkodar, definerer `Reader`, `Writer`, `Encode` og `Decode`.
-U9x7r_yEREXJEvaj7ht_hg [mpath-link](./mpath-link): Køyringsmiljøuavhengig lankadresse- og evnemodell, definerer kopifri asynkron `AsyncLink<B: OwnedBuf>`.
-d4eMmQAQMQ2Cxq7MG_90KQ [mpath-ctl](./mpath-ctl): Avkoppa styringstilkoblings- og signaleringskanalabstraksjon, definerer `ControlBootstrap`, `ControlChannel`, `PeerEndpoint` og domenebasert `ControlMsg`.
-bbqcMWGzXLBwTvb2oc9vKg [mpath-doh](./mpath-doh): `hio`-basert fleirkjelde RFC 8484 DoH-parsarar, innebygd domestic og internasjonalt start IP-hviteliste, avskjermingskapling og forgiftningsfiltrering.
-jadk80uB8YfJlnx0nDEV8A [mpath-nat](./mpath-nat): 9-tilstand `NatType`-modell, RFC 5389 STUN kode- og avkoding, `NatClassifier` og NAT-PMP (RFC 6886) / PCP (RFC 6887) statisk kode- og avkoding.
-h_hn3d5ig68Hak1b8iKeog [mpath-pubip](./mpath-pubip): Dobbeltstack offentleg IPv4 / IPv6 utforsking, dekt nettverk (Tailscale/WireGuard) adresseskilte utvinning, BT IPv6 Mainline DHT (BEP 32 / BEP 42) og universitetspegel kalde start, plattformtvers avbrotshendingsovervaking og tverr-kjerne SPSC-buffert.
-2ZTsnav_wnNzyLSwRdFKSQ [mpath-obfs](./mpath-obfs): Støttar ultrahast `ihash` blandingshovud (20 byte) og enkl-pass hardware `AES-128/256-GCM` / `AEGIS-128L` AEAD (32 byte), saman med `O(1)` sessjonsdemultiplexing og `2048` bits glidande vindu mot gjentaking.
-oPhaiuIDDkStgydVUWVLpA # Tetteleggingskontroll, kjarn, holing og køyringsmiljølager
-2OlpcHwTu4Ed4Bk0l0yNkw [mpath-cc](./mpath-cc): Flerstrategistatisk enummering tetteleggingskontrollmotor (`Congestion` hevar delte `CoreState`, omfavner `Highspeed`, `Smooth`, `Balanced`, `Fixed` strategiar og varm bytting).
-EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core): Rent sans-I/O flergate ARQ statisk maskin, gir uavhengig pakkenumereringsrom, `FlightRing` fastlengd ringvorm inngåande sporing, glidande bitmapp `RecvBitmap`, tverrveg 64-bit `SNACK`, `ACK_FREQUENCY` frekvensreduksjon, `SkipSeq` pensjonering, `RELIABLE_STREAM` omgåing, mikrorundantale sluttpakkeklonering og `on_datagram_bytes` kopifri mottaksveg.
-b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch): Dobbeltstack samtidhollingkoordinering og flerstrategiimplementasjon, innebygd `DualStackProfile`, `PunchCoordinator` samt Cone UDP (`0x0200`), symmetrisk NAT forutsigingsfrekvensskanning (`0x0300`) og samtidige TCP-åpning (`0x0400`) strategiar.
-AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio): `hio`-basert enkjernar kopifri asynkront køyringsmiljø og transportsmiddel, gir `SlabPage`, `LocalSlabPool`, bulkforsending og -mottak med `UDP_SEGMENT` / `ECN_ECT0` offloading, 4-nivå bitmapp `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` dynamisk varmt vegtillegging og død vegs plassgjenvinning med `MpShardHandle`.
-PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot): Gjenbruksdyktig dual-stakk, 4-kanals punch-through, UDP-kappløying, TCP-samtidig opning, varm aggregasjon og roaming-oppstartslåg, for direkte tilkopling av overordna verktøy som `msync` og `bbb`.
-BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh): `hio`-basert nativ implementasjon av asynkron SSHv2 styringskanal, som kan forsende `ControlMsg` via standardstraum utan å avleie eksterne `ssh`-prosessar.
-vDE9XalpQg4MNFC6aBCHUg # Aplikasjonsterminal, synkroniseringsmotor og simuleringspakke
-k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term): Køyringsmiljøuavhengig terminalstatisk maskin (VT-parsarar, Screen-rasterdifferanseutrekning, ANSI inkremental rendering og lokal spekulasjonstilkjenningsemotor).
-EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb): Plattformtversflergate-svakt nettverk interaktiv terminal og enkellinja kommandoutføringar, som kombinerer `mpath-boot` full-kanal holing, `bbb-term` forutsigingsvising og sømlaus automatisk gjenkopling.
-ENiHay0OLLRpUeu4ugrNxQ [msync](./msync): Fleirvogs høgastads inkrementell synkroniseringsmotor basert på FastCDC-blokkering, rike-oppsummeringsjammføring, null-RTT inkrementell direkte overføring, `Rc<[ChunkMeta]>` og per-kjerne SPSC `ComputePool`, adaptiv `zstd`-pasjande, SSH-kontroll-oppstart, OS-tilfeldig fastsett mangeportsbasseng og avkopla UDP/TCP-konkurranse.
-eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim): Deterministisk diskret hendingar nettverkssimulering, ISP tokenbucket-hastheitsgrense, `ChannelData` gjenbruksrele `RelayLink`, 9-tilstandar virtuelt NAT og ende-til-ende feilinjeksjon og NAT-holings testepakk (`publish = false`).
-@README.md/my/XCIgwAecx6pghDOKpsWCcw
-aAZ0pMAAALfjmRPRXz3I8g # မိုလိုအက်ပ်သွက် မိုလိုအယ်ကြီး အားလှပ်ဂဖ်ဒိုးရ
-9W0oSzalnWHVu8eihI4tCw `mpath` သည် မြင့်လေးလျင်၊ မြင့်လျှော့၊ ငြိမ့်ရင်းစွမ်းအားရှိသော ကွဲပြားသောပလက်ဖုရမ် node များအတွက် ချွန်ဝင်း မိုလိုအက်ပ်သွက် အားလှပ် protocol stack ဖြစ်ပြီး၊ `hio` completion/ready ပုံစုံ unified async driver နှင့် သုညကူးပြောင်း buffer pool ကို အသုံးပြုကာ control plane ချိတ်ဆက်မှု၊ NAT ပေါက်ဖောက်ခြင်း၊ မိုလိုအယ်ကြီး send/recv နှင့် စတရီးမ်အလိုက် congestion control များကို ချွန်ဝင်း crate များအဖြစ် ခွဲခြားထားသည်။
-8pZwamfKSDQX0QAT8znf0w # module ဘယ်အိုနယ် နှင့် dependency topology
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-KBwBBzLz1r32BFB3xt6p-w flowchart TD
-zArkjtx-3INc9SxOHhe2pw App["မပိုတင်လျှောက်ခက် သို့မဟုတ် virtual network"] --> Boot["mpath-boot (dual-stack 4 လမ်းကြောင်း ပေါက်ဖောက်ခြင်း, STUN, TCP တစ်ပြိုင်နက် ဖွင့်ခြင်းနှင့် ပြန်သုံးမှု bootstrap)"]
-ZwjVQuUt_njak3a_dA-eHw Msync["msync (မိုလိုအက်ပ်သွက် တိုးချဲ့ sync engine နှင့် command line)"] --> Boot
-AVzMfPib2ZR0tI1siCcwHA Bbb["bbb (ကွဲပြားသောပလက်ဖုရမ် မိုလိုအက်ပ်သွက် ငြိမ့်ရင်း network terminal, ပြင်ပတွင် ခန့်မှန်းခြင်းနှင့် မသိရှိရသော ပြန်ချိတ်ဆက်မှု)"] --> Boot
-3jS4MPQ5Lo4kWxyiTUMNGA Bbb --> BbbTerm["bbb-term (pure state machine VT parse, ကွဲခြားမှု sync နှင့် ပြင်ပတွင် ခန့်မှန်းခြင်း)"]
-7ExItPrfH9ntZPVa-rrhPw Boot --> Hio["mpath-hio (hio သုညကူးပြောင်း runtime, UDP/TCP carrier နှင့် assembly layer)"]
-zobNKkIbvUuXWHGR-qVHvw Boot --> Obfs["mpath-obfs (ihash အခြေပြု stream obfuscation နှင့် O(1) session demultiplex)"]
-STs8B63-QCcK1wTcELQo4Q Boot --> Punch["mpath-punch (dual-stack ပေါက်ဖောက်ခြင်း strategy, DualStackProfile နှင့် coordinator)"]
-s3KiALHw82If-VNqzoRStg Boot --> PubIp["mpath-pubip (dual-stack public network probe, BT IPv6 DHT နှင့် network monitor)"]
-5oL3KNX-PbnXqXrMF4MZHQ Boot --> Ssh["mpath-ssh (native hio SSHv2 control channel)"]
-AIg9_g8FaKHxnIf8awww2A Msync --> Hio
-_kQVP7zmQkfiUGi2VURvMQ Msync --> Ssh
-lijsOZqGhfQSetyZLYBaFw Bbb --> Ssh
-E1mrGxjhOTVGu9kvP5OjUg PubIp --> Doh["mpath-doh (မိုလိုအရင်း DoH resolve နှင့် ပိုးသိုးမှုကာကွယ် filter)"]
-dbuN4Wz6LEINdM0nRV3Kjg PubIp --> Nat["mpath-nat (NatType / STUN / NAT-PMP / PCP)"]
-0N9ZB3UUDA-xo56r3ceV5w Hio --> Core["mpath-core (sans-I/O မိုလိုအက်ပ်သွက် state machine)"]
-EivFi-muNXblJ1jj5UnZTg Hio --> Ctl["mpath-ctl (control bootstrap နှင့် unified signaling)"]
-KKBUPi1Wr9QbHsVvhx3-sQ Hio --> Punch
-5GszZ3xjSAX4XMPF8fAe3g Hio --> Link["mpath-link (link address နှင့် AsyncLink)"]
-L8aGsnPFn2nlg1fQiXnH8A Ssh --> Ctl
-c3XKe7ciSJKni-26CH4nkg Ssh --> Codec["mpath-codec"]
-xi4gI7dnFYdKXUMmtqatwQ Punch --> Ctl
-jgO4eEUWbleQHOdO0cnP3w Punch --> Nat
-BPjAgBuKHe6u_xAAYKl7kQ Punch --> Link
-5yEg0q-eWilbwwLwNKQOJA Nat --> Link
-ZPH2tgCPy09Wv6eZVy_DRg Core --> Link
-CDSLHlkWnNwRT1X_GQLQFQ Core --> Cc["mpath-cc (Congestion နှင့် မိုလို strategy static enum)"]
-uii7XLA3OvFMYrwpZWHCeA Sim["mpath-sim (publish=false discrete network simulation နှင့် reuse relay)"] --> Core
-IaK6WRRc5jO13RRDWXGksg Sim --> Punch
-mGxKA52JhhmlLjsocVze0w Sim --> Nat
-0Hr2cF9ghVh9Prf-kgCHHg Sim --> Link
-bj7GkUIiQMYKzbEupjZjmA Sim --> Ctl
-j9puHgaNvpb1sY_XsgqlVw ```
-lcjoWc9dQyYexZpPZa1_Qg # control layer coordination နှင့် ပေါက်ဖောက်ခြင်း ဖြစ်စဉ်
-dIfQWjTc2xzMYSb2ukHYVA `mpath-ctl` သည် `mpath-codec` နှင့် `thiserror` ကိုသာ dependency ထားပြီး NAT classification, ပေါက်ဖောက်ခြင်း strategy သို့မဟုတ် data plane နှင့် coupling မရှိပါ။ အမျိုးအစားစုံ signaling သည် unified message envelope `ControlMsg { kind: u16, req_id: u32, payload: Vec<u8> }` ကိုအသုံးပြု၍ routing space ကို ခွဲခြားထားသည်-
-dU9HkifZtMwXTY0QgNbUWA `0x0000..=0x00FF`။ session initialize နှင့် မိုလိုအက်ပ်သွက် metadata ညှိနှိုင်းမှု
-w1HCLjqdjqyeV01TICIHDw `0x0100..=0x01FF`။ ပေါက်ဖောက်ခြင်း ability profile exchange နှင့် နှစ်ဖက် head-on collision ကာကွယ် coordination
-YgFCHhyOxfjhiLfAQUTOig `0x0200..=0x02FF`။ Cone UDP မိုလို port coordinated punch-through signaling
-_ZcyvFqYob085mQ9SwoJEA `0x0300..=0x03FF`။ symmetric NAT port prediction နှင့် frequency-sweep punch-through signaling
--Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`：TCP တစ်ပြိုင်နက်တည်း ဖွင့်ခြင်း ညှိနှိုင်းရေး အချက်ပြ
-pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`- အပေါ်လွှာ လုပ်ငန်း စိတ်ကြိုက် ထိန်းချုပ်မှု တိုးချဲ့မှု
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-gSl23EozSms4lNoIvzDuxg sequenceDiagram
-sSbQvQIXgdov0bPUoYkZqA participant A as node A (mpath-hio / simulation)
-spvBt-B3cLHW74JMtQoxhA participant Ctl as ControlBootstrap / ControlChannel (mpath-ctl)
-B7dIWZmrpO7pOAZpNG9ZoQ participant B as node B
-IoB-UxajIGqUmw7sDPTnHw A->>Ctl: control channel ချိတ်ဆက်မှု (SSH stdio / relay / direct)
-aBhL94OkcikD6NY-SctCag Ctl-->>B: နှစ်လမ်းစွမ်း reliable control channel တည်ဆောက်ခြင်း
-smk3zA7Mz8TjM2_V-Ft8Uw Note over A,B: fallback path အသင့်ဖြစ်ပြီး RelayLink မှတစ်ဆင့် သုညလစော session တည်ဆောက်နိုင်
-kezfOPYR1Bh1PZ4OxtlfJQ par အဆင့် ၁။ profile exchange နှင့် role arbitration (0x0100)
-uEUy-4pdrlU8SwXNt8B5jA A->>B: PunchProfile (NatType, candidate address, local_nonce)
-1fdCsKKcDyUJUpWsoYE7zw B->>A: PunchProfile (NatType, candidate address, remote_nonce)
-rpfE0KLNyXrnsBzeGhcCaA end
-QHcFosfheOrPP2aFWLw7xA Note over A,B: နှစ်ဖက် တစ်ပြိုင်နက် punch-through ဖြစ်စေပါက local_nonce > remote_nonce အရ stateless ဖြင့် head-on collision deadlock ကို ဖြေလျှော့သည်
-b47giSzQrMYkkRllBUmiqA alt direct connection condition ဖြည့်ဝပါက
-eVKR5TicB26GIKZvhMJNKQ Note over A,B: 9x9 NAT matrix အရ strategy ရွေးချယ်ခြင်း (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate ပူးပေါင်းဆောင်ရွက်မှု အချိန်သတ်မှတ် အချက်ပြစနစ်
-oXIj-XOUPXcAKiSCa-y4qg B-->>A: PunchStrategy::respond ပြန်ကြားပြီး local socket ချိတ်ဆက်ခြင်း
-sMFAztcr2_8pLMpJD4Y3fw A<-->B: တစ်လုံးတည်း handle ဖြင့် concurrent probe နှင့် PunchPacket verify
-ccAmngjidWiB8M1xn4rHUg Note over A,B: သုည fd switch ဖြင့် Vec<PunchedPath> ကို mpath-core မိုလိုအက်ပ်သွက် aggregation သို့ handover
-ASKV3I8kowKCRS42-xkJqQ else symmetric wall block သို့မဟုတ် path timeout backoff
-qpPtAJAUhL00uJ1nVtEDQQ Note over A,B: backoff နှင့် blacklist protection သို့ ဝင်ရောက်၊ RelayLink fallback path ကို ထားရှိ
-rpfE0KLNyXrnsBzeGhcCaA end
-j9puHgaNvpb1sY_XsgqlVw ```
-p45A5NsLCEyvvyFYOw3L9A # async နှင့် သုညကူးပြောင်း design
-6UtisLA2i4AGNjSieVRztA Completion-style ownership transfer- `AsyncLink<B: OwnedBuf>` သည် `send_to(dst, buf)` နှင့် `recv_from(buf)` မှတစ်ဆင့် buffer ownership ကို မူလလမ်းကြောင်းအတိုင်း ပြန်သွင်းခြင်း၊ `SlabPage` နှင့် `LocalSlabPool` နှင့် ပေါင်းစပ်ကာ steady-state သုည heap allocation ကို ပြီးမြောက်အောင် ကျရောက်စေပြီး၊ Linux တွင် `UDP_SEGMENT` batch ကို auto-enable၊ Windows နှင့် macOS တွင် seamless ဖြင့် လည်ပတ်သည်။
-CQReiadkaT76VlFa4fIlvg Control plane နှင့် data plane ခွဲခြားခြင်း- `ControlBootstrap` နှင့် `ControlChannel` သည် initial signaling ချိတ်ဆက်မှုနှင့် decoupled message dispatch ကိုသာ တာဝန်ယူပြီး SSH stdio, relay, custom transport သို့မဟုတ် direct bootstrap ကို adapt လုပ်သည်။
-Vd-ZHyDbwEhZ6SQ1tVEQ4w Symmetric pluggable punch-through- `PunchStrategy<B, H>` တစ်ပြိုင်နက် wrap လုပ်ပြီး active-side `initiate` နှင့် passive-side `respond` ကို ပေါင်းစပ်ထားကာ Cone, Sym (EasyTier 84/25 socket array နှင့် full-period LCG port spray ပါဝင်) နှင့် TCP simultaneous open strategy များအားလုံး `mpath-punch` တွင် ပေါင်းစပ်ထားသည်။ `DualStackProfile` သည် public IPv4, public IPv6, overlay/LAN IPv4 (Tailscale / LAN) နှင့် overlay IPv6 စုစုပေါင်း 4 independent channel တွင် တစ်ပြိုင်နက် concurrent contend လုပ်ပြီး၊ ပထမ channel မှာ hit ဖြစ်သည်နှင့် session တည်ဆောက်၊ ကျန် channel များကို `HioMpPathAdder` မှတစ်ဆင့် online hot aggregation လုပ်သည်။ path MTU သည် IPv4 `1340->1472 B` နှင့် IPv6/overlay `1200->1452 B` ခွဲခြား probe လုပ်ကာ၊ `dont_frag_ok` protection, `EMSGSIZE` သုည RTT upper-bound narrowing နှင့် mixed-stream blackhole detection နှင့် ပေါင်းစပ်၍ on-demand downgrade re-probe လုပ်သည်။
-R36waeG-HxvJWmHWzBR_mA Async non-blocking multi-path နှင့် per-stream congestion scheduling- တစ်လမ်းကြောင်းချင်း blocking path သည် independent TX task ဖြင့် async drain လုပ်ကာ slow-path head-of-line blocking ကို ပြီးမြောက်အောင် ဖြေလျှော့သည်။ `StreamClass` သည် high-throughput နှင့် on-demand stream အတွက် `Highspeed` (latency gradient နှင့် random packet loss decoupled, trTCM rate-limit adaptive unlock re-probe) ကို assign လုပ်ပြီး၊ background sync stream အတွက် `Smooth` ကို assign၊ ECF/BLEST heterogeneous RTT scheduling နှင့် ပေါင်းစပ်ကာ public network နှင့် low-latency tunnel mixed-run မှ reordering block ကြောင့် ဖြစ်ပေါ်နိုင်ခြေကို ကာကွယ်သည်။ `RELIABLE_STREAM` declare လုပ်ထားသော TCP sub-path သည် packet-level retransmit နှင့် secondary congestion control ကို skip လုပ်သည်။
-SPKLfbWKptZAmTGAXM5V2A # network simulation selection နှင့် built-in framework
-eVWrLpDp2NovhyUMYoSkGw Rust တွင် ကိုယ်လက်ထံရှိ network simulation approach များကို အောက်ပါအတိုင်း နှိုင်းယှဉ်ထားသည်-
-kgJzjeutpCY3_1nDWqLcqQ | approach                 | လည်ပတ်ပုံစုံ                                                                | သုံးစွဲသင့် layer                                       | `hio` နှင့် transmission state machine နှင့် compatibility                                                                                                  |
-S3dRbMJYo809KAEJgdtUWA | `bach`                   | deterministic virtual clock နှင့် composable queue                          | UDP / QUIC ပရိုတိုကိုယ်လပ်                              | approach အနီးစပ်ဆုံးဖြစ်သော်လည်း native ဖြင့် `AsyncLink<OwnedBuf>` နှင့် multi-path NAT matrix ကို adapt မလုပ်နိုင်                                        |
-idaUnB_V7mrmNpacBalkFw | `turmoil`                | `tokio::net` intercept လုပ်ကာ latency နှင့် packet loss inject              | Tokio မျှဝေဝန်ဆောင်မှု                                  | `tokio` နှင့် bind လုပ်ထားပြီး sans-I/O နှင့် `hio` အတွက် မသုံးနိုင်                                                                                        |
-2kIShhjfgpZfi6Esq3Crxg | `madsim`                 | Tokio runtime ကို replace လုပ်ပြီး clock နှင့် random source ကို hijack     | Tokio ကလပ်စ် သေချာစစ်ဆေးမှု                             | `tokio` နှင့် strong-bind၊ heavy runtime coupling ပါဝင်                                                                                                     |
-1BkpWBGEzSoSgDpYBfaLLg | `Linkem`                 | Linux `netns` နှင့် kernel `netem` virtual NIC                              | Linux real binary black-box stress test                 | Linux root permission မှာ depend ပြီး macOS တွင် local millisecond-level reproduce မလုပ်နိုင်                                                               |
-IzbbgC9-Z0S8BCTaV1T5UA | [mpath-sim](./mpath-sim) | deterministic discrete-event clock, `LinkProfile` နှင့် 9-state virtual NAT | protocol core, punch-through machine နှင့် `hio` driver | external runtime dependency မရှိ၊ 10s အတွင်း millisecond-level WAN packet loss, ISP token-bucket rate-limit နှင့် NAT punch-through ကို reproduce လုပ်နိုင် |
-GROGqJjzme9D3rJcYyjFmA Simulation package သည် `Cargo.toml` တွင် `publish = false` နှင့် set လုပ်ထားပြီး၊ issue များကို [mpath-sim](./mpath-sim) တွင် offline reproduce နှင့် fix လုပ်မှ နောက်ဆုံးတွင် multi-machine public network test ကို လုပ်သည်။
-qYQ2LwJD4drAggj-MPb_0w # module list
-VuXK5WaxegRuRtT6yeU5tQ Workspace တွင် high-cohesion package 17 ခု ပါဝင်ပြီး၊ အားလုံးအတွက် သုည `Arc` / `Mutex` / atomic variable နှင့် full `ihash` static gate ကို enable လုပ်ထားသည်-
-iKNw0YYuzhBuUHwoRTuKhA # basic interface နှင့် protocol layer
-kzdBuuQkqHWAe6KpNDNOsQ [mpath-codec](./mpath-codec)။ binary codec၊ `Reader`, `Writer`, `Encode` နှင့် `Decode` ကို define လုပ်သည်။
-U9x7r_yEREXJEvaj7ht_hg [mpath-link](./mpath-link)။ runtime coupling မရှိသော link address နှင့် capability bit model၊ သုညကူးပြောင်း async `AsyncLink<B: OwnedBuf>` ကို define လုပ်သည်။
-d4eMmQAQMQ2Cxq7MG_90KQ [mpath-ctl](./mpath-ctl)။ decoupled control plane ချိတ်ဆက်မှု နှင့် signaling channel abstraction၊ `ControlBootstrap`, `ControlChannel`, `PeerEndpoint` နှင့် domain-separated `ControlMsg` ကို define လုပ်သည်။
-bbqcMWGzXLBwTvb2oc9vKg [mpath-doh](./mpath-doh)။ `hio` အခြေပြု multi-source RFC 8484 DoH resolver၊ built-in domestic/overseas bootstrap IP whitelist, hedging race နှင့် poisoning filter ပါဝင်သည်။
-jadk80uB8YfJlnx0nDEV8A [mpath-nat](./mpath-nat)။ 9-state `NatType` model, RFC 5389 STUN codec, `NatClassifier` နှင့် NAT-PMP (RFC 6886) / PCP (RFC 6887) stateless codec။
-h_hn3d5ig68Hak1b8iKeog [mpath-pubip](./mpath-pubip)။ dual-stack public IPv4 / IPv6 probe, overlay (Tailscale/WireGuard) address separate-track extract, BT IPv6 Mainline DHT (BEP 32 / BEP 42) နှင့် university mirror cold start, cross-platform disconnection event monitor နှင့် cross-core SPSC cache။
-2ZTsnav_wnNzyLSwRdFKSQ [mpath-obfs](./mpath-obfs)။ ultra-fast `ihash` obfuscation header (20 byte) နှင့် single-pass hardware `AES-128/256-GCM` / `AEGIS-128L` AEAD (32 byte) ကို support လုပ်ပြီး၊ `O(1)` session demultiplex နှင့် `2048` bit sliding window replay protection နှင့် ပေါင်းစပ်ထားသည်။
-oPhaiuIDDkStgydVUWVLpA # congestion control, kernel, ပေါက်ဖောက်ခြင်း နှင့် runtime layer
-2OlpcHwTu4Ed4Bk0l0yNkw [mpath-cc](./mpath-cc)။ multi-policy static enum congestion control engine (`Congestion` ဖြင့် shared `CoreState` ကို promote၊ `Highspeed`, `Smooth`, `Balanced`, `Fixed` policy များ နှင့် hot-switch ပါဝင်သည်)။
-EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core)။ pure sans-I/O multi-path ARQ state machine၊ independent sequence number space, `FlightRing` fixed-length ring in-flight tracking, sliding bitmap `RecvBitmap`, cross-path 64-bit `SNACK`, `ACK_FREQUENCY` frequency reduction, `SkipSeq` retirement, `RELIABLE_STREAM` bypass, micro-redundant tail packet clone နှင့် `on_datagram_bytes` သုညကူးပြောင်း receive path ကို ပံ့ပိုးပေးသည်။
-b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch)။ dual-stack concurrent punch-through coordination နှင့် multi-policy implementation၊ built-in `DualStackProfile`, `PunchCoordinator` နှင့် Cone UDP (`0x0200`), symmetric NAT prediction frequency-sweep (`0x0300`), TCP simultaneous open (`0x0400`) policy များ။
-AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio)။ `hio` အခြေပြု single-core သုညကူးပြောင်း async runtime နှင့် transmission carrier၊ `SlabPage`, `LocalSlabPool`, batch send/recv နှင့် `UDP_SEGMENT` / `ECN_ECT0` offload, 4-level bitmap `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` dynamic hot-add path နှင့် dead path slot reclaim နှင့် `MpShardHandle` ကို ပံ့ပိုးပေးသည်။
-PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot)။ reusable dual-stack 4-channel punch-through, UDP race, TCP simultaneous open, hot aggregation နှင့် roaming bootstrap layer၊ `msync` နှင့် `bbb` စသည့် upper-layer tool များအတွက် direct connect လုပ်နိုင်သည်။
-BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh)။ `hio` native implementation မှတစ်ဆင့် async SSHv2 control plane channel၊ external `ssh` process ကို spawn မလုပ်ဘဲ standard stream မှတစ်ဆင့် `ControlMsg` ကို transmit လုပ်နိုင်သည်။
-vDE9XalpQg4MNFC6aBCHUg # application terminal, sync engine နှင့် simulation package
-k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term)။ runtime dependency မရှိသော terminal state machine (VT parser, Screen grid diff computation, ANSI incremental render နှင့် local speculative echo engine)။
-EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb)။ cross-platform multi-path weak-network interactive terminal နှင့် single-line command execution tool၊ `mpath-boot` full-channel punch-through, `bbb-term` predictive echo နှင့် seamless auto-reconnect နှင့် ပေါင်းစပ်ထားသည်။
-ENiHay0OLLRpUeu4ugrNxQ [msync](./msync)။ FastCDC chunking, range digest comparison, သုည RTT incremental direct-push, `Rc<[ChunkMeta]>` နှင့် per-core SPSC `ComputePool`, adaptive `zstd` pass-through, SSH control bootstrap, OS random fixed multi-port pool နှင့် decoupled UDP/TCP concurrency ပေါင်းစပ်ထားသော multi-path high-speed incremental sync engine။
-eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim)။ deterministic discrete-event network simulation, ISP token-bucket rate-limit, `ChannelData` reuse relay `RelayLink`, 9-state virtual NAT နှင့် end-to-end fault injection နှင့် NAT punch-through test package (`publish = false`)။
-@README.md/el/XCIgwAecx6pghDOKpsWCcw
-aAZ0pMAAALfjmRPRXz3I8g # Αρχιτεκτονική Μεταφοράς Πολλαπλών Διαδρομών και Πολλαπλών Φορέων
-9W0oSzalnWHVu8eihI4tCw Το `mpath` είναι ανεξάρτητο σετ πρωτοκόλλων μεταφοράς πολλαπλών διαδρομών, σχεδιασμένο για cross-platform κόμβους υψηλού latency, υψηλού packet loss και ασθενών υπολογιστικών ικανοτήτων, που χρησιμοποιεί το `hio` για ενιαίο completion-based/readiness-based ασύγχρονο οδηγό και zero-copy buffer pool, αποκομίζοντας control plane establishment, NAT punch-through, multi-carrier TX/RX και per-stream congestion control σε plug-in οικογένεια crates.
-8pZwamfKSDQX0QAT8znf0w # Ορίματα Μονάδων και Τοπολογία Εξαρτήσεων
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-KBwBBzLz1r32BFB3xt6p-w flowchart TD
-zArkjtx-3INc9SxOHhe2pw App["Υπερανώτερη εφαρμογή ή εικονικό δίκτυο"] --> Boot["mpath-boot (dual-stack 4-καναλιά punch-through, STUN, TCP simultaneous open και bootstrap επαναχρησιμοποίησης)"]
-ZwjVQuUt_njak3a_dA-eHw Msync["msync (multi-path incremental sync engine και CLI)"] --> Boot
-AVzMfPib2ZR0tI1siCcwHA Bbb["bbb (cross-platform multi-path weak-network terminal, τοπική πρόβλεψη και ανεπαίσθητη επανασύνδεση)"] --> Boot
-3jS4MPQ5Lo4kWxyiTUMNGA Bbb --> BbbTerm["bbb-term (καθαρή state machine VT parsing, diff synchronization και τοπική πρόβλεψη)"]
-7ExItPrfH9ntZPVa-rrhPw Boot --> Hio["mpath-hio (hio zero-copy runtime, UDP/TCP φορείς και στρώμα συναρμολόγησης)"]
-zobNKkIbvUuXWHGR-qVHvw Boot --> Obfs["mpath-obfs (stream obfuscation με ihash και O(1) session demultiplexing)"]
-STs8B63-QCcK1wTcELQo4Q Boot --> Punch["mpath-punch (dual-stack punch-through στρατηγική, DualStackProfile και coordinator)"]
-s3KiALHw82If-VNqzoRStg Boot --> PubIp["mpath-pubip (dual-stack public internet probing, BT IPv6 DHT και network listening)"]
-5oL3KNX-PbnXqXrMF4MZHQ Boot --> Ssh["mpath-ssh (native hio SSHv2 control channel)"]
-AIg9_g8FaKHxnIf8awww2A Msync --> Hio
-_kQVP7zmQkfiUGi2VURvMQ Msync --> Ssh
-lijsOZqGhfQSetyZLYBaFw Bbb --> Ssh
-E1mrGxjhOTVGu9kvP5OjUg PubIp --> Doh["mpath-doh (multi-source DoH resolution και anti-poisoning filtering)"]
-dbuN4Wz6LEINdM0nRV3Kjg PubIp --> Nat["mpath-nat (NatType / STUN / NAT-PMP / PCP)"]
-0N9ZB3UUDA-xo56r3ceV5w Hio --> Core["mpath-core (sans-I/O multi-path state machine)"]
-EivFi-muNXblJ1jj5UnZTg Hio --> Ctl["mpath-ctl (control bootstrap και unified signaling)"]
-KKBUPi1Wr9QbHsVvhx3-sQ Hio --> Punch
-5GszZ3xjSAX4XMPF8fAe3g Hio --> Link["mpath-link (link address και AsyncLink)"]
-L8aGsnPFn2nlg1fQiXnH8A Ssh --> Ctl
-c3XKe7ciSJKni-26CH4nkg Ssh --> Codec["mpath-codec"]
-xi4gI7dnFYdKXUMmtqatwQ Punch --> Ctl
-jgO4eEUWbleQHOdO0cnP3w Punch --> Nat
-BPjAgBuKHe6u_xAAYKl7kQ Punch --> Link
-5yEg0q-eWilbwwLwNKQOJA Nat --> Link
-ZPH2tgCPy09Wv6eZVy_DRg Core --> Link
-CDSLHlkWnNwRT1X_GQLQFQ Core --> Cc["mpath-cc (Congestion και multi-strategy static enum)"]
-uii7XLA3OvFMYrwpZWHCeA Sim["mpath-sim (publish=false discrete network simulation και reusable relay)"] --> Core
-IaK6WRRc5jO13RRDWXGksg Sim --> Punch
-mGxKA52JhhmlLjsocVze0w Sim --> Nat
-0Hr2cF9ghVh9Prf-kgCHHg Sim --> Link
-bj7GkUIiQMYKzbEupjZjmA Sim --> Ctl
-j9puHgaNvpb1sY_XsgqlVw ```
-lcjoWc9dQyYexZpPZa1_Qg # Συντονισμός Στρώματος Ελέγχου και Ροή Punch-Through
-dIfQWjTc2xzMYSb2ukHYVA Το `mpath-ctl` εξαρτάται μόνο από `mpath-codec` και `thiserror`, χωρίς coupling με NAT classification, punch-through strategy ή data plane. Κάθε τύπος signaling μέσω unified message envelope `ControlMsg { kind: u16, req_id: u32, payload: Vec<u8> }` απομονώνει τον routing space:
-dU9HkifZtMwXTY0QgNbUWA `0x0000..=0x00FF`: session initialization και multi-path metadata negotiation
-w1HCLjqdjqyeV01TICIHDw `0x0100..=0x01FF`: punch-through capability profile exchange και dual-end anti-collision coordination
-YgFCHhyOxfjhiLfAQUTOig `0x0200..=0x02FF`：Συντονισμένη σήμανση πολλαπλών θυρών UDP για διάτρηση Cone NAT
-_ZcyvFqYob085mQ9SwoJEA `0x0300..=0x03FF`: symmetric NAT port prediction και sweep punch-through signaling
--Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`：Συντονισμένη σήμανση ταυτόχρονης ενεργοποίησης TCP
-pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`：Προσαρμόσιμες επεκτάσεις ελέγχου για υπηρεσίες ανώτερου επιπέδου
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-gSl23EozSms4lNoIvzDuxg sequenceDiagram
-sSbQvQIXgdov0bPUoYkZqA participant A as Κόμβος A (mpath-hio / simulation)
-spvBt-B3cLHW74JMtQoxhA participant Ctl as ControlBootstrap / ControlChannel (mpath-ctl)
-B7dIWZmrpO7pOAZpNG9ZoQ participant B as Κόμβος B
-IoB-UxajIGqUmw7sDPTnHw A->>Ctl: Σύσταση control channel (SSH stdio / relay / direct)
-aBhL94OkcikD6NY-SctCag Ctl-->>B: Δημιουργία bidirectional reliable control channel
-smk3zA7Mz8TjM2_V-Ft8Uw Note over A,B: Fallback διαδρομή έτοιμη, session μέσω RelayLink με zero-wait
-kezfOPYR1Bh1PZ4OxtlfJQ par Στάδιο 1: Profile exchange και role arbitration (0x0100)
-uEUy-4pdrlU8SwXNt8B5jA A->>B: PunchProfile (NatType, candidate addresses, local_nonce)
-1fdCsKKcDyUJUpWsoYE7zw B->>A: PunchProfile (NatType, candidate addresses, remote_nonce)
-rpfE0KLNyXrnsBzeGhcCaA end
-QHcFosfheOrPP2aFWLw7xA Note over A,B: Όταν και οι δύο εκκινούν punch-through ταυτόχρονα, stateless breaking of anti-collision deadlock via local_nonce > remote_nonce
-b47giSzQrMYkkRllBUmiqA alt Συντρέχουν οι προϋποθέσεις άμεσης σύνδεσης
-eVKR5TicB26GIKZvhMJNKQ Note over A,B: Επιλογή στρατηγικής βάσει πίνακα NAT 9x9 (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: Συντονισμένη χρονισμένη σήμανση PunchStrategy::initiate
-oXIj-XOUPXcAKiSCa-y4qg B-->>A: PunchStrategy::respond response και binding τοπικού socket
-sMFAztcr2_8pLMpJD4Y3fw A<-->B: Concurrent probing same handle και PunchPacket validation
-ccAmngjidWiB8M1xn4rHUg Note over A,B: Μετάβαση με μηδενικό fd· παράδοση του Vec<PunchedPath> στην πολυδιαδρομική συσσώρευση mpath-core
-ASKV3I8kowKCRS42-xkJqQ else Symmetric wall blocking ή path timeout backoff
-qpPtAJAUhL00uJ1nVtEDQQ Note over A,B: Entry into backoff και blacklist protection, retention of RelayLink fallback path
-rpfE0KLNyXrnsBzeGhcCaA end
-j9puHgaNvpb1sY_XsgqlVw ```
-p45A5NsLCEyvvyFYOw3L9A # Ασύγχρονο και Zero-copy Σχεδιασμός
-6UtisLA2i4AGNjSieVRztA Completion-based ownership transfer: `AsyncLink<B: OwnedBuf>` μέσω `send_to(dst, buf)` και `recv_from(buf)` επιστρέφει buffer ownership στην ίδια διαδρομή, συνδυασμένο με `SlabPage` και `LocalSlabPool` για steady-state zero heap allocation, auto-enable `UDP_SEGMENT` batch σε Linux, seamless λειτουργία σε Windows και macOS.
-CQReiadkaT76VlFa4fIlvg Control plane / data plane decoupling: `ControlBootstrap` και `ControlChannel` επαναχρησιμοποιούνται μόνο για initial signaling establishment και uncoupled message dispatch, προσαρμοσμένο για SSH stdio, relay, custom transport ή direct bootstrap.
-Vd-ZHyDbwEhZ6SQ1tVEQ4w Symmetric pluggable punch-through: `PunchStrategy<B, H>` unified encapsulation of active-side `initiate` και passive-side `respond`, Cone, Sym (με EasyTier 84/25 socket array και full-cycle LCG port spray) και TCP simultaneous open strategies all merged into `mpath-punch`; `DualStackProfile` concurrent competition across 4 independent channels: public IPv4, public IPv6, overlay/LAN IPv4 (Tailscale / LAN) και overlay IPv6, first hit establishes session, remaining channels hot-aggregated online via `HioMpPathAdder`; path MTU uses IPv4 `1340->1472 B` και IPv6/overlay `1200->1452 B` family-differentiated probing, combined with `dont_frag_ok` protection, `EMSGSIZE` zero-RTT upper-bound narrowing και mixed-flow blackhole detection on-demand downshift re-probing.
-R36waeG-HxvJWmHWzBR_mA Non-blocking async multi-path και per-stream congestion scheduling: Each blocking path drained asynchronously by independent TX task, eliminating slow-path head-of-line blocking; `StreamClass` assigns `Highspeed` (latency gradient και random loss decoupling, trTCM rate-limit adaptive unlock re-probing) to high-throughput και VOD streams, `Smooth` to background sync streams, combined with ECF/BLEST heterogeneous RTT scheduling to avoid public-internet και low-latency tunnel mixed running triggering reordering blocking; TCP sub-paths declaring `RELIABLE_STREAM` skip packet-level retransmission και secondary congestion control.
-SPKLfbWKptZAmTGAXM5V2A # Επιλογή Network Simulation και Ενσωματωμένο Framework
-eVWrLpDp2NovhyUMYoSkGw Σύγκριση συνηθισμένων network simulation solutions σε Rust:
-kgJzjeutpCY3_1nDWqLcqQ | Solution                 | Mechanism                                                                 | Target Layer                                            | Compatibility with `hio` και transport state machine                                                                                                     |
-S3dRbMJYo809KAEJgdtUWA | `bach`                   | Deterministic virtual clock και composable queues                         | UDP / QUIC protocol stack                               | Closest approach, αλλά not natively adapted to `AsyncLink<OwnedBuf>` και multi-path NAT matrix                                                           |
-idaUnB_V7mrmNpacBalkFw | `turmoil`                | Intercepts `tokio::net` injecting latency και loss                        | Tokio distributed services                              | Bound to `tokio`, not applicable to sans-I/O και `hio`                                                                                                   |
-2kIShhjfgpZfi6Esq3Crxg | `madsim`                 | Replaces Tokio runtime και hijacks clock και random source                | Tokio cluster deterministic testing                     | Strongly bound to `tokio`, introduces heavy runtime coupling                                                                                             |
-1BkpWBGEzSoSgDpYBfaLLg | `Linkem`                 | Linux `netns` και kernel `netem` virtual NIC                              | Linux real binary black-box stress testing              | Requires Linux root, cannot reproduce at millisecond level locally on macOS                                                                              |
-IzbbgC9-Z0S8BCTaV1T5UA | [mpath-sim](./mpath-sim) | Deterministic discrete-event clock, `LinkProfile` και 9-state virtual NAT | Protocol kernel, punch-through machine και `hio` driver | Zero external runtime dependencies, supports millisecond-level reproduction of WAN loss, ISP token-bucket rate limiting και NAT punch-through within 10s |
-GROGqJjzme9D3rJcYyjFmA Η simulation package ορίζει `publish = false` στο `Cargo.toml`; τα issues εξυπηρετούνται προτεραιότητα offline reproduction και fixing στο [mpath-sim](./mpath-sim) πριν από multi-node public-internet field testing.
-qYQ2LwJD4drAggj-MPb_0w # Module List
-VuXK5WaxegRuRtT6yeU5tQ Το workspace περιλαμβάνει 17 highly-cohesive packages, πλήρως ενεργοποιημένα zero `Arc` / `Mutex` / atomic variables και full `ihash` static gate:
-iKNw0YYuzhBuUHwoRTuKhA # Βασικά Interfaces και Protocol Layer
-kzdBuuQkqHWAe6KpNDNOsQ [mpath-codec](./mpath-codec): Binary codec, ορίζοντα `Reader`, `Writer`, `Encode` και `Decode`.
-U9x7r_yEREXJEvaj7ht_hg [mpath-link](./mpath-link): Runtime-uncoupled link address και capability bit model, ορίζοντα zero-copy async `AsyncLink<B: OwnedBuf>`.
-d4eMmQAQMQ2Cxq7MG_90KQ [mpath-ctl](./mpath-ctl): Decoupled control plane establishment και signaling channel abstraction, ορίζοντα `ControlBootstrap`, `ControlChannel`, `PeerEndpoint` και domain-partitioned `ControlMsg`.
-bbqcMWGzXLBwTvb2oc9vKg [mpath-doh](./mpath-doh): `hio`-based multi-source RFC 8484 DoH resolver, με built-in domestic/international bootstrap IP whitelist, hedging race-and-competition και poisoning filtering.
-jadk80uB8YfJlnx0nDEV8A [mpath-nat](./mpath-nat): 9-state `NatType` model, RFC 5389 STUN codec, `NatClassifier` και NAT-PMP (RFC 6886) / PCP (RFC 6887) stateless codec.
-h_hn3d5ig68Hak1b8iKeog [mpath-pubip](./mpath-pubip): Dual-stack public IPv4 / IPv6 probing, overlay (Tailscale/WireGuard) address track-separated extraction, BT IPv6 Mainline DHT (BEP 32 / BEP 42) και university mirror cold-start, cross-platform disconnect event listening και cross-core SPSC cache.
-2ZTsnav_wnNzyLSwRdFKSQ [mpath-obfs](./mpath-obfs): Υποστηρίζει ultra-fast `ihash` obfuscation header (20 bytes) και single-pass hardware `AES-128/256-GCM` / `AEGIS-128L` AEAD (32 bytes), συνδυασμένο με `O(1)` session demultiplexing και `2048`-bit sliding-window replay protection.
-oPhaiuIDDkStgydVUWVLpA # Congestion Control, Kernel, Punch-Through και Runtime Layer
-2OlpcHwTu4Ed4Bk0l0yNkw [mpath-cc](./mpath-cc): Multi-strategy static enum congestion control engine (`Congestion` promotes shared `CoreState`, καλύπτει `Highspeed`, `Smooth`, `Balanced`, `Fixed` strategies και hot-swapping).
-EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core): Pure sans-I/O multi-path ARQ state machine, provido independent packet-number space, `FlightRing` fixed-length ring in-flight tracking, sliding bitmap `RecvBitmap`, cross-path 64-bit `SNACK`, `ACK_FREQUENCY` downscaling, `SkipSeq` retirement, `RELIABLE_STREAM` bypass, micro-redundant tail-packet cloning και `on_datagram_bytes` zero-copy receive path.
-b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch): Dual-stack concurrent punch-through coordination και multi-strategy implementation, με built-in `DualStackProfile`, `PunchCoordinator` και Cone UDP (`0x0200`), symmetric NAT prediction sweep (`0x0300`), TCP simultaneous open (`0x0400`) strategies.
-AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio): `hio`-based single-core zero-copy async runtime και transport carrier, provido `SlabPage`, `LocalSlabPool`, batch TX/RX και `UDP_SEGMENT` / `ECN_ECT0` offloading, 4-level bitmap `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` dynamic hot-add path και dead-path slot reclamation και `MpShardHandle`.
-PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot): Reusable dual-stack 4-channel punch-through, UDP racing, TCP simultaneous open, hot-aggregation και roaming bootstrap layer, για direct integration από `msync`, `bbb` και άλλα upper-layer tools.
-BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh): `hio`-native async SSHv2 control plane channel, ικανό να μεταφέρει `ControlMsg` μέσω standard streams χωρίς να δημιουργεί external `ssh` processes.
-vDE9XalpQg4MNFC6aBCHUg # Application Terminal, Sync Engine και Simulation Package
-k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term): Runtime-dependency-free terminal state machine (VT parser, Screen grid diff computation, ANSI incremental rendering και local speculative echo engine).
-EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb): Cross-platform multi-path weak-network interactive terminal και single-line command execution tool, συνδυάζει `mpath-boot` full-channel punch-through, `bbb-term` predictive echo και seamless auto-reconnect.
-ENiHay0OLLRpUeu4ugrNxQ [msync](./msync): FastCDC chunking-based, range-digest comparison, zero-RTT incremental direct-push, `Rc<[ChunkMeta]>` και per-core SPSC `ComputePool`, adaptive `zstd` passthrough, SSH control bootstrap, OS-randomized fixed multi-port pool και decoupled UDP/TCP concurrent multi-path high-speed incremental sync engine.
-eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim)：Ντετερμινιστική προσομοίωση δικτύου διακριτών συμβάντων, περιορισμός ρυθμού με κουβά διακριτών συμβάντων ISP, επαναχρησιμοποίηση `ChannelData` μέσω `RelayLink`, εικονικό NAT 9 καταστάσεων, έγχυση σφαλμάτων από άκρο σε άκρο και πακέτα δοκιμής διάτρησης NAT (`publish = false`).
-@README.md/sl/XCIgwAecx6pghDOKpsWCcw
-aAZ0pMAAALfjmRPRXz3I8g # Arhitektura večpotnega večnosilnega prenosa
-9W0oSzalnWHVu8eihI4tCw `mpath` je samostojen večpotni prenosni protokolni stik, zasnovan za vozla z visokim zamikom, visoko stopnjo izgube paketov in šibko izračunsko zmogljivostjo na medplatformnih okoljih. S pomočjo `hio` zagotavlja enotno asinhrono gonilo na podlagi dokončanosti/pripravljenosti ter brezkopirno blazino medpomnilnika, s čimer razdvoji vzpostavljanje kontrolne plasti, proboj NAT-ov, pošiljanje in prejemanje prek več nosilcev ter regulacijo kongestije po tokovih v modularno vgrajljivo družino paketov crate.
-8pZwamfKSDQX0QAT8znf0w # Meje modulov in topologija odvisnosti
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-KBwBBzLz1r32BFB3xt6p-w flowchart TD
-zArkjtx-3INc9SxOHhe2pw App["Zgornje ravni aplikacije ali virtualno omrežje"] --> Boot["mpath-boot (dvojni stev 4-kanalni proboj, STUN, hkratno odpiranje in ponovna uporaba TCP)"]
-ZwjVQuUt_njak3a_dA-eHw Msync["msync (večpotni diferencialni sinhronizacijski pogon in ukazna vrstica)"] --> Boot
-AVzMfPib2ZR0tI1siCcwHA Bbb["bbb (medplatformni večpotni terminal za šibke omrežja, lokalna predikcija in neopazno ponovno povezovanje)"] --> Boot
-3jS4MPQ5Lo4kWxyiTUMNGA Bbb --> BbbTerm["bbb-term (čisti končni avtomat za VT razlaganje, diferencialna sinhronizacija in lokalna predikcija)"]
-7ExItPrfH9ntZPVa-rrhPw Boot --> Hio["mpath-hio (brezkopirno hio gonilo, UDP/TCP nosilci in sestavna plast)"]
-zobNKkIbvUuXWHGR-qVHvw Boot --> Obfs["mpath-obfs (pretakanje tokov na podlagi ihash in demultiplekacija sesij O(1))"]
-STs8B63-QCcK1wTcELQo4Q Boot --> Punch["mpath-punch (strategija probija za dvojni stev, DualStackProfile in usklajevalec)"]
-s3KiALHw82If-VNqzoRStg Boot --> PubIp["mpath-pubip (dvojni stev javno omrežno zagon, BT IPv6 DHT in omrežno poslušanje)"]
-5oL3KNX-PbnXqXrMF4MZHQ Boot --> Ssh["mpath-ssh (nivno hio SSHv2 kontrolni kanal)"]
-AIg9_g8FaKHxnIf8awww2A Msync --> Hio
-_kQVP7zmQkfiUGi2VURvMQ Msync --> Ssh
-lijsOZqGhfQSetyZLYBaFw Bbb --> Ssh
-E1mrGxjhOTVGu9kvP5OjUg PubIp --> Doh["mpath-doh (večvirno DoH reševanje in filtriranje proti zastrupitvi)"]
-dbuN4Wz6LEINdM0nRV3Kjg PubIp --> Nat["mpath-nat (NatType / STUN / NAT-PMP / PCP)"]
-0N9ZB3UUDA-xo56r3ceV5w Hio --> Core["mpath-core (sans-I/O večpotni končni avtomat)"]
-EivFi-muNXblJ1jj5UnZTg Hio --> Ctl["mpath-ctl (kontrolni zagon in enotno usmerjanje)"]
-KKBUPi1Wr9QbHsVvhx3-sQ Hio --> Punch
-5GszZ3xjSAX4XMPF8fAe3g Hio --> Link["mpath-link (naslov povezave in AsyncLink)"]
-L8aGsnPFn2nlg1fQiXnH8A Ssh --> Ctl
-c3XKe7ciSJKni-26CH4nkg Ssh --> Codec["mpath-codec"]
-xi4gI7dnFYdKXUMmtqatwQ Punch --> Ctl
-jgO4eEUWbleQHOdO0cnP3w Punch --> Nat
-BPjAgBuKHe6u_xAAYKl7kQ Punch --> Link
-5yEg0q-eWilbwwLwNKQOJA Nat --> Link
-ZPH2tgCPy09Wv6eZVy_DRg Core --> Link
-CDSLHlkWnNwRT1X_GQLQFQ Core --> Cc["mpath-cc (Congestion in večstrategijska statična enumeracija)"]
-uii7XLA3OvFMYrwpZWHCeA Sim["mpath-sim (publish=false diskretna omrežna simulacija in ponovna uporaba relaja)"] --> Core
-IaK6WRRc5jO13RRDWXGksg Sim --> Punch
-mGxKA52JhhmlLjsocVze0w Sim --> Nat
-0Hr2cF9ghVh9Prf-kgCHHg Sim --> Link
-bj7GkUIiQMYKzbEupjZjmA Sim --> Ctl
-j9puHgaNvpb1sY_XsgqlVw ```
-lcjoWc9dQyYexZpPZa1_Qg # Usklajevanje kontrolne plasti in postopek proboja
-dIfQWjTc2xzMYSb2ukHYVA `mpath-ctl` je odvisna le od `mpath-codec` in `thiserror`, ni povezana s kategorizacijo NAT, strategijo proboja ali podatkovno plastjo. Različni signali se izolirano usmerjajo v ločenem prostoru prek enotne ovojne poruke `ControlMsg { kind: u16, req_id: u32, payload: Vec<u8> }`:
-dU9HkifZtMwXTY0QgNbUWA `0x0000..=0x00FF`: Inicializacija sesije in pogajanje o večpotnih meta podatih
-w1HCLjqdjqyeV01TICIHDw `0x0100..=0x01FF`: Izmenjava profilov sposobnosti proboja in dvosmerno usklajevanje proti trkovem
-YgFCHhyOxfjhiLfAQUTOig `0x0200..=0x02FF`: Signaling za sodelovanjski proboj Cone UDP prek večih portov
-_ZcyvFqYob085mQ9SwoJEA `0x0300..=0x03FF`: Signaling za predikcijo portov simetričnega NAT in frekvenčno proboj
--Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`: Signaling za hkratno odpiranje TCP
-pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`: Privzeto nadzorstvo nadgradnje zgornje ravni poslovanja
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-gSl23EozSms4lNoIvzDuxg sequenceDiagram
-sSbQvQIXgdov0bPUoYkZqA participant A as Vozel A (mpath-hio / simulacija)
-spvBt-B3cLHW74JMtQoxhA participant Ctl as ControlBootstrap / ControlChannel (mpath-ctl)
-B7dIWZmrpO7pOAZpNG9ZoQ participant B as Vozel B
-IoB-UxajIGqUmw7sDPTnHw A->>Ctl: Vzpostavi kontrolni kanal (SSH stdio / relaj / neposredno)
-aBhL94OkcikD6NY-SctCag Ctl-->>B: Vzpostavi dvosmerno zanesljiv kontrolni kanal
-smk3zA7Mz8TjM2_V-Ft8Uw Note over A,B: Režalna pot pripravljena, sesija lahko vzpostavljena brez čakanja prek RelayLink
-kezfOPYR1Bh1PZ4OxtlfJQ par Faza 1: Izmenjava profilov in dodelitev vlog (0x0100)
-uEUy-4pdrlU8SwXNt8B5jA A->>B: PunchProfile (NatType, kandidati naslovi, local_nonce)
-1fdCsKKcDyUJUpWsoYE7zw B->>A: PunchProfile (NatType, kandidati naslovi, remote_nonce)
-rpfE0KLNyXrnsBzeGhcCaA end
-QHcFosfheOrPP2aFWLw7xA Note over A,B: Ko obe strani hkrati probitata, se brezstanjno odprti trk s primerjavo local_nonce > remote_nonce
-b47giSzQrMYkkRllBUmiqA alt Pogoj za neposredno povezavo je izpolnjen
-eVKR5TicB26GIKZvhMJNKQ Note over A,B: Strategija izbrana po matriki 9x9 NAT (0x0200 Cone / 0x0300 Sym / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate sodelovno časovno usklajen signal
-oXIj-XOUPXcAKiSCa-y4qg B-->>A: PunchStrategy::respond odgovori in veže lokalni soket
-sMFAztcr2_8pLMpJD4Y3fw A<-->B: Hkraten sondiranje s samim ročkom in preverjanje PunchPacket
-ccAmngjidWiB8M1xn4rHUg Note over A,B: Brez preklapanja fd – predaja Vec<PunchedPath> v mpath-core večpotno agregacijo
-ASKV3I8kowKCRS42-xkJqQ else Simetrična stena blokira ali pot se umakne zaradi čakanja
-qpPtAJAUhL00uJ1nVtEDQQ Note over A,B: Vstop v umik in zaščito črne liste, ohranjanje RelayLink kot reševalne poti
-rpfE0KLNyXrnsBzeGhcCaA end
-j9puHgaNvpb1sY_XsgqlVw ```
-p45A5NsLCEyvvyFYOw3L9A # Asinhrono in brezkopirno načrtovanje
-6UtisLA2i4AGNjSieVRztA Prenos lastništva na podlagi dokončanosti: `AsyncLink<B: OwnedBuf>` s pomočjo `send_to(dst, buf)` in `recv_from(buf)` vrne lastništvo blazine po isti poti, kar skupaj s `SlabPage` in `LocalSlabPool` doseže stabilno stanje brez alokacije na kopu; na Linuxu samodejno omogoči `UDP_SEGMENT` v prtljagah, na Windowsu in macOS pa teče brez zaporedja.
-CQReiadkaT76VlFa4fIlvg Ločenost kontrolne in podatkovne plasti: `ControlBootstrap` in `ControlChannel` sta odgovorna le za začetno signalno vzpostavljanje in nezvezano porazdeljevanje porok, prilagojena SSH stdio, relaju, privzeti prenos ali neposrednemu zagonu.
-Vd-ZHyDbwEhZ6SQ1tVEQ4w Simetrično vgrajljivo proboj: `PunchStrategy<B, H>` enotno obdela aktivno stran `initiate` in pasivno stran `respond`; strategije Cone, Sym (vključno z EasyTier 84/25 vezniško napovedjo in popolnoma cikličnim LCG portnim pršilom) ter hkratno odpiranje TCP so združene v `mpath-punch`; `DualStackProfile` hkrati konkurenčno tekmuje po štirih ločenih kanalih: javni IPv4, javni IPv6, overlay/lan IPv4 (Tailscale / LAN) in overlay IPv6 – prva uspešna zadetka vzpostavi sesijo, preostali kanali pa se online topo agregirajo prek `HioMpPathAdder`; MTU poti se ločeno zaznava s skupino IPv4 `1340->1472 B` in IPv6/overlay `1200->1452 B`, v kombinaciji z zaščito `dont_frag_ok`, `EMSGSIZE` zero-RTT omejitvijo zgornje meje ter zaznavo črnih lukenj mešanih tokov za po potrebi znižano ponovno zaznavo.
-R36waeG-HxvJWmHWzBR_mA Asinhrono, neblokirajoče večpote in po-tečajsko zastojsko urnarjenje: vsako blokirajočo pot asinhrono izprazni ločen TX nalog, s čimer se odprvi blokiranje glave vrste počasne poti; `StreamClass` za pretok visoke pretočnosti in po-zahtevo dodeli `Highspeed` (odklapanje zamudnega gradienča od naključnega izpusta paketa, adaptivno odklepanje ponovnega raziskovanja s trTCM omejitvijo pretoka), za ozadno sinhronizacijsko pretok pa `Smooth`, v kombinaciji z ECF/BLEST heterogenim RTT urnarjenjem za preprečevanje zastojev zaradi prerasporejanja pri mešanem delovanju javnega omrežja in nizko-zamudnega tunela; TCP podpote, ki opredbujejo `RELIABLE_STREAM`, preskokejo ponovni prenos na ravni paketa in sekundarno zastojsko kontrolo.
-SPKLfbWKptZAmTGAXM5V2A # Izbor omrežne simulacije in vgrajeni okvir
-eVWrLpDp2NovhyUMYoSkGw Primerjava pogostih omrežnih simulacijskih rešitev v Rustu:
-kgJzjeutpCY3_1nDWqLcqQ | \| Rešitev                  | Mehanizem delovanja                                                                 | Uporabna plast                                    | Usklajenost s `hio` in prenosnim končnim avtomatom                                                                                  |
-S3dRbMJYo809KAEJgdtUWA | \| `bach`                   | Deterministična virtualna ura in sestavljive vrste                                  | UDP / QUIC protokolni stik                        | Najbližja konceptu, a ne nativno podpira `AsyncLink<OwnedBuf>` in večpotno NAT matriko                                              |
-idaUnB_V7mrmNpacBalkFw | \| `turmoil`                | Presni `tokio::net` in injicira zamik ter izgubo                                    | Tokio distribuirane storitve                      | Povezljiv na `tokio`, neustrezen za sans-I/O in `hio`                                                                               |
-2kIShhjfgpZfi6Esq3Crxg | \| `madsim`                 | Nadomesti Tokio gonilo in ugrabiti uro ter naključni vir                            | Tokio klaster deterministično testiranje          | Močno vezan na `tokio`, uvede hudo runtime odvisnost                                                                                |
-1BkpWBGEzSoSgDpYBfaLLg | \| `Linkem`                 | Linux `netns` in jedrski `netem` virtualni mrežni kartici                           | Linux resnično binarno črno-pokritje              | Odvisen od Linux korenovših dovoljenj, ni mogoče lokalno na macOS reproducirati na milisekundni ravni                               |
-IzbbgC9-Z0S8BCTaV1T5UA | \| [mpath-sim](./mpath-sim) | Deterministična diskretna dogodkovna ura, `LinkProfile` in 9-z stanje virtualni NAT | Jedro protokola, stroje za proboj in `hio` gonilo | Brez zunanjih runtime odvisnosti, omogoča milisekundno reproduciranje WAN izgube, ISP token-bucket omejevanja in NAT proboja v 10 s |
-GROGqJjzme9D3rJcYyjFmA Simulacijski paket ima v `Cargo.toml` nastavljeno `publish = false`; težave se najprej offline reproducirajo in odpravljajo v [mpath-sim](./mpath-sim), nato pa se izvede večstreljavno javno omrežno testiranje.
-qYQ2LwJD4drAggj-MPb_0w # Seznam modulov
-VuXK5WaxegRuRtT6yeU5tQ Delovna prostora vsebuje 17 visoko koherentnih paketov, z celovito izključitvijo `Arc` / `Mutex` / atomskih spremenljivk in popolnim `ihash` statičnim nadzorom:
-iKNw0YYuzhBuUHwoRTuKhA # Osnovni vmesniki in plasti protokolov
-kzdBuuQkqHWAe6KpNDNOsQ [mpath-codec](./mpath-codec): Binarni kodek, definira `Reader`, `Writer`, `Encode` in `Decode`.
-U9x7r_yEREXJEvaj7ht_hg [mpath-link](./mpath-link): Model naslovov povezav in zmoglostnih bitov brez runtime odvisnosti, definira brezkopirni asinhroni `AsyncLink<B: OwnedBuf>`.
-d4eMmQAQMQ2Cxq7MG_90KQ [mpath-ctl](./mpath-ctl): Razdvojena abstrakcija kontrolnega vzpostavljanja in signalnega kanala, definira `ControlBootstrap`, `ControlChannel`, `PeerEndpoint` in domenski `ControlMsg`.
-bbqcMWGzXLBwTvb2oc9vKg [mpath-doh](./mpath-doh): Večvirno RFC 8484 DoH reševalnik na podlagi `hio`, vgrajene domače in tuje zagon IP belopolze, hedge tekmovanje in filtriranje zastrupitve.
-jadk80uB8YfJlnx0nDEV8A [mpath-nat](./mpath-nat): 9-z stanje `NatType` model, RFC 5389 STUN kodek, `NatClassifier` ter brezstanjni kodek NAT-PMP (RFC 6886) / PCP (RFC 6887).
-h_hn3d5ig68Hak1b8iKeog [mpath-pubip](./mpath-pubip): Dvojni stev javno omrežno zaznavanje IPv4 / IPv6, overlay (Tailscale/WireGuard) ločena izčrpanja naslovov, BT IPv6 Mainline DHT (BEP 32 / BEP 42) in visokošolske zrcalne hladne zagoni, medplatformni poslušalci prekinitev ter medjedrska SPSC blazina.
-2ZTsnav_wnNzyLSwRdFKSQ [mpath-obfs](./mpath-obfs): Podpira hitri `ihash` pretakanjski glava (20 B) in eno-prohodni strojni `AES-128/256-GCM` / `AEGIS-128L` AEAD (32 B), v kombinaciji s `O(1)` demultiplekacijo sesij in `2048`-bitnim drselnim oknom proti ponovnemu predajanju.
-oPhaiuIDDkStgydVUWVLpA # Kontrola kongestije, jedro, proboj in gonilna plast
-2OlpcHwTu4Ed4Bk0l0yNkw [mpath-cc](./mpath-cc): Večstrategijski statično enumirani kongestijski kontrolni pogon (`Congestion` dvigne skupni `CoreState`, obsega strategije `Highspeed`, `Smooth`, `Balanced`, `Fixed` in termostalni preklap).
-EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core): Čisti sans-I/O večpotni ARQ končni avtomat, zagotavlja samostojni prostorski paketni oštevilčenje, `FlightRing` stalne dolžine krožno sledenje v-teku, drselni bitni zemljevid `RecvBitmap`, preklopotni 64-bit `SNACK`, `ACK_FREQUENCY` zmanjšanje frekvence, `SkipSeq` upokojitev, `RELIABLE_STREAM` obhodna pot, mikro-redundantno kloniranje repnega paketa in `on_datagram_bytes` brezkopirni prejemni pot.
-b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch): Dvojni stev konkurenčno usklajevanje proboja in večstrategijska implementacija, vgrajeni `DualStackProfile`, `PunchCoordinator` ter strategije Cone UDP (`0x0200`), simetrični NAT predikcijsko frekvenčno proboj (`0x0300`) in hkratno odpiranje TCP (`0x0400`).
-AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio): enojedrno jedro brez kopiranja, asinhrono izvedbeno okolje in prenosni nosilec na osnovi `hio`; ponuja `SlabPage`, `LocalSlabPool`, skupno pošiljanje in prejem, odsluženje `UDP_SEGMENT` / `ECN_ECT0`, 4-ravenski bitmapni `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, dinamično toplotno dodajanje poti s `HioMpPathAdder` ter povrnitev slotov mrtvih poti in `MpShardHandle`.
-PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot): Ponovno uporabljiv dvojni stev 4-kanalni proboj, UDP tekmovanje, hkratno odpiranje TCP, toplotno zbiranje in roving zagon plast, namenjena neposredni priključitvi zgornje ravni orodij kot `msync` in `bbb`.
-BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh): Na podlagi `hio` natively implementiran asinhroni SSHv2 kontrolni kanal, omogoča prenos `ControlMsg` prek standardnih tokov brez sproščanja zunanje `ssh` procesa.
-vDE9XalpQg4MNFC6aBCHUg # Aplikativni terminali, sinhronizacijski pogoni in simulacijski paketi
-k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term): Terminalski končni avtomat brez runtime odvisnosti (VT razlagalnik, izračun diferenciala mreže Screen, ANSI diferencialno izrisovanje in lokalni spekulacijski odmevni pogon).
-EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb): Medplatformni večpotni interaktivni terminal za šibke omrežje in izvajanje enovrstnih ukazov, združuje `mpath-boot` vso-kanalni proboj, `bbb-term` prediktivni odmev in neopazno samodejno ponovno povezovanje.
-ENiHay0OLLRpUeu4ugrNxQ [msync](./msync): Na podlagi FastCDC razdeljevanja, primerjanje področnih povzetkov, zero-RTT diferencialni neposredni potis, `Rc<[ChunkMeta]>` in jedro na jedro SPSC `ComputePool`, prilagodljivi `zstd` neposredni prehod, SSH kontrolni zagon, operacijsko sistemsko naključno fiksno večportno blazino in razdvojenih UDP/TCP koncurrentnosti večpotni visokohitrostni diferencialni sinhronizacijski pogon.
-eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim): Deterministična diskretna dogodkovna omrežna simulacija, ISP token-bucket omejevanje, `ChannelData` ponovna uporaba relaja `RelayLink`, 9-z stanje virtualni NAT in end-to-end vnos napak ter NAT probojski testni paket (`publish = false`).
-@README.md/tr/XCIgwAecx6pghDOKpsWCcw
-aAZ0pMAAALfjmRPRXz3I8g # Çok Yönlü Çok Taşıyıcılı Aktarım Mimarisi
-9W0oSzalnWHVu8eihI4tCw `mpath`, yüksek gecikme, yüksek paket kaybı ve sınırlı işlem gücüne sahip platformlar arası düğümler için tasarlanmış bağımsız çok yönlü aktarım protokol yığınıdır. `hio` tabanlı tamamlama/hazırlık birleşik asenkron sürüş ve sıfır kopya tampon havuzu kullanır; kontrol düzlem bağlantısını, NAT delme işlemlerini, çok taşıyıcılı alım-verimi ve akış bazlı darboğaz kontrolünü modüle edilebilir crate ailesi olarak ayrıştırır.
-8pZwamfKSDQX0QAT8znf0w # Modül Sınırları ve Bağımlılık Topolojisi
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-KBwBBzLz1r32BFB3xt6p-w flowchart TD
-zArkjtx-3INc9SxOHhe2pw App["Üst Düzey Uygulama veya Sanal Ağ"] --> Boot["mpath-boot (Çift Yığın 4 Kanal Delme, STUN, TCP Eşzamanlı Açma ve Yeniden Kullanım Başlatma)"]
-ZwjVQuUt_njak3a_dA-eHw Msync["msync (Çok Yönlü İkremlenmiş Senkronizasyon Motoru ve Komut Satırı)"] --> Boot
-AVzMfPib2ZR0tI1siCcwHA Bbb["bbb (Platformlar Arası Çok Yönlü Zayıf Ağ Ucu, Yerel Tahmin ve Fark Edilmez Yeniden Bağlanma)"] --> Boot
-3jS4MPQ5Lo4kWxyiTUMNGA Bbb --> BbbTerm["bbb-term (Saf Durum Makinesi VT Ayrıştırma, Farklılık Senkronizasyonu ve Yerel Tahmin)"]
-7ExItPrfH9ntZPVa-rrhPw Boot --> Hio["mpath-hio (hio Sıfır Kopya Çalışma Zamanı, UDP/TCP Taşıyıcı ve Montaj Katmanı)"]
-zobNKkIbvUuXWHGR-qVHvw Boot --> Obfs["mpath-obfs (ihash Tabanlı Akış Karıştırma ve O(1) Oturum Ayırma)"]
-STs8B63-QCcK1wTcELQo4Q Boot --> Punch["mpath-punch (Çift Yığın Delme Stratejisi, DualStackProfile ve Koordinatör)"]
-s3KiALHw82If-VNqzoRStg Boot --> PubIp["mpath-pubip (Çift Yığın Halka İnternet Keşfi, BT IPv6 DHT ve Ağ İzleme)"]
-5oL3KNX-PbnXqXrMF4MZHQ Boot --> Ssh["mpath-ssh (Yerel hio SSHv2 Kontrol Kanalı)"]
-AIg9_g8FaKHxnIf8awww2A Msync --> Hio
-_kQVP7zmQkfiUGi2VURvMQ Msync --> Ssh
-lijsOZqGhfQSetyZLYBaFw Bbb --> Ssh
-E1mrGxjhOTVGu9kvP5OjUg PubIp --> Doh["mpath-doh (Çok Kaynaklı DoH Çözümleme ve Zehirleme Filtrelemesi)"]
-dbuN4Wz6LEINdM0nRV3Kjg PubIp --> Nat["mpath-nat (NatType / STUN / NAT-PMP / PCP)"]
-0N9ZB3UUDA-xo56r3ceV5w Hio --> Core["mpath-core (sans-I/O Çok Yönlü Durum Makinesi)"]
-EivFi-muNXblJ1jj5UnZTg Hio --> Ctl["mpath-ctl (Kontrol Başlatma ve Birleşik Sinyalizasyon)"]
-KKBUPi1Wr9QbHsVvhx3-sQ Hio --> Punch
-5GszZ3xjSAX4XMPF8fAe3g Hio --> Link["mpath-link (Bağlantı Adresi ve AsyncLink)"]
-L8aGsnPFn2nlg1fQiXnH8A Ssh --> Ctl
-c3XKe7ciSJKni-26CH4nkg Ssh --> Codec["mpath-codec"]
-xi4gI7dnFYdKXUMmtqatwQ Punch --> Ctl
-jgO4eEUWbleQHOdO0cnP3w Punch --> Nat
-BPjAgBuKHe6u_xAAYKl7kQ Punch --> Link
-5yEg0q-eWilbwwLwNKQOJA Nat --> Link
-ZPH2tgCPy09Wv6eZVy_DRg Core --> Link
-CDSLHlkWnNwRT1X_GQLQFQ Core --> Cc["mpath-cc (Congestion ve Çok Stratejili Statik Enumerasyon)"]
-uii7XLA3OvFMYrwpZWHCeA Sim["mpath-sim (publish=false Ayrık Ağ Simülasyonu ve Yeniden Kullanım Rölesi)"] --> Core
-IaK6WRRc5jO13RRDWXGksg Sim --> Punch
-mGxKA52JhhmlLjsocVze0w Sim --> Nat
-0Hr2cF9ghVh9Prf-kgCHHg Sim --> Link
-bj7GkUIiQMYKzbEupjZjmA Sim --> Ctl
-j9puHgaNvpb1sY_XsgqlVw ```
-lcjoWc9dQyYexZpPZa1_Qg # Kontrol Katmanı Koordinasyonu ve Delme Akışı
-dIfQWjTc2xzMYSb2ukHYVA `mpath-ctl` yalnızca `mpath-codec` ve `thiserror` bağımlılığına sahiptir; NAT sınıflandırması, delme stratejisi veya veri düzlemiyle kilitlenmemiştir. Çeşitli sinyalizasyonlar, birleşik mesaj zarfı `ControlMsg { kind: u16, req_id: u32, payload: Vec<u8> }` üzerinden yalıtılmış yönlendirme alanında izole edilir:
-dU9HkifZtMwXTY0QgNbUWA `0x0000..=0x00FF`: Oturum başlatma ve çok yönlü meta bilgi müzakeresi
-w1HCLjqdjqyeV01TICIHDw `0x0100..=0x01FF`: Delme yetenek profili değişimi ve çift taraflı çarpışma önleme koordinasyonu
-YgFCHhyOxfjhiLfAQUTOig `0x0200..=0x02FF`: Cone UDP çok portlu işbirlikçi delme sinyalizasyonu
-_ZcyvFqYob085mQ9SwoJEA `0x0300..=0x03FF`: Simetrik NAT port tahmini ve taranma delme sinyalizasyonu
--Lf8YVxKuX9Es1x1k2c4pQ `0x0400..=0x04FF`: TCP eşzamanlı açma koordinasyon sinyalizasyonu
-pJ4GiJz-qgcKUTwKr9cgjw `0x8000..=0xFFFF`: Üst düzey iş uygulamaları için özel kontrol genişletmesi
-qSgNMgTPze_VvJqZlMzrpA ```mermaid
-gSl23EozSms4lNoIvzDuxg sequenceDiagram
-sSbQvQIXgdov0bPUoYkZqA participant A as Düğüm A (mpath-hio / Simülasyon)
-spvBt-B3cLHW74JMtQoxhA participant Ctl as ControlBootstrap / ControlChannel (mpath-ctl)
-B7dIWZmrpO7pOAZpNG9ZoQ participant B as Düğüm B
-IoB-UxajIGqUmw7sDPTnHw A->>Ctl: Kontrol kanalı başlatma (SSH stdio / Röle / Doğrudan)
-aBhL94OkcikD6NY-SctCag Ctl-->>B: Çift yönlü güvenilir kontrol kanalı kurma
-smk3zA7Mz8TjM2_V-Ft8Uw Note over A,B: Alt sınır yolu hazır, RelayLink ile sıfır bekleme oturum başlatılabilir
-kezfOPYR1Bh1PZ4OxtlfJQ par Aşama Bir: Profil değişimi ve rol hakemliği (0x0100)
-uEUy-4pdrlU8SwXNt8B5jA A->>B: PunchProfile (NatType, aday adresler, local_nonce)
-1fdCsKKcDyUJUpWsoYE7zw B->>A: PunchProfile (NatType, aday adresler, remote_nonce)
-rpfE0KLNyXrnsBzeGhcCaA end
-QHcFosfheOrPP2aFWLw7xA Note over A,B: Her iki taraf delme başlattığında, local_nonce > remote_nonce ile durumsuz çarpışma önleme çözülür
-b47giSzQrMYkkRllBUmiqA alt Doğrudan bağlantı koşulları sağlanırsa
-eVKR5TicB26GIKZvhMJNKQ Note over A,B: 9x9 NAT matrisine göre strateji seçimi (0x0200 Cone / 0x0300 Sim / 0x0400 Tcp)
-VIvx4gGEV4BMERNzPyUWAA A->>B: PunchStrategy::initiate eşzamanlı zamanlanmış sinyalizasyon
-oXIj-XOUPXcAKiSCa-y4qg B-->>A: PunchStrategy::respond yanıt ve yerel soket bağlama
-sMFAztcr2_8pLMpJD4Y3fw A<-->B: Aynı handle üzerinde eşzamanlı keşif ve PunchPacket doğrulama
-ccAmngjidWiB8M1xn4rHUg Note over A,B: Sıfır fd geçişiyle Vec<PunchedPath> mpath-core çok yönlü toplamasına devredilir
-ASKV3I8kowKCRS42-xkJqQ else Simetrik duvar engeli veya yol zaman aşımı geri çekilme
-qpPtAJAUhL00uJ1nVtEDQQ Note over A,B: Geri çekilme ve kara liste korumasına geçilir, RelayLink alt sınır yolu korunur
-rpfE0KLNyXrnsBzeGhcCaA end
-j9puHgaNvpb1sY_XsgqlVw ```
-p45A5NsLCEyvvyFYOw3L9A # Asenkron ve Sıfır Kopya Tasarımı
-6UtisLA2i4AGNjSieVRztA Tamamlama tabanlı mülkiyet aktarımı: `AsyncLink<B: OwnedBuf>`, `send_to(dst, buf)` ve `recv_from(buf)` ile tampon mülkiyetini orijinal yoldan geri aktarır; `SlabPage` ve `LocalSlabPool` ile kararlı durumda sıfır yığın dağıtımı gerçekleştirir. Linux'ta `UDP_SEGMENT` toplu işleme otomatik etkinleştirilir, Windows ve macOS'te kesintisiz çalışır.
-CQReiadkaT76VlFa4fIlvg Kontrol düzlemi ile veri düzlemi ayrıştırılmıştır: `ControlBootstrap` ve `ControlChannel` yalnızca başlangıç sinyalizasyon bağlantısı ve bağımlılıksız mesaj dağıtımından sorumludur; SSH stdio, röle, özel aktarım veya doğrudan başlatma senaryolarına uyum sağlar.
-Vd-ZHyDbwEhZ6SQ1tVEQ4w Simetrik modüle edilebilir delme: `PunchStrategy<B, H>`, aktif uç `initiate` ile pasif uç `respond`'u birleşik biçimde sarmalar; Cone, Sym (EasyTier 84/25 soket dizi ve tam döngü LCG port enjeksiyonu dahil) ve TCP eşzamanlı açma stratejileri `mpath-punch` içinde birleştirilmiştir. `DualStackProfile`, halka IPv4, halka IPv6, örtü ağı/yerel IPv4 (Tailscale / LAN) ve örtü ağı IPv6 olmak üzere dört bağımsız kanalı eşzamanlı paralel yarıştırmakta olup ilk isabet oturumu başlatır, kalan kanallar `HioMpPathAdder` üzerinden çevrimiçi sıcak toplama ile birleştirilir. Yol MTU'su IPv4 `1340->1472 B` ile IPv6/örtü ağı `1200->1452 B` aile ayrımlı keşif kullanır; `dont_frag_ok` koruması, `EMSGSIZE` sıfır RTT üst sınır daraltma ve karışık akış kara delik tespiti gereksinime göre kademeli yeniden keşfe bağlanır.
-R36waeG-HxvJWmHWzBR_mA Asenkron engelsiz çok yönlülük ve akış bazlı darboğaz zamanlaması: Her tıkanan yol bağımsız TX görevi tarafından asenkron boşaltılır, yavaş yol başta kuyruk tıkanması giderilir. `StreamClass`, yüksek verim ve istek anında görüntü akışlarına `Highspeed` (gecikme gradyanı ile rastgele paket kaybı ayrıştırma, trTCM hız sınırı uyarlanabilir yeniden keşif kilidi açma) atar; arka plan senkronizasyon akışlarına `Smooth` atar ve ECF/BLEST heterojen RTT zamanlamasıyla halka internet ile düşük gecikme tünel karışık çalışmasının yeniden dizilme tıkanması tetiklemesini önler. `RELIABLE_STREAM` ilan edilen TCP alt yollar, paket düzeyi yeniden iletim ve ikincil darboğaz kontrolünü atlar.
-SPKLfbWKptZAmTGAXM5V2A # Ağ Simülasyonu Seçimi ve Yerleşik Çerçeve
-eVWrLpDp2NovhyUMYoSkGw Rust'ta yaygın ağ simülasyonu seçenekleri karşılaştırması aşağıdadır:
-kgJzjeutpCY3_1nDWqLcqQ | Seçenek                  | Çalışma Mekanizması                                                         | Uygulama Katmanı                                     | `hio` ve aktarım durum makinesiyle uyum                                                                                                                         |
-S3dRbMJYo809KAEJgdtUWA | `bach`                   | Deterministik sanal saat ve birleştirilebilir kuyruk                        | UDP / QUIC protokol yığını                           | Yaklaşım en yakın, ancak `AsyncLink<OwnedBuf>` ve çok yönlü NAT matrisiyle yerel uyumsuz                                                                        |
-idaUnB_V7mrmNpacBalkFw | `turmoil`                | `tokio::net`'i keserek gecikme ve paket kaybı enjeksiyonu                   | Tokio dağıtık servisleri                             | `tokio`'ya bağlı, sans-I/O ve `hio` için uygun değil                                                                                                            |
-2kIShhjfgpZfi6Esq3Crxg | `madsim`                 | Tokio çalışma zamanını değiştirir ve saati ile rastgele kaynağı ele geçirir | Tokio kümesi deterministik testi                     | `tokio`'ya sıkı bağlı, ağır çalışma zamanı kilitlenmesi getirir                                                                                                 |
-1BkpWBGEzSoSgDpYBfaLLg | `Linkem`                 | Linux `netns` ve çekirdek `netem` sanal ağ arayüzü                          | Linux gerçek ikili kara kutu yük testi               | Linux root yetkisi gerektirir, macOS'te yerel milisaniye düzeyinde yeniden üretilemez                                                                           |
-IzbbgC9-Z0S8BCTaV1T5UA | [mpath-sim](./mpath-sim) | Deterministik ayrık olay saati, `LinkProfile` ve 9 durumlu sanal NAT        | Protokol çekirdeği, delme makinesi ve `hio` sürücüsü | Sıfır dış çalışma zamanı bağımlılığı, 10 sn içinde milisaniye düzeyinde geniş alan ağı paket kaybı, ISP belirteç kovası hız sınırı ve NAT delme yeniden üretimi |
-GROGqJjzme9D3rJcYyjFmA Simülasyon paketi `Cargo.toml` içinde `publish = false` olarak ayarlanmıştır; sorunlar öncelikli olarak [mpath-sim](./mpath-sim) içinde çevrimdışı yeniden üretimi ve düzeltilmesiyle ele alınır, ardından çok düğümlü halka internet saha testi yapılır.
-qYQ2LwJD4drAggj-MPb_0w # Modül Listesi
-VuXK5WaxegRuRtT6yeU5tQ Çalışma alanı 17 yüksek iç tutarlı paketten oluşur; tümünde sıfır `Arc` / `Mutex` / atomik değişken ve tüm `ihash` statik geçiş kapısı etkinleştirilmiştir:
-iKNw0YYuzhBuUHwoRTuKhA # Temel Arayüz ve Protokol Katmanı
-kzdBuuQkqHWAe6KpNDNOsQ [mpath-codec](./mpath-codec): İkili kodlama/çözme, `Reader`, `Writer`, `Encode` ve `Decode` tanımlar.
-U9x7r_yEREXJEvaj7ht_hg [mpath-link](./mpath-link): Çalışma zamanı kilitlenmesiz bağlantı adresi ve yetenek biti modeli, sıfır kopya asenkron `AsyncLink<B: OwnedBuf>` tanımlar.
-d4eMmQAQMQ2Cxq7MG_90KQ [mpath-ctl](./mpath-ctl): Ayrıştırılmış kontrol düzlem bağlantısı ve sinyalizasyon kanalı soyutlaması, `ControlBootstrap`, `ControlChannel`, `PeerEndpoint` ve bölgeye ayrılmış `ControlMsg` tanımlar.
-bbqcMWGzXLBwTvb2oc9vKg [mpath-doh](./mpath-doh): `hio` tabanlı çok kaynaklı RFC 8484 DoH çözümleyici, yerel ve uluslararası yönlendirme IP beyaz listesi, hedge yarışması ve zehirleme filtrelemesi içerir.
-jadk80uB8YfJlnx0nDEV8A [mpath-nat](./mpath-nat): 9 durumlu `NatType` modeli, RFC 5389 STUN kodlama/çözme, `NatClassifier` ve NAT-PMP (RFC 6886) / PCP (RFC 6887) durumsuz kodlama/çözme.
-h_hn3d5ig68Hak1b8iKeog [mpath-pubip](./mpath-pubip): Çift yığın halka IPv4 / IPv6 keşfi, örtü ağı (Tailscale/WireGuard) adresi izole çıkarma, BT IPv6 Mainline DHT (BEP 32 / BEP 42) ve üniversite ayna soğuk başlatma, platformlar arası bağlantı kesme olayı izleme ve çekirdekler arası SPSC önbellek.
-2ZTsnav_wnNzyLSwRdFKSQ [mpath-obfs](./mpath-obfs): Hızlı `ihash` karıştırma başlığı (20 bayt) ve tek geçiş donanım `AES-128/256-GCM` / `AEGIS-128L` AEAD (32 bayt) destekler; `O(1)` oturum ayırma ve `2048` bit kayan pencere yeniden oynatma koruması birleştirilir.
-oPhaiuIDDkStgydVUWVLpA # Darboğaz Kontrolü, Çekirdek, Delme ve Çalışma Zamanı Katmanı
-2OlpcHwTu4Ed4Bk0l0yNkw [mpath-cc](./mpath-cc): Çok stratejili statik enumerasyon darboğaz kontrol motoru (`Congestion`, paylaşılan `CoreState`'ı taşır; `Highspeed`, `Smooth`, `Balanced`, `Fixed` stratejileri ve sıcak değiştirme içerir).
-EJ1Tb8mTVwWFe1zWkGf3tQ [mpath-core](./mpath-core): Saf sans-I/O çok yönlü ARQ durum makinesi; bağımsız paket numarası alanı, `FlightRing` sabit uzunluklu halka yolda izleme, kayan bit haritası `RecvBitmap`, yol arası 64-bit `SNACK`, `ACK_FREQUENCY` frekans düşürme, `SkipSeq` emekliye ayırma, `RELIABLE_STREAM` baypas, mikro yedekli son paket klonlama ve `on_datagram_bytes` sıfır kopya alım yolu sağlar.
-b4GULzdo8M5MNCrKhhcb8w [mpath-punch](./mpath-punch): Çift yığın eşzamanlı delme koordinasyonu ve çok stratejili uygulama; `DualStackProfile`, `PunchCoordinator` ve Cone UDP (`0x0200`), simetrik NAT tahminli tarama (`0x0300`), TCP eşzamanlı açma (`0x0400`) stratejileri dahildir.
-AmTz905WRa4s_q64eO0akQ [mpath-hio](./mpath-hio): `hio` tabanlı çekirdek başına sıfır kopya asenkron çalışma zamanı ve aktarım taşıyıcısı; `SlabPage`, `LocalSlabPool`, toplu alım-verim ve `UDP_SEGMENT` / `ECN_ECT0` dışa aktarma, 4 kademeli bit haritası `MuxTimerWheel`, `HioUdpLink`, `TcpLink` / `TcpListener`, `HioPunchHost`, `HioMpMux`, `HioMpPathAdder` dinamik sıcak yol ekleme ve ölü yol yuvası geri kazanımı ile `MpShardHandle` sağlar.
-PBwjpc6ZM4i59sydOSKr2A [mpath-boot](./mpath-boot): Yeniden kullanılabilir çift yığın 4 kanal delme, UDP yarışması, TCP eşzamanlı açma, sıcak birleştirme ve gezinme başlatma katmanı; `msync` ve `bbb` gibi üst düzey araçların doğrudan erişimine sunulur.
-BU7I4eaK9otFDLSIGGOSxQ [mpath-ssh](./mpath-ssh): `hio` üzerinde yerel olarak uygulanan asenkron bir SSHv2 kontrol düzlemi kanalı; harici bir `ssh` süreci başlatmaya gerek kalmadan standart akışlar üzerinden `ControlMsg` taşır.
-vDE9XalpQg4MNFC6aBCHUg # Uygulama Ucu, Senkronizasyon Motoru ve Simülasyon Paketi
-k3rokZaDocjSmxf3rJibjA [bbb-term](./bbb-term): Çalışma zamanı bağımlılıksız uç durum makinesi (VT ayrıştırıcı, Screen ızgara farklılık hesaplama, ANSI artımlı görüntüleme ve yerel varsayımlı yankılama motoru).
-EEITxoD9jxBMAEt9k5Smpg [bbb](./bbb): Platformlar arası çok yönlü zayıf ağ etkileşimli uç ve satır başına komut yürütme aracı; `mpath-boot` tüm kanal delme, `bbb-term` tahmine dayalı yankılama ve kesintisiz otomatik yeniden bağlanmayı birleştirir.
-ENiHay0OLLRpUeu4ugrNxQ [msync](./msync): FastCDC bölütleme, aralık özeti karşılaştırma, sıfır RTT artımlı doğrudan itiş, `Rc<[ChunkMeta]>` ve çekirdek başına SPSC `ComputePool`, uyarlanabilir `zstd` saydam aktarım, SSH kontrol başlatma, işletim sistemi rastgele sabit çok port havuzu ve ayrıştırılmış UDP/TCP eşzamanlılığı ile çok yönlü yüksek hızda artımlı senkronizasyon motoru.
-eZW9uEs2sLRhTzLEJsnCmw [mpath-sim](./mpath-sim): Deterministik ayrık olay ağı simülasyonu, ISP belirteç kovası hız sınırı, `ChannelData` yeniden kullanım rölesi `RelayLink`, 9 durumlu sanal NAT ve uçtan uca arıza enjeksiyonu ile NAT delme test paketi (`publish = false`).

@@ -230,7 +230,7 @@ Ckf8DXd_21nscw14o4S0fg عناقيد الرموز: تبقى العلامات ال
 Nlf980gdmeAJobM1yzTfrQ `encode_diff_to_vec` / `decode_apply_diff`: ترميز وفكّ ترميز إطارات زخّية على مستوى المناطق المتغيرة في الصفوف مع أدنى تلميحات تمرير.
 -iHAJ6RAARtGyny57XhzYA `render_ansi`: يكتب مباشرةً في `Vec<u8>`، ويصدر أدنى تحديد موضع مؤشر وتبديل ألوان ومسح موضعي وسلاسل تكرار الأحرف `REP`؛ يُزامن `DECSCNM` العرض المعكوس و`?1007` الشاشة البديلة مع تغيير الأوضاع إلى الطرفية الخارجية。
 _Zr0Yl323LTiKk0sqym1kw # بروتوكول مزامنة الحالة والتنبؤ بالدخل
-iroIi2oPUcDUMBfrvpkKwA `SspHost` / `SspClient`: يوفران نافذة دمج 8 ms ومقاطع إطارات مع إعادة إرسال متراجعة حسب سرعة الخط وت收렴 التأكيد ومزامنة حجم الطرفية؛ أثناء الإخراج المتزامن `DEC 2026` تُجمَّع الإطارات كاملةً، وبعد فقدان الإطارات يُفضَّل إعادة الإرسال من اللقطات المؤكّدة.
+iroIi2oPUcDUMBfrvpkKwA `SspHost` / `SspClient`: توفر نافذة دمج مدتها 8 مللي ثانية، وتجزئة الإطارات مع إعادة الإرسال وفقًا لسرعة الخط، والتقارب في الإقرار، ومزامنة حجم الطرفية؛ وخلال فترة الإخراج المتزامن لـ `DEC 2026`، تُجمّع الإطارات الكاملة، وعند فقدان إطار ما، تُعاد إرساله أولًا من لقطة مؤكدة مسبقًا.
 vv4TlegntMGALFwVMDNemw `PredictionEngine`: يدعم أربعة أوضاع: `Adaptive` و`Always` و`Never` و`Experimental`. الإدراج داخل الصف والمسح الرجعي يزيحان النص بعد المؤشر بالكامل يمينًا أو يسارًا، وتتنازل صفوف الأحرف العريضة وعناقيد الرموز إلى الكتابة فوق؛ الأحرف الجديدة تُورث نمط الخلية اليسرى، وبعد تأكيد الخادم تُنتشر الأنماط الحقيقية. عدم التطابق يُبطل جيل التنبؤ ذاك والأجيال اللاحقة، وموارد مثل حقول كلمة المرور بلا انعكاس لا تُؤكَّد أبدًا؛ لا يُغلق التنبؤ قبل التأكيد (تأخّر)، ومع طول عدم التأكيد يُشعَر بتوقف عبر خط سفلي. يمكن لـ`StatusBanner` عرض شريط تنبيه بإعادة الاتصال وضعف الشبكة.
 GNakZMKWONZNsIWmoFjxLQ # تفاصيل تقييم الأداء
 CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
@@ -3074,7 +3074,7 @@ XO14nspkvckXjRzk6JJDJw # ကြွယ်ဝမှု
 U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
 BXoO_HU2cZBOVow1rNM8zA # အသုံးပြုနည်းနှင့် API
 tcViWnnpe7GAcwOmm6dJ8g ```rust
-sJMohd5bCRe084dL7Tj8AQ `//! SspHost၊ SspClient သို့ chunked sync၊ screen diff နှင့် local input prediction ကို ပြသပါသည်။`
+sJMohd5bCRe084dL7Tj8AQ //! `//! SspHost၊ SspClient သို့ chunked sync၊ screen diff နှင့် local input prediction ကို ပြသပါသည်။`
 JTt-0BNIzzRrgk-Ggoskww use std::time::{Duration, Instant};
 ICPYKstATyPGJcGMGmp7Jw use bbb_term::{
 Hh0Z9_9HAyEre-3N3LToAA PredictMode, PredictionEngine, Screen, SspClient, SspHost, decode_apply_diff, encode_diff_to_vec,
@@ -3086,15 +3086,15 @@ bSLM4ogRTcxL3byh5ZhjiA let mut host = SspHost::new(80, 24);
 vuPplMhmleKOhZxIYe7WPQ let mut client = SspClient::new(80, 24);
 OVin8i_YjPKktehl71-8SQ let mut pred = PredictionEngine::new(PredictMode::Adaptive);
 aA35UcfUg3ebj0M3_FWmkw pred.update_srtt(Duration::from_millis(60));
-CdlOpTgLF27phlmuIGL3Tg `// Client မှ keypress များကို queue ထားပြီး၊ local display layer တွင် adaptive prediction echo ချက်ချင်းလုပ်သည်`
+CdlOpTgLF27phlmuIGL3Tg // `// Client မှ keypress များကို queue ထားပြီး၊ local display layer တွင် adaptive prediction echo ချက်ချင်းလုပ်သည်`
 Ya4iad0SS78KV2TvKxG1Tw let seq = client.queue_key(b"a");
 nUjTExF8vecWcxbW5mZ-tw pred.on_user_bytes(b"a", client.screen(), seq, start);
-rrL4ZDKzuMfiOcjyoyJM3g `// Remote PTY မှ characters echo လုပ်ကာ，SSP compressed state chunks များကို pack လုပ်သည်`
+rrL4ZDKzuMfiOcjyoyJM3g // `// Remote PTY မှ characters echo လုပ်ကာ，SSP compressed state chunks များကို pack လုပ်သည်`
 vD1g0s6RsU8Vyds-Q78nKw let _reply = host.push_pty_bytes(b"a", start);
 uCK9jb_kBLl2NTuR_iFRTQ let prev = Screen::new(80, 24);
 P0xc-RdCVA9WGqPqEGQcew let frag_li = host.poll_frame_li(start + Duration::from_millis(20), 1200, true);
 3U6V-9CRY5P0Ce36VHPjYQ assert!(!frag_li.is_empty());
-KPftRjWL1P3O0mlo6kE_xA `// Client မှ state chunks များကို reassemble လုပ်ပြီး，confirmed local predictions များကို converge လုပ်သည်`
+KPftRjWL1P3O0mlo6kE_xA // `// Client မှ state chunks များကို reassemble လုပ်ပြီး，confirmed local predictions များကို converge လုပ်သည်`
 rA2rnAQ-5csZrhj35jXJ4w let mut latest_ack = 0;
 66GA-djFah62iEn7KdGgjQ for pkt in frag_li {
 0nr0ZMNlJojDjD9wNx-aJg if let Some(upd) = client.on_wire_fragment(&pkt)? {
@@ -3103,7 +3103,7 @@ GICsT_G7uMPyIO0A2jK58Q pred.cull(
 Yei4w0Dzxy4XJR7NulPthw client.screen(),
 hb_L2ZGAwyNvI2la2E35Pg latest_ack,
 Qh-BvKHRWMuWKdJ3fmdNmQ start + Duration::from_millis(30),
-XvuK2Bfl3ayxga4EM6VM9w `// Incremental state frames များကို encode လုပ်ပြီး local တွင် replay လုပ်ကာ，ထရမ္inal ကို refresh အောင် ANSI control sequences များ generate လုပ်သည်`
+XvuK2Bfl3ayxga4EM6VM9w // `// Incremental state frames များကို encode လုပ်ပြီး local တွင် replay လုပ်ကာ，ထရမ္inal ကို refresh အောင် ANSI control sequences များ generate လုပ်သည်`
 ufSjnASZpYvPVFjNB8UW1g let mut wire = Vec::new();
 Y93wilzSBuwOxS80zaUqsQ encode_diff_to_vec(Some(&prev), client.screen(), &mut wire)?;
 qS9YNuLZfUU8IIoxgMQSMw let mut synced = prev.clone();
@@ -5077,7 +5077,7 @@ RiJSw1ODMRIHZ7_VqeRPPw cargo bench -p bbb-term --bench term_hotpath
 j9puHgaNvpb1sY_XsgqlVw ```
 @bench/detail.md/az/PYmIKdMuFLi5Ma11n5uVwg
 o9YovdS7GVgm7ZxTalnq7Q Qiymətləndirmə vaxtı: 2026-12-01; Apple M2 Max (12 nüvə, 64 GiB), macOS arm64, `rustc 1.102.0-nightly`.
-ih4LfO10bEsM4IPruBaPQw # VT解析
+ih4LfO10bEsM4IPruBaPQw # VT təhlili
 5xtrbny26LgEI2OAbJyiUA Cədvəldəki vahid `MiB/s`-dir, nə qədər böyük olsa, bir o qədər yaxşıdır; girişlər hamısı 200×60 ekranın bir kadrıdır.
 iVqf2nNtpmrlIxn8d4O2Kw | Yük                                      | Ötürmə qabiliyyəti |
 Amd990dQdG9vP2Jj4FA8hw | Təkrarlanan SGR                          |             1039.1 |
@@ -5106,7 +5106,7 @@ jhlHp-nVTrbU_7adh3xK2Q | Klaviş proqnozu                                 |  44.
 fZwzjGJvAVYgpfr66VfhmQ | SSP lüğət diff kodlaşdırması                    | 47.91 |
 SrP0_tJMMUhTIO2YeFPgwQ | SSP parça tərs sıra ilə yenidən qurulması 280 B | 88.01 |
 meUyLaREC-9tZoOvwskPOA # Qiymətləndirmə metodologiyası
-hyLARkLCXVrMfHv-tMOiYQ VT解析 əvvəlcədən yaradılmış 200×60 kadrların təkrar qidalanması ilə aparılır və sırf ASCII, CJK, SGR ilə sürüşən ekran doldurmanı əhatə edir; diff və render tam ekran və tək hücrə dəyişikliyi üzərində ayrı-ayrılıqda ölçülür; proqnoz bir klavişin növbəyə yerləşdirilməsi və lokal əks-sədanın ölçülməsi ilə aparılır; SSP parçaları 40 kadrın sıxılması və 280 baytın tərs sıra ilə yenidən qurulması ilə ölçülür.
+hyLARkLCXVrMfHv-tMOiYQ VT təhlili əvvəlcədən yaradılmış 200×60 kadrı təkrar-təkrar qidalandıraraq sırf ASCII, CJK, SGR və sürüşən ekran yazılarını örtür; fərqlər və renderləmə tam ekranda və tək hüceyrənin yenidən yazılmasında ayrıca ölçülür; proqnoz ölçməsi bir düymənin növbəyə salınmasını və lokal əks-sədanı ölçür; SSP parçalanması 40 kadrın sıxılmasını və 280 baytın tərs sıralanma ilə yenidən birləşdirilməsini ölçür.
 8-Jtm0pOZ4PYLn7Dtl9Aeg # Təkrarlama
 IvYB-8GN3Em4pXgppeN0-w ```sh
 RiJSw1ODMRIHZ7_VqeRPPw cargo bench -p bbb-term --bench term_hotpath
@@ -7545,14 +7545,14 @@ vKXIpSseWuBgfmL45vomUQ | Diff decoding                      |     30.39 |
 d4WvZIXDjotysbcD4rWKsQ | ANSI rendering                     |     27.46 |
 9Coy1GV9iFPSsdC83vVyIw | Diff encoding cell เดียว           |     0.419 |
 rKib7xMSQpDRsHLwJCWOIQ | ANSI rendering cell เดียว          |     0.427 |
-uvHGylqJY7dxo6wY_N93IQ | Scroll diff encoding               |     1.383 |
+uvHGylqJY7dxo6wY_N93IQ | การเข้ารหัสผลต่างแบบเลื่อน | 1.383 |
 1bz1g-0kN_OrNjk8IdBi2g | Scroll ANSI rendering              |     1.202 |
 -7oXTmrrmlsdHjDn_2_dVQ # การทำนายและ State Synchronization
 oit06i-G13_76bVWKk9WHg หน่วยการทำนายในตาราง `ns` หน่วยที่เหลือ `µs`.
 d_I6AWGOdnXjC1CE7qS-5w | Baseline                           | ค่าเฉลี่ย |
 jhlHp-nVTrbU_7adh3xK2Q | การทำนายคีย์                       |      44.2 |
-fZwzjGJvAVYgpfr66VfhmQ | SSP Dictionary diff encoding       |     47.91 |
-SrP0_tJMMUhTIO2YeFPgwQ | SSP Reverse-shard reassembly 280 B |     88.01 |
+fZwzjGJvAVYgpfr66VfhmQ | การเข้ารหัสผลต่างพจนานุกรม SSP | 47.91 |
+SrP0_tJMMUhTIO2YeFPgwQ | การประกอบชิ้นส่วน SSP ย้อนลำดับ 280 B | 88.01 |
 meUyLaREC-9tZoOvwskPOA # วิธีการทดสอบ
 hyLARkLCXVrMfHv-tMOiYQ การวิเคราะห์ VT ให้อินพุตเฟรม 200×60 ที่สร้างไว้ล่วงหน้าซ้ำๆ ครอบคลุม ASCII ล้วน, CJK, SGR และ scroll เต็มจอ; diff และ rendering วัดแยกกันบนจอเต็มและแก้ไข cell เดียว; การทำนายวัดการเข้าคิวคีย์ครั้งเดียวและ local echo; SSP shard วัดการ compress 40 เฟรมและ reverse reassembly 280 ไบต์.
 8-Jtm0pOZ4PYLn7Dtl9Aeg # การทำซ้ำ
@@ -8282,7 +8282,7 @@ P3ylYDzYnPGP5XbnmyQa5Q Տարբերության ընկոդավորում՝ 19.7 
 @bench/overview.md/id/CU-OXvn6c3VK3bFTpaGCHg
 5BTH8Q39mKCz4jQjiRMoYQ Microbenchmark Criterion satu mesin (Apple M2 Max (12 inti, 64 GiB), macOS arm64, `rustc 1.102.0-nightly`). Throughput parsing VT untuk layar 200×60:
 2_h4tvm-0al9FjC-a3vdWg ![Throughput parsing terminal bbb-term untuk setiap beban](https://x-0.kdns.fr/ERAnyL_rOVkRnOrk8yg-M2f461V94WPcdIP_6dHB46g)
-5EPS6WddLWgsR2A2ucK49w 衡Satuan dalam tabel `MiB/s`, semakin besar semakin baik:
+5EPS6WddLWgsR2A2ucK49w Satuan dalam tabel `MiB/s`, semakin besar semakin baik:
 lxjpMDa1MzSV0iuPqRu3-w | Beban               | Throughput |
 L_EEnvwHyXjzdV6eejdIoQ | SGR berulang        |     1039.1 |
 TNmWsDJm7u4IfACaqsplvQ | ASCII murni         |      700.3 |
@@ -8879,205 +8879,3 @@ PbvNthDd6Ri0wR_KXEqu9A | 捲動刷屏        |  507.5 |
 -0-ztEax3LwQDs30Xf9uZA | 純 CJK          |  315.8 |
 -MFLvaCRczYfdMcUzZ4jvQ | CJK 混合        |  206.3 |
 P3ylYDzYnPGP5XbnmyQa5Q 差異編碼 19.7 µs，差異解碼 30.4 µs，ANSI 算繪 27.5 µs，按鍵預測 44.2 ns。
-@README.md/my/a9-PYsXGjsS6pywAEijnOQ
-R6unZpbmxbFhbb1ZpbrzdQ # ထရမ္inal အခြေအနေမဟင်၊ အခြေအနေညှိနှိုင်းခြင်းနှင့် မြစ်ဆုံခန့်မှန်းခြင်း
-23XY7SzvnhefIj5pM5FPrA `bbb-term` သည် runtime မရှိ၊ external I/O မရှိသော ထရမ္inal engine ဖြစ်ပြီး၊ VT500/xterm/OSC parser၊ screen diff algorithm၊ state sync protocol (SSP) နှင့် adaptive key prediction တို့ဖြင့် ဖွဲ့စည်းထားကာ [autozstd](https://crates.io/crates/autozstd) နှင့် [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) ဖြင့် compression encoding ဆောင်ရွက်ပါသည်။
-x5DzHoVA0S2zGDnI50546g Server ဘက်တွင် ထရမ္inal output ကို grid state အဖြစ် parse လုပ်ပြီး၊ screen diff snapshot များသာ transfer လုပ်ကာ၊ client သည် packet loss, roaming သို့မဟုတ် high-latency network တွင်ရှိနေလည်း ကိုက်ညီသော display ပုံပေါ်အောင် converge လုပ်နိုင်ပါသည်။
-XO14nspkvckXjRzk6JJDJw # ကြွယ်ဝမှု
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-BXoO_HU2cZBOVow1rNM8zA # အသုံးပြုနည်းနှင့် API
-tcViWnnpe7GAcwOmm6dJ8g ```rust
-sJMohd5bCRe084dL7Tj8AQ //! `//! SspHost၊ SspClient သို့ chunked sync၊ screen diff နှင့် local input prediction ကို ပြသပါသည်။`
-JTt-0BNIzzRrgk-Ggoskww use std::time::{Duration, Instant};
-ICPYKstATyPGJcGMGmp7Jw use bbb_term::{
-Hh0Z9_9HAyEre-3N3LToAA PredictMode, PredictionEngine, Screen, SspClient, SspHost, decode_apply_diff, encode_diff_to_vec,
-0J88Gu214sCuiASKu3LFTg render_ansi,
-W7gejWG7j8rZzjJQhW9hjw use mpath_codec::Reader;
-Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
-jZRkxBBG8MIGVVsTSLRBNA let start = Instant::now();
-bSLM4ogRTcxL3byh5ZhjiA let mut host = SspHost::new(80, 24);
-vuPplMhmleKOhZxIYe7WPQ let mut client = SspClient::new(80, 24);
-OVin8i_YjPKktehl71-8SQ let mut pred = PredictionEngine::new(PredictMode::Adaptive);
-aA35UcfUg3ebj0M3_FWmkw pred.update_srtt(Duration::from_millis(60));
-CdlOpTgLF27phlmuIGL3Tg // `// Client မှ keypress များကို queue ထားပြီး၊ local display layer တွင် adaptive prediction echo ချက်ချင်းလုပ်သည်`
-Ya4iad0SS78KV2TvKxG1Tw let seq = client.queue_key(b"a");
-nUjTExF8vecWcxbW5mZ-tw pred.on_user_bytes(b"a", client.screen(), seq, start);
-rrL4ZDKzuMfiOcjyoyJM3g // `// Remote PTY မှ characters echo လုပ်ကာ，SSP compressed state chunks များကို pack လုပ်သည်`
-vD1g0s6RsU8Vyds-Q78nKw let _reply = host.push_pty_bytes(b"a", start);
-uCK9jb_kBLl2NTuR_iFRTQ let prev = Screen::new(80, 24);
-P0xc-RdCVA9WGqPqEGQcew let frag_li = host.poll_frame_li(start + Duration::from_millis(20), 1200, true);
-3U6V-9CRY5P0Ce36VHPjYQ assert!(!frag_li.is_empty());
-KPftRjWL1P3O0mlo6kE_xA // `// Client မှ state chunks များကို reassemble လုပ်ပြီး，confirmed local predictions များကို converge လုပ်သည်`
-rA2rnAQ-5csZrhj35jXJ4w let mut latest_ack = 0;
-66GA-djFah62iEn7KdGgjQ for pkt in frag_li {
-0nr0ZMNlJojDjD9wNx-aJg if let Some(upd) = client.on_wire_fragment(&pkt)? {
-tYO-H7DceNRhc8gI4HjCqA latest_ack = upd.echo_ack;
-GICsT_G7uMPyIO0A2jK58Q pred.cull(
-Yei4w0Dzxy4XJR7NulPthw client.screen(),
-hb_L2ZGAwyNvI2la2E35Pg latest_ack,
-Qh-BvKHRWMuWKdJ3fmdNmQ start + Duration::from_millis(30),
-XvuK2Bfl3ayxga4EM6VM9w // `// Incremental state frames များကို encode လုပ်ပြီး local တွင် replay လုပ်ကာ，ထရမ္inal ကို refresh အောင် ANSI control sequences များ generate လုပ်သည်`
-ufSjnASZpYvPVFjNB8UW1g let mut wire = Vec::new();
-Y93wilzSBuwOxS80zaUqsQ encode_diff_to_vec(Some(&prev), client.screen(), &mut wire)?;
-qS9YNuLZfUU8IIoxgMQSMw let mut synced = prev.clone();
-MgVD8BZsR8fdGqjkzPCzfg decode_apply_diff(&mut synced, &mut Reader::new(&wire))?;
-7aNMNnTuPlzq1ibOCS7ozQ let mut ansi = Vec::new();
-fxNDwoyaRxzDmeRr3LQ7xg render_ansi(Some(&prev), &synced, &mut ansi);
-_QJCqDaQtZovZiXqnx38eA assert!(!ansi.is_empty());
-IiaUsE3iirBwE11e74ZaEA Ok(())
-j9puHgaNvpb1sY_XsgqlVw ```
-ngFvdQ5AROI2-sxBnVMa_A # ထရမ္inal parsing နှင့် screen grid
-GavKGHrsBqWt_0_cdT9XnQ `VtParser::feed` က ASCII contiguous printable segments နှင့် CSI / OSC / SGR / DECRQM / Kitty keyboard protocol / `DECSCUSR` cursor style sequences များကို scan လုပ်ပြီး `Screen` ကို update လုပ်သည်; DEC tab character sets၊ `IRM` insert mode၊ custom tab stops၊ scroll regions အတွင်း `CUU`/`CUD` boundary clamping၊ ထို့အပြင် `?5` reverse video၊ `?1007` alternate scroll၊ `?1048` cursor save စသည့် modes များကို handle လုပ်သည်။
-u0S4gx9K_gi-HQL5puW07g `Screen` က primary/secondary buffers နှင့် scroll regions များကို maintain လုပ်သည်; `Cell` တစ်ခုစီသည် 8 bytes တိကျပြီး၊ colors များကို screen-shared `StyleTable` တွင် store လုပ်ကာ，200×60 screen တစ်ခုသည် ခန့်မှန်း 96 KiB ဖြစ်သည်။
-Ckf8DXd_21nscw14o4S0fg Grapheme clusters များ: combining marks၊ `U+200D` zero-width joiner၊ `U+FE0F` variation selectors နှင့် regional flags များသည် parsing၊ diff calculation နှင့် ANSI rendering တွင် ပြည့်စုံစွာ maintain လုပ်ထားပြီး，plain text lines များတွင် အပို memory မ allocate လုပ်ပါ။
-32ga2n2PI76P65uUeqRWLQ # State diff နှင့် terminal sequence rendering
-Nlf980gdmeAJobM1yzTfrQ `encode_diff_to_vec` / `decode_apply_diff` ဟာ line-level dirty regions နှင့် minimal scroll hints အတွက် incremental frame encode/decode များဖြစ်သည်။
--iHAJ6RAARtGyny57XhzYA `render_ansi` က `Vec<u8>` သို့ direct write လုပ်ပြီး，minimal cursor positioning၊ color switches၊ local erase နှင့် repeated character `REP` sequences များသာ output လုပ်သည်; `DECSCNM` reverse video နှင့် `?1007` alternate scroll များသည် mode ပြောင်းလဲမှုနှင့်အတူ outer terminal သို့ sync လုပ်သည်။
-_Zr0Yl323LTiKk0sqym1kw # State sync protocol နှင့် input prediction
-iroIi2oPUcDUMBfrvpkKwA `SspHost` / `SspClient` မှ 8ms merge window၊ line-speed backoff retransmit frame chunks၊ ack convergence နှင့် terminal size sync များကို ပံ့ပိုးပေးသည်; `DEC 2026` sync output အတွင်း full frames များကို aggregate လုပ်ပြီး，frame loss ဖြစ်ပါက confirmed snapshot မှ retransmit လုပ်ရန် အဓိကထားသည်။
-vv4TlegntMGALFwVMDNemw `PredictionEngine` က `Adaptive`၊ `Always`၊ `Never`၊ `Experimental` ဆိုသည့် mode ၄ မျိုးကို support လုပ်သည်။ Inline insertion နှင့် backspace မှ cursor နောက်ပိုင်း text ကို ဘယ်/ညာသို့ shift လုပ်ပြီး，wide characters နှင့် grapheme clusters ရှိ lines များတွင် overwrite အဖြစ် degrade လုပ်သည်; သစ် characters များသည် ဘယ် cell style ကို follow လုပ်ပြီး，server confirm လုပ်မှ actual style ကို propagate လုပ်သည်။ Mismatch များသည် ထို prediction generation နှင့် နောက်ပိုင်း generations များကိုသာ invalidate လုပ်ပြီး，password fields စသည့် no-echo scenarios များတွင် ဘယ်တော့မှ confirm မလုပ်ပါ; confirm မပြီလျှင် prediction ကို မပိတ်ပါ (hysteresis)၊ extended time တွင် confirm မရပါက underscore ဖြင့် lag ကို ညွှန်ပြသည်။ `StatusBanner` က reconnect နှင့် weak network notification bars များကို render လုပ်နိုင်သည်။
-GNakZMKWONZNsIWmoFjxLQ # ကြွယ်ဝမှု benchmark details
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@bench/overview.md/id/CU-OXvn6c3VK3bFTpaGCHg
-5BTH8Q39mKCz4jQjiRMoYQ Microbenchmark Criterion satu mesin (Apple M2 Max (12 inti, 64 GiB), macOS arm64, `rustc 1.102.0-nightly`). Throughput parsing VT untuk layar 200×60:
-2_h4tvm-0al9FjC-a3vdWg ![Throughput parsing terminal bbb-term untuk setiap beban](https://x-0.kdns.fr/ERAnyL_rOVkRnOrk8yg-M2f461V94WPcdIP_6dHB46g)
-5EPS6WddLWgsR2A2ucK49w Satuan dalam tabel `MiB/s`, semakin besar semakin baik:
-lxjpMDa1MzSV0iuPqRu3-w | Beban               | Throughput |
-L_EEnvwHyXjzdV6eejdIoQ | SGR berulang        |     1039.1 |
-TNmWsDJm7u4IfACaqsplvQ | ASCII murni         |      700.3 |
-ZL9VoA4ISWwbYexWj5_j7w | Campuran ANSI/UTF-8 |      673.0 |
-PbvNthDd6Ri0wR_KXEqu9A | Gulir bertubi-tubi  |      507.5 |
--0-ztEax3LwQDs30Xf9uZA | CJK murni           |      315.8 |
--MFLvaCRczYfdMcUzZ4jvQ | Campuran CJK        |      206.3 |
-P3ylYDzYnPGP5XbnmyQa5Q Diff encoding 19,7 µs, diff decoding 30,4 µs, rendering ANSI 27,5 µs, prediksi penekanan tombol 44,2 ns.
-@README.md/ar/a9-PYsXGjsS6pywAEijnOQ
-R6unZpbmxbFhbb1ZpbrzdQ # آلة حالة الطرفية، مزامنة الحالة والتنبؤ المحلي
-23XY7SzvnhefIj5pM5FPrA `bbb-term` محرك طرفية بلا وقت تشغيل وبلا مدخلات ومخرجات خارجية، يتألف من محلّل VT500/xterm/OSC وخوارزمية فرق الشاشة وبروتوكول مزامنة الحالة (SSP) والتنبؤ التكيفي بالمفاتيح، ويعتمد على [autozstd](https://crates.io/crates/autozstd) و[mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) لإتمام الضغط والترميز.
-x5DzHoVA0S2zGDnI50546g تحوّل الخادم مخرجات الطرفية إلى حالة شبكة، ولا ينقل سوى لقطات فرق الشاشة، فيتمكن العميل من الوصول إلى صورة متطابقة حتى في حالة فقدان الحزم أو التجوّل أو شبكات عالية التأخير.
-XO14nspkvckXjRzk6JJDJw # الأداء
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-BXoO_HU2cZBOVow1rNM8zA # الاستخدام والواجهات
-tcViWnnpe7GAcwOmm6dJ8g ```rust
-sJMohd5bCRe084dL7Tj8AQ //! يعرض `SspHost` والمزامنة المقطّعة إلى `SspClient` وفرق الشاشة والتنبؤ المحلي بالدخل.
-JTt-0BNIzzRrgk-Ggoskww use std::time::{Duration, Instant};
-ICPYKstATyPGJcGMGmp7Jw use bbb_term::{
-Hh0Z9_9HAyEre-3N3LToAA PredictMode, PredictionEngine, Screen, SspClient, SspHost, decode_apply_diff, encode_diff_to_vec,
-0J88Gu214sCuiASKu3LFTg render_ansi,
-W7gejWG7j8rZzjJQhW9hjw use mpath_codec::Reader;
-Ax_ccJotQg6MQsXfqsbH7g fn main() -> aok::Result<()> {
-jZRkxBBG8MIGVVsTSLRBNA let start = Instant::now();
-bSLM4ogRTcxL3byh5ZhjiA let mut host = SspHost::new(80, 24);
-vuPplMhmleKOhZxIYe7WPQ let mut client = SspClient::new(80, 24);
-OVin8i_YjPKktehl71-8SQ let mut pred = PredictionEngine::new(PredictMode::Adaptive);
-aA35UcfUg3ebj0M3_FWmkw pred.update_srtt(Duration::from_millis(60));
-CdlOpTgLF27phlmuIGL3Tg // يطبّق العميل طابور المفاتيح ويؤمّن فورًا استجابة تنبؤية تكيفية على طبقة العرض المحلية
-Ya4iad0SS78KV2TvKxG1Tw let seq = client.queue_key(b"a");
-nUjTExF8vecWcxbW5mZ-tw pred.on_user_bytes(b"a", client.screen(), seq, start);
-rrL4ZDKzuMfiOcjyoyJM3g // تعكس PTY البعيدة الأحرف وتغلّف مقاطع الحالة المضغوطة في SSP
-vD1g0s6RsU8Vyds-Q78nKw let _reply = host.push_pty_bytes(b"a", start);
-uCK9jb_kBLl2NTuR_iFRTQ let prev = Screen::new(80, 24);
-P0xc-RdCVA9WGqPqEGQcew let frag_li = host.poll_frame_li(start + Duration::from_millis(20), 1200, true);
-3U6V-9CRY5P0Ce36VHPjYQ assert!(!frag_li.is_empty());
-KPftRjWL1P3O0mlo6kE_xA // يعيد العميل تجميع مقاطع الحالة ويصل بالتنبؤات المحلية المؤكّدة
-rA2rnAQ-5csZrhj35jXJ4w let mut latest_ack = 0;
-66GA-djFah62iEn7KdGgjQ for pkt in frag_li {
-0nr0ZMNlJojDjD9wNx-aJg if let Some(upd) = client.on_wire_fragment(&pkt)? {
-tYO-H7DceNRhc8gI4HjCqA latest_ack = upd.echo_ack;
-GICsT_G7uMPyIO0A2jK58Q pred.cull(
-Yei4w0Dzxy4XJR7NulPthw client.screen(),
-hb_L2ZGAwyNvI2la2E35Pg latest_ack,
-Qh-BvKHRWMuWKdJ3fmdNmQ start + Duration::from_millis(30),
-XvuK2Bfl3ayxga4EM6VM9w // يرمّز إطارات الحالة الزّخّية ويعيد تشغيلها محليًا، ثم يولّد سلاسل ANSI للتحكم لتجديد الطرفية
-ufSjnASZpYvPVFjNB8UW1g let mut wire = Vec::new();
-Y93wilzSBuwOxS80zaUqsQ encode_diff_to_vec(Some(&prev), client.screen(), &mut wire)?;
-qS9YNuLZfUU8IIoxgMQSMw let mut synced = prev.clone();
-MgVD8BZsR8fdGqjkzPCzfg decode_apply_diff(&mut synced, &mut Reader::new(&wire))?;
-7aNMNnTuPlzq1ibOCS7ozQ let mut ansi = Vec::new();
-fxNDwoyaRxzDmeRr3LQ7xg render_ansi(Some(&prev), &synced, &mut ansi);
-_QJCqDaQtZovZiXqnx38eA assert!(!ansi.is_empty());
-IiaUsE3iirBwE11e74ZaEA Ok(())
-j9puHgaNvpb1sY_XsgqlVw ```
-ngFvdQ5AROI2-sxBnVMa_A # تحليل الطرفية وشبكة الشاشة
-GavKGHrsBqWt_0_cdT9XnQ `VtParser::feed`: يفحص المقاطع القابلة للطباعة المتتالية في ASCII وسلاسل CSI / OSC / SGR / DECRQM / بروتوكول لوحة مفاتيح Kitty / نمط مؤشر `DECSCUSR` ويحدّث `Screen`؛ يتعامل مع مجموعات أحرف علامات التبويب في DEC ووضع الإدراج `IRM` ومواقع علامات تبويب مخصصة وضبط حدود `CUU`/`CUD` داخل مناطق التمرير، وكذلك أوضاع `?5` عرض معكوس و`?1007` شاشة بديلة و`?1048` حفظ المؤشر.
-u0S4gx9K_gi-HQL5puW07g `Screen`: يحافظ على مخزنين رئيسي وفرعي ومنطقة تمرير؛ كل خلية `Cell` ثابتة عند 8 بايت، والألوان تُخزَّن في `StyleTable` مشتركة على مستوى الشاشة، وشاشة 200×60 بحجم تقريبًا 96 KiB。
-Ckf8DXd_21nscw14o4S0fg عناقيد الرموز: تبقى العلامات النقطية المركّبة و`U+200D` الوصل الصفر العرض و`U+FE0F` المحدّد المتغيّر وأعلام المناطق سليمة في التحليل والفرق وعرض ANSI، ولا تُولَّد صفوف النصوص الصرفة ذاكرة إضافية.
-32ga2n2PI76P65uUeqRWLQ # فرق الحالة وعرض سلاسل الطرفية
-Nlf980gdmeAJobM1yzTfrQ `encode_diff_to_vec` / `decode_apply_diff`: ترميز وفكّ ترميز إطارات زخّية على مستوى المناطق المتغيرة في الصفوف مع أدنى تلميحات تمرير.
--iHAJ6RAARtGyny57XhzYA `render_ansi`: يكتب مباشرةً في `Vec<u8>`، ويصدر أدنى تحديد موضع مؤشر وتبديل ألوان ومسح موضعي وسلاسل تكرار الأحرف `REP`؛ يُزامن `DECSCNM` العرض المعكوس و`?1007` الشاشة البديلة مع تغيير الأوضاع إلى الطرفية الخارجية。
-_Zr0Yl323LTiKk0sqym1kw # بروتوكول مزامنة الحالة والتنبؤ بالدخل
-iroIi2oPUcDUMBfrvpkKwA `SspHost` / `SspClient`: توفر نافذة دمج مدتها 8 مللي ثانية، وتجزئة الإطارات مع إعادة الإرسال وفقًا لسرعة الخط، والتقارب في الإقرار، ومزامنة حجم الطرفية؛ وخلال فترة الإخراج المتزامن لـ `DEC 2026`، تُجمّع الإطارات الكاملة، وعند فقدان إطار ما، تُعاد إرساله أولًا من لقطة مؤكدة مسبقًا.
-vv4TlegntMGALFwVMDNemw `PredictionEngine`: يدعم أربعة أوضاع: `Adaptive` و`Always` و`Never` و`Experimental`. الإدراج داخل الصف والمسح الرجعي يزيحان النص بعد المؤشر بالكامل يمينًا أو يسارًا، وتتنازل صفوف الأحرف العريضة وعناقيد الرموز إلى الكتابة فوق؛ الأحرف الجديدة تُورث نمط الخلية اليسرى، وبعد تأكيد الخادم تُنتشر الأنماط الحقيقية. عدم التطابق يُبطل جيل التنبؤ ذاك والأجيال اللاحقة، وموارد مثل حقول كلمة المرور بلا انعكاس لا تُؤكَّد أبدًا؛ لا يُغلق التنبؤ قبل التأكيد (تأخّر)، ومع طول عدم التأكيد يُشعَر بتوقف عبر خط سفلي. يمكن لـ`StatusBanner` عرض شريط تنبيه بإعادة الاتصال وضعف الشبكة.
-GNakZMKWONZNsIWmoFjxLQ # تفاصيل تقييم الأداء
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@bench/detail.md/th/PYmIKdMuFLi5Ma11n5uVwg
-o9YovdS7GVgm7ZxTalnq7Q เวลาทดสอบ: 2026-12-01; Apple M2 Max (12 core, 64 GiB), macOS arm64, `rustc 1.102.0-nightly`.
-ih4LfO10bEsM4IPruBaPQw # การวิเคราะห์ VT
-5xtrbny26LgEI2OAbJyiUA หน่วยในตาราง `MiB/s` ยิ่งมากยิ่งดี; อินพุตทั้งหมดเป็นเฟรมเดียวของหน้าจอ 200×60.
-iVqf2nNtpmrlIxn8d4O2Kw | โหลด                          | Throughput |
-Amd990dQdG9vP2Jj4FA8hw | SGR ซ้ำ                       |     1039.1 |
-Ob1uYLGc8T1GPkVcTDH9vA | ASCII ล้วน                    |      700.3 |
-BFa8xDYLjj_NWZSM2l4NzA | ผสม ANSI/UTF-8                |      673.0 |
-FlwrEqcdQCAtRoCxl6kE1g | Scroll เต็มจอ                 |      507.5 |
-Fm8nMM0ogIb-EkRoQrm5lA | CJK ล้วน                      |      315.8 |
-GgJoz2uuS3VxvuHYr4kj3w | CJK ผสม                       |      206.3 |
-N1EB2tqd_bql_GkHhivAkQ | ผสม ANSI/UTF-8 (ถือ snapshot) |      662.9 |
-1TOuR6gQCQ_mM1Bm9hJlRQ # Diff และ Rendering
-c3Q_AHifFuQ6UfnEVTWiCA หน่วยในตาราง `µs` ยิ่งน้อยยิ่งดี.
-_TsuATh82gRZoKPElg1F1Q | การดำเนินการ                       | ค่าเฉลี่ย |
-EVCK_xdTJWkI2K8sVmVICg | Diff encoding                      |     19.67 |
-c4HpwHpAkeBNI8VAEzsNFg | Diff encoding (เขียน buffer วนซ้ำ) |     19.90 |
-lAVHcLEVNhz1IZIVFnrKTQ | Diff round-trip                    |     51.40 |
-vKXIpSseWuBgfmL45vomUQ | Diff decoding                      |     30.39 |
-d4WvZIXDjotysbcD4rWKsQ | ANSI rendering                     |     27.46 |
-9Coy1GV9iFPSsdC83vVyIw | Diff encoding cell เดียว           |     0.419 |
-rKib7xMSQpDRsHLwJCWOIQ | ANSI rendering cell เดียว          |     0.427 |
-uvHGylqJY7dxo6wY_N93IQ | การเข้ารหัสผลต่างแบบเลื่อน | 1.383 |
-1bz1g-0kN_OrNjk8IdBi2g | Scroll ANSI rendering              |     1.202 |
--7oXTmrrmlsdHjDn_2_dVQ # การทำนายและ State Synchronization
-oit06i-G13_76bVWKk9WHg หน่วยการทำนายในตาราง `ns` หน่วยที่เหลือ `µs`.
-d_I6AWGOdnXjC1CE7qS-5w | Baseline                           | ค่าเฉลี่ย |
-jhlHp-nVTrbU_7adh3xK2Q | การทำนายคีย์                       |      44.2 |
-fZwzjGJvAVYgpfr66VfhmQ | การเข้ารหัสผลต่างพจนานุกรม SSP | 47.91 |
-SrP0_tJMMUhTIO2YeFPgwQ | การประกอบชิ้นส่วน SSP ย้อนลำดับ 280 B | 88.01 |
-meUyLaREC-9tZoOvwskPOA # วิธีการทดสอบ
-hyLARkLCXVrMfHv-tMOiYQ การวิเคราะห์ VT ให้อินพุตเฟรม 200×60 ที่สร้างไว้ล่วงหน้าซ้ำๆ ครอบคลุม ASCII ล้วน, CJK, SGR และ scroll เต็มจอ; diff และ rendering วัดแยกกันบนจอเต็มและแก้ไข cell เดียว; การทำนายวัดการเข้าคิวคีย์ครั้งเดียวและ local echo; SSP shard วัดการ compress 40 เฟรมและ reverse reassembly 280 ไบต์.
-8-Jtm0pOZ4PYLn7Dtl9Aeg # การทำซ้ำ
-IvYB-8GN3Em4pXgppeN0-w ```sh
-RiJSw1ODMRIHZ7_VqeRPPw cargo bench -p bbb-term --bench term_hotpath
-j9puHgaNvpb1sY_XsgqlVw ```
-@bench/detail.md/az/PYmIKdMuFLi5Ma11n5uVwg
-o9YovdS7GVgm7ZxTalnq7Q Qiymətləndirmə vaxtı: 2026-12-01; Apple M2 Max (12 nüvə, 64 GiB), macOS arm64, `rustc 1.102.0-nightly`.
-ih4LfO10bEsM4IPruBaPQw # VT təhlili
-5xtrbny26LgEI2OAbJyiUA Cədvəldəki vahid `MiB/s`-dir, nə qədər böyük olsa, bir o qədər yaxşıdır; girişlər hamısı 200×60 ekranın bir kadrıdır.
-iVqf2nNtpmrlIxn8d4O2Kw | Yük                                      | Ötürmə qabiliyyəti |
-Amd990dQdG9vP2Jj4FA8hw | Təkrarlanan SGR                          |             1039.1 |
-Ob1uYLGc8T1GPkVcTDH9vA | Sırf ASCII                               |              700.3 |
-BFa8xDYLjj_NWZSM2l4NzA | Qarışıq ANSI/UTF-8                       |              673.0 |
-FlwrEqcdQCAtRoCxl6kE1g | Sürüşən ekran doldurma                   |              507.5 |
-Fm8nMM0ogIb-EkRoQrm5lA | Sırf CJK                                 |              315.8 |
-GgJoz2uuS3VxvuHYr4kj3w | CJK qarışıq                              |              206.3 |
-N1EB2tqd_bql_GkHhivAkQ | Qarışıq ANSI/UTF-8 (snapshot saxlanılır) |              662.9 |
-1TOuR6gQCQ_mM1Bm9hJlRQ # Diff və render
-c3Q_AHifFuQ6UfnEVTWiCA Cədvəldəki vahid `µs`-dir, nə qədər kiçik olsa, bir o qədər yaxşıdır.
-_TsuATh82gRZoKPElg1F1Q | Əməliyyat                                           |  Orta |
-EVCK_xdTJWkI2K8sVmVICg | Diff kodlaşdırması                                  | 19.67 |
-c4HpwHpAkeBNI8VAEzsNFg | Diff kodlaşdırması (təkrar istifadə buferinə yazma) | 19.90 |
-lAVHcLEVNhz1IZIVFnrKTQ | Diff gediş-dönüş                                    | 51.40 |
-vKXIpSseWuBgfmL45vomUQ | Diff deKodlaşdırması                                | 30.39 |
-d4WvZIXDjotysbcD4rWKsQ | ANSI render                                         | 27.46 |
-9Coy1GV9iFPSsdC83vVyIw | Tək hücrə diff kodlaşdırması                        | 0.419 |
-rKib7xMSQpDRsHLwJCWOIQ | Tək hücrə ANSI render                               | 0.427 |
-uvHGylqJY7dxo6wY_N93IQ | Sürüşən diff kodlaşdırması                          | 1.383 |
-1bz1g-0kN_OrNjk8IdBi2g | Sürüşən ANSI render                                 | 1.202 |
--7oXTmrrmlsdHjDn_2_dVQ # Proqnoz və vəziyyət sinxronizasiyası
-oit06i-G13_76bVWKk9WHg Cədvəldə proqnoz vahidi `ns`-dir, qalan vahidlər `µs`-dir.
-d_I6AWGOdnXjC1CE7qS-5w | Benchmark                                       |  Orta |
-jhlHp-nVTrbU_7adh3xK2Q | Klaviş proqnozu                                 |  44.2 |
-fZwzjGJvAVYgpfr66VfhmQ | SSP lüğət diff kodlaşdırması                    | 47.91 |
-SrP0_tJMMUhTIO2YeFPgwQ | SSP parça tərs sıra ilə yenidən qurulması 280 B | 88.01 |
-meUyLaREC-9tZoOvwskPOA # Qiymətləndirmə metodologiyası
-hyLARkLCXVrMfHv-tMOiYQ VT təhlili əvvəlcədən yaradılmış 200×60 kadrı təkrar-təkrar qidalandıraraq sırf ASCII, CJK, SGR və sürüşən ekran yazılarını örtür; fərqlər və renderləmə tam ekranda və tək hüceyrənin yenidən yazılmasında ayrıca ölçülür; proqnoz ölçməsi bir düymənin növbəyə salınmasını və lokal əks-sədanı ölçür; SSP parçalanması 40 kadrın sıxılmasını və 280 baytın tərs sıralanma ilə yenidən birləşdirilməsini ölçür.
-8-Jtm0pOZ4PYLn7Dtl9Aeg # Təkrarlama
-IvYB-8GN3Em4pXgppeN0-w ```sh
-RiJSw1ODMRIHZ7_VqeRPPw cargo bench -p bbb-term --bench term_hotpath
-j9puHgaNvpb1sY_XsgqlVw ```

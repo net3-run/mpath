@@ -252,7 +252,7 @@ rJDqMkA9i-JbCmQwE4q1yg # مقارنة الأداء
 U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
 BXoO_HU2cZBOVow1rNM8zA # الاستخدام والواجهة
 tcViWnnpe7GAcwOmm6dJ8g ```rust
-u98nxHtJdKFZTb72Gkb8eQ ////! يُظهِر إرسال عيّنات التأكيد والحزم المفقودة، واستهلاك قرارات الإرسال، والتبديل في الموقع بين أنماط التحكم في الازدحام.
+u98nxHtJdKFZTb72Gkb8eQ //! يُظهِر إرسال عيّنات التأكيد والحزم المفقودة، واستهلاك قرارات الإرسال، والتبديل في الموقع بين أنماط التحكم في الازدحام.
 JTt-0BNIzzRrgk-Ggoskww use std::time::{Duration, Instant};
 M2ZTsHlAPpmwUQYfrkuulQ use mpath_cc::{AckSample, Congestion, CongestionConfig, CongestionMode, LossSample};
 53yoarXKcgMFjPUtlkeeYw fn main() {
@@ -3204,7 +3204,7 @@ rJDqMkA9i-JbCmQwE4q1yg # ការប្រៀបធៀបសមត្ថភា�
 U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
 BXoO_HU2cZBOVow1rNM8zA # ការប្រើប្រាស់ និង interface
 tcViWnnpe7GAcwOmm6dJ8g ```rust
-u98nxHtJdKFZTb72Gkb8eQ // ! បង្ហាញការ submit បំណែក ACK និង packet loss ការ consume send decision និងប្តូរ mode គ្រប់គ្រងការច្រាស in-place
+u98nxHtJdKFZTb72Gkb8eQ //! ! បង្ហាញការ submit បំណែក ACK និង packet loss ការ consume send decision និងប្តូរ mode គ្រប់គ្រងការច្រាស in-place
 JTt-0BNIzzRrgk-Ggoskww use std::time::{Duration, Instant};
 M2ZTsHlAPpmwUQYfrkuulQ use mpath_cc::{AckSample, Congestion, CongestionConfig, CongestionMode, LossSample};
 53yoarXKcgMFjPUtlkeeYw fn main() {
@@ -3245,7 +3245,7 @@ QifhtKvECA60-yccIBdN9w `switch_mode(mode, now)` ប្តូរអាល់ក�
 Y2IQNFUw7kH14VVxaPr0SA # ព្រឹត្តិការណ៍ input
 hqRL18nrFkjmyQdcT1bB4w វាលរបស់ `AckSample` រួមមាន `now`, `pkt_num`, `acked_byte`, `rtt`, `ack_delay`, `delivered` និង `delivered_time` ។ `ack_delay` ត្រូវបានកាត់ចេញពី queuing delay។ `on_ack` submit ACK មួយដង `on_ack_with` / `on_ack_rate` អាចបន្ថែម rate sample បន្ថែម។
 KAJEqHJFFVinvZI7edSl8w `persistent` របស់ `LossSample` បង្ហាញថា recovery round មួយនៅមិនទាន់សម្រេច។ `on_loss` submit packet loss `on_loss_detail(sample, repeat_loss)` ប្រើ `repeat_loss` ដាក់ label retransmitted packet បាត់ម្តងទៀត (LADR) ។ Packet loss ចម្រើនក្នុង recovery cooldown period មិនកាត់បន្ថយ window រាល់ដងទេ។
-ctPshIMN5A_mm4PfNMiAkQ `on_timeout(now)` ទម្លាត in-flight bytes បង្ហោះ window ទៅ下限 និង probe ឡើងវិញ។ `on_ecn_ce(now)` / `on_ecn_ce_cnt(now, cnt)` ដំណើរការ ECN congestion mark `refund_spurious_loss(byte)` បង្វាម packet loss ដែលបានសម្រេចខុស។
+ctPshIMN5A_mm4PfNMiAkQ `on_timeout(now)` បំបែក byte ដែលកំពុងផ្ទេរ បង្គូនចុះដល់កម្រិតអង្កត់ ហើយវិសោធនឡើងវិញ។ `on_ecn_ce(now)` / `on_ecn_ce_cnt(now, cnt)` ដំណើរការសញ្ញាប្រមូលផ្តុំ ECN `refund_spurious_loss(byte)` ត្រលប់ការបាត់បង់ packet ដែលប្រមាណកុំ។
 xrYbq6X6IXTWlnNw7xLL-w # ការចុះកម្ម និងការសួរលើការផ្ញើ
 r9n62dtg6QO_0zjCZniXFQ `on_sent(byte)` ចុះកម្ម byte ដែលបានប្រគល់ទៅ NIC ។ `on_sent_at(byte, now)` កត់ត្រាពេលផ្ញើរួមគ្នា សម្រាប់ការគណនា pacing ។ `on_overhead_at` ចុះកម្មបរិមាណផ្ញើរួម header overhead។
 8nIf6GQnj4HnlkV5-zYwIw `decision(now)` return `SendDecision` ៖
@@ -3267,8 +3267,8 @@ joIMGgUh0Kvxq2u_D820Ow `Fixed` មិនយកឥទ្ធិពល ACK និ�
 vyjSnSC8i1xdfdFCjG8LtA # ការកំណត់
 DgmJMYafFG5ZuUgYbnmjXg | វាល                  | តម្លៃ default | អត្ថន័យ                           |
 wcL5DeWXy5hWf3Qgc2hVxQ | `initial_cwnd`       | 12 000 byte   | window ដំបូង                      |
-1pmmnPopy72HQMCkk9jbaQ | `min_cwnd`           | 2 400 byte    | 下限 window                       |
-sNw_fajVJlct0irnkt3vRA | `max_cwnd`           | 64 MiB        | 上限 window                       |
+1pmmnPopy72HQMCkk9jbaQ | `min_cwnd`           | 2 400 បាយត  | កម្រិតអង្កត់នៃបង្គូន                      |
+sNw_fajVJlct0irnkt3vRA | `max_cwnd`           | 64 MiB      | កម្រិតខាងលើនៃបង្គូន                      |
 bCfVhfgZlrdC_eF4jUY8aA | `pacing_gain_ppm`    | 1 000 000     | gain pacing គិតជាមួយភាគរយនៃមួយលាន |
 gHdiyWTIhfCX6l9nG3gSKw | `burst_byte_max`     | 64 KiB        | ceiling burst មួយដង               |
 wahkGjhCemritO4UL1ej9g | `target_queue_delay` | 10 ms         | queuing delay ទៅសម្រាប់ `Smooth`  |
@@ -4263,7 +4263,7 @@ BUgiGEQmT0PMbErwhmKZ1A Modul `num` menyediakan `mul_div`, `mul_div_ppm`, `mul_di
 GNakZMKWONZNsIWmoFjxLQ # Butiran Penilaian Prestasi
 CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
 @README.md/my/f4Imrb8DeJxgLeN_0fSvDw
-F43StnwPzTd1PDd-baq_rw # Multi-path Congestion Control
+F43StnwPzTd1PDd-baq_rw # လမ်းကြောင်းများ congestion control
 -2VvQe824xQ3yRDWkl3xXg Logical path တစ်ခုချင်းစီအတွက် I/O မပါဝင်၊ allocation မပါဝင်၊ trait object မပါဝင်သော congestion control ပေးစွမ်းသည် - ACK၊ packet loss နှင့် timeout sample များကို input အဖြစ်လက်ခံပြီး window၊ pacing နှင့် send decision ကို output အဖြစ်ပေးပို့သည်။ အချိန်ကို caller က `Instant` ဖြင့်ပို့ပေးပြီး controller က timer မဖွင့်ပါ။
 Nt_N5d80rIhGkyMpS_iW5g Connection တစ်ခုပေါ်ရှိ path များသည် instance တစ်ခုချင်းစီကိုသီးခြားခွဲဝေယူဆိးသည်။ Algorithm လေးမျိုးကို `match` ဖြင့် static dispatch လုပ်ပြီး runtime တွင် in-place ပြောင်းလဲနိုင်ကာ window၊ RTT၊ in-flight bytes နှင့် pacing state ကိုဆက်ခံနိုင်သည်။
 rJDqMkA9i-JbCmQwE4q1yg # Performance နှိုင်းယှဉ်ချက်
@@ -4324,7 +4324,7 @@ BU9EIFQhAWySLZ-4BRgYow `snapshot()` သည် `CongestionSnapshot` ကိုပ�
 RADIr4hNr7AFu1cQ0CghZg # Modes
 NcDg8YDjN5vr4gzk7SjzSw | Mode        | ဆိုရင်းအကျိုး                                                                                                    | အသုံးပြုရာ                                 |
 ZHk6UiAaWhZW6Mmzzoc_8Q | `Highspeed` | Bandwidth နှင့် minimum RTT ကို estimate လုပ်ပြီး ProbeBw rotation နှင့် ProbeRtt window reduction probe လုပ်သည် | ဂဏန်းကြီး file၊ backup                     |
-QJQkA0C7M2JSX_MnBDU9GQ | `Smooth`    | Queue delay ကို target value ပေါ်သို့နည်းနည်းနီးစေပြီး baseline RTT ကို周期မရှိမရှိ refresh လုပ်သည်              | Background update၊ video၊ game             |
+QJQkA0C7M2JSX_MnBDU9GQ | `Smooth`    | queue delay ကို target value နီးအောင်ယူ၊ baseline RTT ကို periodically refresh                      | backend update, video, game |
 xuuBZ7qgDu-TvcplsS6ERg | `Balanced`  | Slow start၊ cubic growth၊ RFC 9438 loss backoff (beta = 0.7) နှင့် recovery cooldown                             | Default general purpose                    |
 MtcnRsBAy5C3Lj22UEbURg | `Fixed`     | Fixed window နှင့် fixed pacing rate                                                                             | Bandwidth-limited link၊ deterministic test |
 d0O3iswTZ8BxjGU2iQm0AA `Highspeed` သည် delivered bandwidth၊ queue delay gradient နှင့် loss slope ကိုစုစည်း၍ pacing ကို adjust လုပ်သည်။ Queue delay သည် 10 ms ထက်နည်းပြီးမတိုးနေပါက random loss အဖြစ်process လုပ်သည် - window မရွေ့၊ pacing ကို `bandwidth / (1 - loss_rate)` အထိ compensate လုပ်ပြီး upper limit +25%။ အမှန်တကယ်လစ်သော packet များကို selective retransmission ဖြင့်ဖြည့်စွက်သည်။ ISP token bucket clipping ကိုရှာမတွေ့ပါက measured rate ကို lock လုပ်ပြီး rate limit ဖြေလာသောအခါ `2x → 4x → 8x` ပါဆင့်စနစ်ဖြင့် probe လုပ်သည်။
@@ -4332,17 +4332,17 @@ BLwo-h3flbejOnPtKC4fZg `Smooth` ၏ queue delay သည် `rtt - min_rtt - ack_d
 joIMGgUh0Kvxq2u_D820Ow `Fixed` သည် ACK နှင့် packet loss ၏ window အပေါ်သက်ရောက်မှုကိုမစဉ်းစားဘဲ statistics များကိုသာ update လုပ်သည်။ Instance အသစ်ဖန်တီးသောအခါ configured fixed rate ကိုအသုံးပြုပြီး၊ runtime တွင် mode သို့ပြောင်းလဲသောအခါလက်ရှိ pacing rate ကိုဆက်အသုံးပြုသည်။
 vyjSnSC8i1xdfdFCjG8LtA # Configuration
 DgmJMYafFG5ZuUgYbnmjXg | Field                | Default      | အဓိပ္ပာယ်                                 |
-wcL5DeWXy5hWf3Qgc2hVxQ | `initial_cwnd`       | 12 000 bytes | Initial window                            |
-1pmmnPopy72HQMCkk9jbaQ | `min_cwnd`           | 2 400 bytes  | Window lower bound                        |
+wcL5DeWXy5hWf3Qgc2hVxQ | `initial_cwnd`       | 12 000 ဘိုင် | ပေါင်းစပ်ကင်းဝင်း                      |
+1pmmnPopy72HQMCkk9jbaQ | `min_cwnd`           | 2 400 ဘိုင်  | ကင်းဝင်းအနိမ့်ဆုံး                      |
 sNw_fajVJlct0irnkt3vRA | `max_cwnd`           | 64 MiB       | Window upper bound                        |
 bCfVhfgZlrdC_eF4jUY8aA | `pacing_gain_ppm`    | 1 000 000    | Pacing gain၊ parts per million ယူနစ်ဖြင့် |
-gHdiyWTIhfCX6l9nG3gSKw | `burst_byte_max`     | 64 KiB       | Single-burst upper limit                  |
-wahkGjhCemritO4UL1ej9g | `target_queue_delay` | 10 ms        | `Smooth` ၏ target queue delay             |
+gHdiyWTIhfCX6l9nG3gSKw | `burst_byte_max`     | 64 KiB      | တစ်ကြိမ် burst အတက်ဆုံး                  |
+wahkGjhCemritO4UL1ej9g | `target_queue_delay` | 10 ms       | `Smooth` ၏ ရည်မှန်း queue delay       |
 ZrLt1lGcS5zTkyCNNSLlPw `Fixed` mode တွင် `pacing_gain_ppm` သည် fixed pacing rate ကိုဖော်ပြပြီး၊ unit သည် bytes per second ဖြစ်ကာ gain မဟုတ်ပါ။ `sanitized()` သည် window နှင့် target delay များကို reasonableness range အတွင်း clip လုပ်သည်။
 lYv2c8i52-sLBZkN4wXEGg # Encoding/Decoding နှင့် Numerical Utilities
 5uQCf3l1yFU9gRKEmivUDg `CongestionConfig`၊ `CongestionMode`၊ `CongestionState` နှင့် `CongestionSnapshot` တို့သည် [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) ၏ `Encode` နှင့် `Decode` ကို implement လုပ်ထားသည်။ `Duration` ကို microseconds `u64` အဖြစ် encode လုပ်ပြီး၊ mode နှင့် state ကို `u8` အဖြစ် encode လုပ်သည်။ undefined enum value များအတွက် error ပြန်သက်ရောက်သည်။ `SendDecision` နှင့် `HighspeedTuning` သည် local use သာဖြစ်ပြီး wire format တွင်မပါဝင်ပါ။
 BUgiGEQmT0PMbErwhmKZ1A `num` မော်ဂျူးသည် `mul_div`၊ `mul_div_ppm`၊ `mul_div_ns`၊ `byte_per_sec` တို့ကို ပံ့ပိုးပေးပြီး 64-bit fixed-point တွက်ချက်မှုဖြင့် software 128-bit division ကို ရှောင်ရှားသည်။ `time` မော်ဂျူးသည် `micro` ကို ပံ့ပိုးပေးသည်။ `MinMax` သည် O(1) ရွေ့လျားဝင်းဒိုး အစွန်းတန်ဖိုး စစ်ထုတ်ကိရိယာ ဖြစ်သည်။ ပို့ဆောင်မှု bandwidth ကို ကိုယ်တိုင် ခန့်မှန်းလိုပါက `DeliveryRateEstimator` နှင့် `RateSample`၊ `PktRateState` တို့ကို တိုက်ရိုက် အသုံးပြုနိုင်သည်။
-GNakZMKWONZNsIWmoFjxLQ # Performance Benchmark Details
+GNakZMKWONZNsIWmoFjxLQ # Performance evaluation အသေးစိတ်
 CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
 @README.md/ne/f4Imrb8DeJxgLeN_0fSvDw
 F43StnwPzTd1PDd-baq_rw # बहु-पथ अवरोधन नियन्त्रण
@@ -4511,7 +4511,7 @@ CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
 @README.md/nn/f4Imrb8DeJxgLeN_0fSvDw
 F43StnwPzTd1PDd-baq_rw # Múltipelveka-tretthetskontroll
 -2VvQe824xQ3yRDWkl3xXg Gjev tretthetskontroll utan I/O, utan allokering og utan trait-objekt for kvar logisk veka: inngang av stadfestings-, pakkeltap- og timeout-prøver, utgang av vindauge, pacing og sendingsslag. Tid vert send inn av kallar som `Instant`; kontrolleren startar ikkje timer.
-Nt_N5d80rIhGkyMpS_iW5g Kvar veka i same tilkobling held ein uavhengig instans. Dei fire algoritmene vert statisk分发ert via `match`, og kan skiftast på staden under kjøring medan vindauge, RTT, in-flight-byte og pacing-status vert overta.
+Nt_N5d80rIhGkyMpS_iW5g Same connection’s multiple paths each hold an independent instance. The four algorithms use `match` for static dispatch; during runtime, they can switch in place while inheriting window, RTT, bytes in flight, and pacing state.
 rJDqMkA9i-JbCmQwE4q1yg # Yttingsjamføring
 U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
 BXoO_HU2cZBOVow1rNM8zA # Bruk og grenseflate
@@ -6029,7 +6029,7 @@ j9puHgaNvpb1sY_XsgqlVw ```
 b_mYxXEOg8D3jcIIXPwGAg # การสร้างและการสลับ
 J5CCBIBncbpRDeK4zEzVag `Congestion::new(mode, cfg, now)` สร้างตัวควบคุมในโหมดที่ระบุ `with_default(cfg, now)` ใช้ `Highspeed` `new_with_tuning` ระบุพารามิเตอร์ของเอนจินความเร็วสูงเพิ่มเติม `from_core` ฟื้นฟูจาก `CoreState` ที่มีอยู่
 QifhtKvECA60-yccIBdN9w `switch_mode(mode, now)` แทนที่อัลกอริทึมในจุดเดิมและคืนค่า `SwitchEvent` ซึ่งประกอบด้วยโหมดเก่า โหมดใหม่ และค่าที่สืบทอดมา เช่น `cwnd`, `ssthresh`, `srtt`, `min_rtt`, `inflight`, `pacing_rate`
-6184Hb9pxYGznKB7Kw4NLQ `mode`, `cfg`, `tuning` / `set_tuning`, `core_ref` / `into_core` ใช้สำหรับ查询หรือย้ายสถานะภายใน
+6184Hb9pxYGznKB7Kw4NLQ `mode`、`cfg`、`tuning` / `set_tuning`、`core_ref` / `into_core` ใช้สำหรับตรวจสอบหรือย้ายสถานะภายใน
 Y2IQNFUw7kH14VVxaPr0SA # อินพุตเหตุการณ์
 hqRL18nrFkjmyQdcT1bB4w ฟิลด์ของ `AckSample` ได้แก่ `now`, `pkt_num`, `acked_byte`, `rtt`, `ack_delay`, `delivered` และ `delivered_time`; `ack_delay` จะถูกหักออกจากเวลาในคิว `on_ack` ส่ง ACK เดี่ยว `on_ack_with` / `on_ack_rate` สามารถแนบตัวอย่างอัตราเพิ่มเติมได้
 KAJEqHJFFVinvZI7edSl8w `persistent` ของ `LossSample` หมายความว่ารอบการกู้คืนหนึ่งรอบยังไม่ได้รับการแก้ไข `on_loss` ส่งการหายไปของแพ็กเก็ต `on_loss_detail(sample, repeat_loss)` ใช้ `repeat_loss` ระบุว่าการส่งซ้ำหายไปอีกครั้ง (LADR); การหายไปซ้ำในช่วง cooldown ของการกู้คืนจะไม่ลดหน้าต่างซ้ำ
@@ -6566,7 +6566,7 @@ rJDqMkA9i-JbCmQwE4q1yg # Samaradorlik taqqoslashi
 U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
 BXoO_HU2cZBOVow1rNM8zA # Ishlatish va interfeys
 tcViWnnpe7GAcwOmm6dJ8g ```rust
-u98nxHtJdKFZTb72Gkb8eQ // Tasdiqlash va paket yo'qotilishi namunalarini yuborish, yuborish qaroridan foydalanish va qonotish boshqaruvi rejimini joyida almashdirishni ko'rsatadi.
+u98nxHtJdKFZTb72Gkb8eQ //! Tasdiqlash va paket yo'qotilishi namunalarini yuborish, yuborish qaroridan foydalanish va qonotish boshqaruvi rejimini joyida almashdirishni ko'rsatadi.
 JTt-0BNIzzRrgk-Ggoskww use std::time::{Duration, Instant};
 M2ZTsHlAPpmwUQYfrkuulQ use mpath_cc::{AckSample, Congestion, CongestionConfig, CongestionMode, LossSample};
 53yoarXKcgMFjPUtlkeeYw fn main() {
@@ -8464,7 +8464,7 @@ D2bz9NV4HIajgES_97-trA | Smooth    |  54.5 |
 ig1UVil_2aStFWItBWZNvw | Balanced  |  45.2 |
 @bench/overview.md/ru/Q7Nn6Rk7CC9rj04fKm7h0g
 HCTHilwkfRmpYPGHxie3NQ Одиночный микробенчмарк Criterion (Apple M2 Max (12 ядер, 64 GiB), macOS arm64, `rustc 1.102.0-nightly`). Каждый образец завершает одно помещение ACK в очередь, одно решение об отправке и одну фиксацию метки времени отправки:
-SVEykSmXcUxEqvN7OgtEQA ![mpath-cc: время одного решения по каждому режиму拥estion](https://x-0.kdns.fr/sHyMUW05cTAVDiFjyR1H-v_UMCmRxuOOM7Wb8cdouzk)
+SVEykSmXcUxEqvN7OgtEQA ![mpath-cc время одного принятия решения для каждого режима перегрузки](https://x-0.kdns.fr/sHyMUW05cTAVDiFjyR1H-v_UMCmRxuOOM7Wb8cdouzk)
 AoO93DGqGHcR-LmQ6BBAvA Единицы в таблице `ns/op`, чем меньше, тем лучше:
 DYqgBtTCvnaHL-ZbBVyFJA | Режим     | Среднее |
 937lPySj4kixo_UPe-pw4w | Highspeed |    83.1 |
@@ -8630,503 +8630,3 @@ DYqgBtTCvnaHL-ZbBVyFJA | 模式      | 均值 |
 937lPySj4kixo_UPe-pw4w | Highspeed | 83.1 |
 D2bz9NV4HIajgES_97-trA | Smooth    | 54.5 |
 ig1UVil_2aStFWItBWZNvw | Balanced  | 45.2 |
-@README.md/ar/f4Imrb8DeJxgLeN_0fSvDw
-F43StnwPzTd1PDd-baq_rw # التحكم في الازدحام متعدد المسارات
--2VvQe824xQ3yRDWkl3xXg يوفّر لكل مسار منطقي تحكّماً في الازدحام بلا إدخال/إخراج، بلا تخصيص ذاكرة، وبلا كائنات trait: المدخلات عيّنات التأكيد وفقدان الحزم وانتهاء المهلة، والمخرجات النافذة والإيقاع (pacing) وقرار الإرسال. يمرّر المستدِع الوقت عبر `Instant`، ولا يشغّل المتحكّم مؤقتات.
-Nt_N5d80rIhGkyMpS_iW5g تحمل مسارات الاتصال الواحد كلٌّ على حدة مستقلةً. تُوزَّع الخوارزميات الأربع توزيعاً ثابتاً عبر `match`، ويمكن التبديل في الموقع أثناء التشغيل مع وراثة النافذة وRTT والبايتات العابرة وحالة الإيقاع.
-rJDqMkA9i-JbCmQwE4q1yg # مقارنة الأداء
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-BXoO_HU2cZBOVow1rNM8zA # الاستخدام والواجهة
-tcViWnnpe7GAcwOmm6dJ8g ```rust
-u98nxHtJdKFZTb72Gkb8eQ //! يُظهِر إرسال عيّنات التأكيد والحزم المفقودة، واستهلاك قرارات الإرسال، والتبديل في الموقع بين أنماط التحكم في الازدحام.
-JTt-0BNIzzRrgk-Ggoskww use std::time::{Duration, Instant};
-M2ZTsHlAPpmwUQYfrkuulQ use mpath_cc::{AckSample, Congestion, CongestionConfig, CongestionMode, LossSample};
-53yoarXKcgMFjPUtlkeeYw fn main() {
-4WB6w5gPknillyVq6OaAYg let cfg = CongestionConfig::default();
-XUldjjlk6Tqkl3Ewu-NeTQ let now = Instant::now();
-bMPL1ludVr_KYtBFV1Ii0Q let mut cc = Congestion::new(CongestionMode::Highspeed, cfg, now);
-t_WY4yeGf2jlr5Pt2uQ4VA // تُبلِّغ طبقة النقل عن عيّنة تأكيد واحدة للمسار
-6P7BR_dqwKKDovA_IXQPKw cc.on_ack(AckSample {
-ibFL-R-wZVzm8H5FARPOPQ now,
-gMmle0lF0WlA9tDtX_tI_Q pkt_num: 1,
-NXkKKAYk06YjxA4UxZUZ6w acked_byte: 1_200,
-3hL4QsljBRwSeG1l5MM-Qg rtt: Duration::from_millis(20),
-x-9r4TOw7jV-9pj_HZEpPQ ack_delay: Duration::ZERO,
--hVYzzv1grggOvG-kcXwug delivered: 1_200,
-HF7Zl3rAgje0a3GwbIJQNg delivered_time: now,
-f8-NsU5F2EV29HLGhknL7Q // يستعلم المجدوِل عن إتاحة الإرسال الحالية وعن سَقْف الاندفاع في دفعة واحدة
-Ghj3wIjbktRXCM-w5HW1rg let decision = cc.decision(now + Duration::from_millis(20));
-R7_T-OmIlI4C343GO5SIag if decision.can_send {
-Gay1zmAG76VpNgpvp86T7g cc.on_sent(u64::from(decision.burst_byte_max));
-E54rm_e2-wLQV4llhPEaNg // التبديل في الموقع أثناء التشغيل، مع الحفاظ على النافذة وRTT والبايتات العابرة وحالة الإيقاع
-3dTko64HWtGilyrDEtpMPw let balanced = cc.switch_mode(CongestionMode::Balanced, now + Duration::from_millis(40));
-kWAgY1v5Rezs4QCwJ0BPJw assert_eq!(balanced.to, CongestionMode::Balanced);
-SRd-FHNnMz6sbOunlIy2hA // يُؤدّي حدث فقدان الحزم إلى تراجع نافذة Balanced
-KvYCk79cQXigMba4m3Bn6Q cc.on_loss(LossSample {
-Lu97Oa6kCjTVRiuQMAOz_w now: now + Duration::from_millis(60),
-AgmSD6KxdoyOXkHIIPlIZw pkt_num: 2,
-hnV2D76gOInSB3bnq54bvQ lost_byte: 1_200,
-FuQLHFEdM-5HoBsFY7IDpw persistent: false,
-QkA0qjlP0Za-_qbg1M7mEg // عند التبديل التالي تُورَّث النافذة المُصغَّرة بدلاً من إعادة بدء بطيء جديد
-GlOK17RwAVRhjBhTsRSg6A let smooth = cc.switch_mode(CongestionMode::Smooth, now + Duration::from_millis(80));
-uIKP_yMGXxuOE5sOA4mQgw assert_eq!(smooth.to, CongestionMode::Smooth);
-uCNYr46IqVchprKGKZXPFA assert_eq!(cc.snapshot().cwnd, smooth.cwnd);
-j9puHgaNvpb1sY_XsgqlVw ```
-b_mYxXEOg8D3jcIIXPwGAg # الإنشاء والتبديل
-J5CCBIBncbpRDeK4zEzVag ينشئ `Congestion::new(mode, cfg, now)` متحكّماً بالنمط المحدّد، ويستخدم `with_default(cfg, now)` نمط `Highspeed`، و`new_with_tuning` يُحدّد إضافياً معاملات محرِّك السرعة العالية، و`from_core` يستعيد من `CoreState` قائم.
-QifhtKvECA60-yccIBdN9w يُبدِّل `switch_mode(mode, now)` الخوارزمية في الموقع ويعيد `SwitchEvent` يتضمن النمط القديم والجديد والقيم المُورثة: `cwnd` و`ssthresh` و`srtt` و`min_rtt` و`inflight` و`pacing_rate`.
-6184Hb9pxYGznKB7Kw4NLQ تُستخدم `mode` و`cfg` و`tuning` / `set_tuning` و`core_ref` / `into_core` للاستعلام أو نقل الحالة الداخلية.
-Y2IQNFUw7kH14VVxaPr0SA # مدخلات الأحداث
-hqRL18nrFkjmyQdcT1bB4w تشمل حقول `AckSample` ما يلي: `now` و`pkt_num` و`acked_byte` و`rtt` و`ack_delay` و`delivered` و`delivered_time`؛ تُخصم `ack_delay` من تأخير الطابور. تُقدِّم `on_ack` تأكيداً واحداً، ويمكن لـ`on_ack_with` / `on_ack_rate` أن تُرفق عيّنة سرعة إضافية.
-KAJEqHJFFVinvZI7edSl8w تُشير `persistent` في `LossSample` إلى أن جولة استعادة ما زالت لم تُصلَح. تُقدِّم `on_loss` حدث فقدان، وتُعلِّم `on_loss_detail(sample, repeat_loss)` الحزمة المعاد إرسالها كخسارة متكررة عبر `repeat_loss` (LADR)؛ الخسائر المتكررة داخل فترة التبريد لا تُنقِّص النافذة مرّتين.
-ctPshIMN5A_mm4PfNMiAkQ يفرِّغ `on_timeout(now)` البايتات العابرة ويُنزل النافذة إلى الحدّ الأدنى ويعيد الاستكشاف. يتدبّر `on_ecn_ce(now)` / `on_ecn_ce_cnt(now, cnt)` علامات ازدحام ECN، وتُعيد `refund_spurious_loss(byte)` البايتات الخاسرة المُخطئ فيها.
-xrYbq6X6IXTWlnNw7xLL-w # تسجيل الإرسال والاستعلام
-r9n62dtg6QO_0zjCZniXFQ يَسجِّل `on_sent(byte)` عدد البايتات المسلَّمة لبطاقة الشبكة، ويَسجِّل `on_sent_at(byte, now)` لحظة الإرسال معاً لحساب الإيقاع، ويَسجِّل `on_overhead_at` حجم الإرسال شامل نفقات الترويسة.
-8nIf6GQnj4HnlkV5-zYwIw يعيد `decision(now)` كائن `SendDecision`:
-THNZqov-CO_wWGv3WLgAOQ `can_send`: ما إذا كانت البايتات العابرة أقل من النافذة.
-vw88JUmxuqxjPHdAblHv1A `pacing_delay`: المدة المتبقّية حتى فتح نافذة الإيقاع التالية.
-4_lwes4c4sSqY7th806uwg `cwnd`، `inflight`: النافذة الحالية والبايتات العابرة.
-afMfLuPRqWUAXl6iAsb5MQ `burst_byte_max`: سَقْف الاندفاع الواحد، يُحسب بـ `min(سَقْف الإعداد، cwnd)`؛ في `Smooth` يُقيَّد إلى 8 KiB. لا يزال على المستدِع أخذ أصغر قيمة مع MTU المسار وسعة طابور الإرسال.
-M-IKpAzWRFcay-TYNe5Zbg يعيد `pto()` تقدير مهلة إعادة الإرسال، وتساوي ثانية واحدة عند غياب العيّنات؛ يعيد `pacing_wait_for(byte, now)` وقت الانتظار المطلوب لإرسال عدد محدد من البايتات.
-BU9EIFQhAWySLZ-4BRgYow يعيد `snapshot()` كائن `CongestionSnapshot` يتضمن `mode` و`cwnd` و`ssthresh` و`srtt` و`min_rtt` و`inflight` و`pacing_rate` و`queue_delay` و`loss_ppm` و`state`. توفّر `cwnd` و`ssthresh` و`srtt` و`min_rtt` و`inflight` و`pacing_rate` و`state` و`loss_ppm` وصولاً سريعاً.
-RADIr4hNr7AFu1cQ0CghZg # الأنماط
-NcDg8YDjN5vr4gzk7SjzSw | النمط       | الفكرة                                                                                        | الاستخدام                         |
-ZHk6UiAaWhZW6Mmzzoc_8Q | `Highspeed` | تقدير النطاق التردّدي وRTT الأدنى، والتناوب عبر ProbeBw مع استكشاف إنقاص النافذة عبر ProbeRtt | ملفات كبيرة، نسخ احتياطي          |
-QJQkA0C7M2JSX_MnBDU9GQ | `Smooth`    | تقريب تأخير الطابور إلى القيمة المستهدفة، مع تحديث دوري لخطّ الأساس RTT                       | تحديثات الخلفية، الفيديو، الألعاب |
-xuuBZ7qgDu-TvcplsS6ERg | `Balanced`  | بدء بطيء، نمو تكعيبي، تراجع فقدان وفق RFC 9438 (beta = 0.7) مع فترة تبريد استعادة             | عام افتراضي                       |
-MtcnRsBAy5C3Lj22UEbURg | `Fixed`     | نافذة ثابتة وسرعة إيقاع ثابتة                                                                 | روابط محدودة، اختبارات حتمية      |
-d0O3iswTZ8BxjGU2iQm0AA تُعدِّل `Highspeed` الإيقاع بناءً على نطاق التسليم، وتدرّج تأخير الطابور، ومنحنى الفقدان. إذا كان تأخير الطابور أقل من 10 ms ولا يتصاعد، يُعامل كفقدان عشوائي: تبقى النافذة ثابتة، ويُعوَّض الإيقاع إلى `النطاق / (1 - معدل الفقدان)` بسقف +25%، وتُستكمل الخسارة الفعلية عبر إعادة الإرسال الانتقائي. عند تمييز قطع حاوية ISP، يُثبَّت المعدّل المُقاس، ويُستكشف رفع الحدّ على سلّم `2x → 4x → 8x`.
-BLwo-h3flbejOnPtKC4fZg يُحسب تأخير الطابور في `Smooth` بـ `rtt - min_rtt - ack_delay`؛ إذا لم يتجاوز الهدف ولم يتفاقم الفقدان، يُتخطّى النصف؛ يُحدَّث خطّ الأساس RTT بعد نافذة 60 ثانية. سَقْف الاندفاع الواحد ثابت 8 KiB.
-joIMGgUh0Kvxq2u_D820Ow يتجاهل `Fixed` تأثير التأكيدات والفقدان على النافذة، ويحدِّث الإحصاءات فقط؛ يستخدم المستند الجديد المعدّل الثابت من الإعداد، وعند التبديل إليه أثناء التشغيل يُستمر بالمعدّل الحالي للإيقاع.
-vyjSnSC8i1xdfdFCjG8LtA # الإعداد
-DgmJMYafFG5ZuUgYbnmjXg | الحقل                | القيمة الافتراضية | المعنى                              |
-wcL5DeWXy5hWf3Qgc2hVxQ | `initial_cwnd`       | 12 000 بايت       | النافذة الابتدائية                  |
-1pmmnPopy72HQMCkk9jbaQ | `min_cwnd`           | 2 400 بايت        | الحدّ الأدنى للنافذة                |
-sNw_fajVJlct0irnkt3vRA | `max_cwnd`           | 64 MiB            | الحدّ الأقصى للنافذة                |
-bCfVhfgZlrdC_eF4jUY8aA | `pacing_gain_ppm`    | 1 000 000         | مكسب الإيقاع، بوحدات جزء من المليون |
-gHdiyWTIhfCX6l9nG3gSKw | `burst_byte_max`     | 64 KiB            | سَقْف الاندفاع الواحد               |
-wahkGjhCemritO4UL1ej9g | `target_queue_delay` | 10 ms             | تأخير الطابور المستهدف في `Smooth`  |
-ZrLt1lGcS5zTkyCNNSLlPw في نمط `Fixed` يُعبِّر `pacing_gain_ppm` عن معدّل الإيقاع الثابت بالبايت في الثانية، وليس مكسباً. تُقيِّد `sanitized()` النافذة والتأخير المستهدف إلى نطاق معقول.
-lYv2c8i52-sLBZkN4wXEGg # الترميز/فكّ الترميز وأدوات العددية
-5uQCf3l1yFU9gRKEmivUDg تنفّذ `CongestionConfig` و`CongestionMode` و`CongestionState` و`CongestionSnapshot` واجهتا `Encode` و`Decode` في [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec). يُرمَّز `Duration` كـ`u64` بالميروثانية، وتُرمَّز الأنماط والحالات كـ`u8`؛ قيم التعداد غير المعرَّفة تعيد خطأً. تُستخدم `SendDecision` و`HighspeedTuning` محلياً فقط ولا تدخل صيغة الخطّ.
-BUgiGEQmT0PMbErwhmKZ1A توفّر وحدة `num` الدوال `mul_div` و`mul_div_ppm` و`mul_div_ns` و`byte_per_sec`، باستخدام عمليات حسابية ذات فاصلة ثابتة بعرض 64 بت لتجنّب القسمة البرمجية بعرض 128 بت؛ وتوفّر وحدة `time` الدالة `micro`؛ و`MinMax` هو مرشّح القيم القصوى والدنيا للنافذة المنزلقة بزمن O(1). عند الحاجة إلى تقدير عرض النطاق للتسليم بنفسك، يمكنك استخدام `DeliveryRateEstimator` و`RateSample` و`PktRateState` مباشرة.
-GNakZMKWONZNsIWmoFjxLQ # تفاصيل التقييمات الأدائية
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@README.md/uz/f4Imrb8DeJxgLeN_0fSvDw
-F43StnwPzTd1PDd-baq_rw # Ko'p yo'nalishli qonotish boshqaruvi
--2VvQe824xQ3yRDWkl3xXg Har bir mantiqiy yo'nalish uchun I/O'siz, ajratishsiz, trait ob'ektsiz qonotish boshqaruvi taqdim etiladi: kiritiladigan ma'lumotlar — tasdiqlash, paket yo'qotilishi va muddat o'tishi namunalari; chiqariladigan ma'lumotlar — oynachak, pacing va yuborish qarori. Vaqtni chaqiruvchi tomone `Instant` sifatida uzatadi, boshqaruvchi taymer qo'zg'atmaydi.
-Nt_N5d80rIhGkyMpS_iW5g Bir xil ulanishdagi ko'p yo'nalishlar mustaqil misllarga ega. To'rt xil algoritmlar `match` orqali statik yo'naltiriladi, ishlash davomida joyida almashdirilish mumkin bo'lib, oynachak, RTT, yo'ldagi baytlar va pacing holati meros qilinadi.
-rJDqMkA9i-JbCmQwE4q1yg # Samaradorlik taqqoslashi
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-BXoO_HU2cZBOVow1rNM8zA # Ishlatish va interfeys
-tcViWnnpe7GAcwOmm6dJ8g ```rust
-u98nxHtJdKFZTb72Gkb8eQ //! Tasdiqlash va paket yo'qotilishi namunalarini yuborish, yuborish qaroridan foydalanish va qonotish boshqaruvi rejimini joyida almashdirishni ko'rsatadi.
-JTt-0BNIzzRrgk-Ggoskww use std::time::{Duration, Instant};
-M2ZTsHlAPpmwUQYfrkuulQ use mpath_cc::{AckSample, Congestion, CongestionConfig, CongestionMode, LossSample};
-53yoarXKcgMFjPUtlkeeYw fn main() {
-4WB6w5gPknillyVq6OaAYg let cfg = CongestionConfig::default();
-XUldjjlk6Tqkl3Ewu-NeTQ let now = Instant::now();
-bMPL1ludVr_KYtBFV1Ii0Q let mut cc = Congestion::new(CongestionMode::Highspeed, cfg, now);
-t_WY4yeGf2jlr5Pt2uQ4VA // Ulanish qatlami bir yo'nalish tasdiqlash namunasini yuboradi
-6P7BR_dqwKKDovA_IXQPKw cc.on_ack(AckSample {
-ibFL-R-wZVzm8H5FARPOPQ now,
-gMmle0lF0WlA9tDtX_tI_Q pkt_num: 1,
-NXkKKAYk06YjxA4UxZUZ6w acked_byte: 1_200,
-3hL4QsljBRwSeG1l5MM-Qg rtt: Duration::from_millis(20),
-x-9r4TOw7jV-9pj_HZEpPQ ack_delay: Duration::ZERO,
--hVYzzv1grggOvG-kcXwug delivered: 1_200,
-HF7Zl3rAgje0a3GwbIJQNg delivered_time: now,
-f8-NsU5F2EV29HLGhknL7Q // Jadvallovchi hozir yuborish mumkinligini va yagona to'sat yuqori chegarasini so'raydi
-Ghj3wIjbktRXCM-w5HW1rg let decision = cc.decision(now + Duration::from_millis(20));
-R7_T-OmIlI4C343GO5SIag if decision.can_send {
-Gay1zmAG76VpNgpvp86T7g cc.on_sent(u64::from(decision.burst_byte_max));
-E54rm_e2-wLQV4llhPEaNg // Ishlash davomida rejim joyida almashtiriladi, oynachak, RTT, yo'ldagi baytlar va pacing holati saqlanadi
-3dTko64HWtGilyrDEtpMPw let balanced = cc.switch_mode(CongestionMode::Balanced, now + Duration::from_millis(40));
-kWAgY1v5Rezs4QCwJ0BPJw assert_eq!(balanced.to, CongestionMode::Balanced);
-SRd-FHNnMz6sbOunlIy2hA // Paket yo'qotilish hodisasi Balanced oynachakni pasaytiradi
-KvYCk79cQXigMba4m3Bn6Q cc.on_loss(LossSample {
-Lu97Oa6kCjTVRiuQMAOz_w now: now + Duration::from_millis(60),
-AgmSD6KxdoyOXkHIIPlIZw pkt_num: 2,
-hnV2D76gOInSB3bnq54bvQ lost_byte: 1_200,
-FuQLHFEdM-5HoBsFY7IDpw persistent: false,
-QkA0qjlP0Za-_qbg1M7mEg // Qayta almashtirganda qisqargan oynachak meros qilinadi, yana sekin qozirish boshlanmaydi
-GlOK17RwAVRhjBhTsRSg6A let smooth = cc.switch_mode(CongestionMode::Smooth, now + Duration::from_millis(80));
-uIKP_yMGXxuOE5sOA4mQgw assert_eq!(smooth.to, CongestionMode::Smooth);
-uCNYr46IqVchprKGKZXPFA assert_eq!(cc.snapshot().cwnd, smooth.cwnd);
-j9puHgaNvpb1sY_XsgqlVw ```
-b_mYxXEOg8D3jcIIXPwGAg # Yaratish va almashtirish
-J5CCBIBncbpRDeK4zEzVag `Congestion::new(mode, cfg, now)` belgilangan rejimdagi boshqaruvchini yaratadi, `with_default(cfg, now)` `Highspeed` rejimidan foydalanadi, `new_with_tuning` yuqori tezlikli dvigatel parametrlarini qo'shimcha ko'rsatadi, `from_core` mavjud `CoreState` dan tiklaydi.
-QifhtKvECA60-yccIBdN9w `switch_mode(mode, now)` algoritmini joyida almashtiradi va eski rejim, yangi rejim hamda meros qilingan `cwnd`, `ssthresh`, `srtt`, `min_rtt`, `inflight`, `pacing_rate` ni o'z ichiga olgan `SwitchEvent` ni qaytaradi.
-6184Hb9pxYGznKB7Kw4NLQ `mode`, `cfg`, `tuning` / `set_tuning`, `core_ref` / `into_core` ichki holatni so'rov yoki ko'chirish uchun ishlatiladi.
-Y2IQNFUw7kH14VVxaPr0SA # Hodisa kiritishlari
-hqRL18nrFkjmyQdcT1bB4w `AckSample` maydonlari `now`, `pkt_num`, `acked_byte`, `rtt`, `ack_delay`, `delivered` va `delivered_time` dan iborat; `ack_delay` navbarda kechikishdan ayiriladi. `on_ack` yagona tasdiqlashni yuboradi, `on_ack_with` / `on_ack_rate` qo'shimcha tezlik namunasini biriktirishi mumkin.
-KAJEqHJFFVinvZI7edSl8w `LossSample` ning `persistent` maydoni tiklash davri hali tuzatilmaganligini ko'rsatadi. `on_loss` paket yo'qotilishini yuboradi, `on_loss_detail(sample, repeat_loss)` qayta yuborilgan paketning yana yo'qotilganini (`repeat_loss`) belgilaydi (LADR); tiklash tanaffusi davridagi takrorlanuvchi yo'qotishlar oynachakni qayta qisqartirmaydi.
-ctPshIMN5A_mm4PfNMiAkQ `on_timeout(now)` yo'ldagi baytlarni tozalaydi, oynachakni pastki chegaraga tushiradi va qayta so'rov boshlaydi. `on_ecn_ce(now)` / `on_ecn_ce_cnt(now, cnt)` ECN qonotish belgilarini ishlaydi, `refund_spurious_loss(byte)` xato aniqlangan yo'qotilishlarni qaytaradi.
-xrYbq6X6IXTWlnNw7xLL-w # Yuborish ro'yxati va so'rovlar
-r9n62dtg6QO_0zjCZniXFQ `on_sent(byte)` tarmoq adaptoriga uzatilgan baytlar sonini ro'yxatga oladi; `on_sent_at(byte, now)` yuborish vaqtini ham yozib qo'yadi, pacing hisobi uchun; `on_overhead_at` sarlavha xarajatlari bilan yuborilgan hajmni ro'yxatga oladi.
-8nIf6GQnj4HnlkV5-zYwIw `decision(now)` `SendDecision` ni qaytaradi:
-THNZqov-CO_wWGv3WLgAOQ `can_send`: yo'ldagi baytlar oynachakdan kichik bo'lishi.
-vw88JUmxuqxjPHdAblHv1A `pacing_delay`: keyingi pacing vaqt oynachasi ochilishigacha qancha vaqt kutish kerak.
-4_lwes4c4sSqY7th806uwg `cwnd`, `inflight`: joriy oynachak va yo'ldagi baytlar.
-afMfLuPRqWUAXl6iAsb5MQ `burst_byte_max`: yagona to'sat yuqori chegarasi, `min(sozlamalar chegarasi, cwnd)` qabul qilinadi; `Smooth` hali 8 KiB gacha toraytiradi. Chaqiruvchi tomone yo'nalish MTU va yuborish navbati qolgan qismiga nisbatan minimal qiymatni olishi hali kerak.
-M-IKpAzWRFcay-TYNe5Zbg `pto()` qayta yuborish muddati o'tishini baholaydi, namunalar bo'lmaganda bir soniya; `pacing_wait_for(byte, now)` ko'rsatilgan baytlar sonini yuborish uchun kutish vaqtini qaytaradi.
-BU9EIFQhAWySLZ-4BRgYow `snapshot()` `CongestionSnapshot` ni qaytaradi, unda `mode`, `cwnd`, `ssthresh`, `srtt`, `min_rtt`, `inflight`, `pacing_rate`, `queue_delay`, `loss_ppm` va `state` mavjud. `cwnd`, `ssthresh`, `srtt`, `min_rtt`, `inflight`, `pacing_rate`, `state`, `loss_ppm` tez kirish taqdim etadi.
-RADIr4hNr7AFu1cQ0CghZg # Rejimlar
-NcDg8YDjN5vr4gzk7SjzSw | Rejim       | Yondashuv                                                                                                            | Qo'llanish                                |
-ZHk6UiAaWhZW6Mmzzoc_8Q | `Highspeed` | Kenglik va minimal RTT ni baholash, ProbeBw aylanmasi bo'yicha yo'naltirish va ProbeRtt oynachak pasaytirish so'rovi | Katta fayllar, zaxira                     |
-QJQkA0C7M2JSX_MnBDU9GQ | `Smooth`    | Navbarda kechikishni maqsad qiymatga yaqinlashtirish, doimiy bazaviy RTT ni yangilash                                | Orqa fon yangilanishlari, video, o'yinlar |
-xuuBZ7qgDu-TvcplsS6ERg | `Balanced`  | Sekin qozirish, kubik o'sish, RFC 9438 paket yo'qotilishi pasaytish (beta = 0.7) va tiklash tanaffusi                | Standart umumiy                           |
-MtcnRsBAy5C3Lj22UEbURg | `Fixed`     | O'zgarmas oynachak va o'zgarmas pacing tezligi                                                                       | Cheklangan kanal, aniq testlar            |
-d0O3iswTZ8BxjGU2iQm0AA `Highspeed` yetkazib berilgan kenglik, navbarda kechikish gradienti va yo'qotilish qiyshayishi asosida pacingni sozlaydi. Navbarda kechikish 10 ms dan past va o'smayotganda tasodifiy yo'qotish deb qaraladi: oynachak o'zgarmas, pacing `kenglik / (1 - yo'qotilish darajasi)` ga to'lanadi, yuqori chegara +25%, haqiqiy yo'qotishlar selektiv qayta yuborish bilan to'lanadi. ISP token bucket qisishini aniqlaganda o'lchangan tezlik qulflanadi, tezlik chegarasi yechilganda `2x → 4x → 8x` bosqichma-bosqich so'rovlar boshlanadi.
-BLwo-h3flbejOnPtKC4fZg `Smooth` da navbarda kechikish `rtt - min_rtt - ack_delay` ga teng, me'yordan oshmagani va yo'qotilish yomonlashmagani holda yarim qilish o'tkazib yuboriladi; bazaviy RTT 60 soniya oynachasidan keyin yangilanadi. Yagona to'sat yuqori chegarasi o'zgarmas 8 KiB.
-joIMGgUh0Kvxq2u_D820Ow `Fixed` tasdiqlash va paket yo'qotilishining oynachakka ta'sirini e'tiborsiz qoldiradi, faqat statistikani yangilaydi; yangi misl sozlamalardagi o'zgarmas tezlikdan foydalanadi, ishlash davomida rejimga o'tganda joriy pacing tezligi saqlanib qoladi.
-vyjSnSC8i1xdfdFCjG8LtA # Sozlamalar
-DgmJMYafFG5ZuUgYbnmjXg | Maydon               | Standart qiymat | Ma'nosi                                 |
-wcL5DeWXy5hWf3Qgc2hVxQ | `initial_cwnd`       | 12 000 bayt     | Boshlang'ich oynachak                   |
-1pmmnPopy72HQMCkk9jbaQ | `min_cwnd`           | 2 400 bayt      | Oynachak pastki chegarasi               |
-sNw_fajVJlct0irnkt3vRA | `max_cwnd`           | 64 MiB          | Oynachak yuqori chegarasi               |
-bCfVhfgZlrdC_eF4jUY8aA | `pacing_gain_ppm`    | 1 000 000       | Pacing o'sish, milliondan bir birlikda  |
-gHdiyWTIhfCX6l9nG3gSKw | `burst_byte_max`     | 64 KiB          | Yagona to'sat yuqori chegarasi          |
-wahkGjhCemritO4UL1ej9g | `target_queue_delay` | 10 ms           | `Smooth` ning maqsad navbada kechikishi |
-ZrLt1lGcS5zTkyCNNSLlPw `Fixed` rejimida `pacing_gain_ppm` o'zgarmas pacing tezligini ko'rsatadi, birlik sekundiga bayt, o'sish emas. `sanitized()` oynachak va maqsad kechikishini maqul diapazonga moslashtiradi.
-lYv2c8i52-sLBZkN4wXEGg # Kodlash/dekodlash va sonli vositalar
-5uQCf3l1yFU9gRKEmivUDg `CongestionConfig`, `CongestionMode`, `CongestionState` va `CongestionSnapshot` [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) ning `Encode` va `Decode` ni ishlaydi. `Duration` mikroskundda `u64` sifatida kodlanadi, rejim va holat `u8` sifatida kodlanadi; aniqlanmagan enum qiymatlari xatoni qaytaradi. `SendDecision` va `HighspeedTuning` faqat lokal ishlatiladi, chiziqli formatga kirmaydi.
-BUgiGEQmT0PMbErwhmKZ1A `num` moduli `mul_div`, `mul_div_ppm`, `mul_div_ns`, `byte_per_sec` funksiyalarini taqdim etadi; u 64 bitli fiksatsiyalangan nuqtali arifmetikadan foydalanib, dasturiy 128 bitli boʻlinishdan qochadi; `time` moduli `micro`ni taqdim etadi; `MinMax` O(1) siljuvchi oynali ekstremal filtrdir. Yetkazib berish oʻtkazish qobiliyatini mustaqil baholash zarur boʻlganda, bevosita `DeliveryRateEstimator` hamda `RateSample`, `PktRateState`dan foydalanish mumkin.
-GNakZMKWONZNsIWmoFjxLQ # Samaradorlik baholash tafsilotlari
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@README.md/th/f4Imrb8DeJxgLeN_0fSvDw
-F43StnwPzTd1PDd-baq_rw # การควบคุมการแออัดมัลติเส้นทาง
--2VvQe824xQ3yRDWkl3xXg ให้การควบคุมการแออัดแบบไม่มี I/O ไม่มี allocation และไม่มี trait object สำหรับแต่ละเส้นทางตรรกะ: รับอินพุตจาก ACK การหายไปของแพ็กเก็ต และตัวอย่าง time-out ออกจากหน้าต่าง, pacing และการตัดสินใจส่ง เวลาถูกส่งจาก caller ผ่าน `Instant` ตัวควบคุมจะไม่เริ่มต้นตัวจับเวลาเอง
-Nt_N5d80rIhGkyMpS_iW5g เส้นทางหลายเส้นทางใน connection เดียวกัน แต่ละเส้นทางถือ instance ของตัวเอง อัลกอริทึมสี่ตัวถูก dispatch แบบ static ผ่าน `match` สามารถสลับได้ในที่ أثناء runtime โดยสืบทอดหน้าต่าง, RTT, bytes ใน-flight และสถานะ pacing
-rJDqMkA9i-JbCmQwE4q1yg # การเปรียบเทียบประสิทธิภาพ
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-BXoO_HU2cZBOVow1rNM8zA # การใช้งานและอินเทอร์เฟซ
-tcViWnnpe7GAcwOmm6dJ8g ```rust
-u98nxHtJdKFZTb72Gkb8eQ //! สาธิตการส่ง ACK และตัวอย่างการหายไปของแพ็กเก็ต การบริโภคการตัดสินใจส่ง และการสลับโหมดการควบคุมการแออัดแบบ in-place
-JTt-0BNIzzRrgk-Ggoskww use std::time::{Duration, Instant};
-M2ZTsHlAPpmwUQYfrkuulQ use mpath_cc::{AckSample, Congestion, CongestionConfig, CongestionMode, LossSample};
-53yoarXKcgMFjPUtlkeeYw fn main() {
-4WB6w5gPknillyVq6OaAYg let cfg = CongestionConfig::default();
-XUldjjlk6Tqkl3Ewu-NeTQ let now = Instant::now();
-bMPL1ludVr_KYtBFV1Ii0Q let mut cc = Congestion::new(CongestionMode::Highspeed, cfg, now);
-t_WY4yeGf2jlr5Pt2uQ4VA // เลเยอร์เครือข่ายรายงานตัวอย่าง ACK ของเส้นทางหนึ่งครั้ง
-6P7BR_dqwKKDovA_IXQPKw cc.on_ack(AckSample {
-ibFL-R-wZVzm8H5FARPOPQ now,
-gMmle0lF0WlA9tDtX_tI_Q pkt_num: 1,
-NXkKKAYk06YjxA4UxZUZ6w acked_byte: 1_200,
-3hL4QsljBRwSeG1l5MM-Qg rtt: Duration::from_millis(20),
-x-9r4TOw7jV-9pj_HZEpPQ ack_delay: Duration::ZERO,
--hVYzzv1grggOvG-kcXwug delivered: 1_200,
-HF7Zl3rAgje0a3GwbIJQNg delivered_time: now,
-f8-NsU5F2EV29HLGhknL7Q // scheduler ตรวจสอบว่าสามารถส่งได้หรือไม่และเพดาน burst ต่อ batch
-Ghj3wIjbktRXCM-w5HW1rg let decision = cc.decision(now + Duration::from_millis(20));
-R7_T-OmIlI4C343GO5SIag if decision.can_send {
-Gay1zmAG76VpNgpvp86T7g cc.on_sent(u64::from(decision.burst_byte_max));
-E54rm_e2-wLQV4llhPEaNg // สลับโหมดในระหว่าง runtime แบบ in-place โดยคงหน้าต่าง, RTT, bytes ใน-flight และสถานะ pacing
-3dTko64HWtGilyrDEtpMPw let balanced = cc.switch_mode(CongestionMode::Balanced, now + Duration::from_millis(40));
-kWAgY1v5Rezs4QCwJ0BPJw assert_eq!(balanced.to, CongestionMode::Balanced);
-SRd-FHNnMz6sbOunlIy2hA // เหตุการณ์การหายไปของแพ็กเก็ตทำให้หน้าต่างของ Balanced ถอยลง
-KvYCk79cQXigMba4m3Bn6Q cc.on_loss(LossSample {
-Lu97Oa6kCjTVRiuQMAOz_w now: now + Duration::from_millis(60),
-AgmSD6KxdoyOXkHIIPlIZw pkt_num: 2,
-hnV2D76gOInSB3bnq54bvQ lost_byte: 1_200,
-FuQLHFEdM-5HoBsFY7IDpw persistent: false,
-QkA0qjlP0Za-_qbg1M7mEg // เมื่อสลับอีกครั้งจะสืบทอดหน้าต่างที่ถูกปรับลดแล้ว โดยไม่เริ่ม slow-start ใหม่
-GlOK17RwAVRhjBhTsRSg6A let smooth = cc.switch_mode(CongestionMode::Smooth, now + Duration::from_millis(80));
-uIKP_yMGXxuOE5sOA4mQgw assert_eq!(smooth.to, CongestionMode::Smooth);
-uCNYr46IqVchprKGKZXPFA assert_eq!(cc.snapshot().cwnd, smooth.cwnd);
-j9puHgaNvpb1sY_XsgqlVw ```
-b_mYxXEOg8D3jcIIXPwGAg # การสร้างและการสลับ
-J5CCBIBncbpRDeK4zEzVag `Congestion::new(mode, cfg, now)` สร้างตัวควบคุมในโหมดที่ระบุ `with_default(cfg, now)` ใช้ `Highspeed` `new_with_tuning` ระบุพารามิเตอร์ของเอนจินความเร็วสูงเพิ่มเติม `from_core` ฟื้นฟูจาก `CoreState` ที่มีอยู่
-QifhtKvECA60-yccIBdN9w `switch_mode(mode, now)` แทนที่อัลกอริทึมในจุดเดิมและคืนค่า `SwitchEvent` ซึ่งประกอบด้วยโหมดเก่า โหมดใหม่ และค่าที่สืบทอดมา เช่น `cwnd`, `ssthresh`, `srtt`, `min_rtt`, `inflight`, `pacing_rate`
-6184Hb9pxYGznKB7Kw4NLQ `mode`、`cfg`、`tuning` / `set_tuning`、`core_ref` / `into_core` ใช้สำหรับตรวจสอบหรือย้ายสถานะภายใน
-Y2IQNFUw7kH14VVxaPr0SA # อินพุตเหตุการณ์
-hqRL18nrFkjmyQdcT1bB4w ฟิลด์ของ `AckSample` ได้แก่ `now`, `pkt_num`, `acked_byte`, `rtt`, `ack_delay`, `delivered` และ `delivered_time`; `ack_delay` จะถูกหักออกจากเวลาในคิว `on_ack` ส่ง ACK เดี่ยว `on_ack_with` / `on_ack_rate` สามารถแนบตัวอย่างอัตราเพิ่มเติมได้
-KAJEqHJFFVinvZI7edSl8w `persistent` ของ `LossSample` หมายความว่ารอบการกู้คืนหนึ่งรอบยังไม่ได้รับการแก้ไข `on_loss` ส่งการหายไปของแพ็กเก็ต `on_loss_detail(sample, repeat_loss)` ใช้ `repeat_loss` ระบุว่าการส่งซ้ำหายไปอีกครั้ง (LADR); การหายไปซ้ำในช่วง cooldown ของการกู้คืนจะไม่ลดหน้าต่างซ้ำ
-ctPshIMN5A_mm4PfNMiAkQ `on_timeout(now)` ทำล้าง bytes ใน-flight, ลดหน้าต่างลงไปที่เพดานล่าง และเริ่ม probe ใหม่ `on_ecn_ce(now)` / `on_ecn_ce_cnt(now, cnt)` จัดการเครื่องหมาย ECN congestion, `refund_spurious_loss(byte)` คืนค่า bytes ที่ถูกตัดสินว่าหายไปผิด
-xrYbq6X6IXTWlnNw7xLL-w # การลงทะเบียนและ query การส่ง
-r9n62dtg6QO_0zjCZniXFQ `on_sent(byte)` ลงทะเบียนจำนวนไบต์ที่ส่งไปยัง NIC; `on_sent_at(byte, now)` บันทึกเวลาส่งพร้อมกัน สำหรับการคำนวณ pacing; `on_overhead_at` ลงทะเบียนปริมาณส่งรวม overhead ของ header
-8nIf6GQnj4HnlkV5-zYwIw `decision(now)` คืนค่า `SendDecision`:
-THNZqov-CO_wWGv3WLgAOQ `can_send`: bytes ใน-flight น้อยกว่าหน้าต่างหรือไม่
-vw88JUmxuqxjPHdAblHv1A `pacing_delay`: ต้องรอนานเท่าใดก่อนหน้าต่างเวลา pacing ถัดไปจะเปิด
-4_lwes4c4sSqY7th806uwg `cwnd`, `inflight`: หน้าต่างปัจจุบันและ bytes ใน-flight
-afMfLuPRqWUAXl6iAsb5MQ `burst_byte_max`: เพดาน burst ต่อครั้ง คำนวณจาก `min(เพดานที่กำหนดค่า, cwnd)`; `Smooth` จำกัดเพิ่มเติมที่ 8 KiB. Caller ยังคงต้อง take min กับ path MTU และที่ว่างคงเหลือในคิวส่ง
-M-IKpAzWRFcay-TYNe5Zbg `pto()` คืนค่าประมาณค่า timeout ของการส่งซ้ำ ถ้าไม่มีตัวอย่างจะเป็นหนึ่งวินาที; `pacing_wait_for(byte, now)` คืนค่าเวลาที่ต้องรอเพื่อส่งจำนวนไบต์ที่กำหนด
-BU9EIFQhAWySLZ-4BRgYow `snapshot()` คืนค่า `CongestionSnapshot` ประกอบด้วย `mode`, `cwnd`, `ssthresh`, `srtt`, `min_rtt`, `inflight`, `pacing_rate`, `queue_delay`, `loss_ppm` และ `state`. `cwnd`, `ssthresh`, `srtt`, `min_rtt`, `inflight`, `pacing_rate`, `state`, `loss_ppm` ให้การเข้าถึงแบบ shortcut
-RADIr4hNr7AFu1cQ0CghZg # โหมด
-NcDg8YDjN5vr4gzk7SjzSw | โหมด        | แนวคิด                                                                                                           | การใช้งาน                                  |
-ZHk6UiAaWhZW6Mmzzoc_8Q | `Highspeed` | ประเมิน bandwidth และ min RTT, หมุนเวียนตาม ProbeBw และทำ ProbeRtt ลดหน้าต่าง                                    | ไฟล์ใหญ่, สำรองข้อมูล                      |
-QJQkA0C7M2JSX_MnBDU9GQ | `Smooth`    | ค่อยๆ ลดเวลาในคิวให้เข้าใกล้ค่าเป้าหมาย, รีเฟรช RTT baseline เป็นระยะ                                            | อัปเดตเบื้องหลัง, วิดีโอ, เกม              |
-xuuBZ7qgDu-TvcplsS6ERg | `Balanced`  | slow-start, การเติบโตแบบ cubic, การถอยหลังตาม RFC 9438 เมื่อแพ็กเก็ตหายไป (beta = 0.7) และ cooldown ของการกู้คืน | ค่าเริ่มต้นทั่วไป                          |
-MtcnRsBAy5C3Lj22UEbURg | `Fixed`     | หน้าต่างคงที่และอัตราการ pacing คงที่                                                                            | ลิงก์ที่มีข้อจำกัด, ทดสอบแบบ deterministic |
-d0O3iswTZ8BxjGU2iQm0AA `Highspeed` ปรับ pacing โดยพิจารณาจาก bandwidth การส่ง, เกรเดียนต์ของเวลาในคิว และ slope ของการหายไปของแพ็กเก็ต เมื่อเวลาในคิวต่ำกว่า 10 ms และไม่ได้เพิ่มขึ้น จะจัดการเหมือนการหายไปแบบสุ่ม: หน้าต่างไม่เปลี่ยน, ชดเชย pacing เป็น `bandwidth / (1 - อัตราการหายไป)`, เพดาน +25%, การหายไปจริงจะเติมด้วย selective retransmission เมื่อตรวจพบว่าการตัดจาก token bucket ของ ISP จะล็อกอัตราที่วัดได้ เมื่อจำกัดอัตราถูกยกเลิก จะ probe แบบขั้นบันได `2x → 4x → 8x`
-BLwo-h3flbejOnPtKC4fZg เวลาในคิวของ `Smooth` คำนวณจาก `rtt - min_rtt - ack_delay`, ถ้าไม่เลยเพดานและอัตราการหายไปไม่แย่ลง จะข้ามการ halving; RTT baseline จะถูก refresh หลังหน้าต่าง 60 วินาที เพดาน burst ต่อครั้งคงที่ที่ 8 KiB
-joIMGgUh0Kvxq2u_D820Ow `Fixed` игноรมิให้ ACK และการหายไปของแพ็กเก็ตมีผลต่อหน้าต่าง อัปเดตเฉพาะสถิติ; instance ใหม่ใช้อัตราคงที่จากค่ากำหนด เมื่อสลับเข้าในขณะ runtime จะใช้อัตรา pacing ปัจจุบัน
-vyjSnSC8i1xdfdFCjG8LtA # การกำหนดค่า
-DgmJMYafFG5ZuUgYbnmjXg | ฟิลด์                | ค่าเริ่มต้น | ความหมาย                                |
-wcL5DeWXy5hWf3Qgc2hVxQ | `initial_cwnd`       | 12 000 ไบต์ | หน้าต่างเริ่มต้น                        |
-1pmmnPopy72HQMCkk9jbaQ | `min_cwnd`           | 2 400 ไบต์  | เพดานล่างของหน้าต่าง                    |
-sNw_fajVJlct0irnkt3vRA | `max_cwnd`           | 64 MiB      | เพดานบนของหน้าต่าง                      |
-bCfVhfgZlrdC_eF4jUY8aA | `pacing_gain_ppm`    | 1 000 000   | อัตราเร่งของ pacing, หน่วยเป็น 1 ในล้าน |
-gHdiyWTIhfCX6l9nG3gSKw | `burst_byte_max`     | 64 KiB      | เพดาน burst ต่อครั้ง                    |
-wahkGjhCemritO4UL1ej9g | `target_queue_delay` | 10 ms       | เป้าหมายเวลาในคิวของ `Smooth`           |
-ZrLt1lGcS5zTkyCNNSLlPw ในโหมด `Fixed` `pacing_gain_ppm` หมายถึงอัตรา pacing คงที่ หน่วยเป็นไบต์ต่อวินาที ไม่ใช่ gain. `sanitized()` จะ clamp หน้าต่างและเวลาเป้าหมายให้อยู่ในขอบเขตที่สมเหตุสมผล
-lYv2c8i52-sLBZkN4wXEGg # การเข้ารหัส/ถอดรหัสและเครื่องมือเชิงตัวเลข
-5uQCf3l1yFU9gRKEmivUDg `CongestionConfig`, `CongestionMode`, `CongestionState` และ `CongestionSnapshot` implement `Encode` และ `Decode` ของ [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec). `Duration` เข้ารหัสเป็น microsecond `u64`, โหมดและสถานะเข้ารหัสเป็น `u8`; ค่า enum ที่ไม่ได้กำหนดจะคืนค่า error. `SendDecision` และ `HighspeedTuning` ใช้เฉพาะในระดับ local ไม่เข้า wire format
-BUgiGEQmT0PMbErwhmKZ1A `num` โมดูลให้ `mul_div`, `mul_div_ppm`, `mul_div_ns`, `byte_per_sec` โดยใช้การคำนวณจำนวนจุดตรึง 64 บิตเพื่อหลีกเลี่ยงการหารแบบซอฟต์แวร์ 128 บิต; `time` โมดูลให้ `micro`; `MinMax` คือตัวกรองค่าสุดขั้วแบบหน้าต่างเลื่อน O(1) เมื่อต้องการประมาณค่าแบนด์วิธการส่งมอบด้วยตนเอง สามารถใช้ `DeliveryRateEstimator` ร่วมกับ `RateSample` และ `PktRateState` ได้โดยตรง
-GNakZMKWONZNsIWmoFjxLQ # รายละเอียดการประเมินประสิทธิภาพ
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@README.md/nn/f4Imrb8DeJxgLeN_0fSvDw
-F43StnwPzTd1PDd-baq_rw # Múltipelveka-tretthetskontroll
--2VvQe824xQ3yRDWkl3xXg Gjev tretthetskontroll utan I/O, utan allokering og utan trait-objekt for kvar logisk veka: inngang av stadfestings-, pakkeltap- og timeout-prøver, utgang av vindauge, pacing og sendingsslag. Tid vert send inn av kallar som `Instant`; kontrolleren startar ikkje timer.
-Nt_N5d80rIhGkyMpS_iW5g Same connection’s multiple paths each hold an independent instance. The four algorithms use `match` for static dispatch; during runtime, they can switch in place while inheriting window, RTT, bytes in flight, and pacing state.
-rJDqMkA9i-JbCmQwE4q1yg # Yttingsjamføring
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-BXoO_HU2cZBOVow1rNM8zA # Bruk og grenseflate
-tcViWnnpe7GAcwOmm6dJ8g ```rust
-u98nxHtJdKFZTb72Gkb8eQ //! Demonstrerer innsending av stadfestings- og pakkeltapspørvar, konsumering av sendingsslag og skifte av tretthetskontrollmodus på staden.
-JTt-0BNIzzRrgk-Ggoskww use std::time::{Duration, Instant};
-M2ZTsHlAPpmwUQYfrkuulQ use mpath_cc::{AckSample, Congestion, CongestionConfig, CongestionMode, LossSample};
-53yoarXKcgMFjPUtlkeeYw fn main() {
-4WB6w5gPknillyVq6OaAYg let cfg = CongestionConfig::default();
-XUldjjlk6Tqkl3Ewu-NeTQ let now = Instant::now();
-bMPL1ludVr_KYtBFV1Ii0Q let mut cc = Congestion::new(CongestionMode::Highspeed, cfg, now);
-t_WY4yeGf2jlr5Pt2uQ4VA // Transportlaget rapporterer ei veka-stadfestingsprøve
-6P7BR_dqwKKDovA_IXQPKw cc.on_ack(AckSample {
-ibFL-R-wZVzm8H5FARPOPQ now,
-gMmle0lF0WlA9tDtX_tI_Q pkt_num: 1,
-NXkKKAYk06YjxA4UxZUZ6w acked_byte: 1_200,
-3hL4QsljBRwSeG1l5MM-Qg rtt: Duration::from_millis(20),
-x-9r4TOw7jV-9pj_HZEpPQ ack_delay: Duration::ZERO,
--hVYzzv1grggOvG-kcXwug delivered: 1_200,
-HF7Zl3rAgje0a3GwbIJQNg delivered_time: now,
-f8-NsU5F2EV29HLGhknL7Q // Planleggjaren spør om ein kan sende no og om øvre burst-grense
-Ghj3wIjbktRXCM-w5HW1rg let decision = cc.decision(now + Duration::from_millis(20));
-R7_T-OmIlI4C343GO5SIag if decision.can_send {
-Gay1zmAG76VpNgpvp86T7g cc.on_sent(u64::from(decision.burst_byte_max));
-E54rm_e2-wLQV4llhPEaNg // Skift modus på staden under kjøring, verne vindauge, RTT, in-flight-byte og pacing-status
-3dTko64HWtGilyrDEtpMPw let balanced = cc.switch_mode(CongestionMode::Balanced, now + Duration::from_millis(40));
-kWAgY1v5Rezs4QCwJ0BPJw assert_eq!(balanced.to, CongestionMode::Balanced);
-SRd-FHNnMz6sbOunlIy2hA // Pakkeltapspørvar får Balanced-vindauget til å trekke seg
-KvYCk79cQXigMba4m3Bn6Q cc.on_loss(LossSample {
-Lu97Oa6kCjTVRiuQMAOz_w now: now + Duration::from_millis(60),
-AgmSD6KxdoyOXkHIIPlIZw pkt_num: 2,
-hnV2D76gOInSB3bnq54bvQ lost_byte: 1_200,
-FuQLHFEdM-5HoBsFY7IDpw persistent: false,
-QkA0qjlP0Za-_qbg1M7mEg // Ved neste skifte vert det reduserte vindauget overta, ikkje ny saktestart
-GlOK17RwAVRhjBhTsRSg6A let smooth = cc.switch_mode(CongestionMode::Smooth, now + Duration::from_millis(80));
-uIKP_yMGXxuOE5sOA4mQgw assert_eq!(smooth.to, CongestionMode::Smooth);
-uCNYr46IqVchprKGKZXPFA assert_eq!(cc.snapshot().cwnd, smooth.cwnd);
-j9puHgaNvpb1sY_XsgqlVw ```
-b_mYxXEOg8D3jcIIXPwGAg # Oppbygging og skifte
-J5CCBIBncbpRDeK4zEzVag `Congestion::new(mode, cfg, now)` lagar ein kontroller i den oppgitte modusen, `with_default(cfg, now)` brukar `Highspeed`, `new_with_tuning` angir i tillegg parameterar for høgastartmotoren og `from_core` gjenoppretter frå ein eksisterande `CoreState`.
-QifhtKvECA60-yccIBdN9w `switch_mode(mode, now)` erstattar algoritmen på staden og gjev attende `SwitchEvent` som inneheld gamal modus, ny modus og overta `cwnd`, `ssthresh`, `srtt`, `min_rtt`, `inflight` og `pacing_rate`.
-6184Hb9pxYGznKB7Kw4NLQ `mode`, `cfg`, `tuning` / `set_tuning`, `core_ref` / `into_core` vert brukte til å slå opp eller migrere intern status.
-Y2IQNFUw7kH14VVxaPr0SA # Hendingssignal
-hqRL18nrFkjmyQdcT1bB4w Felta i `AckSample` inkluderer `now`, `pkt_num`, `acked_byte`, `rtt`, `ack_delay`, `delivered` og `delivered_time`; `ack_delay` vert trekt frå køforsinkinga. `on_ack` sendar inn éin stadfesting, medan `on_ack_with` / `on_ack_rate` kan førebu ekstra rasktast-prøver.
-KAJEqHJFFVinvZI7edSl8w `persistent` i `LossSample` viser at éin gjenopprettingssikling enno ikkje er luga. `on_loss` sendar inn pakkeltap, og `on_loss_detail(sample, repeat_loss)` markerer med `repeat_loss` at eit gjenutsendt pakke er tappet att (LADR); gjentatte pakkeltap i avkjølingsperioden for gjenoppretting senkar ikkje vindauget yttarlegare.
-ctPshIMN5A_mm4PfNMiAkQ `on_timeout(now)` tømmer in-flight-byte, senkar vindauget til nedre grense og startar på nytt å utforske. `on_ecn_ce(now)` / `on_ecn_ce_cnt(now, cnt)` handterer ECN-tretthetsmerkar, og `refund_spurious_loss(byte)` gjev attende feilaktig identifiserte pakkeltap.
-xrYbq6X6IXTWlnNw7xLL-w # Registrering og spørjering av sending
-r9n62dtg6QO_0zjCZniXFQ `on_sent(byte)` registrerer talet på byte overlevert til nettverkskortet; `on_sent_at(byte, now)` noterer òg sendingstidspunktet, til bruk i pacing-utrekning; `on_overhead_at` registrerer sending inkludert overhalskostnad.
-8nIf6GQnj4HnlkV5-zYwIw `decision(now)` gjev attende `SendDecision`:
-THNZqov-CO_wWGv3WLgAOQ `can_send`: om in-flight-byte er mindre enn vindauget.
-vw88JUmxuqxjPHdAblHv1A `pacing_delay`: kor lenge ein må vente før neste pacing-vindauge opnar.
-4_lwes4c4sSqY7th806uwg `cwnd`, `inflight`: gjeldande vindauge og in-flight-byte.
-afMfLuPRqWUAXl6iAsb5MQ `burst_byte_max`: øvre grense for éin burst, sett til `min(oppsettsgrense, cwnd)`; `Smooth` strengjer vidare ned til 8 KiB. Kallaren må likevel tekje minste av veka-MTU og restkapasitet i sendinga.
-M-IKpAzWRFcay-TYNe5Zbg `pto()` gjev estimert gjenutsendingstimeout, éin sekund utan prøver; `pacing_wait_for(byte, now)` gjev ventetida for å sende oppgitte byte.
-BU9EIFQhAWySLZ-4BRgYow `snapshot()` gjev `CongestionSnapshot` med `mode`, `cwnd`, `ssthresh`, `srtt`, `min_rtt`, `inflight`, `pacing_rate`, `queue_delay`, `loss_ppm` og `state`. `cwnd`, `ssthresh`, `srtt`, `min_rtt`, `inflight`, `pacing_rate`, `state`, `loss_ppm` gjev rask tilgang.
-RADIr4hNr7AFu1cQ0CghZg # Modus
-NcDg8YDjN5vr4gzk7SjzSw | Modus       | Tankegong                                                                                     | Bruksområde                            |
-ZHk6UiAaWhZW6Mmzzoc_8Q | `Highspeed` | Estimerer båndbreidde og minste RTT, rotiserer med ProbeBw og utfører ProbeRtt-vindaugekorte  | Store filar, sikkerheitskopiar         |
-QJQkA0C7M2JSX_MnBDU9GQ | `Smooth`    | Nærmar køforsinkinga opp mot målverdi, oppfrisker basis-RTT periodisk                         | Bakgrunnsoppdateringar, video, spel    |
-xuuBZ7qgDu-TvcplsS6ERg | `Balanced`  | Saktestart, kubisk vekst, RFC 9438 pakkeltap-trekkje (beta = 0.7) og gjenopprettingsavkjøling | Standard, allmennt                     |
-MtcnRsBAy5C3Lj22UEbURg | `Fixed`     | Fast vindauge og fast pacing-rate                                                             | Begrensa lenke, deterministiske testar |
-d0O3iswTZ8BxjGU2iQm0AA `Highspeed` justerer pacing basert på levert båndbreidde, køforsinking-gradient og pakkeltap-helling. Når køforsinkinga er under 10 ms og ikkje aukar, vert det handtert som tilfelle pakkeltap: vindauget held seg, pacing kompenserer til `båndbreidde / (1 - taprate)`, med øvre grense +25 %; verkeleg tap vert dekt av selektiv gjenutsending. Når ISP-toknbruk-kutt er identifisert, låst ein den målte rasktast, og når rasktastleng er fjernad, utførst ein trappetrinn-utforsking etter `2x → 4x → 8x`.
-BLwo-h3flbejOnPtKC4fZg Køforsinkinga i `Smooth` er `rtt - min_rtt - ack_delay`; når denne ikkje overstig og pakkeltap ikkje forverrar seg, vert halveringa hoppa over. Basis-RTT vert oppfriska etter eit 60 sek. vindauge. Burst-grensa er fastsett til 8 KiB.
-joIMGgUh0Kvxq2u_D820Ow `Fixed` ignorerer påverknaden frå stadfestingar og pakkeltap på vindauget og oppdaterer berre statistikk; nye instansar brukar den faste rasktast i oppsettet, medan skifte under kjøring tek i bruk gjeldande pacing-rate.
-vyjSnSC8i1xdfdFCjG8LtA # Oppsett
-DgmJMYafFG5ZuUgYbnmjXg | Felt                 | Standardverdi | Tyding                       |
-wcL5DeWXy5hWf3Qgc2hVxQ | `initial_cwnd`       | 12 000 byte   | Innleiarvindauge             |
-1pmmnPopy72HQMCkk9jbaQ | `min_cwnd`           | 2 400 byte    | Nedre vindaugegrense         |
-sNw_fajVJlct0irnkt3vRA | `max_cwnd`           | 64 MiB        | Øvre vindaugegrense          |
-bCfVhfgZlrdC_eF4jUY8aA | `pacing_gain_ppm`    | 1 000 000     | Pacing-tap, i milliondelar   |
-gHdiyWTIhfCX6l9nG3gSKw | `burst_byte_max`     | 64 KiB        | Burst-grense pr. gang        |
-wahkGjhCemritO4UL1ej9g | `target_queue_delay` | 10 ms         | Målkøforsinking for `Smooth` |
-ZrLt1lGcS5zTkyCNNSLlPw I `Fixed`-modus står `pacing_gain_ppm` for fast pacing-rate i byte per sekund, ikkje tap. `sanitized()` klammer vindauge og målfordring inn i eigna rekkjear.
-lYv2c8i52-sLBZkN4wXEGg # Inndata/utdata og tallverktøy
-5uQCf3l1yFU9gRKEmivUDg `CongestionConfig`, `CongestionMode`, `CongestionState` og `CongestionSnapshot` implementerer `Encode` og `Decode` frå [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec). `Duration` koder til mikrosekund `u64`, modus og status til `u8`; udefinierte enum-verdiar gjev feil. `SendDecision` og `HighspeedTuning` vert berre brukte lokalt og kjem ikkje inn i linjeformatet.
-BUgiGEQmT0PMbErwhmKZ1A Modulen `num` tilbyr `mul_div`, `mul_div_ppm`, `mul_div_ns` og `byte_per_sec`, og brukar 64-bit fastpuktkalkyl for å unngå 128-bit divisjon i programvare; modulen `time` tilbyr `micro`; `MinMax` er eit O(1) glidande-vindusfilter for ekstremverdiar. Når ein skal estimere leveringsbåndbreidd på eiga hand, kan ein direkte bruke `DeliveryRateEstimator` og `RateSample`, `PktRateState`.
-GNakZMKWONZNsIWmoFjxLQ # Detaljar om yttingsvurdering
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@bench/overview.md/ru/Q7Nn6Rk7CC9rj04fKm7h0g
-HCTHilwkfRmpYPGHxie3NQ Одиночный микробенчмарк Criterion (Apple M2 Max (12 ядер, 64 GiB), macOS arm64, `rustc 1.102.0-nightly`). Каждый образец завершает одно помещение ACK в очередь, одно решение об отправке и одну фиксацию метки времени отправки:
-SVEykSmXcUxEqvN7OgtEQA ![mpath-cc время одного принятия решения для каждого режима перегрузки](https://x-0.kdns.fr/sHyMUW05cTAVDiFjyR1H-v_UMCmRxuOOM7Wb8cdouzk)
-AoO93DGqGHcR-LmQ6BBAvA Единицы в таблице `ns/op`, чем меньше, тем лучше:
-DYqgBtTCvnaHL-ZbBVyFJA | Режим     | Среднее |
-937lPySj4kixo_UPe-pw4w | Highspeed |    83.1 |
-D2bz9NV4HIajgES_97-trA | Smooth    |    54.5 |
-ig1UVil_2aStFWItBWZNvw | Balanced  |    45.2 |
-@README.md/km/f4Imrb8DeJxgLeN_0fSvDw
-F43StnwPzTd1PDd-baq_rw # ការគ្រប់គ្រងការច្រាសលើផ្លូវពហុ
--2VvQe824xQ3yRDWkl3xXg ផ្តល់ការគ្រប់គ្រងការច្រាសដោយគ្មាន I/O គ្មាន allocation គ្មាន trait object សម្រាប់ផ្លូវ logic មួយៗ ៖ ទទួលបំណែក ACK, packet loss និង timeout ជា input ហើយផ្តល់ window, pacing និង send decision ជា output។ ពេលវេលាត្រូវបានជ្រាបពី caller ជា `Instant` ឧបករណ៍គ្រប់គ្រងមិន start timer ទេ។
-Nt_N5d80rIhGkyMpS_iW5g ផ្លូវច្រើនក្នុងការភ្ជាប់មួយ មួយៗមាន instance ដាច់ដោយឡែក។ អាល់កោរីម ៤ ប្រភេទប្រើ `match` ធ្វើ static dispatch អាចប្តូរ in-place ពេលកំពុងដំណើរការ និងបត់ window, RTT, in-flight bytes និងស្ថានភាព pacing។
-rJDqMkA9i-JbCmQwE4q1yg # ការប្រៀបធៀបសមត្ថភាព
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-BXoO_HU2cZBOVow1rNM8zA # ការប្រើប្រាស់ និង interface
-tcViWnnpe7GAcwOmm6dJ8g ```rust
-u98nxHtJdKFZTb72Gkb8eQ //! ! បង្ហាញការ submit បំណែក ACK និង packet loss ការ consume send decision និងប្តូរ mode គ្រប់គ្រងការច្រាស in-place
-JTt-0BNIzzRrgk-Ggoskww use std::time::{Duration, Instant};
-M2ZTsHlAPpmwUQYfrkuulQ use mpath_cc::{AckSample, Congestion, CongestionConfig, CongestionMode, LossSample};
-53yoarXKcgMFjPUtlkeeYw fn main() {
-4WB6w5gPknillyVq6OaAYg let cfg = CongestionConfig::default();
-XUldjjlk6Tqkl3Ewu-NeTQ let now = Instant::now();
-bMPL1ludVr_KYtBFV1Ii0Q let mut cc = Congestion::new(CongestionMode::Highspeed, cfg, now);
-t_WY4yeGf2jlr5Pt2uQ4VA // ជាន់ transport ប្រគល់បំណែក ACK ផ្លូវមួយដង
-6P7BR_dqwKKDovA_IXQPKw cc.on_ack(AckSample {
-ibFL-R-wZVzm8H5FARPOPQ now,
-gMmle0lF0WlA9tDtX_tI_Q pkt_num: 1,
-NXkKKAYk06YjxA4UxZUZ6w acked_byte: 1_200,
-3hL4QsljBRwSeG1l5MM-Qg rtt: Duration::from_millis(20),
-x-9r4TOw7jV-9pj_HZEpPQ ack_delay: Duration::ZERO,
--hVYzzv1grggOvG-kcXwug delivered: 1_200,
-HF7Zl3rAgje0a3GwbIJQNg delivered_time: now,
-f8-NsU5F2EV29HLGhknL7Q // scheduler សួរថាឥឡូវអាចផ្ញើបានទេ និង ceiling burst មួយដង
-Ghj3wIjbktRXCM-w5HW1rg let decision = cc.decision(now + Duration::from_millis(20));
-R7_T-OmIlI4C343GO5SIag if decision.can_send {
-Gay1zmAG76VpNgpvp86T7g cc.on_sent(u64::from(decision.burst_byte_max));
-E54rm_e2-wLQV4llhPEaNg // ប្តូរ mode in-place ពេលកំពុងដំណើរការ រក្សា window, RTT, in-flight bytes និងស្ថានភាព pacing
-3dTko64HWtGilyrDEtpMPw let balanced = cc.switch_mode(CongestionMode::Balanced, now + Duration::from_millis(40));
-kWAgY1v5Rezs4QCwJ0BPJw assert_eq!(balanced.to, CongestionMode::Balanced);
-SRd-FHNnMz6sbOunlIy2hA // ព្រឹត្តិការណ៍ packet loss ធ្វើឱ្យ window របស់ Balanced ថយក្រោយ
-KvYCk79cQXigMba4m3Bn6Q cc.on_loss(LossSample {
-Lu97Oa6kCjTVRiuQMAOz_w now: now + Duration::from_millis(60),
-AgmSD6KxdoyOXkHIIPlIZw pkt_num: 2,
-hnV2D76gOInSB3bnq54bvQ lost_byte: 1_200,
-FuQLHFEdM-5HoBsFY7IDpw persistent: false,
-QkA0qjlP0Za-_qbg1M7mEg // ពេលប្តូរម្តងទៀត បត់ window ដែលបានកាត់បន្ថយរួច មិនមែន slow start ឡើងវិញទេ
-GlOK17RwAVRhjBhTsRSg6A let smooth = cc.switch_mode(CongestionMode::Smooth, now + Duration::from_millis(80));
-uIKP_yMGXxuOE5sOA4mQgw assert_eq!(smooth.to, CongestionMode::Smooth);
-uCNYr46IqVchprKGKZXPFA assert_eq!(cc.snapshot().cwnd, smooth.cwnd);
-j9puHgaNvpb1sY_XsgqlVw ```
-b_mYxXEOg8D3jcIIXPwGAg # ការបង្កើត និងការប្តូរ
-J5CCBIBncbpRDeK4zEzVag `Congestion::new(mode, cfg, now)` បង្កើត controller របស់ mode ដែលបានបង្គាច `with_default(cfg, now)` ប្រើ `Highspeed` `new_with_tuning` បង្គាចប៉ារ៉ាម៉ែត្យ engine ល្បឿនខ្ពស់បន្ថែម `from_core` រក្សាស្ថានភាពពី `CoreState` ដែលមានរួច។
-QifhtKvECA60-yccIBdN9w `switch_mode(mode, now)` ប្តូរអាល់កោរីម in-place ហើយ return `SwitchEvent` ដែលមាន mode ចាស់, mode ថ្មី និង `cwnd`, `ssthresh`, `srtt`, `min_rtt`, `inflight`, `pacing_rate` ដែលបានបត់។
-6184Hb9pxYGznKB7Kw4NLQ `mode`, `cfg`, `tuning` / `set_tuning`, `core_ref` / `into_core` សម្រាប់សួរ ឬ migrate ស្ថានភាពខាងក្នុង។
-Y2IQNFUw7kH14VVxaPr0SA # ព្រឹត្តិការណ៍ input
-hqRL18nrFkjmyQdcT1bB4w វាលរបស់ `AckSample` រួមមាន `now`, `pkt_num`, `acked_byte`, `rtt`, `ack_delay`, `delivered` និង `delivered_time` ។ `ack_delay` ត្រូវបានកាត់ចេញពី queuing delay។ `on_ack` submit ACK មួយដង `on_ack_with` / `on_ack_rate` អាចបន្ថែម rate sample បន្ថែម។
-KAJEqHJFFVinvZI7edSl8w `persistent` របស់ `LossSample` បង្ហាញថា recovery round មួយនៅមិនទាន់សម្រេច។ `on_loss` submit packet loss `on_loss_detail(sample, repeat_loss)` ប្រើ `repeat_loss` ដាក់ label retransmitted packet បាត់ម្តងទៀត (LADR) ។ Packet loss ចម្រើនក្នុង recovery cooldown period មិនកាត់បន្ថយ window រាល់ដងទេ។
-ctPshIMN5A_mm4PfNMiAkQ `on_timeout(now)` បំបែក byte ដែលកំពុងផ្ទេរ បង្គូនចុះដល់កម្រិតអង្កត់ ហើយវិសោធនឡើងវិញ។ `on_ecn_ce(now)` / `on_ecn_ce_cnt(now, cnt)` ដំណើរការសញ្ញាប្រមូលផ្តុំ ECN `refund_spurious_loss(byte)` ត្រលប់ការបាត់បង់ packet ដែលប្រមាណកុំ។
-xrYbq6X6IXTWlnNw7xLL-w # ការចុះកម្ម និងការសួរលើការផ្ញើ
-r9n62dtg6QO_0zjCZniXFQ `on_sent(byte)` ចុះកម្ម byte ដែលបានប្រគល់ទៅ NIC ។ `on_sent_at(byte, now)` កត់ត្រាពេលផ្ញើរួមគ្នា សម្រាប់ការគណនា pacing ។ `on_overhead_at` ចុះកម្មបរិមាណផ្ញើរួម header overhead។
-8nIf6GQnj4HnlkV5-zYwIw `decision(now)` return `SendDecision` ៖
-THNZqov-CO_wWGv3WLgAOQ `can_send` ៖ in-flight bytes តិចជា window ដែរឬទេ។
-vw88JUmxuqxjPHdAblHv1A `pacing_delay` ៖ ត្រូវរង់ចាំប៉ុន្មានទើប pacing window មកហើយបើក។
-4_lwes4c4sSqY7th806uwg `cwnd`, `inflight` ៖ window បច្ចុប្បន្ន និង in-flight bytes។
-afMfLuPRqWUAXl6iAsb5MQ `burst_byte_max` ៖ ceiling របស់ burst មួយដង យក `min(ceiling កំណត់, cwnd)` ។ `Smooth` បង្ហោះបន្ថែមទៅ 8 KiB។ Caller ត្រូវយក min ជាមួយ MTU ផ្លូវ និង space ប្រើបានក្នុង send queue ផងដែរ។
-M-IKpAzWRFcay-TYNe5Zbg `pto()` return ការប៉ាន់ស្មាន PTO (retransmission timeout) គឺមួយវិនាទីនៅពេលគ្មាន sample ។ `pacing_wait_for(byte, now)` return ពេលដែលត្រូវរង់ចាំសម្រាប់ផ្ញើ byte កម្រិតសាក់។
-BU9EIFQhAWySLZ-4BRgYow `snapshot()` return `CongestionSnapshot` រួមមាន `mode`, `cwnd`, `ssthresh`, `srtt`, `min_rtt`, `inflight`, `pacing_rate`, `queue_delay`, `loss_ppm` និង `state` ។ `cwnd`, `ssthresh`, `srtt`, `min_rtt`, `inflight`, `pacing_rate`, `state`, `loss_ppm` ផ្តល់ access សម្រាល។
-RADIr4hNr7AFu1cQ0CghZg # Mode
-NcDg8YDjN5vr4gzk7SjzSw | Mode        | គំនិត                                                                              | ប្រើសម្រាប់                  |
-ZHk6UiAaWhZW6Mmzzoc_8Q | `Highspeed` | ប៉ាន់ bandwidth និង minimum RTT ប្តូរវិល ProbeBw និង probe ProbeRtt បង្ហោះ window  | ឯកសារធំ, backup              |
-QJQkA0C7M2JSX_MnBDU9GQ | `Smooth`    | យក queuing delay ទៅជិត target value ហើយ refresh baseline RTT ជារយៈ                 | បច្ចុប្បន្នភាព, video, game  |
-xuuBZ7qgDu-TvcplsS6ERg | `Balanced`  | slow start, cubic growth, RFC 9438 loss backoff (beta = 0.7) និង recovery cooldown | default ទូទៅ                 |
-MtcnRsBAy5C3Lj22UEbURg | `Fixed`     | window ថេរ និង pacing rate ថេរ                                                     | link កំណត់, test កំណត់លទ្ធផល |
-d0O3iswTZ8BxjGU2iQm0AA `Highspeed` adjust pacing ដោយផ្អែកលើ delivery bandwidth, gradient របស់ queuing delay និង slope របស់ loss rate។ នៅពេល queuing delay ត្រង់ 10 ms និងមិនកើន ដំណើរការដូច random loss ៖ window មិនផ្លាស់, pacing compensate ដល់ `bandwidth / (1 - loss rate)` ceiling +25%, loss ពិតៗត្រូវបាន fill ដោយ selective retransmission។ នៅពេល detect ISP token bucket shaping បាន lock rate ដែលវាស់ពិត ពេល limit ដាច់ probe ជា stage `2x → 4x → 8x`។
-BLwo-h3flbejOnPtKC4fZg Queuing delay របស់ `Smooth` គឺ `rtt - min_rtt - ack_delay` ។ បើមិនបំពាន target ហើយ loss មិនធ្ងន់ទេ ឆ្លងកាត់ halve។ Baseline RTT ត្រូវបាន refresh ក្រោយ 60 វិនាទី window។ Ceiling burst មួយដង fixed 8 KiB។
-joIMGgUh0Kvxq2u_D820Ow `Fixed` មិនយកឥទ្ធិពល ACK និង loss ទៅលើ window ទេ គ្រាន់តែ update ស្ថិតិ។ Instance ថ្មីប្រើ fixed rate ក្នុង config ។ ពេល switch in ពេលកំពុងដំណើរការ ប្រើ pacing rate បច្ចុប្បន្ន។
-vyjSnSC8i1xdfdFCjG8LtA # ការកំណត់
-DgmJMYafFG5ZuUgYbnmjXg | វាល                  | តម្លៃ default | អត្ថន័យ                           |
-wcL5DeWXy5hWf3Qgc2hVxQ | `initial_cwnd`       | 12 000 byte   | window ដំបូង                      |
-1pmmnPopy72HQMCkk9jbaQ | `min_cwnd`           | 2 400 បាយត  | កម្រិតអង្កត់នៃបង្គូន                      |
-sNw_fajVJlct0irnkt3vRA | `max_cwnd`           | 64 MiB      | កម្រិតខាងលើនៃបង្គូន                      |
-bCfVhfgZlrdC_eF4jUY8aA | `pacing_gain_ppm`    | 1 000 000     | gain pacing គិតជាមួយភាគរយនៃមួយលាន |
-gHdiyWTIhfCX6l9nG3gSKw | `burst_byte_max`     | 64 KiB        | ceiling burst មួយដង               |
-wahkGjhCemritO4UL1ej9g | `target_queue_delay` | 10 ms         | queuing delay ទៅសម្រាប់ `Smooth`  |
-ZrLt1lGcS5zTkyCNNSLlPw ក្នុង mode `Fixed` `pacing_gain_ppm` បង្ហាញ fixed pacing rate គិតជា byte/s មិនមែន gain។ `sanitized()` បង្ហោះ window និង target delay ឱ្យនៅក្នុង range ដែលសមស្រប។
-lYv2c8i52-sLBZkN4wXEGg # ការវាក្យយានសម្រាប់កូដ និងឧបករណ៍គណិត
-5uQCf3l1yFU9gRKEmivUDg `CongestionConfig`, `CongestionMode`, `CongestionState` និង `CongestionSnapshot` បរិបូរណ៍ [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) របស់ `Encode` និង `Decode`។ `Duration` ត្រូវបាន encode ជា microsecond `u64` mode និង state encode ជា `u8` ។ Enum value ដែលមិនបានកំណត់ return error។ `SendDecision` និង `HighspeedTuning` ប្រើតែ local មិនចូល wire format ទេ។
-BUgiGEQmT0PMbErwhmKZ1A ម៉ូឌុល `num` ផ្តល់ `mul_div`、`mul_div_ppm`、`mul_div_ns`、`byte_per_sec` ដោយប្រើការគណនាចំនុចថេរ 64 ប៊ីត ដើម្បីជៀសវាងការចែក 128 ប៊ីតដោយសូហ្វវែរ។ ម៉ូឌុល `time` ផ្តល់ `micro`។ `MinMax` គឺជាតម្រងរកតម្លៃខ្លាំងតាមបង្អួចរអិលដែលមាន O(1)។ នៅពេលត្រូវការប៉ាន់ស្មានទទឹងក្រុមនៃការដឹកជញ្ជូនដោយខ្លួនឯង អាចប្រើ `DeliveryRateEstimator` ជាមួយ `RateSample`、`PktRateState` ដោយផ្ទាល់។
-GNakZMKWONZNsIWmoFjxLQ # រចនាបថេសភាពវាយតម្លៃសមត្ថភាព
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
-@README.md/my/f4Imrb8DeJxgLeN_0fSvDw
-F43StnwPzTd1PDd-baq_rw # လမ်းကြောင်းများ congestion control
--2VvQe824xQ3yRDWkl3xXg Logical path တစ်ခုချင်းစီအတွက် I/O မပါဝင်၊ allocation မပါဝင်၊ trait object မပါဝင်သော congestion control ပေးစွမ်းသည် - ACK၊ packet loss နှင့် timeout sample များကို input အဖြစ်လက်ခံပြီး window၊ pacing နှင့် send decision ကို output အဖြစ်ပေးပို့သည်။ အချိန်ကို caller က `Instant` ဖြင့်ပို့ပေးပြီး controller က timer မဖွင့်ပါ။
-Nt_N5d80rIhGkyMpS_iW5g Connection တစ်ခုပေါ်ရှိ path များသည် instance တစ်ခုချင်းစီကိုသီးခြားခွဲဝေယူဆိးသည်။ Algorithm လေးမျိုးကို `match` ဖြင့် static dispatch လုပ်ပြီး runtime တွင် in-place ပြောင်းလဲနိုင်ကာ window၊ RTT၊ in-flight bytes နှင့် pacing state ကိုဆက်ခံနိုင်သည်။
-rJDqMkA9i-JbCmQwE4q1yg # Performance နှိုင်းယှဉ်ချက်
-U_brVVzNqRHSFLfbVXCHiA ${ ./bench/overview.md }
-BXoO_HU2cZBOVow1rNM8zA # အသုံးပြုမှုနှင့် API
-tcViWnnpe7GAcwOmm6dJ8g ```rust
-u98nxHtJdKFZTb72Gkb8eQ //! ACK နှင့် packet loss sample submit လုပ်ခြင်း၊ send decision consume လုပ်ခြင်းနှင့် in-place congestion control mode ပြောင်းလဲခြင်းကိုသက်ဆင်းပြသည်။
-JTt-0BNIzzRrgk-Ggoskww use std::time::{Duration, Instant};
-M2ZTsHlAPpmwUQYfrkuulQ use mpath_cc::{AckSample, Congestion, CongestionConfig, CongestionMode, LossSample};
-53yoarXKcgMFjPUtlkeeYw fn main() {
-4WB6w5gPknillyVq6OaAYg let cfg = CongestionConfig::default();
-XUldjjlk6Tqkl3Ewu-NeTQ let now = Instant::now();
-bMPL1ludVr_KYtBFV1Ii0Q let mut cc = Congestion::new(CongestionMode::Highspeed, cfg, now);
-t_WY4yeGf2jlr5Pt2uQ4VA // Transport layer က path ACK sample တစ်ကြိမ်ကို report လုပ်သည်
-6P7BR_dqwKKDovA_IXQPKw cc.on_ack(AckSample {
-ibFL-R-wZVzm8H5FARPOPQ now,
-gMmle0lF0WlA9tDtX_tI_Q pkt_num: 1,
-NXkKKAYk06YjxA4UxZUZ6w acked_byte: 1_200,
-3hL4QsljBRwSeG1l5MM-Qg rtt: Duration::from_millis(20),
-x-9r4TOw7jV-9pj_HZEpPQ ack_delay: Duration::ZERO,
--hVYzzv1grggOvG-kcXwug delivered: 1_200,
-HF7Zl3rAgje0a3GwbIJQNg delivered_time: now,
-f8-NsU5F2EV29HLGhknL7Q // Scheduler ကလက်ရှိပို့နိုင်/မနိုင်နှင့် single-burst upper limit ကို query လုပ်သည်
-Ghj3wIjbktRXCM-w5HW1rg let decision = cc.decision(now + Duration::from_millis(20));
-R7_T-OmIlI4C343GO5SIag if decision.can_send {
-Gay1zmAG76VpNgpvp86T7g cc.on_sent(u64::from(decision.burst_byte_max));
-E54rm_e2-wLQV4llhPEaNg // Runtime တွင် in-place ဖြင့် mode ပြောင်းလဲပြီး window၊ RTT၊ in-flight bytes နှင့် pacing state ကိုထိန်းသိမ်းထားသည်
-3dTko64HWtGilyrDEtpMPw let balanced = cc.switch_mode(CongestionMode::Balanced, now + Duration::from_millis(40));
-kWAgY1v5Rezs4QCwJ0BPJw assert_eq!(balanced.to, CongestionMode::Balanced);
-SRd-FHNnMz6sbOunlIy2hA // Packet loss event ဖြစ်ပေါ်သောအခါ Balanced window ကို back off လုပ်သည်
-KvYCk79cQXigMba4m3Bn6Q cc.on_loss(LossSample {
-Lu97Oa6kCjTVRiuQMAOz_w now: now + Duration::from_millis(60),
-AgmSD6KxdoyOXkHIIPlIZw pkt_num: 2,
-hnV2D76gOInSB3bnq54bvQ lost_byte: 1_200,
-FuQLHFEdM-5HoBsFY7IDpw persistent: false,
-QkA0qjlP0Za-_qbg1M7mEg // ထပ်မံပြောင်းလဲသောအခါ reduced window ကိုဆက်ခံပြီး slow start ကိုပြန်လည်မစတင်ပါ
-GlOK17RwAVRhjBhTsRSg6A let smooth = cc.switch_mode(CongestionMode::Smooth, now + Duration::from_millis(80));
-uIKP_yMGXxuOE5sOA4mQgw assert_eq!(smooth.to, CongestionMode::Smooth);
-uCNYr46IqVchprKGKZXPFA assert_eq!(cc.snapshot().cwnd, smooth.cwnd);
-j9puHgaNvpb1sY_XsgqlVw ```
-b_mYxXEOg8D3jcIIXPwGAg # Construction နှင့် Mode Switch
-J5CCBIBncbpRDeK4zEzVag `Congestion::new(mode, cfg, now)` ကသတ်မှတ်ထားသော mode အတွက် controller ဖန်တီးသည်၊ `with_default(cfg, now)` သည် `Highspeed` ကိုအသုံးပြုပြီး၊ `new_with_tuning` သည် high-speed engine parameters များကိုထပ်မံသတ်မှတ်နိုင်ကာ၊ `from_core` သည် existing `CoreState` မှပြန်လည်ထူထောင်သည်။
-QifhtKvECA60-yccIBdN9w `switch_mode(mode, now)` သည် in-place ဖြင့် algorithm ကိုအစားထိုးပြီး `SwitchEvent` ကိုပြန်သက်ရောက်သည်၊ ၎င်းတွင် old mode၊ new mode နှင့်ဆက်ခံထားသော `cwnd`၊ `ssthresh`၊ `srtt`၊ `min_rtt`၊ `inflight`၊ `pacing_rate` များပါဝင်သည်။
-6184Hb9pxYGznKB7Kw4NLQ `mode`၊ `cfg`၊ `tuning` / `set_tuning`၊ `core_ref` / `into_core` တို့ကို internal state ကို query သို့မဟုတ် migrate လုပ်ရန်အသုံးပြုသည်။
-Y2IQNFUw7kH14VVxaPr0SA # Event Inputs
-hqRL18nrFkjmyQdcT1bB4w `AckSample` ၏ field များမှာ `now`၊ `pkt_num`၊ `acked_byte`၊ `rtt`၊ `ack_delay`၊ `delivered` နှင့် `delivered_time` တို့ဖြစ်ပြီး၊ `ack_delay` ကို queuing delay မှလျှော့ချသည်။ `on_ack` သည် ACK တစ်ကြိမ်ကို submit လုပ်ပြီး၊ `on_ack_with` / `on_ack_rate` သည် additional rate sample များကိုထည့်နိုင်သည်။
-KAJEqHJFFVinvZI7edSl8w `LossSample` ၏ `persistent` သည် recovery round တစ်ခုတွင်အဆင်ပြေမရဆဲဖြစ်ကြောင်းပြသည်။ `on_loss` သည် packet loss ကို submit လုပ်ပြီး၊ `on_loss_detail(sample, repeat_loss)` သည် `repeat_loss` ဖြင့် retransmitted packet ကထပ်မံလစ်ကြောင်း (LADR) မှတ်သားသည်။ Recovery cooldown period အတွင်းထပ်မံလစ်မှုများသည် window ကိုထပ်မံလျှော့ချမည်မဟုတ်ပါ။
-ctPshIMN5A_mm4PfNMiAkQ `on_timeout(now)` သည် in-flight bytes များကိုပယ်ဖျက်ပြီး window ကို lower bound ပေါ်သို့လျှော့ချကာ probe ပြန်လည်စတင်သည်။ `on_ecn_ce(now)` / `on_ecn_ce_cnt(now, cnt)` သည် ECN congestion mark များကိုprocess လုပ်ပြီး၊ `refund_spurious_loss(byte)` သည် spurious loss ကိုပြန်လည်ပေးအပ်သည်။
-xrYbq6X6IXTWlnNw7xLL-w # Send Registration နှင့် Query
-r9n62dtg6QO_0zjCZniXFQ `on_sent(byte)` သည် NIC သို့ပေးအပ်သော byte အရေအတွက်ကို register လုပ်ပြီး၊ `on_sent_at(byte, now)` သည် send timestamp ကိုလည်းတွဲစံတင်မှတ်တမ်းတင်ကာ pacing calculation အတွက်အသုံးပြုသည်။ `on_overhead_at` သည် header overhead ပါဝင်သော send volume ကို register လုပ်သည်။
-8nIf6GQnj4HnlkV5-zYwIw `decision(now)` သည် `SendDecision` ကိုပြန်သက်ရောက်သည် -
-THNZqov-CO_wWGv3WLgAOQ `can_send` - in-flight bytes သည် window ထက်နည်းတော့မလား။
-vw88JUmxuqxjPHdAblHv1A `pacing_delay` - နောက်ပိုင်း pacing time window ဖွင့်ရန်မည်မျှစောင့်ရမလဲ။
-4_lwes4c4sSqY7th806uwg `cwnd`၊ `inflight` - လက်ရှိ window နှင့် in-flight bytes။
-afMfLuPRqWUAXl6iAsb5MQ `burst_byte_max` - single-burst upper limit၊ `min(configured limit, cwnd)` ကိုယူသည်။ `Smooth` သည် 8 KiB အထိပိုမိုသေချာစေသည်။ Caller က path MTU နှင့် send queue remaining capacity နှင့်အနည်းဆုံးတန်ဖိုးကိုယူနေသေးရသည်။
-M-IKpAzWRFcay-TYNe5Zbg `pto()` သည် retransmission timeout estimate ကိုပြန်သက်ရောက်ပြီး၊ sample မရှိပါက ၁ စက္ကန့်ဖြစ်သည်။ `pacing_wait_for(byte, now)` သည်သတ်မှတ်ထားသော byte အရေအတွက်ပို့ရန်စောင့်ရမည့်အချိန်ကိုပြန်သက်ရောက်သည်။
-BU9EIFQhAWySLZ-4BRgYow `snapshot()` သည် `CongestionSnapshot` ကိုပြန်သက်ရောက်ပြီး၊ `mode`、`cwnd`、`ssthresh`、`srtt`、`min_rtt`、`inflight`、`pacing_rate`、`queue_delay`、`loss_ppm` နှင့် `state` များပါဝင်သည်။ `cwnd`、`ssthresh`、`srtt`、`min_rtt`、`inflight`、`pacing_rate`、`state`、`loss_ppm` တို့အတွက် quick access ပေးထားသည်။
-RADIr4hNr7AFu1cQ0CghZg # Modes
-NcDg8YDjN5vr4gzk7SjzSw | Mode        | ဆိုရင်းအကျိုး                                                                                                    | အသုံးပြုရာ                                 |
-ZHk6UiAaWhZW6Mmzzoc_8Q | `Highspeed` | Bandwidth နှင့် minimum RTT ကို estimate လုပ်ပြီး ProbeBw rotation နှင့် ProbeRtt window reduction probe လုပ်သည် | ဂဏန်းကြီး file၊ backup                     |
-QJQkA0C7M2JSX_MnBDU9GQ | `Smooth`    | queue delay ကို target value နီးအောင်ယူ၊ baseline RTT ကို periodically refresh                      | backend update, video, game |
-xuuBZ7qgDu-TvcplsS6ERg | `Balanced`  | Slow start၊ cubic growth၊ RFC 9438 loss backoff (beta = 0.7) နှင့် recovery cooldown                             | Default general purpose                    |
-MtcnRsBAy5C3Lj22UEbURg | `Fixed`     | Fixed window နှင့် fixed pacing rate                                                                             | Bandwidth-limited link၊ deterministic test |
-d0O3iswTZ8BxjGU2iQm0AA `Highspeed` သည် delivered bandwidth၊ queue delay gradient နှင့် loss slope ကိုစုစည်း၍ pacing ကို adjust လုပ်သည်။ Queue delay သည် 10 ms ထက်နည်းပြီးမတိုးနေပါက random loss အဖြစ်process လုပ်သည် - window မရွေ့၊ pacing ကို `bandwidth / (1 - loss_rate)` အထိ compensate လုပ်ပြီး upper limit +25%။ အမှန်တကယ်လစ်သော packet များကို selective retransmission ဖြင့်ဖြည့်စွက်သည်။ ISP token bucket clipping ကိုရှာမတွေ့ပါက measured rate ကို lock လုပ်ပြီး rate limit ဖြေလာသောအခါ `2x → 4x → 8x` ပါဆင့်စနစ်ဖြင့် probe လုပ်သည်။
-BLwo-h3flbejOnPtKC4fZg `Smooth` ၏ queue delay သည် `rtt - min_rtt - ack_delay` ဖြစ်ပြီး၊ threshold မကျော်လွှားခြင်းနှင့် loss မပိုဆိုးခြင်းတွင် halving ကို skip လုပ်သည်။ Baseline RTT ကို ၆၀ စက္ကန့် window မြောက်တွင် refresh လုပ်သည်။ Single-burst upper limit သည် 8 KiB ပုံသေဖြစ်သည်။
-joIMGgUh0Kvxq2u_D820Ow `Fixed` သည် ACK နှင့် packet loss ၏ window အပေါ်သက်ရောက်မှုကိုမစဉ်းစားဘဲ statistics များကိုသာ update လုပ်သည်။ Instance အသစ်ဖန်တီးသောအခါ configured fixed rate ကိုအသုံးပြုပြီး၊ runtime တွင် mode သို့ပြောင်းလဲသောအခါလက်ရှိ pacing rate ကိုဆက်အသုံးပြုသည်။
-vyjSnSC8i1xdfdFCjG8LtA # Configuration
-DgmJMYafFG5ZuUgYbnmjXg | Field                | Default      | အဓိပ္ပာယ်                                 |
-wcL5DeWXy5hWf3Qgc2hVxQ | `initial_cwnd`       | 12 000 ဘိုင် | ပေါင်းစပ်ကင်းဝင်း                      |
-1pmmnPopy72HQMCkk9jbaQ | `min_cwnd`           | 2 400 ဘိုင်  | ကင်းဝင်းအနိမ့်ဆုံး                      |
-sNw_fajVJlct0irnkt3vRA | `max_cwnd`           | 64 MiB       | Window upper bound                        |
-bCfVhfgZlrdC_eF4jUY8aA | `pacing_gain_ppm`    | 1 000 000    | Pacing gain၊ parts per million ယူနစ်ဖြင့် |
-gHdiyWTIhfCX6l9nG3gSKw | `burst_byte_max`     | 64 KiB      | တစ်ကြိမ် burst အတက်ဆုံး                  |
-wahkGjhCemritO4UL1ej9g | `target_queue_delay` | 10 ms       | `Smooth` ၏ ရည်မှန်း queue delay       |
-ZrLt1lGcS5zTkyCNNSLlPw `Fixed` mode တွင် `pacing_gain_ppm` သည် fixed pacing rate ကိုဖော်ပြပြီး၊ unit သည် bytes per second ဖြစ်ကာ gain မဟုတ်ပါ။ `sanitized()` သည် window နှင့် target delay များကို reasonableness range အတွင်း clip လုပ်သည်။
-lYv2c8i52-sLBZkN4wXEGg # Encoding/Decoding နှင့် Numerical Utilities
-5uQCf3l1yFU9gRKEmivUDg `CongestionConfig`၊ `CongestionMode`၊ `CongestionState` နှင့် `CongestionSnapshot` တို့သည် [mpath-codec](https://atomgit.com/net3/mpath/tree/main/mpath-codec) ၏ `Encode` နှင့် `Decode` ကို implement လုပ်ထားသည်။ `Duration` ကို microseconds `u64` အဖြစ် encode လုပ်ပြီး၊ mode နှင့် state ကို `u8` အဖြစ် encode လုပ်သည်။ undefined enum value များအတွက် error ပြန်သက်ရောက်သည်။ `SendDecision` နှင့် `HighspeedTuning` သည် local use သာဖြစ်ပြီး wire format တွင်မပါဝင်ပါ။
-BUgiGEQmT0PMbErwhmKZ1A `num` မော်ဂျူးသည် `mul_div`၊ `mul_div_ppm`၊ `mul_div_ns`၊ `byte_per_sec` တို့ကို ပံ့ပိုးပေးပြီး 64-bit fixed-point တွက်ချက်မှုဖြင့် software 128-bit division ကို ရှောင်ရှားသည်။ `time` မော်ဂျူးသည် `micro` ကို ပံ့ပိုးပေးသည်။ `MinMax` သည် O(1) ရွေ့လျားဝင်းဒိုး အစွန်းတန်ဖိုး စစ်ထုတ်ကိရိယာ ဖြစ်သည်။ ပို့ဆောင်မှု bandwidth ကို ကိုယ်တိုင် ခန့်မှန်းလိုပါက `DeliveryRateEstimator` နှင့် `RateSample`၊ `PktRateState` တို့ကို တိုက်ရိုက် အသုံးပြုနိုင်သည်။
-GNakZMKWONZNsIWmoFjxLQ # Performance evaluation အသေးစိတ်
-CYgPjLUQIfddh0jAgfPW5Q ${ ./bench/detail.md }
