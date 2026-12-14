@@ -14,18 +14,17 @@ use hio::{
   net::NetCore,
   req::{AlpnPolicy, Client, parse_url},
   spawn_local,
-  sync::Notify,
+  sync::{AbortGuard, Notify},
   tcp::TcpStream,
   time::timeout,
   try_current_driver, try_current_net_core,
 };
 use ihash::{HashMap, HashMapExt};
 use log::debug;
-use mpath_doh::{DohResolver, install_webpki_root_li};
+use mpath_doh::DohResolver;
 use mpath_link::is_public_ipv6;
 
 use crate::{
-  AbortOnDrop,
   addr::is_cn_ipv6,
   builtin::BUILTIN_CN_MIRROR_TORRENT_INDEX_LI,
   deadline_after,
@@ -113,17 +112,13 @@ fn build_client(host: &str, addr_li: AddrList, req_timeout: Duration) -> Result<
       .with_timeout(req_timeout)
       .with_attempt_cnt(NonZeroU8::MIN),
   );
-  // Install the shared WebPKI trust roots because `hio::req::ClientBuilder`
-  // starts with an empty root store unless roots are added explicitly.
-  install_webpki_root_li(
-    Client::builder(driver)
-      .with_timeout(req_timeout)
-      .with_max_redirect(2)
-      .with_alpn(AlpnPolicy::Auto)
-      .with_resolver(resolver),
-  )
-  .build()
-  .map_err(|e| Error::Io(e.into()))
+  Client::builder(driver)
+    .with_timeout(req_timeout)
+    .with_max_redirect(2)
+    .with_alpn(AlpnPolicy::Auto)
+    .with_resolver(resolver)
+    .build()
+    .map_err(|e| Error::Io(e.into()))
 }
 
 async fn fetch_bytes(
@@ -253,7 +248,7 @@ async fn harvest_bt_port_hint_li(
   let out_li = Rc::new(RefCell::new(Vec::new()));
   let done_cnt = Rc::new(Cell::new(0usize));
   let notify = Rc::new(Notify::new());
-  let stop = AbortOnDrop::new();
+  let stop = AbortGuard::new();
   let total = peer_li.len();
   let per_peer = budget.min(Duration::from_millis(1200));
 

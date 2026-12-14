@@ -9,7 +9,7 @@ use std::{
 
 use hio::{
   Either, select, spawn_local,
-  sync::{AbortSource, Notify},
+  sync::{AbortGuard, AbortSource, AbortToken, Notify},
   time::timeout,
 };
 use mpath_codec::{Decode, Encode, Reader, Result as CodecResult, Writer};
@@ -65,7 +65,7 @@ struct DualPunchState<L: AsyncLink<SlabPage>> {
 /// across slower address families (`v4` / `v6` / private / overlay) seamlessly.
 pub struct DualPunchRace<L: AsyncLink<SlabPage>> {
   state: Rc<RefCell<DualPunchState<L>>>,
-  stop: Rc<AbortSource>,
+  stop: AbortSource,
 }
 
 /// Initial punched paths, the background hot-upgrade race, and the peer's dual-stack profile.
@@ -101,25 +101,10 @@ impl<L: AsyncLink<SlabPage> + 'static> DualPunchRace<L> {
   }
 }
 
-/// Aborts the remaining punch lanes when UDP negotiation is abandoned before a
-/// [`DualPunchRace`] is returned (Happy Eyeballs cancels the losing future).
-struct StopGuard {
-  stop: Rc<AbortSource>,
-  armed: bool,
-}
-
-impl Drop for StopGuard {
-  fn drop(&mut self) {
-    if self.armed {
-      self.stop.abort();
-    }
-  }
-}
-
 struct RaceCoord<L: AsyncLink<SlabPage>> {
   state: Rc<RefCell<DualPunchState<L>>>,
   notify: Rc<Notify>,
-  stop: Rc<AbortSource>,
+  stop: AbortToken,
 }
 
 impl<L: AsyncLink<SlabPage>> Clone for RaceCoord<L> {
@@ -127,7 +112,7 @@ impl<L: AsyncLink<SlabPage>> Clone for RaceCoord<L> {
     Self {
       state: Rc::clone(&self.state),
       notify: Rc::clone(&self.notify),
-      stop: Rc::clone(&self.stop),
+      stop: self.stop.clone(),
     }
   }
 }
@@ -250,11 +235,7 @@ pub async fn race_dual_stack_udp<C: BootCarrier>(
     adder: None,
   }));
   let notify = Rc::new(Notify::new());
-  let stop = Rc::new(AbortSource::new());
-  let mut guard = StopGuard {
-    stop: Rc::clone(&stop),
-    armed: true,
-  };
+  let stop = AbortGuard::new();
 
   let lane_li = [
     (prep.pub_v4_li, prep.local_prof.v4, remote_prof.v4),
@@ -274,7 +255,7 @@ pub async fn race_dual_stack_udp<C: BootCarrier>(
   let coord = RaceCoord {
     state: Rc::clone(&state),
     notify: Rc::clone(&notify),
-    stop: Rc::clone(&stop),
+    stop: stop.token(),
   };
   for (link_li, local_opt, remote_opt) in lane_li {
     if !link_li.is_empty()
@@ -304,7 +285,7 @@ pub async fn race_dual_stack_udp<C: BootCarrier>(
     notify.notified().await;
   }
 
-  guard.armed = false;
+  let stop = stop.disarm();
   let initial = {
     let mut st = state.borrow_mut();
     if st.ready_li.is_empty() {
@@ -412,7 +393,7 @@ pub(crate) async fn race_server_udp_or_tcp<Ctl: ControlChannel, C: BootCarrier>(
       Either::Right(peer_res) => {
         let peer_use_tcp = peer_res?;
         if peer_use_tcp {
-          // Drop `race_fut` before awaiting `send_carrier_ready` so `StopGuard` aborts UDP lanes immediately.
+          // Drop `race_fut` before awaiting `send_carrier_ready` so `AbortGuard` aborts UDP lanes immediately.
           Step::PeerTcpAbort
         } else {
           let (found, race) = race_fut.await;

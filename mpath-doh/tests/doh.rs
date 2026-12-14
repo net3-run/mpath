@@ -13,16 +13,14 @@ use aok::{OK, Void};
 use hio::{
   Runtime,
   buf::{AsyncReadRent, LocalBuf, LocalBufMut, WriteRentExt},
+  dns::{AddrQType, DnsError, DnsReply, EDNS_OPT_LEN, MAX_PKT_LEN, decode_reply, encode_query},
   net::NetCore,
   spawn_local,
   sync::AbortSource,
   tcp::{TcpListener, TcpStream},
   time::{sleep, timeout},
 };
-use hio_dns::{AddrQType, DnsError, DnsReply, MAX_PKT_LEN, decode_reply, encode_query};
 use mpath_doh::{DohCfg, DohError, DohProvider, DohResolver, DohScheme, is_sane_dns_ip};
-
-const EDNS_OPT_LEN: usize = 11;
 
 #[ctor::ctor(unsafe)]
 fn _log_init() {

@@ -5,7 +5,7 @@ readme = "README.md"
 description = "Zero-copy UDP/TCP carriers, slab pool, mux and shard driver over the hio runtime for mpath."
 keywords = ["hio", "io_uring", "multipath", "networking", "async"]
 categories = ["network-programming"]
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -25,7 +25,7 @@ mpath-cc = { version = "0.1.0", path = "../mpath-cc" }
 mpath-core = { version = "0.1.0", path = "../mpath-core" }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
 mpath-obfs = { version = "0.1.0", path = "../mpath-obfs" }
-mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
+mpath-punch = { version = "0.1.1", path = "../mpath-punch" }
 hio = { workspace = true, features = ["chan", "sync", "tcp", "udp"] }
 thiserror = "2"
 

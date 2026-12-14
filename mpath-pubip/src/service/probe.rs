@@ -8,7 +8,7 @@ use std::{
 #[cfg(feature = "doh")]
 use hio::spawn_local;
 #[cfg(all(feature = "dht", feature = "doh"))]
-use hio::sync::Notify;
+use hio::sync::{AbortGuard, Notify};
 use hio::{join, select, time::timeout};
 use log::debug;
 use mpath_link::{is_public_ipv4, is_public_ipv6};
@@ -17,8 +17,6 @@ use mpath_nat::NatType;
 #[cfg(all(feature = "dht", feature = "doh"))]
 use super::GROUP_DHT_BASE;
 use super::{GROUP_LOCAL_IFACE, ServiceCore, StunSource};
-#[cfg(all(feature = "dht", feature = "doh"))]
-use crate::AbortOnDrop;
 use crate::{
   addr::{IpFamily, scan_local_iface_li},
   racer::{ConsensusTally, ProbeVote, SourceHealth, order_health_li, race_for_quorum},
@@ -139,7 +137,7 @@ async fn race_family_quorum(
   #[cfg(all(feature = "dht", feature = "doh"))]
   let dht_done = Rc::new(Notify::new());
   #[cfg(all(feature = "dht", feature = "doh"))]
-  let dht_stop = AbortOnDrop::new();
+  let dht_stop = AbortGuard::new();
 
   #[cfg(all(feature = "dht", feature = "doh"))]
   if dht_enabled {

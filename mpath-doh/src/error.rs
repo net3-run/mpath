@@ -1,7 +1,6 @@
 use std::{io::Error as IoError, result::Result as StdResult};
 
-use hio::req::ReqError;
-use hio_dns::DnsError;
+use hio::{dns::DnsError, req::ReqError};
 use thiserror::Error;
 
 /// Crate-local error type for RFC 8484 DoH encoding, racing, and filtering.

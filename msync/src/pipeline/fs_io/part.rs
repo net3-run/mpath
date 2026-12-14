@@ -32,7 +32,7 @@ async fn prepare_part_inner(
   let cloned_ok = src_path.is_some_and(|src| try_clone_file(src, part_path));
   #[cfg(not(target_os = "macos"))]
   let cloned_ok = false;
-  let (cloned, mut part_file) = if cloned_ok {
+  let (cloned, part_file) = if cloned_ok {
     match open_opt().read(true).write(true).open(part_path).await {
       Ok(file) => (true, file),
       // A read-only source clones with read-only permissions; drop the clone
@@ -100,7 +100,7 @@ async fn prepare_part_inner(
       }
       if !span_li.is_empty() {
         let src_file = open_opt().read(true).open(src).await?;
-        copy_file_spans(&src_file, &mut part_file, &span_li).await?;
+        copy_file_spans(&src_file, &part_file, &span_li).await?;
         let _ = src_file.close().await;
       }
     }
@@ -113,7 +113,7 @@ async fn prepare_part_inner(
 /// An all-zero chunk becomes a hole when the platform can punch one: the
 /// staging file already has the target length, so skipping the write keeps a
 /// sparse source sparse instead of materializing gigabytes of zeros.
-pub async fn async_write_chunk(file: &mut File, offset: u64, data: Bytes) -> Result<()> {
+pub async fn async_write_chunk(file: &File, offset: u64, data: Bytes) -> Result<()> {
   if data.is_empty() {
     return Ok(());
   }

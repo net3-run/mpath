@@ -12,7 +12,7 @@ use hio::{
   Either,
   buf::{LocalBuf, ReadRentExt, WriteRentExt},
   current_net_core, select, spawn_local,
-  sync::{AbortSource, Notify},
+  sync::{AbortGuard, Notify},
   tcp::{TcpListener, TcpStream},
   time::timeout,
 };
@@ -26,14 +26,6 @@ use crate::{Error, Result, carrier::BootCarrier, deadline_after};
 
 const MAX_TCP_ACCEPT_ATTEMPT_CNT: usize = 16;
 
-struct AbortOnDrop(Rc<AbortSource>);
-
-impl Drop for AbortOnDrop {
-  fn drop(&mut self) {
-    self.0.abort();
-  }
-}
-
 type ObfsPunchedSlot = Rc<RefCell<Option<PunchedPath<ObfsLink<HioLink, SlabPage>>>>>;
 
 /// Races direct `dial_mux_tcp` across all candidate server TCP addresses (public IPv4,
@@ -46,14 +38,13 @@ pub async fn dial_mux_tcp_any(
   if addr_li.is_empty() {
     return Err(Error::Timeout);
   }
-  let stop = Rc::new(AbortSource::new());
-  let _guard = AbortOnDrop(Rc::clone(&stop));
+  let stop = AbortGuard::new();
   let winner: ObfsPunchedSlot = Rc::new(RefCell::new(None));
   let pending = Rc::new(Cell::new(addr_li.len()));
   let notify = Rc::new(Notify::new());
 
   for &sa in addr_li {
-    let stop_c = Rc::clone(&stop);
+    let stop_c = stop.token();
     let win_c = Rc::clone(&winner);
     let pend_c = Rc::clone(&pending);
     let wake_c = Rc::clone(&notify);
@@ -69,7 +60,6 @@ pub async fn dial_mux_tcp_any(
             remote: LinkAddr::from_tcp_addr(sa),
             rtt: started.elapsed(),
           });
-          stop_c.abort();
         }
       }
       pend_c.set(pend_c.get().saturating_sub(1));
@@ -110,8 +100,7 @@ pub(crate) async fn dial_server_tcp<C: BootCarrier>(
   }
 
   let deadline = deadline_after(io_timeout);
-  let stop = Rc::new(AbortSource::new());
-  let _stop_guard = AbortOnDrop(Rc::clone(&stop));
+  let stop = AbortGuard::new();
   let state = Rc::new(RefCell::new(TcpDialState {
     done_cnt: 0,
     path_li: Vec::with_capacity(tcp_cnt),
@@ -123,7 +112,7 @@ pub(crate) async fn dial_server_tcp<C: BootCarrier>(
     let id = LinkId(u32::try_from(idx + 1).unwrap_or(u32::MAX));
     let tok = tok_buf.clone();
     let carrier_c = carrier.clone();
-    let task_stop = Rc::clone(&stop);
+    let task_stop = stop.token();
     let task_state = Rc::clone(&state);
     let task_notify = Rc::clone(&notify);
     spawn_local(async move {
@@ -170,7 +159,6 @@ pub(crate) async fn dial_server_tcp<C: BootCarrier>(
           Ok(path) => st.path_li.push(path),
           Err(err) if st.err.is_none() => {
             st.err = Some(err);
-            task_stop.abort();
           }
           Err(_) => {}
         }
@@ -216,15 +204,14 @@ pub(crate) async fn accept_server_tcp<C: BootCarrier>(
     listener_done: bool,
   }
 
-  let stop = Rc::new(AbortSource::new());
-  let _stop_guard = AbortOnDrop(Rc::clone(&stop));
+  let stop = AbortGuard::new();
   let state = Rc::new(RefCell::new(TcpAuthState {
     queue: VecDeque::with_capacity(MAX_TCP_ACCEPT_ATTEMPT_CNT),
     in_flight: 0,
     listener_done: false,
   }));
   let ready_notify = Rc::new(Notify::new());
-  let accept_stop = Rc::clone(&stop);
+  let accept_stop = stop.token();
   let accept_state = Rc::clone(&state);
   let accept_notify = Rc::clone(&ready_notify);
   let accept_handle = spawn_local(async move {
@@ -239,7 +226,7 @@ pub(crate) async fn accept_server_tcp<C: BootCarrier>(
       let (mut stream, peer_sa) = accepted;
       let task_state = Rc::clone(&accept_state);
       let task_notify = Rc::clone(&accept_notify);
-      let task_stop = Rc::clone(&accept_stop);
+      let task_stop = accept_stop.clone();
       spawn_local(async move {
         let rem = deadline.saturating_duration_since(Instant::now());
         let authed = if rem.is_zero() {

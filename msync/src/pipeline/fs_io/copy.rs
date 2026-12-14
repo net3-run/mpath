@@ -206,7 +206,7 @@ async fn try_kernel_copy_spans(
 
 pub(super) async fn copy_file_spans(
   src_file: &File,
-  dst_file: &mut File,
+  dst_file: &File,
   span_li: &[(u64, u64, u64)],
 ) -> Result<()> {
   #[cfg(target_os = "linux")]
@@ -217,8 +217,12 @@ pub(super) async fn copy_file_spans(
   if start_idx >= span_li.len() {
     return Ok(());
   }
-  let rem_spans = &span_li[start_idx..];
-  let max_span = rem_spans.iter().map(|&(_, _, len)| len).max().unwrap_or(0);
+  let rem_span_li = &span_li[start_idx..];
+  let max_span = rem_span_li
+    .iter()
+    .map(|&(_, _, len)| len)
+    .max()
+    .unwrap_or(0);
   if max_span == 0 {
     return Ok(());
   }
@@ -226,7 +230,7 @@ pub(super) async fn copy_file_spans(
     .unwrap_or(COPY_SPAN_MAX)
     .min(COPY_SPAN_MAX);
   let mut stage_buf = Vec::with_capacity(cap);
-  for (idx, &(dst_off, src_off, total_span)) in rem_spans.iter().enumerate() {
+  for (idx, &(dst_off, src_off, total_span)) in rem_span_li.iter().enumerate() {
     let mut copied = if idx == 0 { first_done } else { 0 };
     while copied < total_span {
       let take = usize::try_from(total_span - copied)
@@ -261,7 +265,7 @@ pub async fn async_copy_atomic(src: &FsPath, root: &FsPath, rel: &str, nonce: u6
   let part = part_path_for_target(&target, nonce)?;
   let src_file = open_opt().read(true).open(src).await?;
   let total_len = src_file.stat().await?.size;
-  let mut part_file = open_opt()
+  let part_file = open_opt()
     .create(true)
     .write(true)
     .truncate(true)
@@ -269,7 +273,7 @@ pub async fn async_copy_atomic(src: &FsPath, root: &FsPath, rel: &str, nonce: u6
     .await?;
   let res: Result<()> = async {
     if total_len > 0 {
-      copy_file_spans(&src_file, &mut part_file, &[(0, 0, total_len)]).await?;
+      copy_file_spans(&src_file, &part_file, &[(0, 0, total_len)]).await?;
     }
     let _ = src_file.close().await;
     part_file.close().await?;

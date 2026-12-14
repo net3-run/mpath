@@ -1,5 +1,6 @@
 [package]
 name = "mpath-ssh"
+version = "0.1.1"
 description = "Pure-Rust hio async SSHv2 client and control-plane channel for mpath."
 keywords = ["ssh", "hio", "async", "control-plane", "networking"]
 categories = ["network-programming"]
@@ -8,8 +9,6 @@ readme = "README.md"
 [package.homepage]
 workspace = true
 
-[package.version]
-workspace = true
 
 [package.edition]
 workspace = true
@@ -30,7 +29,6 @@ test-util = []
 
 [dependencies]
 getrandom = "0.4.4"
-hio_dns.workspace = true
 hmac = "0.13.0"
 sha1 = "0.11"
 sha2 = "0.11.3"

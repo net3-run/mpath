@@ -167,6 +167,7 @@ impl SshRx {
     }
     match &mut self.rd {
       SshByteRead::Tcp(rd) => {
+        // Keep `stash` intact across cancellation so timed-out callers never drop unread bytes.
         let mut chunk = self
           .rx_buf
           .take()

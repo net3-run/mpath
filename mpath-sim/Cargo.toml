@@ -23,7 +23,7 @@ mpath-core = { version = "0.1.0", path = "../mpath-core" }
 mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
 mpath-nat = { version = "0.1.0", path = "../mpath-nat" }
-mpath-punch = { version = "0.1.0", path = "../mpath-punch" }
+mpath-punch = { version = "0.1.1", path = "../mpath-punch" }
 thiserror = "2"
 
 [dev-dependencies]

@@ -10,7 +10,7 @@ use hio::{
   buf::{IoBufMutExt, LocalBuf, LocalBufMut, ReadRentExt, WriteRentExt},
   net::{Domain, NetCore, SockCfg},
   spawn_local,
-  sync::Notify,
+  sync::{AbortGuard, Notify},
   tcp::TcpSock,
   time::timeout,
   try_current_net_core,
@@ -21,7 +21,7 @@ use mpath_link::is_public_ip;
 use mpath_nat::{Error as NatError, NatClassifier, NatProbeInput, NatType, StunReq, StunResp};
 
 use crate::{
-  AbortOnDrop, deadline_after,
+  deadline_after,
   error::{Error, Result},
 };
 
@@ -456,7 +456,7 @@ pub async fn probe_stun_batch(server_li: &[SocketAddr], wait_dur: Duration) -> V
   let out = Rc::new(RefCell::new(Vec::with_capacity(server_li.len())));
   let done = Rc::new(Cell::new(0usize));
   let notify = Rc::new(Notify::new());
-  let stop = AbortOnDrop::new();
+  let stop = AbortGuard::new();
   let total = server_li.len();
 
   for &srv in server_li {

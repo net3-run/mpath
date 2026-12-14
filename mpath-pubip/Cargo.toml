@@ -3,7 +3,7 @@ name = "mpath-pubip"
 description = "Dual-stack public IPv4/IPv6 discovery via raced STUN, DoH, BitTorrent IPv6 Mainline DHT cold-start, and OS network event monitoring."
 keywords = ["public-ip", "stun", "dht", "nat-traversal", "hio"]
 categories = ["network-programming"]
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -27,7 +27,7 @@ fastrand = "2.5.0"
 ihash.workspace = true
 libc = "0.2.191"
 log = "0.4.35"
-mpath-doh = { version = "0.1.0", path = "../mpath-doh", optional = true }
+mpath-doh = { version = "0.1.1", path = "../mpath-doh", optional = true }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
 mpath-nat = { version = "0.1.0", path = "../mpath-nat" }
 hio = { workspace = true, features = ["udp", "tcp", "sync", "chan"] }

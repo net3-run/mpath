@@ -1,19 +1,17 @@
 use std::{cell::RefCell, net::IpAddr, num::NonZeroU8, rc::Rc, time::Duration};
 
 use hio::{
-  dns::{AddrList, DnsCache, DnsCfg, QueryKey, Resolver},
+  dns::{AddrList, AddrQType, DnsCache, DnsCfg, HostName, QueryKey, Resolver},
   join,
   req::{AlpnPolicy, Client},
   time::timeout,
   try_current_driver, try_current_net_core,
 };
-use hio_dns::{AddrQType, HostName};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
   bootstrap::{DEFAULT_PROVIDER_LI, DohProviderSpec, DohScheme},
   error::{DohError, Result},
-  tls::install_webpki_root_li,
 };
 
 mod health;
@@ -215,14 +213,12 @@ impl DohCore {
       .with_attempt_cnt(NonZeroU8::MIN);
     let net = try_current_net_core().ok_or(DohError::NoRuntime)?;
     let resolver = Resolver::new(net, dns_cfg);
-    let mut builder = Client::builder(driver)
+    let builder = Client::builder(driver)
       .with_timeout(self.cfg.attempt_timeout)
       .with_max_redirect(0)
       .with_alpn(AlpnPolicy::Auto)
+      .with_auto_decompress(false)
       .with_resolver(resolver);
-    if spec.scheme == DohScheme::Https {
-      builder = install_webpki_root_li(builder);
-    }
     let client = builder.build()?;
     if let Some(slot) = client_li.get_mut(idx) {
       *slot = Some(client.clone());

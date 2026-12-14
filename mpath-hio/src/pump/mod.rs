@@ -3,6 +3,7 @@ mod tx;
 
 use std::{io::ErrorKind, time::Instant};
 
+use hio::udp::BATCH_CAP;
 #[cfg(unix)]
 use libc::{EBADF, EMSGSIZE};
 use mpath_core::MpSession;
@@ -18,11 +19,11 @@ pub(crate) const GRO_RX_CAP: usize = 65_536;
 pub(crate) const RX_ARENA_CAP: usize = 32 * 1024;
 /// Max non-blocking UDP datagrams drained per RX completion wakeup.
 pub(crate) const RX_DRAIN_MAX: usize = 64;
-/// Batch size for non-blocking `recvmmsg` / `sendmmsg` calls (matches `hio_udp::BATCH_CAP`).
-pub(crate) const RX_MMSG_BATCH: usize = 64;
+/// Batch size for non-blocking `recvmmsg` / `sendmmsg` calls (matches `hio::udp::BATCH_CAP`).
+pub(crate) const RX_MMSG_BATCH: usize = BATCH_CAP;
 /// Bounded `recvmmsg` batch when `UDP_GRO` uses 64 KiB pages (8 * 64 KiB = 512 KiB per socket).
 pub(crate) const GRO_MMSG_BATCH: usize = 8;
-pub(crate) const TX_MMSG_BATCH: usize = 64;
+pub(crate) const TX_MMSG_BATCH: usize = BATCH_CAP;
 /// Max UDP segments packed into a single Linux `UDP_SEGMENT` GSO send.
 pub(crate) const GSO_SEG_MAX: usize = 44;
 /// Total payload ceiling per GSO batch (matches Linux 64 KiB `UDP_SEGMENT` limit).

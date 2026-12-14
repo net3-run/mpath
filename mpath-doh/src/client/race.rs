@@ -7,36 +7,27 @@ use std::{
 use hio::{
   Either,
   buf::{LocalBuf, LocalBufMut},
+  dns::{
+    DnsError, MAX_PKT_LEN, RCODE_NXDOMAIN, decode_reply, decode_txt_li, encode_query,
+    encode_txt_query,
+  },
   req::{Client, Response},
   select, spawn_local,
-  sync::{AbortSource, Notify},
+  sync::{AbortGuard, AbortToken, Notify},
   time::timeout,
   try_current_driver,
 };
-use hio_dns::{DnsError, MAX_PKT_LEN, decode_reply, decode_txt_li, encode_query};
 use log::debug;
 
 use super::{DohAnswer, DohQType, DohReply, DohResolver};
 use crate::{
   error::{DohError, Result},
   filter::filter_addr_li,
-  wire::encode_txt_query,
 };
 
 const CONTENT_TYPE_DNS: &str = "application/dns-message";
 // RFC 1035 / 8484 maximum DNS message size (64 KiB - 1).
 const MAX_DOH_WIRE_LEN: usize = u16::MAX as usize;
-// RFC 1035 reply code for a name that does not exist.
-const RCODE_NXDOMAIN: u8 = 3;
-
-/// Aborts all spawned DoH attempts whenever `query_raced` returns or is dropped.
-struct AbortGuard(Rc<AbortSource>);
-
-impl Drop for AbortGuard {
-  fn drop(&mut self) {
-    self.0.abort();
-  }
-}
 
 fn err_rank(err: &DohError) -> u8 {
   match err {
@@ -67,12 +58,12 @@ impl DohResolver {
 
     let mut pkt_buf = LocalBufMut::with_cap(MAX_PKT_LEN);
     // RFC 8484 Section 4.1 mandates DNS header ID 0 for HTTP/cache friendliness.
-    let pkt_len = match qtype.addr() {
+    match qtype.addr() {
       Some(addr) => encode_query(&mut pkt_buf, 0, host, addr),
       None => encode_txt_query(&mut pkt_buf, 0, host),
     }
     .map_err(DohError::from_dns)?;
-    let pkt = LocalBuf::copy_from_slice(&pkt_buf.as_slice()[..pkt_len]);
+    let pkt = pkt_buf.freeze();
     let host_rc: Rc<str> = Rc::from(host);
 
     let now_ns = self.core.now_ns();
@@ -98,8 +89,7 @@ impl DohResolver {
       last_err: None,
     }));
     let notify = Rc::new(Notify::new());
-    let stop = Rc::new(AbortSource::new());
-    let _abort_guard = AbortGuard(Rc::clone(&stop));
+    let stop = AbortGuard::new();
     let mut cursor = 0usize;
 
     loop {
@@ -124,7 +114,7 @@ impl DohResolver {
         let core = Rc::clone(&self.core);
         let st = Rc::clone(&state);
         let wake = Rc::clone(&notify);
-        let task_stop = Rc::clone(&stop);
+        let task_stop = stop.token();
 
         state.borrow_mut().in_flight += 1;
         spawn_local(async move {
@@ -146,7 +136,6 @@ impl DohResolver {
             .unwrap_or(u32::MAX)
             .max(1);
           let cur_ns = core.now_ns();
-          let mut won = false;
           {
             let mut st_mut = st.borrow_mut();
             st_mut.in_flight = st_mut.in_flight.saturating_sub(1);
@@ -157,11 +146,10 @@ impl DohResolver {
                 if st_mut.winner.is_none() {
                   debug!("doh {label} resolved {host_c} in {}ms", rtt_us / 1000);
                   st_mut.winner = Some(reply);
-                  won = true;
                 }
               }
               Err(err) => {
-                if !task_stop.is_aborted() {
+                if st_mut.winner.is_none() && !task_stop.is_aborted() {
                   if should_penalize(&err) {
                     core.health_li.borrow_mut()[prov_idx]
                       .rtt
@@ -178,9 +166,6 @@ impl DohResolver {
                 }
               }
             }
-          }
-          if won {
-            task_stop.abort();
           }
           wake.notify_waiter_li();
         })
@@ -271,7 +256,7 @@ struct DohReq<'a> {
   timeout: Duration,
 }
 
-async fn run_single_doh(client: &Client, req: DohReq<'_>, stop: &AbortSource) -> Result<DohReply> {
+async fn run_single_doh(client: &Client, req: DohReq<'_>, stop: &AbortToken) -> Result<DohReply> {
   if stop.is_aborted() {
     return Err(DohError::Timeout);
   }

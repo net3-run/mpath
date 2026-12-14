@@ -4,10 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use hio::{
-  Either, select,
-  sync::{AbortSource, AbortToken},
-};
+use hio::{Either, select, sync::AbortToken};
 mod addr;
 mod builtin;
 #[cfg(any(feature = "dht", feature = "mirror"))]
@@ -55,30 +52,6 @@ pub use stun::{
   NatProbeResult, StunSample, classify_nat, probe_stun_batch, probe_stun_ephemeral,
   probe_stun_once, reflect_tcp_socket, reflect_udp_socket,
 };
-
-/// RAII guard that triggers an [`AbortSource`] when dropped so cancelled parent
-/// futures never leave detached child tasks running.
-pub(crate) struct AbortOnDrop(AbortSource);
-
-impl AbortOnDrop {
-  pub(crate) fn new() -> Self {
-    Self(AbortSource::new())
-  }
-
-  pub(crate) fn token(&self) -> AbortToken {
-    self.0.token()
-  }
-
-  pub(crate) fn abort(&self) {
-    self.0.abort();
-  }
-}
-
-impl Drop for AbortOnDrop {
-  fn drop(&mut self) {
-    self.0.abort();
-  }
-}
 
 /// Races `fut` against an [`AbortToken`], returning `None` when cancelled.
 pub(crate) async fn race_abort<F: Future>(stop: &AbortToken, fut: F) -> Option<F::Output> {

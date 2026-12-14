@@ -234,7 +234,7 @@ impl TransferCtx {
     };
 
     active.last_rx_at = Instant::now();
-    async_write_chunk(&mut active.part_file, offset, raw).await?;
+    async_write_chunk(&active.part_file, offset, raw).await?;
     self.add_logical_progress(u64::from(raw_len));
     if !is_complete {
       return Ok(None);

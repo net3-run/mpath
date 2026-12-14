@@ -9,11 +9,8 @@ mod bootstrap;
 mod client;
 mod error;
 mod filter;
-mod tls;
-mod wire;
 
 pub use bootstrap::{DEFAULT_PROVIDER_LI, DohProviderSpec, DohScheme};
 pub use client::{DohCfg, DohProvider, DohResolver, ProviderStat, default_resolver};
 pub use error::{DohError, Result};
 pub use filter::{filter_addr_li, is_sane_dns_ip};
-pub use tls::install_webpki_root_li;
