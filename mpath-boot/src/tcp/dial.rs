@@ -1,6 +1,5 @@
 use std::{
-  cell::{Cell, RefCell},
-  collections::VecDeque,
+  cell::RefCell,
   hint::black_box,
   mem::take,
   net::SocketAddr,
@@ -12,7 +11,7 @@ use hio::{
   Either,
   buf::{LocalBuf, ReadRentExt, WriteRentExt},
   current_net_core, select, spawn_local,
-  sync::{AbortGuard, Notify},
+  sync::{AbortGuard, Notify, mpsc},
   tcp::{TcpListener, TcpStream},
   time::timeout,
 };
@@ -26,8 +25,6 @@ use crate::{Error, Result, carrier::BootCarrier, deadline_after};
 
 const MAX_TCP_ACCEPT_ATTEMPT_CNT: usize = 16;
 
-type ObfsPunchedSlot = Rc<RefCell<Option<PunchedPath<ObfsLink<HioLink, SlabPage>>>>>;
-
 /// Races direct `dial_mux_tcp` across all candidate server TCP addresses (public IPv4,
 /// IPv6, overlay, LAN) and returns the first verified connection immediately.
 pub async fn dial_mux_tcp_any(
@@ -39,48 +36,29 @@ pub async fn dial_mux_tcp_any(
     return Err(Error::Timeout);
   }
   let stop = AbortGuard::new();
-  let winner: ObfsPunchedSlot = Rc::new(RefCell::new(None));
-  let pending = Rc::new(Cell::new(addr_li.len()));
-  let notify = Rc::new(Notify::new());
-
+  // The first verified path owns the only slot. The last failed dial closes it.
+  let (tx, mut rx) = mpsc::channel(1);
   for &sa in addr_li {
     let stop_c = stop.token();
-    let win_c = Rc::clone(&winner);
-    let pend_c = Rc::clone(&pending);
-    let wake_c = Rc::clone(&notify);
+    let tx = tx.clone();
     spawn_local(async move {
       let started = Instant::now();
-      let fut = dial_mux_tcp(sa, key, dur);
-      if let Either::Right(Ok(obfs)) = select(stop_c.aborted(), fut).await {
-        let mut w = win_c.borrow_mut();
-        if w.is_none() {
-          let wrapped = obfs.map_inner(HioLink::Tcp);
-          *w = Some(PunchedPath {
-            link: wrapped,
-            remote: LinkAddr::from_tcp_addr(sa),
-            rtt: started.elapsed(),
-          });
-        }
+      if let Either::Right(Ok(obfs)) = select(stop_c.aborted(), dial_mux_tcp(sa, key, dur)).await {
+        let _ = tx.try_send(PunchedPath {
+          link: obfs.map_inner(HioLink::Tcp),
+          remote: LinkAddr::from_tcp_addr(sa),
+          rtt: started.elapsed(),
+        });
       }
-      pend_c.set(pend_c.get().saturating_sub(1));
-      wake_c.notify_one();
     })
     .detach();
   }
-
-  let deadline = deadline_after(dur);
-  loop {
-    if let Some(hit) = winner.borrow_mut().take() {
-      return Ok(hit);
-    }
-    if pending.get() == 0 {
-      return Err(Error::Timeout);
-    }
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() || timeout(rem, notify.notified()).await.is_err() {
-      return Err(Error::Timeout);
-    }
-  }
+  drop(tx);
+  timeout(dur, rx.recv())
+    .await
+    .ok()
+    .flatten()
+    .ok_or(Error::Timeout)
 }
 
 /// Dials the server's advertised TCP listener with an authenticated token (for 1-to-1 P2P servers).
@@ -167,7 +145,6 @@ pub(crate) async fn dial_server_tcp<C: BootCarrier>(
     })
     .detach();
   }
-  let mut out = Vec::with_capacity(tcp_cnt);
   loop {
     {
       let mut st = state.borrow_mut();
@@ -175,8 +152,7 @@ pub(crate) async fn dial_server_tcp<C: BootCarrier>(
         return Err(err);
       }
       if st.done_cnt >= tcp_cnt {
-        out.append(&mut st.path_li);
-        break;
+        return Ok(take(&mut st.path_li));
       }
     }
     let wait = notify.notified();
@@ -186,7 +162,6 @@ pub(crate) async fn dial_server_tcp<C: BootCarrier>(
       return Err(Error::Timeout);
     }
   }
-  Ok(out)
 }
 
 /// Accepts and authenticates direct TCP connections on a 1-to-1 P2P server listener.
@@ -198,99 +173,53 @@ pub(crate) async fn accept_server_tcp<C: BootCarrier>(
   expected_tok: [u8; 32],
 ) -> Result<Vec<PunchedPath<C::Link>>> {
   let deadline = deadline_after(io_timeout);
-  struct TcpAuthState {
-    queue: VecDeque<Option<(TcpStream, SocketAddr)>>,
-    in_flight: usize,
-    listener_done: bool,
-  }
-
   let stop = AbortGuard::new();
-  let state = Rc::new(RefCell::new(TcpAuthState {
-    queue: VecDeque::with_capacity(MAX_TCP_ACCEPT_ATTEMPT_CNT),
-    in_flight: 0,
-    listener_done: false,
-  }));
-  let ready_notify = Rc::new(Notify::new());
+  // Each accepted connection publishes at most one result. Sender lifetimes
+  // cover both the listener and all outstanding token checks.
+  let (tx, mut rx) = mpsc::channel(MAX_TCP_ACCEPT_ATTEMPT_CNT);
   let accept_stop = stop.token();
-  let accept_state = Rc::clone(&state);
-  let accept_notify = Rc::clone(&ready_notify);
   let accept_handle = spawn_local(async move {
-    let mut spawned = 0usize;
-    while spawned < MAX_TCP_ACCEPT_ATTEMPT_CNT {
-      let accepted = match select(accept_stop.aborted(), tcp_listener.accept()).await {
+    for _ in 0..MAX_TCP_ACCEPT_ATTEMPT_CNT {
+      let (mut stream, peer_sa) = match select(accept_stop.aborted(), tcp_listener.accept()).await {
         Either::Left(()) | Either::Right(Err(_)) => break,
         Either::Right(Ok(pair)) => pair,
       };
-      spawned += 1;
-      accept_state.borrow_mut().in_flight += 1;
-      let (mut stream, peer_sa) = accepted;
-      let task_state = Rc::clone(&accept_state);
-      let task_notify = Rc::clone(&accept_notify);
+      let tx = tx.clone();
       let task_stop = accept_stop.clone();
       spawn_local(async move {
         let rem = deadline.saturating_duration_since(Instant::now());
-        let authed = if rem.is_zero() {
-          None
-        } else {
-          match select(
+        if !rem.is_zero()
+          && let Either::Right(Ok((Ok(()), got_tok))) = select(
             task_stop.aborted(),
             timeout(rem, stream.read_exact(Box::new([0u8; 32]))),
           )
           .await
-          {
-            Either::Right(Ok((Ok(()), got_tok))) if ct_eq_32(&got_tok, &expected_tok) => {
-              Some((stream, peer_sa))
-            }
-            _ => None,
-          }
-        };
+          && ct_eq_32(&got_tok, &expected_tok)
         {
-          let mut st = task_state.borrow_mut();
-          st.in_flight = st.in_flight.saturating_sub(1);
-          st.queue.push_back(authed);
+          let _ = tx.try_send((stream, peer_sa));
         }
-        task_notify.notify_one();
       })
       .detach();
     }
-    accept_state.borrow_mut().listener_done = true;
-    accept_notify.notify_one();
   });
 
   let mut authed_li = Vec::with_capacity(tcp_cnt);
-  while authed_li.len() < tcp_cnt {
-    let item = loop {
-      {
-        let mut st = state.borrow_mut();
-        if let Some(entry) = st.queue.pop_front() {
-          break Some(entry);
-        }
-        if st.listener_done && st.in_flight == 0 {
-          break None;
-        }
+  let rem = deadline.saturating_duration_since(Instant::now());
+  let received = timeout(rem, async {
+    while authed_li.len() < tcp_cnt {
+      let needed = tcp_cnt - authed_li.len();
+      if rx.recv_many(&mut authed_li, needed).await == 0 {
+        return Err(Error::Auth);
       }
-      let wait = ready_notify.notified();
-      let rem = deadline.saturating_duration_since(Instant::now());
-      if rem.is_zero() || timeout(rem, wait).await.is_err() {
-        stop.abort();
-        let _ = accept_handle.await;
-        return Err(Error::Timeout);
-      }
-    };
-    let Some(entry) = item else {
-      break;
-    };
-    if let Some(pair) = entry {
-      authed_li.push(pair);
     }
-  }
+    Ok(())
+  })
+  .await;
   stop.abort();
   let _ = accept_handle.await;
-  if authed_li.len() < tcp_cnt {
-    return Err(Error::Auth);
-  }
+  received.map_err(|_| Error::Timeout)??;
   let mut out = Vec::with_capacity(tcp_cnt);
-  for (idx, (stream, peer_sa)) in take(&mut authed_li).into_iter().enumerate() {
+  for (idx, (stream, peer_sa)) in authed_li.into_iter().enumerate() {
     let id = LinkId(u32::try_from(idx + 1).unwrap_or(u32::MAX));
     let link = TcpLink::from_stream(stream, id)?;
     out.push(PunchedPath {

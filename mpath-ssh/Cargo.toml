@@ -1,6 +1,6 @@
 [package]
 name = "mpath-ssh"
-version = "0.1.1"
+version = "0.1.2"
 description = "Pure-Rust hio async SSHv2 client and control-plane channel for mpath."
 keywords = ["ssh", "hio", "async", "control-plane", "networking"]
 categories = ["network-programming"]

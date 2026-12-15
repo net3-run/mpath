@@ -3,7 +3,7 @@ name = "mpath-boot"
 description = "Dual-stack 4-lane NAT traversal, STUN reflection, TCP simultaneous open, and obfuscated bootstrap helpers for mpath."
 keywords = ["nat", "punch", "stun", "multipath", "bootstrap"]
 categories = ["network-programming"]
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -20,9 +20,9 @@ mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
 mpath-nat = { version = "0.1.0", path = "../mpath-nat" }
 mpath-obfs = { version = "0.1.0", path = "../mpath-obfs" }
-mpath-pubip = { version = "0.1.1", path = "../mpath-pubip", default-features = false }
-mpath-punch = { version = "0.1.1", path = "../mpath-punch" }
-mpath-hio = { version = "0.1.1", path = "../mpath-hio" }
+mpath-pubip = { version = "0.1.2", path = "../mpath-pubip", default-features = false }
+mpath-punch = { version = "0.1.2", path = "../mpath-punch" }
+mpath-hio = { version = "0.1.2", path = "../mpath-hio" }
 hio = { workspace = true, features = ["sync", "tcp", "udp"] }
 thiserror = "2.0.21"
 

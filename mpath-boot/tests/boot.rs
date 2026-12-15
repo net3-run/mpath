@@ -12,13 +12,15 @@ use hio::{
   current_net_core, join, spawn_local,
   sync::Mutex,
   tcp::TcpListener as HioTcpListener,
+  time::timeout,
 };
 use mpath_boot::{
-  AeadCarrier, BootCfg, BootPortSpec, CLIENT_GLARE_NONCE, OVERLAY_INITIAL_MTU, ObfsCarrier,
-  PeerBootSpec, PlainCarrier, SharedBootPool, bind_multi_lane_udp_pool, bind_pool_best_effort,
-  boot_client_p2p, boot_mux_client, boot_server_p2p, discover_local_ip, extract_tcp_addr_li,
-  extract_udp_addr_li, inject_peer_hint_into_prepared, mux_daemon_spray, obfs_tcp_sim_open,
-  prepare_dual_stack_punch, prepare_tcp_punch, race_dual_stack_udp, roam_obfs_udp,
+  AeadCarrier, BootCfg, BootPortSpec, CLIENT_GLARE_NONCE, Error as BootError, OVERLAY_INITIAL_MTU,
+  ObfsCarrier, PeerBootSpec, PlainCarrier, SharedBootPool, bind_multi_lane_udp_pool,
+  bind_pool_best_effort, boot_client_p2p, boot_mux_client, boot_server_p2p, dial_mux_tcp_any,
+  discover_local_ip, extract_tcp_addr_li, extract_udp_addr_li, inject_peer_hint_into_prepared,
+  mux_daemon_spray, obfs_tcp_sim_open, prepare_dual_stack_punch, prepare_tcp_punch,
+  race_dual_stack_udp, roam_obfs_udp,
 };
 use mpath_core::{Error, MpConfig, Role};
 use mpath_ctl::{ControlChannel, ControlMsg, Error as CtlError, PeerEndpoint, Result as CtlResult};
@@ -83,6 +85,37 @@ fn mem_ctl_pair() -> (MemCtl, MemCtl) {
       rx: Mutex::new(rx_b),
     },
   )
+}
+
+#[test]
+fn tcp_race_returns_when_every_candidate_rejects() -> Result<()> {
+  Runtime::new()?.block_on(async {
+    let listener = HioTcpListener::bind(
+      current_net_core(),
+      SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    )?;
+    let addr = listener.local_addr()?;
+    let reject = spawn_local(async move {
+      for _ in 0..2 {
+        drop(listener.accept().await?);
+      }
+      OK
+    });
+    let key = ObfsKey::from_uuid([0xAB; 16]);
+    // The outer bound catches a sender kept alive by the waiting task.
+    let (result, rejected) = timeout(
+      Duration::from_secs(3),
+      join(
+        dial_mux_tcp_any(&[addr, addr], key, Duration::from_secs(30)),
+        reject,
+      ),
+    )
+    .await
+    .map_err(|_| BootError::Timeout)?;
+    rejected??;
+    assert!(matches!(result, Err(BootError::Timeout)));
+    OK
+  })
 }
 
 #[test]

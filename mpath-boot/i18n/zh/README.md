@@ -68,4 +68,5 @@ fn main() -> aok::Result<()> {
 
 - `boot_client_p2p` / `boot_server_p2p`：单会话点对点双栈建联与背景打洞热汇聚。
 - `boot_mux_client` / `mux_daemon_spray`：共享守护端口上的多会话混淆建联、对称 NAT 协同喷射与 TCP 同时打开（`obfs_tcp_sim_open`）。
+- `dial_mux_tcp_any` 并发连接候选地址，返回首条通过握手验证的路径，并取消其余尝试。候选地址为空或全部失败时立即返回 `Error::Timeout`，无需等到超时。
 - `roam_obfs_udp`：网络切换后用新 UDP 端口探测并迁移现有多路径会话。

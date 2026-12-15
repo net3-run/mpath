@@ -3,7 +3,7 @@ name = "bbb"
 description = "Cross-platform multipath weak-network SSH-bootstrapped terminal and command runner over mpath and hio."
 keywords = ["terminal", "mosh", "ssh", "multipath", "hio"]
 categories = ["command-line-utilities", "network-programming"]
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -15,15 +15,15 @@ bytes = "1.12.2"
 clap_args = { version = "0.1.9", features = ["macro"] }
 log = "0.4.35"
 log_init = "0.1.40"
-mpath-boot = { version = "0.1.1", path = "../mpath-boot" }
+mpath-boot = { version = "0.1.2", path = "../mpath-boot" }
 mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
 mpath-core = { version = "0.1.0", path = "../mpath-core" }
 mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
 mpath-obfs = { version = "0.1.0", path = "../mpath-obfs" }
-mpath-punch = { version = "0.1.1", path = "../mpath-punch" }
-mpath-hio = { version = "0.1.1", path = "../mpath-hio" }
-mpath-ssh = { version = "0.1.1", path = "../mpath-ssh" }
+mpath-punch = { version = "0.1.2", path = "../mpath-punch" }
+mpath-hio = { version = "0.1.2", path = "../mpath-hio" }
+mpath-ssh = { version = "0.1.2", path = "../mpath-ssh" }
 hio = { workspace = true, features = [
   "chan",
   "fs",

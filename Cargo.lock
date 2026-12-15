@@ -129,7 +129,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.101.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -140,7 +140,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.101.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -205,9 +205,9 @@ dependencies = [
 
 [[package]]
 name = "autocfg"
-version = "1.5.1"
+version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "autozstd"
@@ -239,7 +239,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bbb"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes-gcm",
  "aok",
@@ -1072,9 +1072,9 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hio"
-version = "0.1.10"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0875f215821a0b685dfc1cc7667fe0c34c0cd487171393728b1906582fd701bf"
+checksum = "eea1adba5c7d8ce0548e7accea844e186acf58a75ab6e82c75164c70aa2c4da0"
 dependencies = [
  "hio_bare",
  "hio_buf",
@@ -1106,9 +1106,9 @@ dependencies = [
 
 [[package]]
 name = "hio_bare"
-version = "0.1.7"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6eef80491bb5a8c7404d0b17541e85ce16fa91a0b674dec4facb6a7cac734c37"
+checksum = "50c317fce26fdf0a6e36012940077ba42752e9a63eb30bad3fa51d3b6d94183d"
 dependencies = [
  "hio_slab",
  "hio_trait",
@@ -1116,9 +1116,9 @@ dependencies = [
 
 [[package]]
 name = "hio_buf"
-version = "0.1.12"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9af01284a0ca9682223f60e4c3747d5872796c94d375a4760c10f5ef3c7a5622"
+checksum = "e0f868fbcf2d8a75c0aef4c813dbbeefa0dc59ac9884d57e30c2e1dd106f5031"
 dependencies = [
  "hio_trait",
  "libc",
@@ -1128,9 +1128,9 @@ dependencies = [
 
 [[package]]
 name = "hio_chan"
-version = "0.1.12"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ac895e51b55c927304ad36d2e154cf68fc5139a26da6262a52f0d3f39098def"
+checksum = "32b19424774ff5ca00b32f2c7c5d6891ff3b08733556d02b71792a39997807f9"
 dependencies = [
  "fastrand",
  "hio_exec",
@@ -1143,9 +1143,9 @@ dependencies = [
 
 [[package]]
 name = "hio_compress"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bb1cee7042626a08c356613cea416d5122afbf65be83eee3a930bb426bfaa14"
+checksum = "4b3897747cf206945e94d5fd91e457fd7b30b959585c5b85d72aafb77d8abc7f"
 dependencies = [
  "brotli",
  "flate2",
@@ -1155,9 +1155,9 @@ dependencies = [
 
 [[package]]
 name = "hio_dns"
-version = "0.1.11"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f0c557a0772663e5109783e807bc102d60c4d5910ba794c06010885d834c224"
+checksum = "6ab9883ebaecd6e5d6a37755b2f0452825cff474a3cb8fad7dca4627fc6d1a17"
 dependencies = [
  "fastrand",
  "hio_buf",
@@ -1174,9 +1174,9 @@ dependencies = [
 
 [[package]]
 name = "hio_epoll"
-version = "0.1.8"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c7f1c56d704bde5d32a24530c1aa70c0820e7bfa9ef8773dc600129d4612250"
+checksum = "ea9b028efd69bbba5534e3612da6965fce197f6b46802cbfe658ac92e8bbc981"
 dependencies = [
  "hio_buf",
  "hio_fsblock",
@@ -1191,9 +1191,9 @@ dependencies = [
 
 [[package]]
 name = "hio_exec"
-version = "0.1.9"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60132756f24af20ec19f23b9926c3b2f679d0d95ceb1af9d87d176c2284a372d"
+checksum = "e85e1d9a5fbf1dd0878f3580db68ccaffea2b60f466c9b39b22ed5e0449b69d1"
 dependencies = [
  "hio_queue",
  "hio_slab",
@@ -1202,9 +1202,9 @@ dependencies = [
 
 [[package]]
 name = "hio_fs"
-version = "0.1.10"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a3c84ebc702bb7bd131aadb4da9c10c1d481364cb29934c1a863bad655e0edc"
+checksum = "67f74a93c738f097fd07033faf6d8c609dd4ddabe479aa6be6b6ffe4be6d0cee"
 dependencies = [
  "hio_buf",
  "hio_slab",
@@ -1214,9 +1214,9 @@ dependencies = [
 
 [[package]]
 name = "hio_fsblock"
-version = "0.1.7"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d2272a53f6a838edd6535e94767a00dea2548f6dab923d8f5db665b73ac7bb9"
+checksum = "625d9ea30ea7833de82f5bab76539ad727882d2df156dec94d0e4382a64e7627"
 dependencies = [
  "hio_posix",
  "hio_queue",
@@ -1227,9 +1227,9 @@ dependencies = [
 
 [[package]]
 name = "hio_h2"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c9417a3eaa27b9cdbebe892582123aa464902162198b6ee68b6b4a4a06e2c73"
+checksum = "46e94fe88f1539ff22f8b3b7d09e8692857387731716b0fba9ed83629adde183"
 dependencies = [
  "hio_buf",
  "hio_exec",
@@ -1242,9 +1242,9 @@ dependencies = [
 
 [[package]]
 name = "hio_http1"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8caffef51fb8d370a6a1901d3a776cfef74a863390fd66601c47b9fe3e45178f"
+checksum = "ebaecf6c2d01a4020d754ba57ce83206798e11f155ca32de497dc06fb925f519"
 dependencies = [
  "hio_buf",
  "hio_exec",
@@ -1255,9 +1255,9 @@ dependencies = [
 
 [[package]]
 name = "hio_http_base"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7075e586877faa310ebfb8c8339f2b22f161e6a5c6d11d837fdc57b5ddd6ff1e"
+checksum = "f7ceac125f14421ebd2b8c5bf241339740cacfbaaad195f71c9a0ee126a099ab"
 dependencies = [
  "fearless_simd",
  "hio_buf",
@@ -1265,9 +1265,9 @@ dependencies = [
 
 [[package]]
 name = "hio_linux"
-version = "0.1.8"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a387493086c67a4f6425c5582946857cf80d34d012fd80e0093a82743d729328"
+checksum = "e82c34559feee81cc1329616df80c678f49b16570b43d01c18b3d9dd61bd0a08"
 dependencies = [
  "hio_epoll",
  "hio_linux_sys",
@@ -1279,9 +1279,9 @@ dependencies = [
 
 [[package]]
 name = "hio_linux_sys"
-version = "0.1.8"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9226e207c97b9edde37d88638145e2c704cca22a6ca4e40cd5770d83a8b1840"
+checksum = "15772ff1fb854abcb569c21f6e339c24d5fb356306ee9d6416fbe889c9bd2d49"
 dependencies = [
  "hio_posix",
  "hio_slab",
@@ -1293,9 +1293,9 @@ dependencies = [
 
 [[package]]
 name = "hio_mac"
-version = "0.1.10"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2caf7161fa4e0f1ed98942ab0c39ea758ed906c605f872bd3111683e22e5e905"
+checksum = "6d1e027902b4c22ba520754abc9a7fd237187141a6696c148aa45b71a5091b0c"
 dependencies = [
  "hio_buf",
  "hio_fsblock",
@@ -1311,15 +1311,15 @@ dependencies = [
 
 [[package]]
 name = "hio_macro"
-version = "0.1.4"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8048cd61c818d1dd9b8e5c40177bc623b6191a0b25c05924d2fab1dfae5b09dd"
+checksum = "49f1207d0710b9f833a7c12ad01effd66ff1468e6f69a6897b15669de6a654d1"
 
 [[package]]
 name = "hio_mock"
-version = "0.1.8"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d3293f3bf0bbbe8740e11399d90501fed6235e7402a8df6ec2cf9e60e08076a"
+checksum = "5f4b5f4dda04cbec99d5b8466d4891b2775413162fc6eff3cf45ba6322d91421"
 dependencies = [
  "fastrand",
  "hio_queue",
@@ -1330,9 +1330,9 @@ dependencies = [
 
 [[package]]
 name = "hio_net"
-version = "0.1.9"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7a3f4434b9adfee05cf539d94e825177e7c6b8ff080186959812b0fe6f10ce9"
+checksum = "7f9f933afcccc80849eb71f3b66564daf9e66930d78bf7060480fc3185965cf9"
 dependencies = [
  "hio_buf",
  "hio_exec",
@@ -1342,9 +1342,9 @@ dependencies = [
 
 [[package]]
 name = "hio_posix"
-version = "0.1.9"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "023e14083653ce3ad35f46c762df42f4908939b4eba541e53124cacb5b9bc456"
+checksum = "9f752322e125023e8394383a6d32532e7587c7cd829d37d93f669444b0fd9923"
 dependencies = [
  "hio_slab",
  "hio_trait",
@@ -1354,9 +1354,9 @@ dependencies = [
 
 [[package]]
 name = "hio_queue"
-version = "0.1.11"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6b954e8d3b6fb016bf9a12b18046a833a73aeb3ca6d8949d87de67d151f138f"
+checksum = "a467697d5b8f9cddedc0d33be5e8f8a9853c5ccd384e05368f4ee61c04181579"
 dependencies = [
  "hio_trait",
  "ihash",
@@ -1366,9 +1366,9 @@ dependencies = [
 
 [[package]]
 name = "hio_reactor"
-version = "0.1.10"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29baeee67689abd501a6a211fccd943d54409cb3ad2dec1a8e869e55f721f2a9"
+checksum = "edaa40ac26abd5b03cb004cf9e73e2798edce0d9a777030ced1b27809fda4fd1"
 dependencies = [
  "hio_buf",
  "hio_posix",
@@ -1379,9 +1379,9 @@ dependencies = [
 
 [[package]]
 name = "hio_req"
-version = "0.1.12"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83e3699b648ba2756ed08ab6be7cb440bc1ebc6d11e4b168e2fda28f5ba30a18"
+checksum = "a993e2e7809b7b22a8c8fec35e4294882e215c88c8179d65af7547dfe24c3e48"
 dependencies = [
  "hio_buf",
  "hio_compress",
@@ -1406,9 +1406,9 @@ dependencies = [
 
 [[package]]
 name = "hio_signal"
-version = "0.1.7"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20552fb5a298cbfe7c24a19d744058bc685d0674090986b8c9020d65068dc8c2"
+checksum = "dfbc027ec54d9850d726724af1a609e711d5bfc5e15a73bce9539c2f4fd40ce9"
 dependencies = [
  "hio_chan",
  "hio_exec",
@@ -1418,18 +1418,18 @@ dependencies = [
 
 [[package]]
 name = "hio_slab"
-version = "0.1.12"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10cec80610f09b329d24af8ed78b139add85f6067f0f351c13f43ceb76adf052"
+checksum = "a91cec92a7644f12f19969d007f06c968a344fb724813ba8eaa600f861e963f8"
 dependencies = [
  "hio_trait",
 ]
 
 [[package]]
 name = "hio_srv"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51d9b9d3beb9db27b7b8010dfbebe10612cca3bfab8fc1b612bfb30414a785fa"
+checksum = "ed0ba20623f3e7c9154485101dd9ce662d4401279da81fc0a4566ab0caf119de"
 dependencies = [
  "hio_buf",
  "hio_compress",
@@ -1450,9 +1450,9 @@ dependencies = [
 
 [[package]]
 name = "hio_sync"
-version = "0.1.10"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3a91b8f8ad1dede4d638e19213d8d4a31d990cee14450aed922a5f43871aa57"
+checksum = "ceb4bb81fc476b42e06d6ed5c445f4cacb267cac128a91ba7d4ca104bb57ee07"
 dependencies = [
  "hio_exec",
  "hio_slab",
@@ -1460,9 +1460,9 @@ dependencies = [
 
 [[package]]
 name = "hio_tcp"
-version = "0.1.8"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9234071b5f2fa5a6c61429befa415f402d0da84de61b7e1d0c216752898141e5"
+checksum = "067e12b1bb291d07091b004cf05e8f557eb29c3817f0fff19379dfcc17e343f2"
 dependencies = [
  "hio_net",
  "hio_trait",
@@ -1471,9 +1471,9 @@ dependencies = [
 
 [[package]]
 name = "hio_tls"
-version = "0.1.10"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "745d4b9fa78f3f1c84a96c93daf4fb366c760b7c4827e94673f25786b46bedaa"
+checksum = "9905ec0c9dd604a76325391ec2964f01c3b17ac0351b34dcdae3b7790fc4b43d"
 dependencies = [
  "hio_buf",
  "hio_sync",
@@ -1484,15 +1484,15 @@ dependencies = [
 
 [[package]]
 name = "hio_trait"
-version = "0.1.11"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e999a8a35f826b1fe30dec3e5f8b4cc741b748e686c9dd2bcde531888d8f737"
+checksum = "53e3aad214163f1b981c2607059a75f07d2b2b93cc65755f1cee3b619e30ddb4"
 
 [[package]]
 name = "hio_udp"
-version = "0.1.6"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf4fb771c83c8843243f44be84b6e098368c998a12e54ae0190b22ebb735161c"
+checksum = "56e482910a6c47c1381b48ca93c6944311010b0649c26597e3e42f3b61dc742f"
 dependencies = [
  "hio_buf",
  "hio_net",
@@ -1502,9 +1502,9 @@ dependencies = [
 
 [[package]]
 name = "hio_uds"
-version = "0.1.6"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68a63daba490058c8894d4624b1cbca689e273ab0dfa9c6008a21c4d41053a24"
+checksum = "846d1027cbf6ef8412406a5334d4049276f85883f193dcab81f93ec4e31ad34e"
 dependencies = [
  "hio_net",
  "hio_trait",
@@ -1512,9 +1512,9 @@ dependencies = [
 
 [[package]]
 name = "hio_uring"
-version = "0.1.9"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce2c8f94b3f3517b9377a6eec907fd4c95ab9c41a5534802c42e44d0c3ca2749"
+checksum = "8d47cc7c93e03f56c0ab895b9675d71b33beabad9a34ce3fcd847b8122b4b24e"
 dependencies = [
  "hio_buf",
  "hio_fsblock",
@@ -1528,9 +1528,9 @@ dependencies = [
 
 [[package]]
 name = "hio_win"
-version = "0.1.8"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e90b4a66389879dec730554e80d5ac9c02194d943de1baa3be17dd10b31a854"
+checksum = "e93e61d213b5000eb9b0273fdb8070ec6ba64f533e792e5ae92610d8455f6dcf"
 dependencies = [
  "hio_buf",
  "hio_queue",
@@ -1950,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "mpath-boot"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes-gcm",
  "aok",
@@ -2026,7 +2026,7 @@ dependencies = [
 
 [[package]]
 name = "mpath-doh"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aok",
  "ctor",
@@ -2041,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "mpath-hio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aok",
  "bytes",
@@ -2106,7 +2106,7 @@ dependencies = [
 
 [[package]]
 name = "mpath-pubip"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aok",
  "ctor",
@@ -2125,7 +2125,7 @@ dependencies = [
 
 [[package]]
 name = "mpath-punch"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aok",
  "crc32fast",
@@ -2164,7 +2164,7 @@ dependencies = [
 
 [[package]]
 name = "mpath-ssh"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes-gcm",
  "aok",
@@ -2192,7 +2192,7 @@ dependencies = [
 
 [[package]]
 name = "msync"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aok",
  "autozstd",
@@ -2385,9 +2385,9 @@ dependencies = [
 
 [[package]]
 name = "pem"
-version = "4.0.0"
+version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
+checksum = "2562f7914a879222f3cd7641f89ed8f7f0d9784cd17252fb6ca092e7eab03560"
 dependencies = [
  "base64",
  "serde_core",
@@ -3348,9 +3348,9 @@ dependencies = [
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "pin-project-lite",
  "tracing-core",
