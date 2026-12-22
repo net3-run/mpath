@@ -342,11 +342,15 @@ impl ComputePool {
   pub async fn recv_any_in(&mut self, job_set: &HashSet<u64>) -> Result<ComputeOutput> {
     if !self.pending.is_empty() && !job_set.is_empty() {
       let hit_id = if self.pending.len() <= job_set.len() {
-        self.pending.keys().find(|id| job_set.contains(id)).copied()
+        self
+          .pending
+          .keys()
+          .find(|id| job_set.contains(*id))
+          .copied()
       } else {
         job_set
           .iter()
-          .find(|id| self.pending.contains_key(id))
+          .find(|id| self.pending.contains_key(*id))
           .copied()
       };
       if let Some(id) = hit_id

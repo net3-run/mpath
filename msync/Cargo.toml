@@ -3,7 +3,7 @@ name = "msync"
 description = "High-speed incremental multipath directory sync engine and rsync-like CLI over hio and SSH."
 keywords = ["msync", "rsync", "sync", "hio", "multipath"]
 categories = ["command-line-utilities", "network-programming"]
-version = "0.1.2"
+version = "0.1.3"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -42,12 +42,12 @@ log_init = { version = "0.1", optional = true }
 mpath-boot = { version = "0.1.2", path = "../mpath-boot" }
 mpath-cc = { version = "0.1.0", path = "../mpath-cc" }
 mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
-mpath-core = { version = "0.1.0", path = "../mpath-core" }
+mpath-core = { version = "0.1.1", path = "../mpath-core" }
 mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
-mpath-obfs = { version = "0.1.0", path = "../mpath-obfs" }
-mpath-pubip = { version = "0.1.2", path = "../mpath-pubip", optional = true }
-mpath-hio = { version = "0.1.2", path = "../mpath-hio" }
+mpath-obfs = { version = "0.1.1", path = "../mpath-obfs" }
+mpath-pubip = { version = "0.1.3", path = "../mpath-pubip", optional = true }
+mpath-hio = { version = "0.1.3", path = "../mpath-hio" }
 mpath-ssh = { version = "0.1.2", path = "../mpath-ssh", optional = true }
 mzstd = "0.2.17"
 hio = { workspace = true, features = [

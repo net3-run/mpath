@@ -15,14 +15,14 @@ aes-gcm = "0.11.1"
 fastrand = "2.5.0"
 log = "0.4.35"
 mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
-mpath-core = { version = "0.1.0", path = "../mpath-core" }
+mpath-core = { version = "0.1.1", path = "../mpath-core" }
 mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
 mpath-nat = { version = "0.1.0", path = "../mpath-nat" }
-mpath-obfs = { version = "0.1.0", path = "../mpath-obfs" }
-mpath-pubip = { version = "0.1.2", path = "../mpath-pubip", default-features = false }
-mpath-punch = { version = "0.1.2", path = "../mpath-punch" }
-mpath-hio = { version = "0.1.2", path = "../mpath-hio" }
+mpath-obfs = { version = "0.1.1", path = "../mpath-obfs" }
+mpath-pubip = { version = "0.1.3", path = "../mpath-pubip", default-features = false }
+mpath-punch = { version = "0.1.3", path = "../mpath-punch" }
+mpath-hio = { version = "0.1.3", path = "../mpath-hio" }
 hio = { workspace = true, features = ["sync", "tcp", "udp"] }
 thiserror = "2.0.21"
 

@@ -17,12 +17,12 @@ log = "0.4.35"
 log_init = "0.1.40"
 mpath-boot = { version = "0.1.2", path = "../mpath-boot" }
 mpath-codec = { version = "0.1.0", path = "../mpath-codec" }
-mpath-core = { version = "0.1.0", path = "../mpath-core" }
+mpath-core = { version = "0.1.1", path = "../mpath-core" }
 mpath-ctl = { version = "0.1.0", path = "../mpath-ctl" }
 mpath-link = { version = "0.1.0", path = "../mpath-link" }
-mpath-obfs = { version = "0.1.0", path = "../mpath-obfs" }
-mpath-punch = { version = "0.1.2", path = "../mpath-punch" }
-mpath-hio = { version = "0.1.2", path = "../mpath-hio" }
+mpath-obfs = { version = "0.1.1", path = "../mpath-obfs" }
+mpath-punch = { version = "0.1.3", path = "../mpath-punch" }
+mpath-hio = { version = "0.1.3", path = "../mpath-hio" }
 mpath-ssh = { version = "0.1.2", path = "../mpath-ssh" }
 hio = { workspace = true, features = [
   "chan",
@@ -38,7 +38,7 @@ hio = { workspace = true, features = [
 ] }
 rusty_alloc-api = "2.7.1"
 thiserror = "2.0.21"
-bbb-term = { version = "0.1.0", path = "../bbb-term" }
+bbb-term = { version = "0.1.1", path = "../bbb-term" }
 getrandom = "0.4.4"
 jiff = "1.1.1"
 memchr = "2.8.4"

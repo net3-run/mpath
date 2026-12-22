@@ -6,7 +6,7 @@ members = ["mpath-*", "msync", "bbb", "bbb-term"]
 
 [workspace.dependencies]
 autozstd = "0.2.2"
-ihash = "0.2.5"
+ihash = "0.3.0"
 hio = { version = "0.2.0", default-features = false, features = ["epoll"] }
 
 [workspace.lints.rust]
